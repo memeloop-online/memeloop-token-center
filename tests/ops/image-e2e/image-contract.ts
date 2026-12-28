@@ -69,14 +69,16 @@ export function bothSidesRetired(record: Value): boolean {
 }
 export const keyPolicy = { requests_per_minute: 60, tokens_per_minute: 100000, max_concurrency: 1, enforcement_mode: 'metered_unlimited', daily_budget: null, weekly_budget: null, lifetime_budget: null };
 
-export async function runImageContract(options: {
+type ImageOptions = {
   messages?: (nonce: string) => Value[];
   linkedSession?: boolean;
   beforeStream?: () => Promise<void>;
   verifyPublished?: boolean;
   captured?: (requestId: string) => void;
   contract?: 'strict-live-raw';
-} = {}) {
+};
+
+export async function prepareImageFixture(options: ImageOptions = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
@@ -89,6 +91,12 @@ export async function runImageContract(options: {
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
+  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
+}
+
+export async function runImageContract(options: ImageOptions = {}) {
+  const fixture = await prepareImageFixture(options);
+  const { nonce, session, key, requestWire } = fixture;
   const fault = client('http://127.0.0.1:19001', '');
   const mode = process.env.E2E_FAULT_MODE ?? 'normal';
   if (mode !== 'normal') await fault.request(`/__test__/${mode}`);
@@ -106,6 +114,11 @@ export async function runImageContract(options: {
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
+  return verifyImageReadback(fixture, options, requestId, body);
+}
+
+export async function verifyImageReadback(fixture: Awaited<ReturnType<typeof prepareImageFixture>>, options: ImageOptions, requestId: string, body: Buffer) {
+  const { http, nonce, issued, key, messages, requestWire, requireRetired } = fixture;
   let record: Value | undefined;
   for (let attempt = 0; attempt < 90; attempt++) {
     try {

@@ -1,0 +1,219 @@
+/** Manual synthetic comparison only. No model traffic, retries or new service limits. */
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { Agent, request } from 'node:http';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
+
+type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
+type Row = Record<string, any>;
+const width = 64;
+const now = () => performance.now();
+const mock = 'http://127.0.0.1:18082';
+
+function distribution(values: number[]) {
+  assert.equal(values.length, width);
+  assert(values.every(v => Number.isFinite(v) && v >= 0));
+  values.sort((a, b) => a - b);
+  return { p50: values[31], p95: values[60], max: values[63] };
+}
+
+// A dedicated HTTP/1.1 lane must reuse its live socket. Never retry a POST.
+function exchange(agent: Agent, fixture?: Fixture) {
+  return new Promise<{ id: string; body: Buffer; end: number }>((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1', port: 18080, agent, signal: AbortSignal.timeout(60_000),
+      path: fixture ? '/v1/chat/completions' : '/livez', method: fixture ? 'POST' : 'GET',
+      headers: fixture ? {
+        authorization: `Bearer ${fixture.key}`, 'x-mtc-conversation-id': fixture.session,
+        'content-type': 'application/json', 'accept-encoding': 'identity',
+        'content-length': Buffer.byteLength(fixture.requestWire),
+      } : {},
+    }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.once('error', reject);
+      res.once('end', () => {
+        if (res.statusCode !== 200) return reject(new Error(`fixture HTTP ${res.statusCode}`));
+        const id = res.headers['x-mtc-request-id'];
+        if (fixture && (!req.reusedSocket || typeof id !== 'string' || !id))
+          return reject(new Error('cold connection or missing request ID'));
+        resolve({ end: now(), id: typeof id === 'string' ? id : '', body: Buffer.concat(chunks) });
+      });
+    });
+    req.once('error', reject);
+    req.end(fixture?.requestWire);
+  });
+}
+
+// One long-lived read-only observer; no docker exec/reconnect per sample.
+function observer() {
+  const child = spawn('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1',
+    '-U', 'token_center', '-d', 'token_center_test'], {
+    env: { PATH: process.env.PATH, PGPASSWORD: process.env.E2E_PG_PASSWORD,
+      PGCONNECT_TIMEOUT: '5', PGOPTIONS: '-c default_transaction_read_only=on -c statement_timeout=5000' },
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  return {
+    async query(sql: string): Promise<Row[]> {
+      const timer = setTimeout(() => child.kill(), 15_000);
+      try {
+        child.stdin.write(`${sql}\n\\echo end-wave\n`);
+        const rows: Row[] = [];
+        for (;;) {
+          const line = await lines.next();
+          assert(!line.done, 'PG observer lost');
+          if (line.value === 'end-wave') return rows;
+          rows.push(JSON.parse(line.value));
+        }
+      } finally { clearTimeout(timer); }
+    },
+    close() { child.stdin.end(); },
+  };
+}
+
+// Host cgroup v2 counters cover all processes in each fixture container.
+function resources() {
+  const names = ['service', 'postgres', 'history', 'rustfs'];
+  const pids = execFileSync('docker', ['inspect', '--format', '{{.State.Pid}}',
+    ...names.map(n => `image-e2e-${n}`)], { encoding: 'utf8', timeout: 5000 }).trim().split('\n');
+  const readers = names.map((name, i) => {
+    assert.match(pids[i]!, /^[1-9]\d*$/);
+    const group = readFileSync(`/proc/${pids[i]}/cgroup`, 'utf8').match(/^0::(\/.+)$/m)?.[1];
+    assert(group);
+    const read = (file: string) => readFileSync(`/sys/fs/cgroup${group}/${file}`, 'utf8');
+    const cpu = () => Number(read('cpu.stat').match(/^usage_usec (\d+)$/m)?.[1]);
+    const initial = cpu();
+    let peak = 0;
+    return () => {
+      peak = Math.max(peak, Number(read('memory.current')));
+      const cpuMs = (cpu() - initial) / 1000;
+      assert(Number.isFinite(cpuMs) && peak > 0);
+      return [name, { cpu_ms: cpuMs, sampled_memory_peak_bytes: peak }];
+    };
+  });
+  return () => Object.fromEntries(readers.map(read => read()));
+}
+
+export async function run64(waveSql: (ids: string[]) => string,
+  assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void) {
+  const began = now();
+  const fixtures: Fixture[] = [];
+  for (let i = 0; i < width; i += 4)
+    fixtures.push(...await Promise.all(Array.from({ length: 4 }, () => prepareImageFixture())));
+  assert.equal(new Set(fixtures.map(f => f.issued.key_id)).size, width);
+  const prepared = now();
+  const agents = fixtures.map(() => new Agent({ keepAlive: true, maxSockets: 1 }));
+  const pg = observer();
+  const connections = `SELECT json_build_object('total',count(*),'active',count(*) FILTER (WHERE state='active'))
+    FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid();`;
+  const gate = async (action: string) => {
+    const res = await fetch(`${mock}/healthz`, { headers: { 'x-image-wave': action }, signal: AbortSignal.timeout(5000) });
+    assert.equal(await res.text(), 'ok');
+  };
+  try {
+    await Promise.all(agents.map(agent => exchange(agent)));
+    const [idle] = await pg.query(connections);
+    const snapshot = resources();
+    await gate('arm');
+    const start = now();
+    const samples: Row[] = [];
+    let measuring = true;
+    const observe = async () => {
+      do {
+        const [row] = await pg.query(connections);
+        assert(row);
+        samples.push(row);
+        snapshot();
+        if (measuring) await delay(100);
+      } while (measuring);
+    };
+    const sampling = observe().catch(() => false);
+    const attempts = await Promise.allSettled(agents.map((agent, i) => exchange(agent, fixtures[i])));
+    measuring = false;
+    const containers = snapshot();
+    assert.notEqual(await sampling, false, 'resource sampling failed');
+    await gate('stop');
+    const upstream = await (await fetch(`${mock}/evidence`, { signal: AbortSignal.timeout(5000) })).json() as Row;
+    const ok = attempts.flatMap(a => a.status === 'fulfilled' ? [a.value] : []);
+    const elapsed = Math.max(0, ...ok.map(a => a.end - start));
+    evidence({ phase: 'gated_synthetic_delivery', target: width, warm_responses: ok.length,
+      prepare_ms: prepared - began, warmup_ms: start - prepared, elapsed_ms: elapsed,
+      upstream_peak: upstream.peak_streams, upstream_requests: upstream.accepted_total,
+      pg_baseline: idle, pg_samples: samples.length, pg_peak: Math.max(...samples.map(s => s.total)),
+      pg_active_peak: Math.max(...samples.map(s => s.active)), containers });
+    const failure = attempts.find(a => a.status === 'rejected');
+    if (failure) throw failure.reason;
+    assert.equal(upstream.peak_streams, width);
+    assert.equal(upstream.accepted_total, width);
+    assert.equal(upstream.completed, width);
+    const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').trim().split('\n').map(l => JSON.parse(l).marker_sha256);
+    assert.deepEqual(observed.sort(), fixtures.map(f => sha256(`synthetic image e2e ${f.nonce}`)).sort());
+    const ids = ok.map(r => r.id);
+    assert.equal(new Set(ids).size, width);
+    const sql = waveSql(ids);
+    const complete = ok.map(({ id, body, end }, i) => {
+      verifyStream(body);
+      evidence({ phase: 'wave_stream', request_id: id, stream_ms: end - start, bytes: body.length, sha256: sha256(body) });
+      return { requestId: id, keyId: fixtures[i]!.issued.key_id as string };
+    });
+    const arrivals = upstream.streams.map((s: Row) => Date.parse(s.accepted_at));
+    evidence({ phase: 'wave_throughput', synthetic_rps: width * 1000 / elapsed,
+      mock_arrival_span_ms: Math.max(...arrivals) - Math.min(...arrivals),
+      bytes_per_second: ok.reduce((sum, r) => sum + r.body.length, 0) * 1000 / elapsed });
+
+    // Poll only these identities. ACK has no timestamp: report the observation
+    // upper bound for the final acknowledged head, not an invented commit time.
+    const seen = new Map<string, { revision: string; ms: number }>();
+    const probe = `SELECT json_build_object('id',h.request_id,'revision',h.head_revision::text)
+      FROM request_history_identities h JOIN terminal_projection_outbox t ON t.request_id=h.request_id
+      JOIN conversation_projection_outbox c ON c.request_id=h.request_id
+      JOIN proxy_operational_terminals o ON o.request_id=h.request_id
+      WHERE h.source='native' AND h.request_id IN ('${ids.join("','")}')
+        AND h.head_revision=h.acknowledged_revision AND t.projected_at IS NOT NULL
+        AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
+    const background: Row[] = [];
+    for (let attempt = 0; attempt < 90; attempt++) {
+      const [load] = await pg.query(connections);
+      assert(load);
+      background.push(load);
+      snapshot();
+      const rows = await pg.query(probe);
+      for (const row of rows) if (seen.get(row.id)?.revision !== row.revision)
+        seen.set(row.id, { revision: row.revision, ms: now() - start });
+      if (rows.length === width) break;
+      await delay(2000);
+    }
+    evidence({ phase: 'wave_convergence', observed: seen.size, samples: background.length,
+      pg_peak: Math.max(...background.map(s => s.total)), pg_active_peak: Math.max(...background.map(s => s.active)),
+      cumulative_containers: snapshot() });
+    const rows = await pg.query(sql);
+    assertWave(ids, complete, rows);
+    const final = await pg.query(probe);
+    assert.equal(final.length, width);
+    evidence({ phase: 'wave_stages', full_sql: width,
+      delivery_ms: distribution(ok.map(r => r.end - start)),
+      operational_ms: distribution(rows.map(r => r.operational_ms)),
+      settled_ms: distribution(rows.map(r => r.settled_ms)),
+      account_ms: distribution(rows.map(r => r.account_ms)),
+      terminal_ms: distribution(rows.map(r => r.terminal_ms)),
+      body_ms: distribution(rows.map(r => r.body_ms)),
+      history_ack_observed_ms: distribution(final.map(r => {
+        const first = seen.get(r.id);
+        return first?.revision === r.revision ? first.ms : now() - start;
+      })) });
+    const audited = now();
+    // Fixed, evenly spaced sample chosen by launch index, never by speed.
+    for (let i = 0; i < width; i += 16)
+      await Promise.all([i, i + 8].map(j => verifyImageReadback(fixtures[j]!, { verifyPublished: true }, ok[j]!.id, ok[j]!.body)));
+    assertWave(ids, complete, await pg.query(sql), 'burst_recheck');
+    evidence({ phase: 'wave_audit', content_samples: 8, content_and_recheck_ms: now() - audited });
+  } finally {
+    for (const agent of agents) agent.destroy();
+    pg.close();
+    await gate('stop');
+  }
+}
