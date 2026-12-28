@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { blake3, boundManifest, exactFixtureMetadata, fixtureIdentity, verifyPublishedContents, verifyRetirementProof } from './retirement-contract.ts';
+import { blake3, boundManifest, exactFixtureMetadata, fixtureIdentity, retirementPending, verifyPublishedContents, verifyRetirementProof } from './retirement-contract.ts';
 
 type Value = Record<string, any>;
 export class HttpFailure extends Error {
@@ -142,7 +142,9 @@ export async function runImageContract(options: {
   if (archives.request) assert.deepEqual(archives.request, Buffer.from(requestWire));
   if (archives.response) assert.deepEqual(archives.response, body);
   let matched: string[] = [], listing: Value = {}, sessionStatus = 0;
-  for (let attempt = 0; attempt < 90; attempt++) {
+  let sessionAttemptsLeft = 90;
+  while (sessionAttemptsLeft > 0) {
+    sessionAttemptsLeft--;
     listing = object((await http.request('/self/v1/sessions?limit=100', 'GET', undefined, key)).raw); matched = [];
     for (const entry of listing.sessions) {
       if (options.linkedSession && (entry.unlinked || !entry.cluster_id)) continue;
@@ -171,6 +173,12 @@ export async function runImageContract(options: {
     if (handoff) rereadPublished = read;
     evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
     if (retired.length) {
+      // A side's 409 can precede the second root CAS and SQL acknowledgement.
+      // Share the session polling budget; never retry a failed proof.
+      while (handoff && sessionAttemptsLeft > 0 && retirementPending(requestId, issued.key_id)) {
+        sessionAttemptsLeft--;
+        await delay(2000);
+      }
       const identity = fixtureIdentity(requestId, issued.key_id);
       const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
       const scope = { ...identity, revision, leaf, stagingWriter: options.stagingWriter, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };

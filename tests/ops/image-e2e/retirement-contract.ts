@@ -56,13 +56,25 @@ function command(binary: string, args: string[], limit: number): string {
   const result = spawnSync(binary, args, { encoding: 'utf8', timeout: 15_000, maxBuffer: limit });
   assert.equal(result.status, 0, 'isolated proof command failed (output withheld)'); return result.stdout;
 }
-export function fixtureIdentity(requestId: string, keyId: string): Value {
+function fixtureScalar(sql: string): string {
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'metadata adapter is GHA-isolated only');
+  const lines = command('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test', '-c',
+    `BEGIN READ ONLY; SET LOCAL statement_timeout='3s'; ${sql}; ROLLBACK;`], 16_384).trim().split('\n');
+  assert.equal(lines.length, 1);
+  return lines[0]!;
+}
+export function retirementPending(requestId: string, keyId: string): boolean {
+  assert(readerIdentity && uuid.test(requestId) && uuid.test(keyId));
+  return fixtureScalar(`SELECT EXISTS(SELECT FROM conversation_projection_outbox
+    WHERE request_id='${requestId}' AND key_id='${keyId}' AND projected_at IS NOT NULL
+      AND statistics_outcome='session_body' AND lease_owner='semantic-raw-retire-v1'
+      AND terminal_lease_owner IS NULL)`) === 't';
+}
+export function fixtureIdentity(requestId: string, keyId: string): Value {
   assert(uuid.test(requestId) && uuid.test(keyId));
   // UUIDs validated before literal interpolation; read-only and exact identity, no payload columns.
-  const sql = `BEGIN READ ONLY; SET LOCAL statement_timeout='3s'; SELECT json_build_object('tenant_id',r.tenant_id,'request_id',r.id,'key_id',r.key_id,'ledger_count',(SELECT count(*) FROM ledger_entries l WHERE l.source=r.reservation_id AND l.kind='usage'),'unsettled',(SELECT count(*) FROM conversation_projection_outbox o WHERE o.request_id=r.id AND o.tenant_id=r.tenant_id AND o.key_id=r.key_id AND (o.projected_at IS NULL OR (o.lease_owner IS NOT NULL AND o.lease_owner <> 'terminal-v118') OR o.terminal_lease_owner IS NOT NULL))) FROM request_records r WHERE r.id='${requestId}' AND r.key_id='${keyId}'; ROLLBACK;`;
-  const lines = command('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test', '-c', sql], 16_384).trim().split('\n');
-  assert.equal(lines.length, 1); const row = preciseJson(lines[0]!); assert.equal(row.ledger_count, 1); assert.equal(row.unsettled, 0); return row;
+  const sql = `SELECT json_build_object('tenant_id',r.tenant_id,'request_id',r.id,'key_id',r.key_id,'ledger_count',(SELECT count(*) FROM ledger_entries l WHERE l.source=r.reservation_id AND l.kind='usage'),'unsettled',(SELECT count(*) FROM conversation_projection_outbox o WHERE o.request_id=r.id AND o.tenant_id=r.tenant_id AND o.key_id=r.key_id AND (o.projected_at IS NULL OR (o.lease_owner IS NOT NULL AND o.lease_owner <> 'terminal-v118') OR o.terminal_lease_owner IS NOT NULL))) FROM request_records r WHERE r.id='${requestId}' AND r.key_id='${keyId}'`;
+  const row = preciseJson(fixtureScalar(sql)); assert.equal(row.ledger_count, 1); assert.equal(row.unsettled, 0); return row;
 }
 function exactMetadataBytes(key: string): Buffer {
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'metadata adapter is GHA-isolated only');

@@ -10,7 +10,8 @@ assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME ==
 const { E2E_PG_PASSWORD: pg, E2E_S3_PASSWORD: s3, E2E_KEY_PEPPER: pepper, E2E_SERVICE_TOKEN: service } = process.env;
 assert(pg && s3 && service && pepper && /^[a-f0-9]{40}$/.test(pg));
 const old = '9d5ff3ef94e7d86ab1823f2f82f3965380d50539';
-const next = process.env.PR_BINARY === 'true' ? '054c63ce40630e0e7cc686ec73d62f5e11df2196' : 'b4c5702e2b3a798fc7e2c19c19f201f1085f6a3e';
+const next = process.env.JOINED_BINARY === 'true' ? '90fe8a36ccf21299a7d78acb172b98071154d52b'
+  : process.env.PR_BINARY === 'true' ? '054c63ce40630e0e7cc686ec73d62f5e11df2196' : 'b4c5702e2b3a798fc7e2c19c19f201f1085f6a3e';
 const registry = 'ghcr.io/memeloop-online/memeloop-token-center@sha256:';
 const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084 };
 type Role = keyof typeof ports;
