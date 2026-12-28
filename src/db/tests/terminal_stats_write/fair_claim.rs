@@ -237,7 +237,7 @@ async fn postgres_fair_terminal_claims_rotate_released_account_retries_past_a_lo
     db.deferred_operational_events_test = (true, false);
     let now = unix_millis();
     let mut fifo = Vec::new();
-    for completed in 1..=7 {
+    for completed in 1..=8 {
         fifo.push(enqueue(&db, completed, 0, None).await);
     }
     let tail = enqueue(&db, now - 6, 2, None).await;
@@ -306,15 +306,41 @@ async fn postgres_fair_terminal_claims_rotate_released_account_retries_past_a_lo
     // First attempts still win, even when older than the unlocked head.
     let fresh = enqueue(&db, now - 1, 0, None).await;
     assert_eq!(claim(Uuid::now_v7(), 2).await, [fresh, fifo[2]]);
+    // Make the newest row an account-only retry just AFTER First has
+    // observed the page. A second TOP query would take it instead of A.
+    let late = enqueue(&db, now + 2, 2, None).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION acknowledge_newest() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           UPDATE terminal_projection_outbox SET account_projected_at=completed_at
+           WHERE completed_at=(SELECT MAX(completed_at) FROM terminal_projection_outbox)
+             AND account_projected_at IS NULL;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER late_ack AFTER UPDATE OF attempts ON terminal_projection_outbox
+         FOR EACH STATEMENT EXECUTE FUNCTION acknowledge_newest();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let owner = Uuid::now_v7();
     assert_eq!(claim(owner, 2).await, [a, fifo[3]]);
+    let late_ack: i64 = sqlx::query_scalar(
+        "SELECT account_projected_at FROM terminal_projection_outbox WHERE request_id=$1 AND attempts=2",
+    )
+    .bind(late.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(late_ack, now + 2);
     release(a, owner).await;
     // One live slot yields to the forward sweep. With three slots, a new
     // first attempt, the tied sibling and the forward tail all progress.
     assert_eq!(claim(Uuid::now_v7(), 2).await, [forward, fifo[4]]);
     let fresh = enqueue(&db, now - 2, 0, None).await;
     assert_eq!(claim(Uuid::now_v7(), 4).await, [fresh, b, tail, fifo[5]]);
-    assert_eq!(claim(Uuid::now_v7(), 2).await, [a, fifo[6]]);
+    assert_eq!(claim(Uuid::now_v7(), 2).await, [late, fifo[6]]);
+    assert_eq!(claim(Uuid::now_v7(), 2).await, [a, fifo[7]]);
     let untouched: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id=$1 AND attempts=2
          AND lease_owner IS NULL AND account_projected_at IS NOT NULL AND statistics_outcome IS NULL",
@@ -434,8 +460,25 @@ async fn postgres_fair_terminal_claims_page_blocked_prefixes_and_wrap() {
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    for end in [32, 64] {
+    // Count even UPDATEs that pick zero rows. The second poll has a live
+    // cursor but no account-only retry: First, Forward and FIFO only.
+    sqlx::raw_sql(
+        "CREATE TABLE claim_statements (n integer);
+         CREATE FUNCTION record_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO claim_statements VALUES (1); RETURN NULL; END $$;
+         CREATE TRIGGER count_claim AFTER UPDATE OF attempts ON terminal_projection_outbox
+         FOR EACH STATEMENT EXECUTE FUNCTION record_claim();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for (end, expected_statements) in [(32, 3_i64), (64, 6)] {
         assert!(claim().await.is_empty());
+        let statements: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM claim_statements")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(statements, expected_statements);
         let pages = db.terminal_fifo_turn.ordered.pages.lock().unwrap();
         assert_eq!(pages.live_before.as_ref(), keys.get(keys.len() - end));
         assert!(pages.retry_head_before.is_none());

@@ -24,6 +24,8 @@ fn paged_terminal_claim(
     live: bool,
     continuing: bool,
     direction: &str,
+    marker: &str,
+    replay: bool,
 ) -> String {
     // Match the completion/fact partial indexes. Attempts, leases and event
     // or settlement probes must not extend either index walk.
@@ -51,13 +53,21 @@ fn paged_terminal_claim(
     } else {
         ("", String::new())
     };
+    let page = if replay {
+        // Exact keys from First, never a second scan of the moving head.
+        "SELECT (k->>0)::bigint AS completed_at,k->>1 AS request_id
+         FROM jsonb_array_elements($6::jsonb) AS keys(k)"
+            .to_owned()
+    } else {
+        format!(
+            "SELECT completed_at,request_id {marker} FROM terminal_projection_outbox AS src
+             WHERE {pending} AND completed_at >= $5 {seek}
+             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6"
+        )
+    };
     // Return page boundaries even if no candidate survived the readiness checks.
     format!(
-        "WITH page AS MATERIALIZED (
-             SELECT completed_at,request_id FROM terminal_projection_outbox AS src
-             WHERE {pending} AND completed_at >= $5 {seek}
-             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6
-         ), claimed AS ({claim})
+        "WITH page AS MATERIALIZED ({page}), claimed AS ({claim})
          SELECT page.*, claimed.request_id AS picked, claimed.account_projected_at {end}
          FROM page LEFT JOIN claimed USING (request_id) {tail}
          ORDER BY page.completed_at {direction}, page.request_id {direction}"
@@ -1032,8 +1042,10 @@ impl Database {
             Fifo,
             Wrap,
         }
+        let track_head = pg && require_events && previous.live_before.is_some();
+        let mut retry_keys = Vec::<TerminalClaimKey>::new();
         let retry_head = " AND attempts > 1 AND account_projected_at IS NOT NULL
-                           AND statistics_outcome IS NULL AND (completed_at,request_id) > ($7,$8)";
+                           AND statistics_outcome IS NULL";
         for (pass, filter) in [
             (Pass::First, first_attempt),
             (Pass::RetryHead, retry_head),
@@ -1050,11 +1062,11 @@ impl Database {
             }
             let capacity = if pass == Pass::RetryHead {
                 let spare = live_limit - tasks.len() as i64;
-                if !require_events
-                    || previous.live_before.is_none()
-                    || spare == 0
-                    || (spare == 1 && previous.yield_retry_head)
-                {
+                if !track_head || spare == 0 || (spare == 1 && previous.yield_retry_head) {
+                    continue;
+                }
+                if retry_keys.is_empty() {
+                    next.retry_head_before = None;
                     continue;
                 }
                 // Leave a forward slot, alternating when only one is free.
@@ -1077,22 +1089,35 @@ impl Database {
                 ("", "ASC")
             };
             let fifo = previous.fifo.as_ref().filter(|_| !live && !wrap);
-            let cursor = match pass {
-                Pass::First => None,
-                Pass::RetryHead | Pass::Forward => previous.live_before.as_ref(),
-                Pass::Fifo | Pass::Wrap => fifo.map(|(after, _)| after),
+            let mark = pass == Pass::First && track_head;
+            let replay = pass == Pass::RetryHead;
+            let cursor = if mark || pass == Pass::Forward {
+                previous.live_before.as_ref()
+            } else {
+                fifo.map(|(after, _)| after)
             };
             // Apply the rotation key *inside* the same newest page; never
             // turn a head revisit into a second unbounded retry sweep.
-            let bound = if pass == Pass::RetryHead {
+            let bound = if mark {
                 previous.retry_head_before.as_ref()
             } else {
                 fifo.map(|(_, end)| end)
             };
-            let rotation = if pass == Pass::RetryHead && bound.is_some() {
-                " AND (completed_at,request_id) < ($9,$10)"
+            let marker = if mark {
+                let rotation = if bound.is_some() {
+                    " AND (completed_at,request_id) < ($9,$10)"
+                } else {
+                    ""
+                };
+                format!(
+                    ", CASE WHEN status_code BETWEEN 200 AND 399 AND error_code=''
+                       AND (lease_owner IS NULL OR lease_owner <> $1)
+                       AND (lease_expires_at IS NULL OR lease_expires_at <= $3)
+                       AND (completed_at,request_id) > ($7,$8)
+                       {retry_head}{rotation} THEN 1 ELSE 0 END AS retry_candidate"
+                )
             } else {
-                ""
+                String::new()
             };
             let (scope, lock) = if pg {
                 (
@@ -1102,12 +1127,19 @@ impl Database {
             } else {
                 ("", "")
             };
+            // Keep the same primary-key access path; also fence the completion
+            // key used by the rotation if it changed since First.
+            let same_key = if replay {
+                " AND (completed_at,request_id) IN (SELECT completed_at,request_id FROM page)"
+            } else {
+                ""
+            };
             let mut statement = format!(
                 "UPDATE terminal_projection_outbox SET lease_owner=$1, lease_expires_at=$2,
                         attempts=attempts+1
                  WHERE request_id IN (
                      SELECT request_id FROM terminal_projection_outbox{alias}
-                     WHERE {scope}{eligibility}{success}{filter}{rotation}
+                     WHERE {scope}{eligibility}{success}{filter}{same_key}
                      ORDER BY completed_at {direction}, request_id {direction} LIMIT $4{lock}
                  ) RETURNING request_id, account_projected_at"
             );
@@ -1116,8 +1148,10 @@ impl Database {
                     &statement,
                     facts_only,
                     live,
-                    cursor.is_some() && pass != Pass::RetryHead,
+                    cursor.is_some() && !mark,
                     direction,
+                    &marker,
+                    replay,
                 );
             }
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
@@ -1131,7 +1165,14 @@ impl Database {
                 query = query.bind(i64::MIN);
             }
             if pg {
-                query = query.bind(window);
+                query = if replay {
+                    query.bind(
+                        serde_json::to_string(&retry_keys)
+                            .map_err(|_| AppError::internal("terminal_retry_keys"))?,
+                    )
+                } else {
+                    query.bind(window)
+                };
                 if let Some((at, id)) = cursor {
                     query = query.bind(*at).bind(id);
                     if let Some((end_at, end_id)) = bound {
@@ -1157,6 +1198,9 @@ impl Database {
             // full head page reset the rotation, even if every row was locked.
             let mut more = pass != Pass::RetryHead && rows.len() as i64 == window;
             for (index, row) in rows.iter().enumerate() {
+                if mark && row.try_get::<i32, _>("retry_candidate")? == 1 {
+                    retry_keys.push((row.try_get("completed_at")?, row.try_get("request_id")?));
+                }
                 if pg && row.try_get::<Option<String>, _>("picked")?.is_none() {
                     continue;
                 }
