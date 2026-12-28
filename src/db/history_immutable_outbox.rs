@@ -1,7 +1,7 @@
 //! SQL-only capture at the terminal statistics write commit boundary.
 //! No ClickHouse or object-store operation belongs in this transaction.
 use super::*;
-use crate::request_history::migration::{ExportItem, PageOrder};
+use crate::request_history::migration::{ItemError, PageOrder};
 use sqlx::{Column, ValueRef};
 
 mod event_capture;
@@ -491,7 +491,9 @@ async fn capture_event_envelope_in_transaction(
     identity: &crate::request_history::HistoryIdentity,
     revision: i64,
 ) -> Result<(), AppError> {
-    capture_event_envelopes_in_transaction(transaction, &[(revision, identity.clone())]).await
+    capture_event_envelopes_in_transaction(transaction, &[(revision, identity.clone())])
+        .await
+        .map_err(|cause| cause.error)
 }
 
 struct LoadedEventCapture {
@@ -503,7 +505,7 @@ struct LoadedEventCapture {
 async fn capture_event_envelopes_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     rows: &[(i64, crate::request_history::HistoryIdentity)],
-) -> Result<(), AppError> {
+) -> Result<(), ItemError<AppError>> {
     use std::collections::{BTreeMap, HashMap};
 
     if rows.is_empty() {
@@ -566,21 +568,15 @@ async fn capture_event_envelopes_in_transaction(
             let Some(index) = wanted.get(&key).copied() else {
                 continue;
             };
-            // Single-item capture is already traced by its caller. A batch
-            // has a known journal identity only after matching the event.
-            let item = if rows.len() > 1 {
-                ExportItem::new(&rows[index].1, rows[index].0)
-            } else {
-                ExportItem::default()
-            };
-            let draft = EventDraft::from_row(&row).inspect_err(item.materialize_error())?;
+            let failed = |error| ItemError::at(error, &rows[index].1, rows[index].0);
+            let draft = EventDraft::from_row(&row).map_err(failed)?;
             let archive_source: String = row
                 .try_get("capture_archive_source")
-                .inspect_err(item.materialize_error())?;
+                .map_err(|e| failed(e.into()))?;
             let parent_created_at: Option<i64> = row
                 .try_get("capture_parent_created_at")
-                .inspect_err(item.materialize_error())?;
-            let mut original = original_row(&row).inspect_err(item.materialize_error())?;
+                .map_err(|e| failed(e.into()))?;
+            let mut original = original_row(&row).map_err(failed)?;
             if let Some(fields) = original.as_object_mut() {
                 fields.remove("capture_parent_created_at");
                 fields.remove("capture_archive_source");
@@ -635,9 +631,11 @@ async fn capture_event_envelopes_in_transaction(
     }
     if envelopes.len() == 1 {
         let (identity, revision, envelope) = &envelopes[0];
-        return insert_envelope_in_transaction(transaction, identity, *revision, envelope).await;
+        insert_envelope_in_transaction(transaction, identity, *revision, envelope).await?;
+    } else {
+        insert_envelopes_in_transaction(transaction, &envelopes).await?;
     }
-    insert_envelopes_in_transaction(transaction, &envelopes).await
+    Ok(())
 }
 
 async fn insert_envelopes_in_transaction(
@@ -1095,6 +1093,7 @@ impl Database {
     pub(crate) async fn history_capture_pending(&self, page_size: i64) -> Result<(), AppError> {
         self.history_capture_pending_scoped(page_size, None, None, PageOrder::Oldest)
             .await
+            .map_err(|cause| cause.error)
     }
     pub(crate) async fn history_capture_pending_scoped(
         &self,
@@ -1102,7 +1101,7 @@ impl Database {
         ceiling: Option<i64>,
         scope: Option<&crate::request_history::ExactEventExport>,
         order: PageOrder,
-    ) -> Result<(), AppError> {
+    ) -> Result<(), ItemError<AppError>> {
         if self.history_mode().await.map_err(AppError::from)? == "off" {
             return Ok(());
         }
@@ -1211,15 +1210,14 @@ impl Database {
         &self,
         rows: Vec<PendingHistoryCapture>,
         lock: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<(), ItemError<AppError>> {
         use std::collections::HashMap;
 
         let mut identities = HashMap::with_capacity(rows.len());
         for row in rows {
             if let Some(frozen) = &row.captured {
                 decode_captured_envelope(frozen, &row.identity, row.revision)
-                    .inspect_err(ExportItem::new(&row.identity, row.revision).materialize_error())
-                    .map_err(AppError::from)?;
+                    .map_err(|e| ItemError::at(AppError::from(e), &row.identity, row.revision))?;
                 continue;
             }
             identities.insert(row.revision, row.identity);
@@ -1284,7 +1282,7 @@ impl Database {
         let mut remaining = Vec::new();
         for (revision, identity) in locked {
             if let Some(row) = captured.get(&revision) {
-                let item = ExportItem::new(&identity, revision);
+                let failed = |error| ItemError::at(error, &identity, revision);
                 let stored_identity = crate::request_history::HistoryIdentity {
                     source: row.try_get("source")?,
                     request_id: parse_uuid(row.try_get("request_id")?)?,
@@ -1293,24 +1291,24 @@ impl Database {
                     created_at: row.try_get("created_at")?,
                 };
                 if stored_identity != identity {
-                    item.failed("capture_materialize");
-                    return Err(AppError::storage("immutable_history_capture_identity"));
+                    return Err(failed(AppError::storage(
+                        "immutable_history_capture_identity",
+                    )));
                 }
-                let frozen: String = row
-                    .try_get("snapshot")
-                    .inspect_err(item.materialize_error())?;
+                let frozen: String = row.try_get("snapshot").map_err(|e| failed(e.into()))?;
                 decode_captured_envelope(&frozen, &identity, revision)
-                    .inspect_err(item.materialize_error())
-                    .map_err(AppError::from)?;
+                    .map_err(|e| failed(e.into()))?;
             } else {
                 remaining.push((revision, identity));
             }
         }
         capture_event_envelopes_in_transaction(&mut transaction, &remaining)
             .await
-            .inspect_err(|_| {
+            .map_err(|cause| {
                 if let [(revision, identity)] = remaining.as_slice() {
-                    ExportItem::new(identity, *revision).failed("capture_materialize");
+                    ItemError::at(cause.error, identity, *revision)
+                } else {
+                    cause
                 }
             })?;
         transaction.commit().await?;
@@ -1321,38 +1319,25 @@ impl Database {
         &self,
         rows: Vec<PendingHistoryCapture>,
         lock: &str,
-    ) -> Result<(), AppError> {
-        let item = match rows.as_slice() {
-            [row] => ExportItem::new(&row.identity, row.revision),
-            _ => ExportItem::default(),
-        };
-        self.capture_history_rows(rows, lock)
-            .await
-            .inspect_err(item.materialize_error())
-    }
-
-    async fn capture_history_rows(
-        &self,
-        rows: Vec<PendingHistoryCapture>,
-        lock: &str,
-    ) -> Result<(), AppError> {
-        for row in rows {
-            let PendingHistoryCapture {
-                revision,
-                identity,
-                captured,
-            } = row;
-            if let Some(frozen) = captured {
-                decode_captured_envelope(&frozen, &identity, revision).map_err(AppError::from)?;
-                continue;
+    ) -> Result<(), ItemError<AppError>> {
+        async fn capture(
+            database: &Database,
+            row: &PendingHistoryCapture,
+            lock: &str,
+        ) -> Result<(), AppError> {
+            let identity = &row.identity;
+            let revision = row.revision;
+            if let Some(frozen) = &row.captured {
+                decode_captured_envelope(frozen, identity, revision).map_err(AppError::from)?;
+                return Ok(());
             }
-            let mut transaction = self.pool.begin().await?;
+            let mut transaction = database.pool.begin().await?;
             let locked=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT revision,tenant_id,key_id,created_at FROM request_history_export WHERE revision=$1 AND source=$2 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND snapshot IS NULL{lock}")))
                 .bind(revision).bind(&identity.source).bind(identity.request_id.to_string())
                 .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string()).bind(identity.created_at)
                 .fetch_optional(&mut *transaction).await?;
             if locked.is_none() {
-                continue;
+                return Ok(());
             }
             // A committed immutable capture owns this revision even when the
             // source or its DTO has since changed or retired.
@@ -1366,20 +1351,19 @@ impl Database {
                     key_id: parse_uuid(captured.try_get("key_id")?)?,
                     created_at: captured.try_get("created_at")?,
                 };
-                if stored_identity != identity {
+                if stored_identity != *identity {
                     return Err(AppError::storage("immutable_history_capture_identity"));
                 }
                 let frozen: String = captured.try_get("snapshot")?;
-                decode_captured_envelope(&frozen, &identity, revision).map_err(AppError::from)?;
+                decode_captured_envelope(&frozen, identity, revision).map_err(AppError::from)?;
                 transaction.commit().await?;
-                continue;
+                return Ok(());
             }
             let request_id = identity.request_id.to_string();
             if identity.source == "event" {
-                capture_event_envelope_in_transaction(&mut transaction, &identity, revision)
-                    .await?;
+                capture_event_envelope_in_transaction(&mut transaction, identity, revision).await?;
                 transaction.commit().await?;
-                continue;
+                return Ok(());
             }
             // The partition-pruned native read also establishes existence.
             // Only a missing request (not a missing dependency) is a tombstone.
@@ -1426,18 +1410,23 @@ impl Database {
                     )
                 }
             };
-            let (captured_identity, envelope) = captured.unwrap_or_else(|| {
-                let envelope = serde_json::json!({"version":1,"source":identity.source,"revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":null,"read_model":null,"statistics":null,"filter_cost_micros":null});
-                (identity, envelope)
-            });
-            insert_envelope_in_transaction(
-                &mut transaction,
-                &captured_identity,
-                revision,
-                &envelope,
-            )
-            .await?;
+            let tombstone;
+            let (captured_identity, envelope) = if let Some((key, envelope)) = &captured {
+                (key, envelope)
+            } else {
+                tombstone = serde_json::json!({"version":1,"source":identity.source,"revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":null,"read_model":null,"statistics":null,"filter_cost_micros":null});
+                (identity, &tombstone)
+            };
+            insert_envelope_in_transaction(&mut transaction, captured_identity, revision, envelope)
+                .await?;
             transaction.commit().await?;
+            Ok(())
+        }
+
+        for row in rows {
+            capture(self, &row, lock)
+                .await
+                .map_err(|error| ItemError::at(error, &row.identity, row.revision))?;
         }
         Ok(())
     }
@@ -1453,6 +1442,7 @@ impl Database {
     {
         self.history_immutable_pending_scoped(page_size, ceiling, None, PageOrder::Oldest)
             .await
+            .map_err(|cause| cause.error)
     }
     pub(crate) async fn history_immutable_pending_scoped(
         &self,
@@ -1460,8 +1450,7 @@ impl Database {
         ceiling: Option<i64>,
         scope: Option<&crate::request_history::ExactEventExport>,
         order: PageOrder,
-    ) -> Result<Vec<crate::request_history::HistorySnapshot>, crate::request_history::HistoryError>
-    {
+    ) -> Result<Vec<crate::request_history::HistorySnapshot>, ItemError> {
         use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
         use futures_util::{StreamExt, stream};
 
@@ -1483,52 +1472,39 @@ impl Database {
                     key_id: parse_uuid(row.try_get("key_id")?)?,
                     created_at: row.try_get("created_at")?,
                 };
-                let item = ExportItem::new(&identity, revision);
-                if let Some(frozen) = row
-                    .try_get::<Option<String>, _>("delivery_snapshot")
-                    .inspect_err(item.materialize_error())?
-                {
-                    return Ok::<_, HistoryError>(PreparedHistoryDelivery {
-                        identity,
-                        revision,
-                        original: None,
-                        delivery: frozen,
-                    });
+                let (original, delivery) = async {
+                    if let Some(frozen) = row.try_get::<Option<String>, _>("delivery_snapshot")? {
+                        return Ok((None, frozen));
+                    }
+                    let original: String = row.try_get("snapshot")?;
+                    let envelope = decode_captured_envelope(&original, &identity, revision)?;
+                    let delivery = if let Some(legacy) =
+                        row.try_get::<Option<String>, _>("legacy_snapshot")?
+                    {
+                        serde_json::from_str::<HistorySnapshot>(&legacy)?
+                    } else {
+                        self.history_build_envelope_with_batch(
+                            &envelope,
+                            identity.clone(),
+                            revision,
+                            summaries,
+                        )
+                        .await?
+                    };
+                    if delivery.identity != identity || delivery.revision != revision {
+                        return Err(HistoryError::Invalid(
+                            "immutable prepared delivery identity",
+                        ));
+                    }
+                    Ok((Some(original), serde_json::to_string(&delivery)?))
                 }
-                let original: String = row
-                    .try_get("snapshot")
-                    .inspect_err(item.materialize_error())?;
-                let envelope = decode_captured_envelope(&original, &identity, revision)
-                    .inspect_err(item.materialize_error())?;
-                let delivery = if let Some(legacy) = row
-                    .try_get::<Option<String>, _>("legacy_snapshot")
-                    .inspect_err(item.materialize_error())?
-                {
-                    serde_json::from_str::<HistorySnapshot>(&legacy)
-                        .inspect_err(item.materialize_error())?
-                } else {
-                    self.history_build_envelope_with_batch(
-                        &envelope,
-                        identity.clone(),
-                        revision,
-                        summaries,
-                    )
-                    .await
-                    .inspect_err(item.materialize_error())?
-                };
-                if delivery.identity != identity || delivery.revision != revision {
-                    item.failed("capture_materialize");
-                    return Err(HistoryError::Invalid(
-                        "immutable prepared delivery identity",
-                    ));
-                }
-                let frozen =
-                    serde_json::to_string(&delivery).inspect_err(item.materialize_error())?;
-                Ok(PreparedHistoryDelivery {
+                .await
+                .map_err(|error| ItemError::at(error, &identity, revision))?;
+                Ok::<_, ItemError>(PreparedHistoryDelivery {
                     identity,
                     revision,
-                    original: Some(original),
-                    delivery: frozen,
+                    original,
+                    delivery,
                 })
             }
         });
@@ -1588,7 +1564,6 @@ impl Database {
                     original,
                     delivery,
                 } = result?;
-                let item = ExportItem::new(&identity, revision);
                 let stored = if let Some(original) = original {
                     // No row means the captured envelope changed/disappeared.
                     // A returned NULL means our bytes won or exactly match the
@@ -1604,7 +1579,7 @@ impl Database {
                         .bind(identity.created_at)
                         .fetch_optional(&self.pool)
                         .await
-                        .inspect_err(item.materialize_error())?
+                        .map_err(|e| ItemError::at(HistoryError::from(e), &identity, revision))?
                         .map(|other| other.unwrap_or(delivery))
                 } else {
                     Some(delivery)
@@ -1621,7 +1596,8 @@ impl Database {
         &self,
         deliveries: Vec<PreparedHistoryDelivery>,
         snapshots: &mut Vec<crate::request_history::HistorySnapshot>,
-    ) -> Result<(), crate::request_history::HistoryError> {
+    ) -> Result<(), ItemError> {
+        use crate::request_history::HistoryError;
         use std::collections::HashMap;
 
         let update_count = deliveries
@@ -1651,12 +1627,13 @@ impl Database {
                     .bind(delivery.identity.key_id.to_string())
                     .bind(delivery.identity.created_at);
             }
-            for row in query.fetch_all(&self.pool).await.inspect_err(|_| {
+            for row in query.fetch_all(&self.pool).await.map_err(|error| {
                 if update_count == 1
                     && let Some(row) = deliveries.iter().find(|row| row.original.is_some())
                 {
-                    ExportItem::new(&row.identity, row.revision).failed("capture_materialize");
+                    return ItemError::at(HistoryError::from(error), &row.identity, row.revision);
                 }
+                ItemError::from(error)
             })? {
                 let revision: i64 = row.try_get(0)?;
                 let winner: Option<String> = row.try_get(1)?;
@@ -1693,14 +1670,16 @@ fn decode_frozen_delivery(
     stored: &str,
     identity: &crate::request_history::HistoryIdentity,
     revision: i64,
-) -> Result<crate::request_history::HistorySnapshot, crate::request_history::HistoryError> {
+) -> Result<crate::request_history::HistorySnapshot, ItemError> {
     use crate::request_history::{HistoryError, HistorySnapshot};
-    let item = ExportItem::new(identity, revision);
-    let snapshot: HistorySnapshot =
-        serde_json::from_str(stored).inspect_err(item.materialize_error())?;
+    let snapshot: HistorySnapshot = serde_json::from_str(stored)
+        .map_err(|e| ItemError::at(HistoryError::from(e), identity, revision))?;
     if snapshot.identity != *identity || snapshot.revision != revision {
-        item.failed("capture_materialize");
-        return Err(HistoryError::Invalid("immutable frozen delivery identity"));
+        return Err(ItemError::at(
+            HistoryError::Invalid("immutable frozen delivery identity"),
+            identity,
+            revision,
+        ));
     }
     Ok(snapshot)
 }
@@ -1772,7 +1751,9 @@ mod tests {
     }
 
     use super::*;
-    use crate::request_history::{HistoryIdentity, HistorySnapshot};
+    use crate::request_history::{
+        HistoryError, HistoryIdentity, HistorySnapshot, migration::ExportItem,
+    };
 
     fn test_history_identity(source: &str, revision: i64) -> HistoryIdentity {
         HistoryIdentity {
@@ -1839,8 +1820,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_export_traces_only_the_failed_row_without_snapshot_or_account_fields() {
-        use tracing::instrument::WithSubscriber;
+    async fn history_export_binds_the_failed_row_in_a_window_and_each_revision_in_a_group() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::connect(&format!(
             "sqlite://{}?mode=rwc",
@@ -1865,38 +1845,73 @@ mod tests {
         envelope["statistics"] = serde_json::json!("secret/tenants/customer/body");
         insert_test_outbox_row(&db, &failed, 42, &envelope.to_string(), None).await;
 
-        let path = dir.path().join("trace.jsonl");
-        let file = std::fs::File::create(&path).unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .without_time()
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || file.try_clone().unwrap())
-            .finish();
-        let result = db
-            .history_immutable_pending(2, None)
-            .with_subscriber(subscriber)
-            .await;
-        assert!(matches!(
-            result,
-            Err(crate::request_history::HistoryError::Json(_))
-        ));
-        let log = std::fs::read_to_string(path).unwrap();
-        let events: Vec<_> = log
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|event| event["fields"]["message"] == "request history export item failed")
-            .collect();
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0]["fields"],
-            serde_json::json!({
-                "message": "request history export item failed",
-                "stage": "capture_materialize", "source": "native",
-                "request_id": failed.request_id, "revision": 42
-            })
-        );
+        let cause = db
+            .history_immutable_pending_scoped(2, None, None, PageOrder::Oldest)
+            .await
+            .unwrap_err();
+        assert!(matches!(cause.error, HistoryError::Json(_)));
+        assert_eq!(cause.item, ExportItem::new(&failed, 42));
         assert_eq!(db.history_pending_count().await.unwrap(), 2);
+
+        let group = [43, 44]
+            .into_iter()
+            .map(|revision| PendingHistoryCapture {
+                revision,
+                identity: first.clone(),
+                // The first revision is valid, the second has stale bytes.
+                captured: Some(test_capture_envelope(&first, 43)),
+            })
+            .collect();
+        let cause = db.capture_history_group(group, "").await.unwrap_err();
+        assert_eq!(cause.item, ExportItem::new(&first, 44));
+    }
+
+    #[tokio::test]
+    async fn legacy_journal_rejects_foreign_or_stale_frozen_deliveries_before_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("legacy.db").display()
+        ))
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let key = test_history_identity("native", 7);
+        sqlx::query("INSERT INTO request_history_export (revision,source,request_id,tenant_id,key_id,created_at) VALUES (7,'native',$1,$2,$3,7)")
+            .bind(key.request_id.to_string()).bind(key.tenant_id.to_string()).bind(key.key_id.to_string())
+            .execute(&db.pool).await.unwrap();
+        for frozen in [
+            test_delivery(
+                &HistoryIdentity {
+                    request_id: Uuid::now_v7(),
+                    ..key.clone()
+                },
+                7,
+                None,
+            ),
+            test_delivery(
+                &HistoryIdentity {
+                    tenant_id: Uuid::now_v7(),
+                    ..key.clone()
+                },
+                7,
+                None,
+            ),
+            test_delivery(&key, 8, None),
+        ] {
+            sqlx::query("UPDATE request_history_export SET snapshot=$1 WHERE revision=7")
+                .bind(frozen)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            let cause = db
+                .history_pending_ordered(1, None, None, PageOrder::Oldest)
+                .await
+                .unwrap_err();
+            assert!(matches!(cause.error, HistoryError::Mismatch));
+            assert_eq!(cause.item, ExportItem::new(&key, 7));
+        }
+        assert_eq!(db.history_pending_count().await.unwrap(), 1);
     }
 
     #[test]

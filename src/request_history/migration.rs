@@ -477,51 +477,78 @@ pub(super) struct ExportFailure {
     pub(super) acked: Option<usize>,
     source: Option<&'static str>,
     revision: Option<i64>,
+    item: Option<ExportItem>,
     pub(super) error: HistoryError,
 }
 
-// Keep the identity at the failing operation, not in a shared "current row":
-// several rows can finish concurrently and a later page error can mask one.
-#[derive(Clone, Copy, Default)]
+// A window can prepare several revisions concurrently. Carry the key only on
+// the error that actually propagates, never in a shared "current row" slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExportItem {
-    source: Option<&'static str>,
-    request_id: uuid::Uuid,
+    source: &'static str,
+    id: uuid::Uuid,
     revision: i64,
 }
 
 impl ExportItem {
-    pub(crate) fn new(identity: &HistoryIdentity, revision: i64) -> Self {
-        let source = super::HistorySource::value_variants()
+    fn source(identity: &HistoryIdentity) -> Option<&'static str> {
+        super::HistorySource::value_variants()
             .iter()
             .map(|source| source.as_str())
-            .find(|source| *source == identity.source.as_str());
-        Self {
-            source,
-            request_id: identity.request_id,
+            .find(|source| *source == identity.source.as_str())
+    }
+
+    pub(crate) fn new(identity: &HistoryIdentity, revision: i64) -> Option<Self> {
+        if revision <= 0 {
+            return None;
+        }
+        Some(Self {
+            source: Self::source(identity)?,
+            id: identity.request_id,
             revision,
+        })
+    }
+}
+
+fn singleton_batch<'a>(
+    snapshots: &'a [super::HistorySnapshot],
+    indices: &[usize],
+) -> Option<&'a super::HistorySnapshot> {
+    let [index] = indices else { return None };
+    snapshots.get(*index)
+}
+
+#[derive(Debug)]
+pub(crate) struct ItemError<E = HistoryError> {
+    pub(crate) error: E,
+    pub(crate) item: Option<ExportItem>,
+}
+
+impl<E> ItemError<E> {
+    pub(crate) fn at(error: E, identity: &HistoryIdentity, revision: i64) -> Self {
+        Self {
+            error,
+            item: ExportItem::new(identity, revision),
         }
     }
+}
 
-    fn batch(snapshots: &[super::HistorySnapshot], indices: &[usize]) -> Self {
-        if let [index] = indices
-            && let Some(row) = snapshots.get(*index)
-        {
-            return Self::new(&row.identity, row.revision);
-        }
-        Self::default()
-    }
-
-    pub(crate) fn failed(self, stage: &'static str) {
-        if let Some(source) = self.source
-            && self.revision > 0
-        {
-            tracing::warn!(parent: None, stage, source, request_id = %self.request_id,
-                revision = self.revision, "request history export item failed");
+// Preserve each phase's existing error conversion for page-level failures.
+impl<E: Into<HistoryError>> From<E> for ItemError {
+    fn from(error: E) -> Self {
+        Self {
+            error: error.into(),
+            item: None,
         }
     }
+}
 
-    pub(crate) fn materialize_error<E>(self) -> impl FnOnce(&E) {
-        move |_| self.failed("capture_materialize")
+impl<E: Into<crate::error::AppError>> From<E> for ItemError<crate::error::AppError> {
+    fn from(error: E) -> Self {
+        Self {
+            error: error.into(),
+            item: None,
+        }
     }
 }
 
@@ -576,22 +603,23 @@ async fn export_ordered(
     order: PageOrder,
 ) -> Result<ExportReport, ExportFailure> {
     let started = std::time::Instant::now();
-    let failure = |stage, error| ExportFailure {
+    let failure = |stage, cause: ItemError| ExportFailure {
         stage,
         attempted: 0,
         acked: Some(0),
         source: None,
         revision: None,
-        error,
+        item: cause.item,
+        error: cause.error,
     };
     database
         .history_check_export_target(client)
         .await
-        .map_err(|error| failure("target", error))?;
+        .map_err(|error| failure("target", error.into()))?;
     let ceiling = lease_database
         .history_delivery_ceiling()
         .await
-        .map_err(|error| failure("lease", error))?;
+        .map_err(|error| failure("lease", error.into()))?;
     let selection_ms = started.elapsed().as_millis() as u64;
     let phase = std::time::Instant::now();
     let snapshots = if scopes.is_empty() {
@@ -605,20 +633,24 @@ async fn export_ordered(
         // Multi-request pages have distinct native request IDs. Finish each
         // window before checking receipts so no future holds a pool slot.
         for window in scopes.chunks(database.exact_history_window()) {
-            let reads = window
-                .iter()
-                .map(|scope| database.history_pending_scoped(1, ceiling, Some(scope)));
+            let reads = window.iter().map(|scope| {
+                database.history_pending_ordered(1, ceiling, Some(scope), PageOrder::Oldest)
+            });
             let prepared = futures_util::future::join_all(reads).await;
             for (scope, rows) in window.iter().zip(prepared) {
                 let rows = rows.map_err(|error| failure("capture_materialize", error))?;
                 if rows.iter().any(|row| !scope.matches(row)) {
-                    ExportItem::new(&scope.identity, scope.revision).failed("scope");
-                    return Err(failure("scope", HistoryError::Mismatch));
+                    return Err(failure(
+                        "scope",
+                        ItemError::at(HistoryError::Mismatch, &scope.identity, scope.revision),
+                    ));
                 }
                 if scope.identity.source == "native" {
                     if rows.iter().any(|row| row.statistics.is_none()) {
-                        ExportItem::new(&scope.identity, scope.revision).failed("scope");
-                        return Err(failure("scope", HistoryError::Changed));
+                        return Err(failure(
+                            "scope",
+                            ItemError::at(HistoryError::Changed, &scope.identity, scope.revision),
+                        ));
                     }
                     native.push((scope, !rows.is_empty()));
                 }
@@ -627,19 +659,20 @@ async fn export_ordered(
         }
         super::exact_native::validate_prepared(database, &native)
             .await
-            .map_err(|error| failure("scope", error))?;
+            .map_err(|error| failure("scope", error.into()))?;
         page
     };
     let build_envelope_ms = phase.elapsed().as_millis() as u64;
-    let failure = |stage, acked, error| ExportFailure {
+    let failure = |stage, acked, cause: ItemError| ExportFailure {
         stage,
         attempted: snapshots.len(),
         acked,
         source: snapshots
             .first()
-            .and_then(|row| ExportItem::new(&row.identity, row.revision).source),
+            .and_then(|row| ExportItem::source(&row.identity)),
         revision: snapshots.first().map(|row| row.revision),
-        error,
+        item: cause.item,
+        error: cause.error,
     };
     // Archive reads can be slow. Only the append/ACK interval needs to
     // exclude fence changes; recheck the selection under the shared lock.
@@ -647,9 +680,9 @@ async fn export_ordered(
     let lease = lease_database
         .history_delivery_lease(ceiling)
         .await
-        .map_err(|error| failure("lease_validate", Some(0), error))?;
+        .map_err(|error| failure("lease_validate", Some(0), error.into()))?;
     let lease_ms = phase.elapsed().as_millis() as u64;
-    let prepared = ClickHouse::prepare_append(&snapshots)
+    let prepared = ClickHouse::prepare_export(&snapshots)
         .map_err(|error| failure("append", Some(0), error))?;
     let append_batches = prepared.len();
     let mut append_ms = 0_u64;
@@ -657,12 +690,15 @@ async fn export_ordered(
     let mut acked = 0_usize;
     for batch in prepared {
         let phase = std::time::Instant::now();
-        let item = ExportItem::batch(&snapshots, &batch.snapshot_indices);
+        let singleton = singleton_batch(&snapshots, &batch.snapshot_indices);
+        let batch_error = |error| match singleton {
+            Some(row) => ItemError::at(error, &row.identity, row.revision),
+            None => ItemError::from(error),
+        };
         let indices = client
             .append_prepared(batch)
             .await
-            .inspect_err(|_| item.failed("append"))
-            .map_err(|error| failure("append", Some(acked), error))?;
+            .map_err(|error| failure("append", Some(acked), batch_error(error)))?;
         append_ms += phase.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
         let acknowledged = indices
@@ -672,8 +708,7 @@ async fn export_ordered(
         acked += database
             .history_acknowledge_refs(&acknowledged)
             .await
-            .inspect_err(|_| item.failed("acknowledge"))
-            .map_err(|error| failure("acknowledge", None, error))?;
+            .map_err(|error| failure("acknowledge", None, batch_error(error)))?;
         acknowledge_ms += phase.elapsed().as_millis() as u64;
     }
     if let Some(lease) = lease {
@@ -749,18 +784,10 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
                     let result = match database.history_mode().await {
                         Ok(mode) if mode == "off" => Ok(ExportReport { attempted:0, acked:0 }),
                         Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap()).await,
-                        Err(error) => Err(ExportFailure { stage:"mode",attempted:0,acked:Some(0),source:None,revision:None,error }),
+                        Err(error) => Err(ExportFailure { stage:"mode",attempted:0,acked:Some(0),source:None,revision:None,item:None,error }),
                     };
-                    {
-                        match result {
-                            Ok(_) => {}
-                            Err(failure) => {
-                                let diagnostic = failure.error.safe_diagnostic();
-                                if let Some(occurrences) = failure_log_occurrences(&mut failure_buckets, failure.stage, &diagnostic, std::time::Instant::now()) {
-                                    tracing::warn!(stage=failure.stage, diagnostic=%diagnostic, batch_first_source=?failure.source, batch_first_revision=?failure.revision, occurrences, "request history export deferred; durable queue retained");
-                                }
-                            }
-                        }
+                    if let Err(failure) = result {
+                        failure.log_deferred(&mut failure_buckets, std::time::Instant::now());
                     }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -769,8 +796,35 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
     }
 }
 
+type FailureBuckets = BTreeMap<(&'static str, &'static str), (std::time::Instant, u64)>;
+
+impl ExportFailure {
+    fn log_deferred(&self, buckets: &mut FailureBuckets, now: std::time::Instant) {
+        let diagnostic = self.error.safe_diagnostic();
+        let Some(occurrences) = failure_log_occurrences(buckets, self.stage, &diagnostic, now)
+        else {
+            return;
+        };
+        // The event journal stores event_id in the request_id column.
+        let id = |event| {
+            self.item
+                .filter(|item| (item.source == "event") == event)
+                .map(|item| tracing::field::display(item.id))
+        };
+        tracing::warn!(
+            parent: None,
+            stage = self.stage, diagnostic = %diagnostic,
+            batch_first_source = ?self.source, batch_first_revision = ?self.revision,
+            source = self.item.map(|item| item.source),
+            request_id = id(false), event_id = id(true),
+            revision = self.item.map(|item| item.revision),
+            occurrences, "request history export deferred; durable queue retained"
+        );
+    }
+}
+
 fn failure_log_occurrences(
-    buckets: &mut BTreeMap<(&'static str, &'static str), (std::time::Instant, u64)>,
+    buckets: &mut FailureBuckets,
     stage: &'static str,
     diagnostic: &Value,
     now: std::time::Instant,
@@ -829,12 +883,63 @@ mod export_diagnostic_tests {
             read_model: Value::Null,
         };
         let rows = [row("event", 1), row("native", 2), row("unsafe/path", 3)];
-        let item = ExportItem::batch(&rows, &[1]);
-        assert_eq!(item.source, Some("native"));
-        assert_eq!(item.request_id, rows[1].identity.request_id);
-        assert_eq!(item.revision, 2);
-        for indices in [&[][..], &[0, 1], &[2]] {
-            assert!(ExportItem::batch(&rows, indices).source.is_none());
+        let item = |indices: &[usize]| {
+            singleton_batch(&rows, indices)
+                .and_then(|row| ExportItem::new(&row.identity, row.revision))
+        };
+        assert!(item(&[]).is_none());
+        assert!(item(&[0, 1]).is_none());
+        assert!(item(&[2]).is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let file = std::fs::File::create(&path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(move || file.try_clone().unwrap())
+            .finish();
+        let mut buckets = FailureBuckets::new();
+        let now = std::time::Instant::now();
+        tracing::subscriber::with_default(subscriber, || {
+            for (seconds, indices) in [(0, &[0][..]), (1, &[1]), (60, &[1]), (120, &[0, 1])] {
+                ExportFailure {
+                    stage: "append",
+                    attempted: 2,
+                    acked: Some(0),
+                    source: Some("event"),
+                    revision: Some(1),
+                    item: item(indices),
+                    error: HistoryError::Sql(sqlx::Error::Protocol("private/path".into())),
+                }
+                .log_deferred(&mut buckets, now + std::time::Duration::from_secs(seconds));
+            }
+        });
+        assert_eq!(buckets.len(), 1);
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(!log.contains("private/path"));
+        assert!(!log.contains(&rows[0].identity.tenant_id.to_string()));
+        assert!(!log.contains(&rows[1].identity.key_id.to_string()));
+        let fields: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].take())
+            .collect();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(
+            fields[0]["event_id"],
+            rows[0].identity.request_id.to_string()
+        );
+        assert!(fields[0].get("request_id").is_none());
+        assert_eq!(fields[1]["source"], "native");
+        assert_eq!(
+            fields[1]["request_id"],
+            rows[1].identity.request_id.to_string()
+        );
+        assert_eq!(fields[1]["revision"], 2);
+        assert_eq!(fields[1]["occurrences"], 2);
+        assert!(fields[1].get("event_id").is_none());
+        for key in ["source", "revision", "request_id", "event_id"] {
+            assert!(fields[2].get(key).is_none());
         }
     }
 

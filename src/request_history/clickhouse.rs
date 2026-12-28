@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::{
     DailyBucket, HistoryCursor, HistoryError, HistoryPage, HistoryQuery, HistoryScope,
-    HistorySnapshot, query::BoundQuery,
+    HistorySnapshot, migration::ItemError, query::BoundQuery,
 };
 
 // JSONEachRow parses one HTTP request into its input block. Keep each request
@@ -267,32 +267,33 @@ impl ClickHouse {
     pub(super) fn prepare_append(
         snapshots: &[HistorySnapshot],
     ) -> Result<Vec<AppendBatch>, HistoryError> {
+        Self::prepare_export(snapshots).map_err(|cause| cause.error)
+    }
+
+    pub(super) fn prepare_export(
+        snapshots: &[HistorySnapshot],
+    ) -> Result<Vec<AppendBatch>, ItemError> {
         let mut batches: Vec<AppendBatch> = Vec::new();
         let mut body = String::new();
         let mut current_indices = Vec::new();
         let mut identities = std::collections::BTreeMap::<_, (String, usize)>::new();
         for (snapshot_index, snapshot) in snapshots.iter().enumerate() {
             if snapshot.revision <= 0 {
-                return Err(HistoryError::Invalid("durable revision is required"));
+                return Err(HistoryError::Invalid("durable revision is required").into());
             }
-            let failed = || {
-                super::migration::ExportItem::new(&snapshot.identity, snapshot.revision)
-                    .failed("append");
-            };
+            let failed = |error| ItemError::at(error, &snapshot.identity, snapshot.revision);
             let identity = (
                 snapshot.identity.source.clone(),
                 snapshot.identity.request_id,
                 snapshot.revision,
             );
-            let row = snapshot.row().inspect_err(|_| failed())?;
+            let row = snapshot.row().map_err(failed)?;
             let hash = row["snapshot_hash"]
                 .as_str()
-                .ok_or(HistoryError::Mismatch)
-                .inspect_err(|_| failed())?;
+                .ok_or_else(|| failed(HistoryError::Mismatch))?;
             if let Some((prior, batch_index)) = identities.get(&identity) {
                 if prior != hash {
-                    failed();
-                    return Err(HistoryError::Mismatch);
+                    return Err(failed(HistoryError::Mismatch));
                 }
                 if *batch_index == batches.len() {
                     current_indices.push(snapshot_index);
@@ -301,7 +302,7 @@ impl ClickHouse {
                 }
                 continue;
             }
-            let mut line = serde_json::to_string(&row).inspect_err(|_| failed())?;
+            let mut line = serde_json::to_string(&row).map_err(|error| failed(error.into()))?;
             line.push('\n');
             // A single oversized row remains its own request; smaller rows are
             // packed up to the target so ClickHouse does not receive per-row parts.
