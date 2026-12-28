@@ -548,7 +548,18 @@ jobs:
           ) </dev/null >"$build/log" 2>&1 &
           echo "HOST_BUILD_PID=$!" >> "$GITHUB_ENV"
           echo "HOST_BUILD_DIR=$build" >> "$GITHUB_ENV"
+      - id: fixture-download
+        if: runner.environment == 'self-hosted' && needs.memory-binary.outputs.fixture_sha256 != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        timeout-minutes: 5
+        with:
+          name: signed-host-installer-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-host-installer
       - uses: ./.github/actions/prepare-signed-host
+        env:
+          FIXTURE_DOWNLOAD: ${{ steps.fixture-download.outcome }}
+          FIXTURE_SHA256: ${{ needs.memory-binary.outputs.fixture_sha256 }}
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
         with:
@@ -1218,6 +1229,7 @@ jobs:
     # Run the same fail-closed scope detector here so runner queueing overlaps changes.
     outputs:
       memory: ${{ steps.memory-scope.outputs.memory }}
+      fixture_sha256: ${{ steps.fixture-upload.outcome == 'success' && steps.fixture-pack.outputs.sha256 || '' }}
       gateway_sha256: ${{ steps.gateway.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -1272,6 +1284,50 @@ jobs:
           GITHUB_EVENT_AFTER: ${{ github.event.after }}
           EVENT_NAME: ${{ github.event_name }}
         run: node scripts/ci/detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"
+      # Stage only the pinned fixture tools, never binaries from the current release build.
+      - id: fixture-pack
+        if: >-
+          steps.memory-scope.outputs.rust == 'true' &&
+          github.repository == 'memeloop-online/memeloop-token-center' &&
+          github.triggering_actor == github.actor &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
+           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User'))
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          # The packaging contract enforces equality with the consumer's pins.
+          image: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+          revision: 1368aae3569989bf268af1c41e2a9c2291f8a36b
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d "$RUNNER_TEMP/fixture-pack.XXXXXXXX")"
+          docker pull --platform linux/amd64 "$image"
+          docker image inspect "$image" | jq -e --arg image "$image" --arg revision "$revision" '
+            length == 1 and (.[0] | .Os == "linux" and .Architecture == "amd64" and
+              (.RepoDigests | index($image) != null) and .Config.Labels["org.opencontainers.image.revision"] == $revision)'
+          container=$(docker create --pull=never --platform linux/amd64 "$image")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir -p usr/local/bin
+          for binary in install-plugin-oci cosign; do
+            docker cp "$container:/usr/local/bin/$binary" usr/local/bin/
+            [[ -f "usr/local/bin/$binary" && ! -L "usr/local/bin/$binary" && -s "usr/local/bin/$binary" ]]
+          done
+          printf '%s\n' "$image" "$revision" > source
+          tar -czf "$RUNNER_TEMP/fixture.tar.gz" source usr/local/bin/install-plugin-oci usr/local/bin/cosign
+          sha256sum "$RUNNER_TEMP/fixture.tar.gz" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - id: fixture-upload
+        if: steps.fixture-pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: signed-host-installer-${{ github.sha }}
+          path: ${{ runner.temp }}/fixture.tar.gz
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
       # Web-only PRs need the same verified gateway and fallback, not release assembly.
       - id: release-input
         if: steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'
