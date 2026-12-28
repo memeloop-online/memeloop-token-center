@@ -130,6 +130,9 @@ async function main() {
       transport: observed ? 'observed' : 'unknown', attempts: traffic.attempts, stored: traffic.stored,
       product_reads: traffic.reads, misplaced: stats.misplaced }));
     if (frozen) passed &&= unchanged && traffic.writes === 0 && traffic.reads > 0;
+    passed &&= !list.classes.other && !list.classes.unqualified;
+    if (role === 'active') passed &&= (list.classes.semanticNode ?? 0) > 0 && traffic.stored.semanticNode > 0;
+    else passed &&= !list.classes.semanticNode;
   }
   const { active, staging } = stats.traffic;
   assert(passed && active.stored.cas > 0 && active.stored.primary > 0 && staging.stored.staging > 0);

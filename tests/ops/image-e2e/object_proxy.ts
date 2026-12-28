@@ -49,7 +49,7 @@ function rootMeter() {
       if (mutation) {
         counts.writes++;
         counts.attempts[kind] = (counts.attempts[kind] ?? 0) + 1;
-        if ((role === 'active' && !['primary', 'cas', 'canary', 'bucket'].includes(kind))
+        if ((role === 'active' && !['primary', 'cas', 'semanticNode', 'canary', 'bucket'].includes(kind))
           || (role === 'staging' && !['staging', 'canary', 'bucket'].includes(kind))) misplaced++;
       } else if (kind !== 'marker') {
         counts.reads++;
