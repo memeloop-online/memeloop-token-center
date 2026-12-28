@@ -228,11 +228,15 @@ impl ArchiveStore {
         Ok(identity)
     }
 
+    pub(crate) fn legacy_root_bridge(&self) -> bool {
+        self.write_rules.defaults.legacy_root_writes
+    }
+
     // Old readers understand qualified CAS locators, but look up roots only in inner.
     pub(super) fn root_backend_identity(&self) -> Result<Option<&str>, AppError> {
         Ok(self
             .cas_backend_identity()?
-            .filter(|_| !self.write_rules.defaults.legacy_root_writes))
+            .filter(|_| !self.legacy_root_bridge()))
     }
 
     #[cfg(test)]
