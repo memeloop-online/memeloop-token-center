@@ -21,7 +21,7 @@ export async function verifySafely(run: () => Promise<unknown>): Promise<void> {
   catch (error) {
     if (process.env.IMAGE_WAVE !== '64') throw error;
     // Do not dump assert operands, upstream bodies or SQL rows.
-    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|burst|verify|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|same-key|burst|verify|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
     throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
   }
 }
@@ -89,24 +89,33 @@ type ImageOptions = {
   beforeStream?: () => Promise<void>;
   verifyPublished?: boolean;
   waveSnapshot?: boolean;
+  listedSession?: string;
   captured?: (requestId: string) => void;
   contract?: 'strict-live-raw';
 };
 
-export async function prepareImageFixture(options: ImageOptions = {}) {
+export function imageRequest(model: string, nonce = randomUUID().replaceAll('-', ''), custom?: ImageOptions['messages']) {
+  const session = `image-e2e-${nonce}-session`;
+  const messages = custom?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
+  const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
+  return { nonce, session, messages, requestWire };
+}
+
+export async function prepareImageFixture(options: ImageOptions & { sameKey?: boolean } = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
   const http = client('http://127.0.0.1:18080', service);
-  const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
+  const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`;
   const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
   const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
   await http.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
-  const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
+  const policy = options.sameKey
+    ? { ...keyPolicy, enforcement_mode: 'prepaid', requests_per_minute: 128, max_concurrency: 64 }
+    : keyPolicy;
+  const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy }));
   const key = issued.key as string;
-  const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
-  const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
-  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
+  return { http, tenant, model, issued, key, ...imageRequest(model, nonce, options.messages), requireRetired };
 }
 
 export async function runImageContract(options: ImageOptions = {}) {
@@ -136,6 +145,16 @@ type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 
 async function matchingSession(fixture: Fixture, options: ImageOptions, requestId: string) {
   const { http, key } = fixture;
+  // The shared wave checks all pages as a set. Read just this session's real detail.
+  if (options.listedSession !== undefined) {
+    const id = options.listedSession;
+    assert(options.waveSnapshot && id);
+    const detail = await http.request(`/self/v1/sessions/${segment(id)}`, 'GET', undefined, key);
+    const item = object(detail.raw);
+    assert(detail.status === 200 && item.session_id === id && item.has_more === false);
+    assert(item.requests.length === 1 && item.requests[0].request_id === requestId);
+    return { matched: [id], sessionStatus: detail.status };
+  }
   let matched: string[] = [], listing: Value = {}, sessionStatus = 0;
   for (let attempt = 0; attempt < 90; attempt++) {
     listing = object((await http.request('/self/v1/sessions?limit=100', 'GET', undefined, key)).raw); matched = [];
@@ -162,7 +181,7 @@ function expectedContents(fixture: Fixture, body: Buffer) {
 
 // One observation, not an acceptance shortcut. A missing detail field or
 // unavailable raw object must not suppress the independent semantic read.
-export async function diagnosePublished(fixture: Fixture, requestId: string, body: Buffer) {
+export async function diagnosePublished(fixture: Fixture, requestId: string, body: Buffer, listedSession?: string) {
   const { http, key } = fixture;
   const result = { http: 0, identity: false, archive: false, completed: false, tokens: false,
     revision: false, request: false, response: false, session: false, exact: false };
@@ -183,7 +202,7 @@ export async function diagnosePublished(fixture: Fixture, requestId: string, bod
     if (error instanceof HttpFailure) result.http = error.status;
   }
   try {
-    const { matched } = await matchingSession(fixture, { waveSnapshot: true }, requestId);
+    const { matched } = await matchingSession(fixture, { waveSnapshot: true, listedSession }, requestId);
     result.session = true;
     await verifyPublishedContents(http, key, matched[0]!, requestId, result.revision ? revision : undefined, expectedContents(fixture, body));
     result.exact = true;

@@ -11,6 +11,10 @@ on:
         type: choice
         options: ['16', '64']
         default: '16'
+      same_key:
+        description: '64 only: one prepaid tenant/key, 64 distinct sessions and exact balance proof'
+        type: boolean
+        default: false
       pg_stat_statements:
         description: '64 only: report cumulative PostgreSQL hotspots by fingerprint'
         type: boolean
@@ -37,6 +41,9 @@ jobs:
       INPUT_ID: '18088695837'
       IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
     steps:
+      - name: Require a full 64-lane wave for the same-key experiment
+        if: inputs.same_key && env.IMAGE_WAVE != '64'
+        run: exit 1
       - name: Require a full 64-lane wave for a requested root audit
         if: inputs.root_audit && env.IMAGE_ROOT_AUDIT != 'true'
         run: exit 1
@@ -188,6 +195,8 @@ jobs:
       - name: Measure concurrent delivery and verify usage, events and published conversations
         id: burst
         if: inputs.burst
+        env:
+          IMAGE_SAME_KEY: ${{ inputs.same_key }}
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
         if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}

@@ -5,7 +5,8 @@ import { readFileSync } from 'node:fs';
 import { Agent, request } from 'node:http';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { diagnosePublished, evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
+import { diagnosePublished, evidence, HttpFailure, imageRequest, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
+import * as shared from './same-key.ts';
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 type Row = Record<string, any>;
@@ -39,7 +40,7 @@ function exchange(agent: Agent, fixture?: Fixture, onId?: (id: string) => void) 
       res.on('data', chunk => chunks.push(chunk));
       res.once('error', reject);
       res.once('end', () => {
-        if (res.statusCode !== 200) return reject(new Error(`fixture HTTP ${res.statusCode}`));
+        if (res.statusCode !== 200) return reject(new HttpFailure(res.statusCode ?? 0));
         if (fixture && (!req.reusedSocket || typeof id !== 'string' || !id))
           return reject(new Error('cold connection or missing request ID'));
         resolve({ end: now(), id: typeof id === 'string' ? id : '', body: Buffer.concat(chunks) });
@@ -159,12 +160,21 @@ function resources() {
 }
 
 export async function run64(waveSql: (ids: string[]) => string,
-  assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void) {
+  assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void,
+  sameKey: boolean) {
   const began = now();
   const fixtures: Fixture[] = [];
-  for (let i = 0; i < width; i += 4)
-    fixtures.push(...await Promise.all(Array.from({ length: 4 }, () => prepareImageFixture())));
-  assert.equal(new Set(fixtures.map(f => f.issued.key_id)).size, width);
+  if (sameKey) {
+    const issued = await prepareImageFixture({ sameKey });
+    fixtures.push(issued);
+    while (fixtures.length < width) fixtures.push({ ...issued, ...imageRequest(issued.model) });
+  } else {
+    for (let i = 0; i < width; i += 4)
+      fixtures.push(...await Promise.all(Array.from({ length: 4 }, () => prepareImageFixture())));
+  }
+  assert.equal(new Set(fixtures.map(f => f.issued.key_id)).size, sameKey ? 1 : width);
+  assert.equal(new Set(fixtures.map(f => f.session)).size, width);
+  const first = fixtures[0]!;
   const prepared = now();
   const agents = fixtures.map(() => new Agent({ keepAlive: true, maxSockets: 1 }));
   const pg = observer();
@@ -177,6 +187,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     assert.equal(await res.text(), 'ok');
   };
   try {
+    const tenant = sameKey ? await shared.account(pg, first, 'initial') : '';
     await Promise.all(agents.map(agent => exchange(agent)));
     if (profile) resetProfile();
     const [idle] = await pg.query(connections);
@@ -207,14 +218,19 @@ export async function run64(waveSql: (ids: string[]) => string,
     const chatPosts = traffic['POST /chat/completions'] ?? 0;
     const ok = attempts.flatMap(a => a.status === 'fulfilled' ? [a.value] : []);
     const elapsed = Math.max(0, ...ok.map(a => a.end - start));
-    evidence({ phase: 'gated_synthetic_delivery', target: width, warm_responses: ok.length,
+    evidence({ phase: 'gated_synthetic_delivery', target: width, same_key: sameKey, warm_responses: ok.length,
       prepare_ms: prepared - began, warmup_ms: start - prepared, elapsed_ms: elapsed,
       upstream_peak: upstream.peak_streams, scenario_total: upstream.accepted_total,
       traffic, chat_posts: chatPosts, chat_completed: completedChat,
       pg_baseline: idle, pg_samples: samples.length, pg_peak: Math.max(...samples.map(s => s.total)),
       pg_active_peak: Math.max(...samples.map(s => s.active)), containers });
     const failure = attempts.find(a => a.status === 'rejected');
-    if (failure) throw failure.reason;
+    if (failure) {
+      for (const [lane, result] of attempts.entries()) if (result.status === 'rejected')
+        evidence({ phase: 'wave_rejected', lane, received_id: received.has(lane),
+          http: result.reason instanceof HttpFailure ? result.reason.status : null });
+      throw failure.reason;
+    }
     assert.equal(upstream.peak_streams, width);
     assert.equal(chatPosts, width);
     assert.equal(completedChat, width);
@@ -263,11 +279,27 @@ export async function run64(waveSql: (ids: string[]) => string,
       cumulative_containers: snapshot() });
     const rows = await pg.query(sql);
     sqlRead = true;
+    const byId = new Map(rows.map(row => [row.request_id, row]));
+    const session = (lane: number) => sameKey ? (byId.get(ids[lane])?.session_id ?? '') : undefined;
+    async function proveShared(batch: Row[], checkpoint: 'converged' | 'rechecked') {
+      assert.equal(await shared.account(pg, first, checkpoint), tenant);
+      for (const row of batch) {
+        const lane = ids.indexOf(row.request_id);
+        assert(row.tenant_id === tenant && row.account_id === first.issued.account_id && row.session_id
+          && row.declared_session === fixtures[lane]!.session && row.session_id === session(lane)
+          && row.reservation_id === byId.get(row.request_id)!.reservation_id
+          && row.created_at === byId.get(row.request_id)!.created_at);
+      }
+      await shared.history(first, tenant, batch, checkpoint);
+      if (checkpoint === 'converged') await shared.sessions(first, new Set(batch.map(r => r.session_id)));
+      else assert(batch.every(r => r.lease_times_clear === true));
+    }
     let final: Row[];
     try {
       assertWave(ids, complete, rows);
       final = await pg.query(probe);
       assert.equal(final.length, width);
+      if (sameKey) await proveShared(rows, 'converged');
     } catch (error) {
       if (rows.length === width && rows.every(r => r.finished === true && r.body === true))
         await diagnose('projection_check_failed');
@@ -294,7 +326,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       return results;
     }
     async function diagnose(checkpoint: string) {
-      const samples = await sample(j => diagnosePublished(fixtures[j]!, ok[j]!.id, ok[j]!.body));
+      const samples = await sample(j => diagnosePublished(fixtures[j]!, ok[j]!.id, ok[j]!.body, session(j)));
       for (const [index, result] of samples.entries())
         evidence({ phase: 'wave_detail', checkpoint, lane: index * 8,
           ...(result.status === 'fulfilled' ? result.value : { failed: true }) });
@@ -327,7 +359,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     }
     if (!cleared) await diagnose('cleanup_timeout');
     const strict = cleared ? await sample(j => verifyImageReadback(fixtures[j]!,
-      { verifyPublished: true, waveSnapshot: true }, ok[j]!.id, ok[j]!.body)) : [];
+      { verifyPublished: true, waveSnapshot: true, listedSession: session(j) }, ok[j]!.id, ok[j]!.body)) : [];
     if (strict.some(r => r.status === 'rejected')) await diagnose('strict_failed');
     // Logical retirement releases coverage before the reaper has observed a
     // stable empty prefix. Do not count a verified hold as a cleaned object.
@@ -352,6 +384,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       strict_passed: strict.filter(r => r.status === 'fulfilled').length, content_and_recheck_ms: now() - audited });
     if (profile) await hotspots(pg, 'rechecked');
     assertWave(ids, complete, recheck, 'burst_recheck');
+    if (sameKey) await proveShared(recheck, 'rechecked');
     if (process.env.IMAGE_ROOT_AUDIT === 'true') {
       const response = await fetch('http://127.0.0.1:19001/__test__/roots', { signal: AbortSignal.timeout(3000) });
       assert(response.ok);
@@ -372,6 +405,12 @@ export async function run64(waveSql: (ids: string[]) => string,
     assert(recheck.every(r => r.pending_cleanup === 0), 'staging cleanup incomplete');
     assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
   } catch (error) {
+    if (sameKey) {
+      const diagnostic = observer();
+      try { await shared.account(diagnostic, first, 'failure'); }
+      catch { evidence({ phase: 'same_key_account', checkpoint: 'failure', unavailable: true }); }
+      finally { diagnostic.close(); }
+    }
     // Even a non-200 or truncated stream can already own a durable receipt.
     // Read each known ID exactly once, keeping its original lane/key mapping.
     if (!sqlRead) {
