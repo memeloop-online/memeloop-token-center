@@ -66,8 +66,8 @@ fn invalid() -> AppError {
 }
 
 impl ArchiveStore {
-    pub(super) fn legacy_staging_frozen(&self) -> bool {
-        self.legacy_staging.is_some() && !self.write_rules.legacy_staging_cleanup
+    pub(crate) fn legacy_staging_frozen(&self) -> bool {
+        self.legacy_staging.is_some()
     }
 
     /// Only the typed cleanup path may opt into deleting historical staging.
@@ -309,9 +309,6 @@ pub(crate) struct ArchiveWriteRules {
     rules: Vec<ArchiveWriteRule>,
     #[serde(default)]
     historical_staging_cleanup_identity: Option<String>,
-    // A frozen primary is readable, not a grant to retire bare attempts.
-    #[serde(default)]
-    legacy_staging_cleanup: bool,
     #[serde(default)]
     defaults: ArchivePlacementDefaults,
 }
@@ -338,7 +335,6 @@ impl Default for ArchiveWriteRules {
             staging_rollout: StagingRollout::Standard,
             rules: Vec::new(),
             historical_staging_cleanup_identity: None,
-            legacy_staging_cleanup: false,
             defaults: ArchivePlacementDefaults::default(),
         }
     }
@@ -378,8 +374,7 @@ impl ArchiveWriteRules {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
         }
         let distinct = staging.is_some() && staging != identity;
-        let cutover = distinct && identity.is_some() && !rules.staging_only();
-        if (rules.staging_only() && !distinct) || (rules.legacy_staging_cleanup && !cutover) {
+        if rules.staging_only() && !distinct {
             return Err(AppError::storage("archive_write_rules_invalid"));
         }
         let default_cas = rules.defaults.cas_backend_identity.as_deref();

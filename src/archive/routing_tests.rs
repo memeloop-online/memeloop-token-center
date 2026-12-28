@@ -5,6 +5,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 impl super::ArchiveStore {
+    pub(crate) fn cutover_for_test(&self) -> Self {
+        super::cutover::split_memory(self)
+    }
+
     pub(crate) fn writer_memory_for_test() -> Self {
         let mut store = Self::bound_object_memory_for_test();
         let cache = BoundObjectBackend {
@@ -345,11 +349,11 @@ async fn cutover_rejects_same_bucket_even_with_different_signing_regions() {
 }
 
 #[tokio::test]
-async fn cutover_old_staging_retires_only_the_original_physical_segment() {
+async fn cutover_keeps_bare_staging_readable_but_never_retires_it() {
     use super::staging::ArchiveStagingObjectStore;
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
     let old = memory_store();
-    let mut archive = super::cutover::split_memory(&old);
+    let archive = super::cutover::split_memory(&old);
     let key = ArchiveStagingKey::new(
         ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
         ArchiveStagingPurpose::Request,
@@ -408,25 +412,9 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
     assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
     assert_eq!(archive.get(&locator).await.unwrap(), "old");
 
-    let durable = &archive.bound_objects.as_ref().unwrap().identity;
-    let staging = &archive.staging_objects.as_ref().unwrap().identity;
-    let mut rules = serde_json::json!({
-        "version":1, "rules":[], "legacy_staging_cleanup":true,
-        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":staging}
-    });
-    let parse = |rules: &serde_json::Value| {
-        super::routing::ArchiveWriteRules::parse_backends(
-            Some(&rules.to_string()),
-            Some(durable),
-            Some(staging),
-        )
-    };
-    archive.write_rules = Arc::new(parse(&rules).unwrap());
-    rules["staging_rollout"] = "writer".into();
-    assert!(parse(&rules).is_err());
+    // The original, unsplit store still owns its physical segment only.
     assert!(
-        archive
-            .delete_and_verify_archive_staging_object(key, &locator)
+        old.delete_and_verify_archive_staging_object(key, &locator)
             .await
             .unwrap()
     );
@@ -436,7 +424,7 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
         .await
         .unwrap();
     assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
-    archive.delete_archive_staging_segment(key).await.unwrap();
+    old.delete_archive_staging_segment(key).await.unwrap();
     assert!(archive.archive_staging_segment_is_empty(key).await.unwrap());
     assert!(matches!(
         old.inner.head(&path).await,

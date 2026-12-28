@@ -257,7 +257,7 @@ impl ArchiveStore {
         let mut cleaned = 0;
         for (store, identity) in stores {
             // A release on either primary can still name a bare legacy body.
-            // Keep both the intent and its owner until retirement is enabled.
+            // Preserve both the intent and its owner on the frozen store.
             if identity.is_none() && self.legacy_staging_frozen() {
                 continue;
             }
