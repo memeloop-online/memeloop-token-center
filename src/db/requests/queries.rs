@@ -640,8 +640,8 @@ impl Database {
         &self,
         query: PortableRequestListQuery,
     ) -> Result<Vec<RequestView>, AppError> {
-        // `$N` placeholders are understood by both native drivers behind sqlx::Any. The
-        // Native point reads have one statement shape per UTC partition day.
+        // Both drivers accept `$N`. Native PostgreSQL point reads have one
+        // statement shape per UTC partition day.
         let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
         for value in query.binds {
             statement = match value {
@@ -3309,7 +3309,6 @@ mod history_point_contract_tests {
             },
             Some(&identity),
         );
-        let before_page = query.statement.split("OFFSET 0) r").next().unwrap();
         let pg = build_request_list_query_with_partition(
             RequestListScope::Global,
             &RequestListFilter::default(),
@@ -3337,6 +3336,30 @@ mod history_point_contract_tests {
         assert!(native_day_guard(i64::MIN).contains(&i64::MIN.to_string()));
         assert!(native_day_guard(i64::MAX).contains(&i64::MAX.to_string()));
         for point in [&pg, &query] {
+            let before_page = point.statement.split("OFFSET 0) r").next().unwrap();
+            for predicate in [
+                "AND r.id =",
+                "AND r.tenant_id =",
+                "AND r.key_id =",
+                "AND r.created_at =",
+            ] {
+                assert!(
+                    before_page.contains(predicate),
+                    "missing identity: {predicate}"
+                );
+            }
+            assert!(
+                point
+                    .binds
+                    .contains(&RequestListBind::I64(identity.created_at))
+            );
+            for value in [identity.request_id, identity.tenant_id, identity.key_id] {
+                assert!(
+                    point
+                        .binds
+                        .contains(&RequestListBind::Text(value.to_string()))
+                );
+            }
             assert!(
                 point
                     .statement
@@ -3372,29 +3395,6 @@ mod history_point_contract_tests {
                 .unwrap()
                 .contains(" AND r.created_at >= 0 AND r.created_at <= 86399999 ")
         );
-        for predicate in [
-            "AND r.id =",
-            "AND r.tenant_id =",
-            "AND r.key_id =",
-            "AND r.created_at =",
-        ] {
-            assert!(
-                before_page.contains(predicate),
-                "point identity must constrain the source scan: {predicate}"
-            );
-        }
-        assert!(
-            query
-                .binds
-                .contains(&RequestListBind::I64(identity.created_at))
-        );
-        for value in [identity.request_id, identity.tenant_id, identity.key_id] {
-            assert!(
-                query
-                    .binds
-                    .contains(&RequestListBind::Text(value.to_string()))
-            );
-        }
         let list = build_request_list_query_for_history(
             RequestListScope::Global,
             &RequestListFilter::default(),
