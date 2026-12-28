@@ -163,6 +163,8 @@ function sameInstallerRecipe(base: string): boolean {
 // Only reviewed test/CI changes can substitute the same-revision assembly
 // contract. Never infer eligibility from the absence of a known build input.
 const installerTestInputs = new Set([
+  '.config/nextest.toml', '.github/workflows/compact-carrier.yml',
+  '.github/workflows/conversation-objects.yml', '.github/workflows/request-capture-timing.yml',
   '.github/workflows/ci.yml', 'scripts/ci/detect-expensive-ci-scopes.ts',
   'scripts/ci/migration-sqlite.ts', 'scripts/ci/run-release-source-contracts.ts',
   '.github/actions/archive-contract/archive.ts',

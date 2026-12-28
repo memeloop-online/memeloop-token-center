@@ -266,32 +266,46 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     // Exercise the real standalone recipe in both trees, not a path-only CI exemption.
     const ci = '.github/workflows/ci.yml';
     const workflow = readFileSync(join(repository, ci), 'utf8');
+    // The runner/cache change relative to the packaging baseline has eight modified files.
+    const runnerInputs = [
+      '.config/nextest.toml', '.github/actions/restore-gateway/action.yml', '.github/actions/rust-cache/action.yml',
+      '.github/workflows/compact-carrier.yml', '.github/workflows/conversation-objects.yml',
+      '.github/workflows/request-capture-timing.yml', 'tests/ops/release-packaging-contract.test.ts',
+    ];
     git('read-tree', actualBase);
     mkdirSync(join(temporary, dirname(ci)), { recursive: true });
     writeFileSync(join(temporary, ci), workflow);
-    git('add', ci);
+    for (const path of runnerInputs) {
+      mkdirSync(join(temporary, dirname(path)), { recursive: true });
+      writeFileSync(join(temporary, path), 'before\n');
+    }
+    git('add', ci, ...runnerInputs);
     const recipeBase = commit('existing native installer contract', actualBase);
+    assert.deepEqual(scopes('pull_request', [ci, ...runnerInputs].map(path => ['M', path] as Change)), fullPlugin);
     for (const [body, extra, expected] of [
       [workflow, undefined, 'false'],
+      [workflow, proxyTests, 'false'],
       [workflow.replace('file: Dockerfile.plugin-installer\n', 'file: Dockerfile.other\n'), undefined, 'true'],
       [workflow.replace('tags: mtc-plugin-installer-contract:', 'tags: other-installer:'), undefined, 'true'],
       ...['Dockerfile.plugin-installer', 'Dockerfile.plugin-installer.release', 'Dockerfile', '.dockerignore',
         'Cargo.lock', 'packaging/cosign/patch', 'src/bin/install-plugin-oci.rs',
+        '.config/other.toml', '.github/workflows/other.yml',
         'tests/ops/plugin-installer-image-contract.test.ts', 'unknown-input'].map(path => [workflow, path, 'true'] as const),
     ] as const) {
       git('read-tree', recipeBase);
       writeFileSync(join(temporary, ci), `# unrelated CI edit\n${body}`);
-      git('add', ci);
-      for (const path of [proxyTests, readinessTests, '.github/actions/rust-cache/action.yml', ...(extra ? [extra] : [])]) {
+      const changed = extra ? [...runnerInputs, extra] : runnerInputs;
+      for (const path of changed) {
         mkdirSync(join(temporary, dirname(path)), { recursive: true });
         writeFileSync(join(temporary, path), 'test change\n');
-        git('add', path);
       }
+      git('add', ci, ...changed);
       const candidate = commit('installer scope candidate', recipeBase);
       const checkout = commit('installer scope merge', recipeBase, candidate);
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, { ...fullPlugin, plugin_installer: expected }, extra ?? 'workflow change');
+      assert.equal(result.evidence.change_count, extra ? 9 : 8);
     }
     for (const [from, to, expected, archive] of [
       [leaf, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', leaf, fullPlugin, false],
