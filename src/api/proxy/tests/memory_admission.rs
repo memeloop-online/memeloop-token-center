@@ -333,7 +333,11 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     // Keep both PUTs live, but fence their final SQL handoff from ingress
     // and cancellation writes. One SQLite busy-BEGIN backoff alone consumes
     // the entire drain budget. No database connection is held by these gates.
-    let handoff = fixture.state.db.saturate_gateway_persistence_for_test().await;
+    let handoff = fixture
+        .state
+        .db
+        .saturate_gateway_persistence_for_test()
+        .await;
     let journal = &fixture.state.pending_terminals;
     let finance = journal.hold_writer_for_test().await;
     let observation = journal.hold_operational_for_test().await;
