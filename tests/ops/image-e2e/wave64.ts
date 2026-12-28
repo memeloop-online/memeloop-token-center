@@ -1,6 +1,6 @@
 /** Manual synthetic comparison only. No model traffic, retries or new service limits. */
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { Agent, request } from 'node:http';
 import { createInterface } from 'node:readline';
@@ -12,6 +12,7 @@ type Row = Record<string, any>;
 const width = 64;
 const now = () => performance.now();
 const mock = 'http://127.0.0.1:18082';
+const profile = process.env.IMAGE_PGSS === 'true';
 
 function distribution(values: number[]) {
   assert.equal(values.length, width);
@@ -54,7 +55,8 @@ function observer() {
   const child = spawn('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1',
     '-U', 'token_center', '-d', 'token_center_test'], {
     env: { PATH: process.env.PATH, PGPASSWORD: process.env.E2E_PG_PASSWORD,
-      PGCONNECT_TIMEOUT: '5', PGOPTIONS: '-c default_transaction_read_only=on -c statement_timeout=5000' },
+      PGCONNECT_TIMEOUT: '5', PGOPTIONS: '-c default_transaction_read_only=on -c statement_timeout=5000'
+        + (profile ? ' -c pg_stat_statements.track=none' : '') },
     stdio: ['pipe', 'pipe', 'ignore'],
   });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -74,6 +76,47 @@ function observer() {
     },
     close() { child.stdin.end(); },
   };
+}
+
+// Only the disposable CI container can install/reset the extension. Send
+// commands on stdin and suppress both output streams, including SQL errors.
+function resetProfile() {
+  assert(process.env.GITHUB_ACTIONS === 'true' && process.env.IMAGE_WAVE === '64');
+  const result = spawnSync('docker', ['exec', '-i', 'image-e2e-postgres', 'psql',
+    '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test'], {
+    input: `SET statement_timeout='5s';
+      SET pg_stat_statements.track='none';
+      CREATE EXTENSION pg_stat_statements WITH SCHEMA public;
+      SELECT public.pg_stat_statements_reset();`,
+    stdio: ['pipe', 'ignore', 'ignore'], timeout: 15_000,
+  });
+  assert.equal(result.status, 0, 'isolated profiling setup/reset failed');
+}
+
+// Both reports start at the same reset. Never retrieve statement text, even
+// locally. Aggregate across roles before ranking by total execution time.
+async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged' | 'rechecked') {
+  const rows = await pg.query(`SELECT json_build_object(
+      'fingerprint',encode(sha256(convert_to(queryid::text,'UTF8')),'hex'),
+      'calls',sum(calls),'total_exec_ms',sum(total_exec_time),
+      'mean_exec_ms',sum(total_exec_time)/sum(calls)::float8,
+      'shared_hits',sum(shared_blks_hit),'shared_reads',sum(shared_blks_read),
+      'shared_dirtied',sum(shared_blks_dirtied),'shared_writes',sum(shared_blks_written),
+      'local_reads',sum(local_blks_read),'local_writes',sum(local_blks_written),
+      'temp_reads',sum(temp_blks_read),'temp_writes',sum(temp_blks_written))
+    FROM public.pg_stat_statements(false)
+    WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+      AND toplevel AND queryid IS NOT NULL AND calls>0
+    GROUP BY queryid ORDER BY sum(total_exec_time) DESC, queryid LIMIT 15;`);
+  assert(rows.length > 0 && rows.length <= 15, 'missing PostgreSQL profile');
+  const metrics = ['calls', 'total_exec_ms', 'mean_exec_ms', 'shared_hits', 'shared_reads',
+    'shared_dirtied', 'shared_writes', 'local_reads', 'local_writes', 'temp_reads', 'temp_writes'];
+  const top = rows.map(row => {
+    assert(typeof row.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(row.fingerprint));
+    assert(metrics.every(k => Number.isFinite(row[k]) && row[k] >= 0) && row.calls > 0);
+    return { fingerprint: row.fingerprint, ...Object.fromEntries(metrics.map(k => [k, row[k]])) };
+  });
+  evidence({ phase: 'pgss_since_warmup', checkpoint, top });
 }
 
 // Host cgroup v2 counters cover all processes in each fixture container.
@@ -119,6 +162,7 @@ export async function run64(waveSql: (ids: string[]) => string,
   };
   try {
     await Promise.all(agents.map(agent => exchange(agent)));
+    if (profile) resetProfile();
     const [idle] = await pg.query(connections);
     const snapshot = resources();
     await gate('arm');
@@ -216,12 +260,14 @@ export async function run64(waveSql: (ids: string[]) => string,
         const first = seen.get(r.id);
         return first?.revision === r.revision ? first.ms : now() - start;
       })) });
+    if (profile) await hotspots(pg, 'converged');
     const audited = now();
     // Fixed, evenly spaced sample chosen by launch index, never by speed.
     for (let i = 0; i < width; i += 16)
       await Promise.all([i, i + 8].map(j => verifyImageReadback(fixtures[j]!, { verifyPublished: true }, ok[j]!.id, ok[j]!.body)));
     assertWave(ids, complete, await pg.query(sql), 'burst_recheck');
     evidence({ phase: 'wave_audit', content_samples: 8, content_and_recheck_ms: now() - audited });
+    if (profile) await hotspots(pg, 'rechecked');
   } catch (error) {
     // Even a non-200 or truncated stream can already own a durable receipt.
     // Read each known ID exactly once, keeping its original lane/key mapping.
