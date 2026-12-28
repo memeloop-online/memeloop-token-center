@@ -69,7 +69,14 @@ export function bothSidesRetired(record: Value): boolean {
 }
 export const keyPolicy = { requests_per_minute: 60, tokens_per_minute: 100000, max_concurrency: 1, enforcement_mode: 'metered_unlimited', daily_budget: null, weekly_budget: null, lifetime_budget: null };
 
-export async function runImageContract(options: { messages?: (nonce: string) => Value[]; linkedSession?: boolean; captured?: (requestId: string) => void; contract?: 'strict-live-raw' } = {}) {
+export async function runImageContract(options: {
+  messages?: (nonce: string) => Value[];
+  linkedSession?: boolean;
+  beforeStream?: () => Promise<void>;
+  verifyPublished?: boolean;
+  captured?: (requestId: string) => void;
+  contract?: 'strict-live-raw';
+} = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
@@ -85,6 +92,7 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
   const fault = client('http://127.0.0.1:19001', '');
   const mode = process.env.E2E_FAULT_MODE ?? 'normal';
   if (mode !== 'normal') await fault.request(`/__test__/${mode}`);
+  await options.beforeStream?.();
   // This is the real authenticated HTTP request, not a fabricated archive row.
   const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session, 'accept-encoding': 'identity' }, body: requestWire, signal: AbortSignal.timeout(60_000) });
   const requestId = response.headers.get('x-mtc-request-id'); const body = Buffer.from(await response.arrayBuffer());
@@ -102,7 +110,9 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
   for (let attempt = 0; attempt < 90; attempt++) {
     try {
       const candidate = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
-      if (candidate.archive_complete && candidate.completed_at && candidate.usage?.tokens && (!requireRetired || bothSidesRetired(candidate))) { record = candidate; break; }
+      if (candidate.archive_complete && candidate.completed_at && candidate.usage?.tokens
+        && (!options.verifyPublished || candidate.semantic_archive?.manifest_revision)
+        && (!requireRetired || bothSidesRetired(candidate))) { record = candidate; break; }
     } catch (error) { if (!(error instanceof HttpFailure)) throw error; }
     await delay(2000);
   }
@@ -138,25 +148,30 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
     await delay(2000);
   }
   if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
-  if (retired.length) {
-    const identity = fixtureIdentity(requestId, issued.key_id);
+  if (retired.length || options.verifyPublished) {
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
-    assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'retired raw lacks authorized semantic authority');
+    assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
     const revision = authority.manifest_revision, leaf = authority.semantic_head?.node_hash;
     assert(typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision));
-    const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
-    const scope = { ...identity, revision, leaf, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
-    const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
-    const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
-    const manifest = boundManifest(publication, scope);
-    for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`), receipt, publication, manifest);
+    // A mixed pair can still carry a cleanup lease. Report actual readability
+    // before testing that separate obligation, without relaxing its proof.
     const expected = messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
     const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
     expected.push({ role: 'assistant', text: assistant });
     await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
-    fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the full user-facing read.
-    evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: true, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
+    evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
+    if (retired.length) {
+      const identity = fixtureIdentity(requestId, issued.key_id);
+      const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
+      const scope = { ...identity, revision, leaf, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
+      const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
+      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
+      const manifest = boundManifest(publication, scope);
+      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`), receipt, publication, manifest);
+      fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the receipts.
+      evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
+    }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
-  return { http, nonce, key, requestId, sessionId: matched[0]!, archives };
+  return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives };
 }

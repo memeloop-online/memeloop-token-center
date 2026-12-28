@@ -185,7 +185,9 @@ impl ArchiveReaper {
 
     pub async fn reap_once(&self) -> Result<ArchiveReaperPass, AppError> {
         let (_, pass) = tokio::join!(self.retry_carrier_releases(), self.promote_and_clean());
-        pass
+        let pass = pass?;
+        self.retire_page().await;
+        Ok(pass)
     }
 
     async fn promote_and_clean(&self) -> Result<ArchiveReaperPass, AppError> {
@@ -195,13 +197,20 @@ impl ArchiveReaper {
             .await?;
         let mut pass = self.cleanup_batch().await?;
         pass.promoted = promoted;
-        if let Err(error) = self.database.recover_semantic_raw_retirement().await {
-            tracing::warn!(
-                error_category = error.diagnostic_category(),
-                "semantic raw retirement remains pending"
-            );
-        }
         Ok(pass)
+    }
+
+    async fn retire_page(&self) -> bool {
+        self.database
+            .recover_semantic_raw_retirement()
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error_category = error.diagnostic_category(),
+                    "semantic raw retirement remains pending"
+                );
+                false
+            })
     }
 
     async fn cleanup_batch(&self) -> Result<ArchiveReaperPass, AppError> {
@@ -295,7 +304,8 @@ impl ArchiveReaper {
         let mut interval = tokio::time::interval(ARCHIVE_REAPER_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut drain = false;
+        let mut drain_cleanup = false;
+        let mut drain_retirement = false;
         loop {
             let full_pass = tokio::select! {
                 biased;
@@ -304,7 +314,7 @@ impl ArchiveReaper {
                     continue;
                 }
                 _ = interval.tick() => true,
-                _ = std::future::ready(()), if drain => false,
+                _ = tokio::task::yield_now(), if drain_cleanup || drain_retirement => false,
             };
             tokio::select! {
                 changed = shutdown.changed() => {
@@ -313,10 +323,23 @@ impl ArchiveReaper {
                     }
                 }
                 result = async {
-                    if full_pass { self.promote_and_clean().await } else { self.cleanup_batch().await }
+                    // Reuse this serial lane and its existing connection budget.
+                    // Only the periodic pass promotes stale work. Each follow-up
+                    // reads a fresh page; never reuse a pre-ACK source snapshot.
+                    let cleanup = if full_pass {
+                        self.promote_and_clean().await
+                    } else if drain_cleanup {
+                        self.cleanup_batch().await
+                    } else {
+                        Ok(ArchiveReaperPass::default())
+                    };
+                    let retirement = (full_pass || drain_retirement) && self.retire_page().await;
+                    (cleanup, retirement)
                 } => {
-                    drain = matches!(result, Ok(pass) if pass.should_drain());
-                    if result.is_err() {
+                    let (cleanup, retirement) = result;
+                    drain_cleanup = matches!(cleanup, Ok(pass) if pass.should_drain());
+                    drain_retirement = retirement;
+                    if cleanup.is_err() {
                         tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed");
                     }
                 }

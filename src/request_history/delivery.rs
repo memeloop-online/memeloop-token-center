@@ -3,7 +3,10 @@
 //! therefore makes no session-only claim and never captures/backfills sources.
 use std::time::Duration;
 
-use super::{ClickHouse, HistoryError};
+use super::{
+    ClickHouse, HistoryError,
+    migration::{ExportFailure, ExportReport},
+};
 use crate::{config::Config, db::Database};
 use serde_json::{Value, json};
 
@@ -48,49 +51,79 @@ pub(crate) async fn run_until(
     lease: &Database,
     client: &ClickHouse,
     page_size: i64,
-    shutdown: impl std::future::Future,
+    shutdown: impl Future,
 ) {
+    run_batches(page_size, shutdown, |size| {
+        super::migration::export_batch(database, lease, client, size)
+    })
+    .await;
+}
+
+async fn run_batches<F>(page_size: i64, shutdown: impl Future, mut export: impl FnMut(i64) -> F)
+where
+    F: Future<Output = Result<ExportReport, ExportFailure>>,
+{
+    // Four serial pages allow 64 revisions at the default page size.
+    const MAX_BURST_PAGES: usize = 4;
     tokio::pin!(shutdown);
     let mut backoff = Duration::from_secs(1);
+    let mut full_pages = 0;
     loop {
-        let batch = tokio::time::timeout(
-            Duration::from_secs(30),
-            super::migration::export_batch(database, lease, client, page_size),
-        );
-        tokio::pin!(batch);
-        let result = tokio::select! {
-            result = &mut batch => result,
-            _ = &mut shutdown => {
-                // A finite grace period permits append/ACK to settle. Cancelling
-                // an ambiguous append leaves the immutable outbox unacknowledged.
-                let _ = tokio::time::timeout(Duration::from_secs(15), &mut batch).await;
-                break;
+        // Drop a timed-out export (including any delivery lease) before backoff.
+        let result = {
+            let batch = tokio::time::timeout(Duration::from_secs(30), export(page_size));
+            tokio::pin!(batch);
+            tokio::select! {
+                result = &mut batch => result,
+                _ = &mut shutdown => {
+                    // A finite grace period permits append/ACK to settle. Cancelling
+                    // an ambiguous append leaves the immutable outbox unacknowledged.
+                    let _ = tokio::time::timeout(Duration::from_secs(15), &mut batch).await;
+                    break;
+                }
             }
         };
-        match result {
+        let report = match result {
             Ok(Ok(report)) => {
                 tracing::info!(
                     attempted = report.attempted,
                     acked = report.acked,
                     "capped global incremental history batch completed"
                 );
-                backoff = next_delay(backoff, report.attempted, report.acked);
+                Some(report)
             }
             Ok(Err(failure)) => {
                 tracing::warn!(stage=failure.stage, attempted=failure.attempted, acked=?failure.acked,
                     diagnostic=%failure.error.safe_diagnostic(), "incremental history delivery deferred; queue retained");
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                None
             }
             Err(_) => {
                 tracing::warn!(
                     "incremental history batch deadline exceeded; unacknowledged work retained"
                 );
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                None
             }
+        };
+        // Only a full, committed page warrants another normal export. Do not
+        // probe the queue, reuse the previous ceiling, or accelerate a lost ACK.
+        if let Some(report) = report {
+            backoff = next_delay(backoff, report.attempted, report.acked);
+            let full_ack =
+                report.attempted == page_size as usize && report.acked == report.attempted;
+            full_pages = if full_ack && full_pages + 1 < MAX_BURST_PAGES {
+                full_pages + 1
+            } else {
+                0
+            };
+        } else {
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+            full_pages = 0;
         }
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::task::yield_now(), if full_pages != 0 => {},
+            _ = tokio::time::sleep(backoff), if full_pages == 0 => {}
         }
     }
 }
@@ -134,6 +167,59 @@ mod tests {
             next_delay(Duration::from_secs(30), 1, 1),
             Duration::from_secs(1)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_fully_acknowledged_pages_continue_in_bounded_bursts() {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut stop = Some(stop);
+        let start = tokio::time::Instant::now();
+        let mut pages = [
+            // Start second, attempted, committed ACKs.
+            (0, 3, 3),
+            (0, 3, 3),
+            (0, 3, 3),
+            (0, 3, 3),
+            (1, 3, 3),
+            (1, 2, 2),
+            (2, 3, 2),
+            (3, 0, 0),
+            (4, 3, 3),
+            (4, 3, 0),
+            (6, 3, 0),
+            (10, 3, 3),
+        ]
+        .into_iter();
+        run_batches(3, stopped, |size| {
+            assert_eq!(size, 3);
+            let (second, attempted, acked) = pages.next().expect("export after shutdown");
+            assert_eq!(start.elapsed().as_secs(), second);
+            let last = pages.as_slice().is_empty().then(|| stop.take().unwrap());
+            async move {
+                if let Some(stop) = last {
+                    stop.send(()).unwrap();
+                }
+                Ok(ExportReport { attempted, acked })
+            }
+        })
+        .await;
+        assert_eq!(pages.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_export_is_dropped_before_backoff() {
+        let (lease, dropped) = tokio::sync::oneshot::channel::<()>();
+        let mut lease = Some(lease);
+        let start = tokio::time::Instant::now();
+        run_batches(16, dropped, |_| {
+            let held = lease.take().expect("export still held during backoff");
+            async move {
+                let _held = held;
+                std::future::pending().await
+            }
+        })
+        .await;
+        assert_eq!(start.elapsed().as_secs(), 30);
     }
 
     #[cfg(unix)]

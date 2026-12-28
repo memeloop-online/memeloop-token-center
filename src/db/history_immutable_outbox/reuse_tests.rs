@@ -239,6 +239,57 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
     assert_eq!(actual.1["read_model"]["fact"]["route_id"], route);
     assert_eq!(actual.1["payload"]["egress"]["observed_at"], 1100);
     assert_eq!(actual.1, expected.1);
+
+    // Make the request distinguishable from the fact. The facts-first ACK
+    // must not expose the latter as history statistics until publication.
+    sqlx::query(
+        "UPDATE request_records SET completed_at=1010,status_code=200,duration_ms=10,
+         input_tokens=41,output_tokens=9,cache_known_read_tokens=0,cost_micros=7
+         WHERE id=$1 AND created_at=1000",
+    )
+    .bind(&request)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO terminal_projection_outbox
+         (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,
+          model,protocol,status_code,error_code,upstream_account_id,model_route_id,
+          duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,
+          generation_units,billing_unit,service_tier,currency,cost_micros,usage_basis,
+          session_id,response_object,account_projected_at,statistics_outcome)
+         SELECT id,reservation_id,tenant_id,key_id,key_id,created_at,completed_at,
+          model,protocol,status_code,'',$2,$3,duration_ms,1,2,0,0,0,'','default',currency,
+          3,'provider_reported','session','gap://fixture/response',1011,'applied'
+         FROM request_records WHERE id=$1 AND created_at=1000",
+    )
+    .bind(&request)
+    .bind(&upstream)
+    .bind(&route)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let expected = original_native_envelope(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    let pending = source_native_envelope_in_transaction(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    assert_eq!(pending, expected);
+    assert_eq!(pending.1["statistics"]["input_tokens"], 41);
+    assert_eq!(pending.1["statistics"]["cache_known_read_tokens"], 0);
+    assert!(pending.1["statistics"]["cache_known_input_tokens"].is_null());
+    assert_eq!(pending.1["statistics"]["cost_micros"], 7);
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=1012 WHERE request_id=$1")
+        .bind(&request)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let published = source_native_envelope_in_transaction(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    assert_eq!(published.1["statistics"]["input_tokens"], 1);
+    assert_eq!(published.1["statistics"]["cost_micros"], 3);
     let other_key = sqlx::query(
         "SELECT 1::bigint revision, $1::text tenant_id, $2::text key_id, 1000::bigint created_at",
     )

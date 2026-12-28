@@ -1205,11 +1205,14 @@ impl Database {
     /// Resume retirement independently from archive and finance. The
     /// outbox marker is cleared only after every exact root is a verified
     /// reference-free marker; failures and commit-unknown retain retry duty.
-    pub(crate) async fn recover_semantic_raw_retirement(&self) -> Result<(), AppError> {
+    /// Return true only when a durable transition warrants another page.
+    /// Rotating the retry clock of a protected row is not progress.
+    pub(crate) async fn recover_semantic_raw_retirement(&self) -> Result<bool, AppError> {
         let archive = self.body_archive()?;
         let rows = sqlx::query(SEMANTIC_RETIREMENT_PAGE)
             .fetch_all(&self.pool)
             .await?;
+        let mut advanced = false;
         for row in rows {
             let request: String = row.try_get("request_id")?;
             let tenant: String = row.try_get("tenant_id")?;
@@ -1251,7 +1254,8 @@ impl Database {
                     )
                     .await?
                 {
-                    self.confirm_historical_staging_retirement(&request, &old, &readback, None)
+                    advanced |= self
+                        .confirm_historical_staging_retirement(&request, &old, &readback, None)
                         .await?;
                 }
                 // Detached roots use the normal retry on the now-persisted
@@ -1283,10 +1287,11 @@ impl Database {
             archive
                 .retire_covered_raw_roots(&publication, &proof)
                 .await?;
-            sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL WHERE request_id=$1 AND projected_at IS NOT NULL AND lease_owner='semantic-raw-retire-v1' AND semantic_snapshot_json=$2")
+            let cleared = sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL WHERE request_id=$1 AND projected_at IS NOT NULL AND lease_owner='semantic-raw-retire-v1' AND semantic_snapshot_json=$2")
                 .bind(request).bind(old).execute(&self.pool).await?;
+            advanced |= cleared.rows_affected() == 1;
         }
-        Ok(())
+        Ok(advanced)
     }
 
     pub(crate) async fn published_semantic_revision(

@@ -631,27 +631,30 @@ async fn http_json_multi_agent_chat_actual_usage_survives_independent_connection
     for limit in [Some(4096), Some(5000), None] {
         let upstream = MockServer::start().await;
         let fixture = multi_agent_chat_limit_fixture(&upstream).await;
+        let dispatched = std::sync::Arc::new(tokio::sync::Notify::new());
+        let seen = dispatched.clone();
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .respond_with(move |_: &wiremock::Request| {
+                seen.notify_one();
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
+            })
             .expect(1)
             .mount(&upstream)
             .await;
         let body = multi_agent_chat_limit_request(&fixture, false, limit);
         let mut request = Box::pin(send_official_responses(&fixture, &body));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                tokio::select! {
-                    _ = &mut request => panic!("recovery fixture must not return headers"),
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        if upstream.received_requests().await.unwrap().len() == 1 { break; }
-                    }
-                }
+        // Keep driving this same request until the mock matches the POST.
+        // Polling its request log can suspend the only driver of admission.
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("recovery fixture must not return headers"),
+            arrived = tokio::time::timeout(Duration::from_secs(5), dispatched.notified()) => {
+                assert!(arrived.is_ok(), "chat POST not received within 5s: limit={limit:?}");
             }
-        })
-        .await
-        .unwrap();
+        }
         let received = upstream.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
         assert_multi_agent_chat_limit_wire(&received[0].body_json::<Value>().unwrap(), limit);
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
         let row = sqlx::query("SELECT r.*, q.id AS request_id, q.tenant_id FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id")
