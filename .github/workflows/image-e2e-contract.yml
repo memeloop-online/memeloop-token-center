@@ -221,12 +221,12 @@ jobs:
       A_RUN: '52401301984'
       A_ID: '18093828725'
       A_DIGEST: sha256:53e5b1100885627b91dcf56511cf726ac212f16555a12cb2db19051e5778fcb5
-      # B: the same workload with scoped membership and original reads.
+      # B: only eligible row contention uses the existing short retry.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: '3153c018635737649408bb797689a4adc69ca582'
-      INPUT_RUN: '52407678265'
-      INPUT_ID: '18096629007'
-      INPUT_DIGEST: 'sha256:1c127f01eb2c05c871db90254ebd4f084f08660480c4f8c30c13d558df8a34bb'
+      INPUT_SHA: '55b7d4071241862a7ba68440b2a0394a30d3c86b'
+      INPUT_RUN: '52410323287'
+      INPUT_ID: '18098891837'
+      INPUT_DIGEST: 'sha256:6f01aa7672cf4a962905978cc12dd4aa14b02002985de66c1b76958ec64ffeb3'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
