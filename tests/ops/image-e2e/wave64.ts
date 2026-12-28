@@ -9,16 +9,18 @@ import { diagnosePublished, evidence, prepareImageFixture, sha256, verifyImageRe
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 type Row = Record<string, any>;
-const width = 64;
+const parallel = 64;
+const waves = 3;
+const width = parallel * waves;
 const now = () => performance.now();
 const mock = 'http://127.0.0.1:18082';
 const profile = process.env.IMAGE_PGSS === 'true';
 
 function distribution(values: number[]) {
-  assert.equal(values.length, width);
+  assert(values.length === width || values.length === parallel);
   assert(values.every(v => Number.isFinite(v) && v >= 0));
   values.sort((a, b) => a - b);
-  return { p50: values[31], p95: values[60], max: values[63] };
+  return { p50: values[values.length / 2 - 1], p95: values[Math.ceil(values.length * .95) - 1], max: values.at(-1) };
 }
 
 // A dedicated HTTP/1.1 lane must reuse its live socket. Never retry a POST.
@@ -166,7 +168,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     fixtures.push(...await Promise.all(Array.from({ length: 4 }, () => prepareImageFixture())));
   assert.equal(new Set(fixtures.map(f => f.issued.key_id)).size, width);
   const prepared = now();
-  const agents = fixtures.map(() => new Agent({ keepAlive: true, maxSockets: 1 }));
+  const agents = fixtures.slice(0, parallel).map(() => new Agent({ keepAlive: true, maxSockets: 1 }));
   const pg = observer();
   const received = new Map<number, string>();
   let sqlRead = false;
@@ -181,7 +183,6 @@ export async function run64(waveSql: (ids: string[]) => string,
     if (profile) resetProfile();
     const [idle] = await pg.query(connections);
     const snapshot = resources();
-    await gate('arm');
     const start = now();
     const samples: Row[] = [];
     let measuring = true;
@@ -194,13 +195,32 @@ export async function run64(waveSql: (ids: string[]) => string,
         if (measuring) await delay(100);
       } while (measuring);
     };
-    const sampling = observe().catch(() => false);
-    const attempts = await Promise.allSettled(agents.map((agent, i) =>
-      exchange(agent, fixtures[i], id => received.set(i, id))));
-    measuring = false;
+    const attempts: PromiseSettledResult<Awaited<ReturnType<typeof exchange>>>[] = [];
+    const started: number[] = [];
+    for (let wave = 0; wave < waves; wave++) {
+      if (wave) {
+        // Deliberately do not drain background work between launches.
+        await delay(Math.max(0, start + 2000 * wave - now()));
+        const [pending] = await pg.query(`SELECT json_build_object(
+          'events',(SELECT count(*) FROM proxy_operational_terminals WHERE finished_event_pending=1),
+          'terminals',(SELECT count(*) FROM terminal_projection_outbox WHERE projected_at IS NULL),
+          'contents',(SELECT count(*) FROM conversation_projection_outbox WHERE projected_at IS NULL));`);
+        evidence({phase:'before_next_wave', wave:wave + 1, ...pending});
+      }
+      await gate('arm');
+      started.push(now());
+      measuring = true;
+      const sampling = observe().catch(() => false);
+      const offset = parallel * wave;
+      const results = await Promise.allSettled(agents.map((agent, i) =>
+        exchange(agent, fixtures[offset + i], id => received.set(offset + i, id))));
+      measuring = false;
+      await gate('stop');
+      attempts.push(...results);
+      assert.notEqual(await sampling, false, 'resource sampling failed');
+      if (results.some(r => r.status === 'rejected')) break;
+    }
     const containers = snapshot();
-    assert.notEqual(await sampling, false, 'resource sampling failed');
-    await gate('stop');
     const report = await fetch(`${mock}/evidence`, { signal: AbortSignal.timeout(5000) });
     const upstream = await report.json() as Row;
     const { traffic, completedChat, spanMs } = JSON.parse(report.headers.get('x-image-traffic') ?? 'null');
@@ -215,7 +235,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       pg_active_peak: Math.max(...samples.map(s => s.active)), containers });
     const failure = attempts.find(a => a.status === 'rejected');
     if (failure) throw failure.reason;
-    assert.equal(upstream.peak_streams, width);
+    assert.equal(upstream.peak_streams, parallel);
     assert.equal(chatPosts, width);
     assert.equal(completedChat, width);
     assert.equal(upstream.completed, upstream.accepted_total);
@@ -225,10 +245,12 @@ export async function run64(waveSql: (ids: string[]) => string,
     assert.deepEqual(observed.sort(), expected.sort());
     const ids = ok.map(r => r.id);
     assert.equal(new Set(ids).size, width);
+    const launch = (i: number) => started[Math.floor(i / parallel)]!;
+    const launchById = new Map(ids.map((id,i) => [id, launch(i)]));
     const sql = waveSql(ids);
     const complete = ok.map(({ id, body, end }, i) => {
       verifyStream(body);
-      evidence({ phase: 'wave_stream', lane: i, stream_ms: end - start, bytes: body.length });
+      evidence({ phase: 'wave_stream', lane: i, stream_ms: end - launch(i), bytes: body.length });
       return { requestId: id, keyId: fixtures[i]!.issued.key_id as string };
     });
     evidence({ phase: 'wave_throughput', synthetic_rps: width * 1000 / elapsed,
@@ -243,7 +265,8 @@ export async function run64(waveSql: (ids: string[]) => string,
       JOIN conversation_projection_outbox c ON c.request_id=h.request_id
       JOIN proxy_operational_terminals o ON o.request_id=h.request_id
       WHERE h.source='native' AND h.request_id IN ('${ids.join("','")}')
-        AND h.head_revision=h.acknowledged_revision AND t.projected_at IS NOT NULL
+        AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$'
+        AND t.projected_at IS NOT NULL
         AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
     const background: Row[] = [];
     for (let attempt = 0; attempt < 90; attempt++) {
@@ -272,8 +295,18 @@ export async function run64(waveSql: (ids: string[]) => string,
         await diagnose('projection_check_failed');
       throw error;
     }
+    for (const [wave, at] of started.entries()) {
+      const group = rows.filter(r => launchById.get(r.request_id) === at);
+      assert.equal(group.length, parallel);
+      evidence({phase:'stages_by_wave', wave: wave + 1, offset_ms: at - start,
+        delivery_ms:distribution(ok.slice(wave * parallel, (wave + 1) * parallel).map(r=>r.end - at)),
+        settled_ms:distribution(group.map(r=>r.settled_ms)),
+        account_ms:distribution(group.map(r=>r.account_ms)),
+        terminal_ms:distribution(group.map(r=>r.terminal_ms)),
+        body_ms:distribution(group.map(r=>r.body_ms))});
+    }
     evidence({ phase: 'wave_stages', full_sql: width,
-      delivery_ms: distribution(ok.map(r => r.end - start)),
+      delivery_ms: distribution(ok.map((r,i) => r.end - launch(i))),
       operational_ms: distribution(rows.map(r => r.operational_ms)),
       settled_ms: distribution(rows.map(r => r.settled_ms)),
       account_ms: distribution(rows.map(r => r.account_ms)),
@@ -281,7 +314,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       body_ms: distribution(rows.map(r => r.body_ms)),
       history_ack_observed_ms: distribution(final.map(r => {
         const first = seen.get(r.id);
-        return first?.revision === r.revision ? first.ms : now() - start;
+        return (first?.revision === r.revision ? start + first.ms : now()) - launchById.get(r.id)!;
       })) });
     if (profile) await hotspots(pg, 'converged');
     const audited = now();
@@ -328,13 +361,33 @@ export async function run64(waveSql: (ids: string[]) => string,
     const strict = cleared ? await sample(j => verifyImageReadback(fixtures[j]!,
       { verifyPublished: true, waveSnapshot: true }, ok[j]!.id, ok[j]!.body)) : [];
     if (strict.some(r => r.status === 'rejected')) await diagnose('strict_failed');
+    // Logical retirement releases coverage before the reaper has observed a
+    // stable empty prefix. Do not count a verified hold as a cleaned object.
+    if (cleared) {
+      const physical = `SELECT json_build_object(
+        'writing',count(*) FILTER (WHERE state='writing'),
+        'pending',count(*) FILTER (WHERE state='cleanup_pending'),
+        'cleaned',count(*) FILTER (WHERE state='cleaned'))
+        FROM archive_staging_attempts
+        WHERE owner_kind='proxy_request' AND owner_id IN ('${ids.join("','")}');`;
+      for (let attempt = 0; attempt < 90 && now() - audited < 180_000; attempt++) {
+        const [state] = await pg.query(physical);
+        assert(state);
+        const done = state.writing === 0 && state.pending === 0;
+        if (done || attempt % 10 === 0)
+          evidence({ phase: 'wave_staging', elapsed_ms: now() - audited, ...state });
+        if (done) break;
+        await delay(Math.min(2000, Math.max(0, 180_000 - (now() - audited))));
+      }
+    }
     const recheck = await pg.query(sql);
     evidence({ phase: 'wave_audit', cleared, content_samples: strict.length,
       strict_passed: strict.filter(r => r.status === 'fulfilled').length, content_and_recheck_ms: now() - audited });
     if (profile) await hotspots(pg, 'rechecked');
     assertWave(ids, complete, recheck, 'burst_recheck');
     assert(cleared && recheck.every(r => r.protected === 0 && r.leases_clear === true), 'cleanup incomplete');
-    assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
+    assert(recheck.every(r => r.pending_cleanup === 0), 'staging cleanup incomplete');
+    assert(strict.length === 8 * waves && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
   } catch (error) {
     // Even a non-200 or truncated stream can already own a durable receipt.
     // Read each known ID exactly once, keeping its original lane/key mapping.
