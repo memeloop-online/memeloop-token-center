@@ -104,7 +104,7 @@ impl ArchiveStore {
         key: ArchiveStagingKey,
     ) -> Result<bool, AppError> {
         let locator = key.canonical_prefix();
-        let (store, prefix) = self.resolve_staging_cleanup(&locator)?;
+        let (store, prefix) = self.resolve_staging_inspection(&locator)?;
         match store.head(&prefix).await {
             Ok(_) => return Ok(false),
             Err(object_store::Error::NotFound { .. }) => {}

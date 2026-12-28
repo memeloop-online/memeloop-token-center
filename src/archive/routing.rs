@@ -66,9 +66,23 @@ fn invalid() -> AppError {
 }
 
 impl ArchiveStore {
+    pub(super) fn legacy_staging_frozen(&self) -> bool {
+        self.legacy_staging.is_some() && !self.write_rules.legacy_staging_cleanup
+    }
+
     /// Only the typed cleanup path may opt into deleting historical staging.
     /// Raw writes, CAS and generic locator resolution remain active-only.
     pub(super) fn resolve_staging_cleanup(
+        &self,
+        location: &str,
+    ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if location.starts_with("staging/") && self.legacy_staging_frozen() {
+            return Err(AppError::storage("archive_legacy_staging_frozen"));
+        }
+        self.resolve_staging_inspection(location)
+    }
+
+    pub(super) fn resolve_staging_inspection(
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
@@ -120,7 +134,7 @@ impl ArchiveStore {
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
         if location.starts_with("staging/") && self.legacy_staging.is_some() {
-            return self.resolve_staging_cleanup(location);
+            return self.resolve_staging_inspection(location);
         }
         // Historical SQL pointers can still own typed staging after rotation.
         // This read route never authorizes writes or retirement.
@@ -295,6 +309,9 @@ pub(crate) struct ArchiveWriteRules {
     rules: Vec<ArchiveWriteRule>,
     #[serde(default)]
     historical_staging_cleanup_identity: Option<String>,
+    // A frozen primary is readable, not a grant to retire bare attempts.
+    #[serde(default)]
+    legacy_staging_cleanup: bool,
     #[serde(default)]
     defaults: ArchivePlacementDefaults,
 }
@@ -321,6 +338,7 @@ impl Default for ArchiveWriteRules {
             staging_rollout: StagingRollout::Standard,
             rules: Vec::new(),
             historical_staging_cleanup_identity: None,
+            legacy_staging_cleanup: false,
             defaults: ArchivePlacementDefaults::default(),
         }
     }
@@ -360,7 +378,8 @@ impl ArchiveWriteRules {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
         }
         let distinct = staging.is_some() && staging != identity;
-        if rules.staging_only() && !distinct {
+        let cutover = distinct && identity.is_some() && !rules.staging_only();
+        if (rules.staging_only() && !distinct) || (rules.legacy_staging_cleanup && !cutover) {
             return Err(AppError::storage("archive_write_rules_invalid"));
         }
         let default_cas = rules.defaults.cas_backend_identity.as_deref();

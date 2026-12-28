@@ -349,7 +349,7 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
     use super::staging::ArchiveStagingObjectStore;
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
     let old = memory_store();
-    let archive = super::cutover::split_memory(&old);
+    let mut archive = super::cutover::split_memory(&old);
     let key = ArchiveStagingKey::new(
         ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
         ArchiveStagingPurpose::Request,
@@ -396,6 +396,34 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
             .unwrap(),
         "new"
     );
+    // Both exact and whole-attempt retries must stop before the physical
+    // delete, even with a writable backend and a valid cleanup key.
+    assert!(
+        archive
+            .delete_and_verify_archive_staging_object(key, &locator)
+            .await
+            .is_err()
+    );
+    assert!(archive.delete_archive_staging_segment(key).await.is_err());
+    assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
+    assert_eq!(archive.get(&locator).await.unwrap(), "old");
+
+    let durable = &archive.bound_objects.as_ref().unwrap().identity;
+    let staging = &archive.staging_objects.as_ref().unwrap().identity;
+    let mut rules = serde_json::json!({
+        "version":1, "rules":[], "legacy_staging_cleanup":true,
+        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":staging}
+    });
+    let parse = |rules: &serde_json::Value| {
+        super::routing::ArchiveWriteRules::parse_backends(
+            Some(&rules.to_string()),
+            Some(durable),
+            Some(staging),
+        )
+    };
+    archive.write_rules = Arc::new(parse(&rules).unwrap());
+    rules["staging_rollout"] = "writer".into();
+    assert!(parse(&rules).is_err());
     assert!(
         archive
             .delete_and_verify_archive_staging_object(key, &locator)
