@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { before } from 'node:test';
 
 import { chromium } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
-import { useFixtureAddress } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 
-const fixtureAddress = useFixtureAddress('e2e/fixtures/route-loading.html', '/e2e/fixtures/route-loading.tsx');
+const getOrigin = fixtureOrigin(['route-loading']);
+let fixtureUrl: string;
+before(async () => {
+  // Finish Vite's dependency crawl in the existing setup budget. No page or API calls yet.
+  fixtureUrl = `${await getOrigin()}/e2e/fixtures/route-loading.html`;
+}, { timeout: 30_000 });
 
 declare global {
   interface Window {
@@ -24,12 +29,13 @@ test('route credentials stay off the list critical path and load inside an opene
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the route loading CI gate');
     return context.skip('a local Chromium runtime is required for route loading behavior assertions');
   }
-  const address = fixtureAddress();
+  context.diagnostic('route credentials: launching Chromium');
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html`);
+    context.diagnostic('route credentials: loading route list');
+    await page.goto(fixtureUrl);
     await page.getByText('fixture-public-model', { exact: true }).waitFor();
     const initialCalls = await page.evaluate(() => window.routeLoadingFixture.calls);
     const initialRouteCalls = initialCalls.filter((call) => new URL(call, 'http://fixture').pathname === '/internal/v1/model-routes');
@@ -37,6 +43,7 @@ test('route credentials stay off the list critical path and load inside an opene
     assert.equal(initialRouteCalls.length, 1, 'route list must have a one-request critical path');
     assert.equal(initialKeyCalls.length, 0, 'credential inventory must stay off the initial route-list path');
 
+    context.diagnostic('route credentials: opening inventory');
     await page.locator('.create-journey [data-workspace-toggle]').click();
     await page.waitForFunction(() => window.routeLoadingFixture.calls.some((call) => {
       const url = new URL(call, location.origin);
@@ -52,6 +59,7 @@ test('route credentials stay off the list critical path and load inside an opene
       has: page.getByRole('combobox', { name: 'Grant to specific credentials', exact: true }),
     });
     await page.evaluate(() => { document.documentElement.dataset.theme = 'light'; });
+    context.diagnostic('route credentials: checking exact lookup and error styling');
     await credentialField.getByRole('combobox').fill('00000000-0000-4000-8000-000000000001');
     await credentialField.getByRole('alert').waitFor();
     openedCalls = await page.evaluate(() => window.routeLoadingFixture.calls);
@@ -80,6 +88,7 @@ test('route credentials stay off the list critical path and load inside an opene
     assert.equal(colors.alert, colors.semanticText, 'light-theme error uses the readable picker text token');
     assert.equal(colors.retry, colors.semanticAction, 'light-theme retry uses the existing secondary-action token');
   } finally {
+    context.diagnostic('route credentials: closing Chromium');
     await browser.close();
   }
 });
@@ -91,12 +100,11 @@ test('route account choices retain the scoped account beyond the first server pa
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
     return context.skip('Chromium runtime required');
   }
-  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-accounts`);
+    await page.goto(`${fixtureUrl}?paged-accounts`);
     await page.getByText('fixture-public-model', { exact: true }).waitFor();
     await page.locator('.route-list-source-name').filter({ hasText: 'Last page account' }).waitFor();
     const reads = await page.evaluate(() => window.routeLoadingFixture.calls.filter(path => path.startsWith('/internal/v1/upstreams?')));
@@ -115,12 +123,11 @@ test('route first page and route groups render independently while edits preserv
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
     return context.skip('Chromium runtime required');
   }
-  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&hold-route-tail&hold-candidates&hold-route-groups&preserve-edit-grants`);
+    await page.goto(`${fixtureUrl}?paged-routes&hold-route-tail&hold-candidates&hold-route-groups&preserve-edit-grants`);
 
     const firstRow = page.locator('[data-route-id="tenant-route-loading-route-000"]');
     await firstRow.getByText('fixture-public-model', { exact: true }).waitFor();
@@ -188,9 +195,8 @@ test('route group auto-selection waits for the complete route catalog while manu
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     return context.skip('Chromium runtime required');
   }
-  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
-  const url = `http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&hold-route-tail&auto-select-strategy`;
+  const url = `${fixtureUrl}?paged-routes&hold-route-tail&auto-select-strategy`;
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
@@ -233,12 +239,11 @@ test('route pagination failure stays visible through editing and retries to the 
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     return context.skip('Chromium runtime required');
   }
-  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&fail-route-tail-until-retry`);
+    await page.goto(`${fixtureUrl}?paged-routes&fail-route-tail-until-retry`);
     const firstRow = page.locator('[data-route-id="tenant-route-loading-route-000"]');
     await firstRow.getByText('fixture-public-model', { exact: true }).waitFor();
     const notice = page.getByRole('alert').filter({ hasText: 'Fixture route tail failed' });
@@ -264,7 +269,6 @@ test('route focus waits for its later page and tenant switches abort pending rou
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
     return context.skip('Chromium runtime required');
   }
-  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const focused = await browser.newPage();
@@ -272,7 +276,7 @@ test('route focus waits for its later page and tenant switches abort pending rou
       localStorage.setItem('mtc-locale', 'en');
       sessionStorage.setItem('mtc-route-focus-v1', JSON.stringify({ tenant: 'tenant-route-loading', routeId: 'tenant-route-loading-route-100' }));
     });
-    await focused.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&hold-route-tail`);
+    await focused.goto(`${fixtureUrl}?paged-routes&hold-route-tail`);
     await focused.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
     await focused.waitForFunction(() => window.routeLoadingFixture.calls.some((call) => call.includes('before_created_at')));
     await focused.evaluate(() => window.routeLoadingFixture.release('route-tail'));
@@ -281,7 +285,7 @@ test('route focus waits for its later page and tenant switches abort pending rou
 
     const switched = await browser.newPage();
     await switched.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await switched.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&hold-route-tail&hold-route-groups&tenant-switch`);
+    await switched.goto(`${fixtureUrl}?paged-routes&hold-route-tail&hold-route-groups&tenant-switch`);
     await switched.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
     await switched.waitForFunction(() => {
       const calls = window.routeLoadingFixture.calls;
@@ -308,12 +312,11 @@ test('route first catalog failure clears the section loading state and retries',
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     return context.skip('Chromium runtime required');
   }
-  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?fail-catalog-until-retry`);
+    await page.goto(`${fixtureUrl}?fail-catalog-until-retry`);
     const notice = page.getByRole('alert').filter({ hasText: 'Fixture catalog failed' });
     await notice.waitFor();
     await page.locator('[data-route-id="route-loading-fixture"]').waitFor();

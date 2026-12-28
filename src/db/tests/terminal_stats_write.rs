@@ -1378,23 +1378,25 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .await
         .unwrap();
     let mut gate = database.begin_write_transaction().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(&schema)
-        .execute(&mut *gate)
-        .await
-        .unwrap();
+    let gate_pid: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended($1, 0))",
+    )
+    .bind(&schema)
+    .fetch_one(&mut *gate)
+    .await
+    .unwrap();
     let legacy_task = tokio::spawn(async move {
         legacy
             .apply_claimed_metered_usage_task(legacy_owner, legacy_reservation.id)
             .await
     });
-    wait_for_stats_lock(&database, legacy_pid).await;
+    wait_for_stats_lock(&mut gate, legacy_pid, gate_pid).await;
     let terminal_task = tokio::spawn(async move {
         terminal
             .write_claimed_terminal_stats_task(terminal_owner, terminal_id)
             .await
     });
-    wait_for_stats_lock(&database, terminal_pid).await;
+    wait_for_stats_lock(&mut gate, terminal_pid, legacy_pid).await;
     gate.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         assert!(legacy_task.await.unwrap().unwrap());
@@ -1426,23 +1428,25 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .unwrap();
 }
 
-async fn wait_for_stats_lock(database: &Database, pid: i32) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+async fn wait_for_stats_lock(gate: &mut sqlx::AnyConnection, pid: i32, blocker: i32) {
+    // Observe the specific dependency on the existing gate connection.
+    // A wait on an unrelated lock is not evidence of account-first ordering.
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let waiting: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE pid = $1 AND NOT granted")
-                    .bind(pid)
-                    .fetch_one(&database.pool)
-                    .await
-                    .unwrap();
-            if waiting > 0 {
+            let waiting: i32 = sqlx::query_scalar("SELECT ($2 = ANY(pg_blocking_pids($1)))::int")
+                .bind(pid)
+                .bind(blocker)
+                .fetch_one(&mut *gate)
+                .await
+                .unwrap();
+            if waiting == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("worker must reach the controlled lock gate");
+    .unwrap_or_else(|_| panic!("expected worker {pid} to wait on backend {blocker}"));
 }
 
 #[tokio::test]

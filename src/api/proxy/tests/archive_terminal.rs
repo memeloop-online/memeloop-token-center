@@ -420,7 +420,10 @@ async fn assert_unknown_archive_terminal(
     status_code: i64,
     error_code: Option<&str>,
 ) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(TERMINAL_OBSERVATION_TIMEOUT, async {
+        // Both callers have consumed their only response. Let its owner release
+        // SQLite before polling for the asynchronous operational terminal.
+        fixture.state.proxy_lifecycles.wait_for_idle().await;
         loop {
             let rows = fixture
                 .state
@@ -458,7 +461,7 @@ async fn assert_unknown_archive_terminal(
                 pool.close().await;
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
