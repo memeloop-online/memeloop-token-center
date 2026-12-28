@@ -78,7 +78,7 @@ assert.equal(new Set(complete.map(r => r.keyId)).size, concurrency);
 }
 
 function waveSql(ids: string[]) {
-  assert(ids.length > 0 && ids.length <= 64);
+  assert(ids.length > 0 && ids.length <= 192);
   for (const id of ids) assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
   return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
@@ -124,7 +124,7 @@ function assertWave(ids: string[], complete: { requestId: string; keyId: string 
     if (size === '16') evidence({ phase, ...row });
     else {
       const { stats, finished, body, usage, history_ack, protected: protectedCount, event_pending, leases_clear } = row;
-      evidence({ phase, lane: ids.indexOf(row.request_id), stats, finished, body, usage, history_ack,
+      evidence({ phase, lane: ids.indexOf(row.request_id), stats, finished, body, charged_once: usage === true, history_ack,
         protected: protectedCount, event_pending, leases_clear });
     }
   }

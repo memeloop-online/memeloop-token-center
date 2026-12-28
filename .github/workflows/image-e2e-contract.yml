@@ -34,15 +34,15 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Download the fixed PR 1812 merge binary
+      - name: Download the verified combined test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: memory-binary-089e32a4c9c9c3aa69a8abddd81e3fd42920fbf4
-          run-id: 52374673681
+          name: combined-test-input-67a0f22cee5412515f09c1a799ae75f0cd82ff4d
+          run-id: 52378892981
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
       - name: Verify service input against the exact CI merge commit
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 089e32a4c9c9c3aa69a8abddd81e3fd42920fbf4
+        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
       - uses: ./.github/actions/setup-hosted-buildx
       - name: Assemble a local test image without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
@@ -140,25 +140,25 @@ jobs:
         if: inputs.burst
         env:
           IMAGE_WAVE: ${{ inputs.burst_size }}
-        continue-on-error: true
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify slow object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: slow
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify unavailable object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify durable retirement through exact receipts and formal session contents
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_REQUIRE_RETIRED: both
         run: node tests/ops/image-e2e/verify.ts
-      - name: Enforce concurrent verification independently of single-stream checks
-        if: ${{ !cancelled() && inputs.burst && steps.burst.outcome != 'success' }}
-        run: exit 1
       - name: Check history process and report batch counts without source contents
         if: ${{ !cancelled() && inputs.burst }}
         run: |
