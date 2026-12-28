@@ -122,6 +122,15 @@ test('ARC compiler cache starts before Cargo without repository credentials', ()
     }
   }
   assert.deepEqual(compilers.sort(), ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts']);
+  for (const key of compilers) {
+    const report = jobs[key]!.steps!.at(-1)!;
+    assert.equal(report.uses, './.github/actions/compiler-stats');
+    assert.match(report.if!, /!cancelled\(\) && runner.environment == 'self-hosted'/);
+    assert.equal(report['continue-on-error'], true);
+  }
+  const counters = read('.github/actions/compiler-stats/action.yml');
+  assert.ok(counters.includes('timeout 5s "$RUSTC_WRAPPER" --show-stats 2>/dev/null |'));
+  assert.ok(counters.includes("awk '/^(Compile requests|Cache hits|Cache misses|Cache errors|Cache timeouts|Non-cacheable calls|Cache write errors) +[0-9]+ *$/'"));
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
@@ -319,6 +328,33 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
   assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
   assert.match(run, /cargo nextest run --locked --all-targets --all-features .* -E "\$filter"/);
+});
+
+test('only the long ARC suite overlaps a confirmed cold gateway with mandatory nextest', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const steps = jobs['rust-suite']!.steps!;
+  const start = steps.findIndex(step => step.id === 'gateway-proof');
+  const [proof, probe, tests, download, seed, result] = steps.slice(start, start + 6);
+  assert.equal(proof?.if, "runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true'");
+  assert.equal(proof?.with?.name, 'gateway-proof-${{ github.sha }}');
+  assert.equal(probe?.if, "steps.gateway-proof.outcome == 'success'");
+  inOrder(probe!.run!, ['"$revision" == "$GITHUB_SHA"', 'ci-storage.sh get gateway.xz', '[[ $? == 22 ]]', 'error: 404', 'echo "cold=true"']);
+  assert.equal(tests?.id, 'locked-tests');
+  assert.equal(tests?.env?.WARM_GATEWAY, '${{ steps.gateway-probe.outputs.cold }}');
+  inOrder(tests!.run!, ['cargo nextest run', 'if [[ "$WARM_GATEWAY" != true ]]', 'run_suite', 'else',
+    'run_suite || status=$?', 'mv "$suite/status.tmp" "$suite/status"', 'echo "pid=$!"', 'echo "dir=$suite"']);
+  assert.equal(tests?.['continue-on-error'], undefined);
+  assert.equal(download?.uses, 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c');
+  assert.equal(proof?.uses, download?.uses);
+  assert.equal(download?.if, "steps.gateway-probe.outputs.cold == 'true'");
+  assert.equal(download?.with?.name, 'http-gateway-${{ github.sha }}');
+  assert.equal(seed?.if, "steps.gateway-prefetch.outcome == 'success'");
+  assert.deepEqual(seed?.env, { PACKED: '${{ steps.gateway-probe.outputs.packed }}', BINARY: '${{ steps.gateway-probe.outputs.binary }}' });
+  inOrder(seed!.run!, ['"$PACKED" | sha256sum --check --strict', 'xz -dc', 'grep -Fxq "$BINARY  -"', 'ci-storage.sh put gateway.xz']);
+  for (const step of [proof, probe, download, seed]) assert.equal(step?.['continue-on-error'], true);
+  assert.equal(result?.if, "!cancelled() && steps.gateway-probe.outputs.cold == 'true'");
+  assert.equal(result?.['continue-on-error'], undefined);
+  inOrder(result!.run!, ['kill -0 "$SUITE_PID"', 'cat "$SUITE_DIR/log"', 'test -s "$SUITE_DIR/status"', 'exit "$(<"$SUITE_DIR/status")"']);
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
@@ -778,7 +814,12 @@ test('release contains only runtime images and no retired migration delivery sur
   const buildGateway = "steps.release-input.outcome == 'success'";
   assert.equal(compressGateway?.if, buildGateway);
   assert.equal(compressGateway?.id, 'gateway-xz');
-  assert.match(compressGateway?.run ?? '', /sha256sum < "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz".*GITHUB_OUTPUT/);
+  assert.equal(compressGateway?.env?.BINARY_SHA256, '${{ steps.gateway.outputs.sha256 }}');
+  inOrder(compressGateway!.run!, ['packed=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"',
+    'echo "sha256=$packed" >> "$GITHUB_OUTPUT"', '"$GITHUB_SHA" "$packed" "$BINARY_SHA256" > "$RUNNER_TEMP/gateway.proof"']);
+  const proof = memoryBinary?.steps?.find(step => step.with?.name === 'gateway-proof-${{ github.sha }}');
+  assert.equal(proof?.with?.path, '${{ runner.temp }}/gateway.proof');
+  assert.equal(proof?.['continue-on-error'], true);
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
   for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {

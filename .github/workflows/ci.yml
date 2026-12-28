@@ -253,6 +253,9 @@ jobs:
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/archive-contract
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
 
   web-e2e:
     needs: [changes, memory-binary]
@@ -753,6 +756,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
+
   rust-suite:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -954,7 +961,36 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      # The long suite often starts well before the three gateway consumers.
+      # Do not wait for the producer, or add a job/dependency to any consumer.
+      - id: gateway-proof
+        if: runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: gateway-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-warm
+      - id: gateway-probe
+        if: steps.gateway-proof.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/gateway-warm
+        run: |
+          read -r revision packed binary < gateway.proof
+          [[ "$revision" == "$GITHUB_SHA" && "$packed" =~ ^[0-9a-f]{64}$ && "$binary" =~ ^[0-9a-f]{64}$ ]]
+          if timeout 10s bash /opt/github-ci-hooks/ci-storage.sh get gateway.xz gateway.xz "$packed" 2>probe.err; then
+            exit 0
+          else
+            # Only a missing object, not a timeout or unavailable hook.
+            [[ $? == 22 ]] && grep -Fxq 'curl: (22) The requested URL returned error: 404' probe.err || exit 0
+          fi
+          echo "packed=$packed" >> "$GITHUB_OUTPUT"
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+          echo "cold=true" >> "$GITHUB_OUTPUT"
       - name: Run ${{ matrix.name }} of the locked test suite
+        id: locked-tests
+        env:
+          WARM_GATEWAY: ${{ steps.gateway-probe.outputs.cold }}
         run: |
           set -euo pipefail
           # Keep file-backed SQLite fixtures and their WALs on the runner's
@@ -984,8 +1020,57 @@ jobs:
             # lifecycle cases run in nextest; export-lock runs in rust.
             cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
               postgres_fair_terminal_claims postgres_event_partition_locks_
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
+            run_suite() {
+              cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
+            }
+            if [[ "$WARM_GATEWAY" != true ]]; then
+              run_suite
+            else
+              suite=$(mktemp -d "$RUNNER_TEMP/nextest-run.XXXXXXXX")
+              (
+                status=0
+                run_suite || status=$?
+                echo "$status" > "$suite/status.tmp"
+                mv "$suite/status.tmp" "$suite/status"
+              ) </dev/null >"$suite/log" 2>&1 &
+              echo "pid=$!" >> "$GITHUB_OUTPUT"
+              echo "dir=$suite" >> "$GITHUB_OUTPUT"
+            fi
           fi
+      - id: gateway-prefetch
+        if: steps.gateway-probe.outputs.cold == 'true'
+        continue-on-error: true
+        timeout-minutes: 16
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: http-gateway-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-warm
+      - name: Seed only the verified same-run gateway
+        if: steps.gateway-prefetch.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/gateway-warm
+        env:
+          PACKED: ${{ steps.gateway-probe.outputs.packed }}
+          BINARY: ${{ steps.gateway-probe.outputs.binary }}
+        run: |
+          set -euo pipefail
+          printf '%s  memeloop-token-center.xz\n' "$PACKED" | sha256sum --check --strict
+          xz -dc memeloop-token-center.xz | sha256sum | grep -Fxq "$BINARY  -"
+          timeout 45s bash /opt/github-ci-hooks/ci-storage.sh put gateway.xz memeloop-token-center.xz "$PACKED"
+      - name: Require the original nextest result regardless of prefetch outcome
+        if: "!cancelled() && steps.gateway-probe.outputs.cold == 'true'"
+        env:
+          SUITE_DIR: ${{ steps.locked-tests.outputs.dir }}
+          SUITE_PID: ${{ steps.locked-tests.outputs.pid }}
+        run: |
+          [[ "$SUITE_DIR" == "$RUNNER_TEMP"/nextest-run.* && "$SUITE_PID" =~ ^[1-9][0-9]*$ ]]
+          while [[ ! -f "$SUITE_DIR/status" ]] && kill -0 "$SUITE_PID" 2>/dev/null; do sleep 1; done
+          cat "$SUITE_DIR/log"
+          test -s "$SUITE_DIR/status"
+          exit "$(<"$SUITE_DIR/status")"
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
 
   migration-smoke:
     needs: [changes, memory-binary]
@@ -1240,6 +1325,10 @@ jobs:
           path: /tmp/postgres-explain-${{ github.sha }}.json
           if-no-files-found: error
           retention-days: 30
+
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' && needs.memory-binary.outputs.memory != 'true' }}
+        continue-on-error: true
 
   api-contract:
     needs: changes
@@ -1525,11 +1614,15 @@ jobs:
       - name: Compress the gateway for artifact transport
         id: gateway-xz
         if: steps.release-input.outcome == 'success'
+        env:
+          BINARY_SHA256: ${{ steps.gateway.outputs.sha256 }}
         run: |
           mkdir -p "$RUNNER_TEMP/http-gateway"
           xz -6 -c "$RUNNER_TEMP/memory-binary/memeloop-token-center" \
             > "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"
-          echo "sha256=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          packed=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" | cut -d ' ' -f1)
+          echo "sha256=$packed" >> "$GITHUB_OUTPUT"
+          printf '%s %s %s\n' "$GITHUB_SHA" "$packed" "$BINARY_SHA256" > "$RUNNER_TEMP/gateway.proof"
       - name: Export the compressed gateway for the signed HTTP test
         if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
@@ -1539,6 +1632,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - name: Share gateway digests with the already-running suite
+        if: steps.release-input.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: gateway-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway.proof
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Upload the exact-revision memory acceptance binary
         if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
