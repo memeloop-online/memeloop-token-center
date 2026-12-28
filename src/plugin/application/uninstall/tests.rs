@@ -352,31 +352,55 @@ fn subset_copy_rejects_links_and_preserves_hidden_files() {
     );
 }
 
+tokio::task_local! {
+    static PUBLICATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
+pub(super) async fn before_publication() {
+    if let Ok((prepared, publish)) = PUBLICATION_GATE.try_with(Clone::clone) {
+        prepared.notify_one();
+        publish.notified().await;
+    }
+}
+
 #[tokio::test]
 async fn concurrent_removals_never_rebase_onto_each_other() {
     let (_directory, _config, state) = fixture().await;
     let authority = state.application_plugins.as_ref().unwrap();
-    let (first, second) = tokio::join!(
-        authority.uninstall(
-            UninstallApplicationPlugin {
-                plugin_id: "removed-plugin".into(),
-                expected_revision: 1
-            },
-            "race-one",
-            "bootstrap"
-        ),
-        authority.uninstall(
-            UninstallApplicationPlugin {
-                plugin_id: "retained-plugin".into(),
-                expected_revision: 1
-            },
-            "race-two",
-            "bootstrap"
-        ),
+    let prepared = Arc::new(tokio::sync::Notify::new());
+    let publish = Arc::new(tokio::sync::Notify::new());
+    let removal = |plugin_id: &str, key: &'static str| {
+        PUBLICATION_GATE.scope(
+            (prepared.clone(), publish.clone()),
+            authority.uninstall(
+                UninstallApplicationPlugin {
+                    plugin_id: plugin_id.into(),
+                    expected_revision: 1,
+                },
+                key,
+                "bootstrap",
+            ),
+        )
+    };
+    // Stage both removals against revision 1 without racing the single-slot
+    // copy/compiler admission deadlines. Race the actual publication CAS.
+    let mut first = std::pin::pin!(removal("removed-plugin", "race-one"));
+    let mut second = std::pin::pin!(removal("retained-plugin", "race-two"));
+    for contender in [&mut first, &mut second] {
+        tokio::select! {
+            _ = prepared.notified() => {}
+            result = contender => panic!("uninstall exited before publication: {result:?}"),
+        }
+    }
+    publish.notify_waiters();
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(
+        usize::from(first.is_ok()) + usize::from(second.is_ok()),
+        1,
+        "first: {first:?}, second: {second:?}"
     );
-    assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
     let loser = if first.is_ok() { second } else { first };
-    assert!(matches!(loser, Err(AppError::Conflict(_))));
+    assert!(matches!(loser, Err(AppError::Conflict(_))), "{loser:?}");
     assert_eq!(
         authority.status().await.unwrap().current.unwrap().revision,
         2

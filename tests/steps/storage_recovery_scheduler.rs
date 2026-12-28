@@ -56,14 +56,26 @@ async fn block_historical_coverage(world: &mut TokenCenterWorld) {
     assert_eq!(world.status, Some(StatusCode::OK));
     let state = world.state.as_ref().unwrap();
     let pool = AnyPool::connect(&state.config.database_url).await.unwrap();
+    let proxy = &world.recovery.as_ref().unwrap().proxy;
+    let mut saw_obligation = false;
     let (request, snapshot): (String, String) = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut delay = Duration::from_millis(10);
         loop {
+            // The SQL commit precedes the coverage PUT. Keep the scoped fault
+            // installed until the actual 503 and a subsequent durable read.
+            let failed = proxy.failed_puts() > 0;
             let row = sqlx::query_as("SELECT request_id, semantic_snapshot_json FROM conversation_projection_outbox WHERE key_id=$1 AND projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2' LIMIT 1")
                 .bind(world.stable_key_id.unwrap().to_string()).fetch_optional(&pool).await.unwrap();
-            if let Some(row) = row { break row; }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            saw_obligation |= row.is_some();
+            if failed && let Some(row) = row {
+                break row;
+            }
+            pause_archive_poll(&mut delay).await;
         }
-    }).await.expect("actual failed coverage receipt must retain a durable obligation");
+    }).await.unwrap_or_else(|_| panic!(
+        "actual failed coverage receipt must retain a durable obligation: failed PUTs={}, observed obligation={saw_obligation}, worker finished={}",
+        proxy.failed_puts(), world.worker_task.as_ref().is_some_and(JoinHandle::is_finished)
+    ));
     let snapshot: Value = serde_json::from_str(&snapshot).unwrap();
     let publication: memeloop_token_center::archive::SemanticPublication =
         serde_json::from_value(snapshot["semantic_coverage_pending"].clone()).unwrap();

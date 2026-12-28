@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { validateSchemas } from '../kubeconform.ts';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -86,7 +87,7 @@ test('reviewed contracts and negative mutations fail closed independently of pro
     mutate(changed);
     assert.throws(() => structure(changed));
   }
-  execFileSync('/tmp/kubeconform', ['-strict', '-summary', '-exit-on-error', ...names.map(name => join(directory, name))], { timeout: 90_000 });
+  validateSchemas(names.map(name => join(directory, name)));
 });
 
 test('copy failure diagnostics retain the operation and exit category, never command output or credentials', async () => {

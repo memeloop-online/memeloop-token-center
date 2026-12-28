@@ -2,6 +2,7 @@ Feature: Production authorization and credential continuity
   The control plane must enforce tenant boundaries, and credential rotation must not split
   identity or history.
 
+  @serial
   Scenario: Global, tenant-scoped, and downstream credentials cannot cross authority boundaries
     Given a token center backed by SQLite and memory object storage
     And the mock OpenAI upstream returns a successful completion

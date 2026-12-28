@@ -39,6 +39,13 @@ const full = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 
 const fullPlugin = { ...full, plugin_installer: 'true' };
 const nonPrFull = { ...fullPlugin, backup: 'true' };
 
+test('request test scope stays behind Rust test-only module boundaries', () => {
+  for (const parent of ['src/api/proxy.rs', 'src/db/mod.rs']) {
+    assert.match(readFileSync(join(repository, parent), 'utf8'), /^#\[cfg\(test\)\]\s+mod tests;$/m, parent);
+  }
+  assert.match(readFileSync(join(repository, 'src/db/tests/mod.rs'), 'utf8'), /^mod terminal_stats_write;$/m);
+});
+
 test('verified merge scope ignores a stale event base and fails closed for an unverified checkout', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'mtc-ci-merge-scope-contract-'));
   const env = {
@@ -81,22 +88,25 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, schemas, unit_only, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, schemas, unit_only, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
     assert.equal(verified.archive, 'false');
     assert.equal(verified.backup, 'false');
+    assert.equal(verified.schemas, 'false');
     assert.deepEqual(verified.scopes, webOnly);
     assert.equal(verified.evidence.comparison_base, actualBase);
     assert.equal(verified.evidence.change_count, 1);
     assert.equal(verified.evidence.force_full, false);
     for (const [checkout, head] of [[merge, actualBase], [merge, 'not-a-sha'], [prHead, prHead]]) {
       const fallback = resolve(checkout!, head!);
+      assert.equal(fallback.unit_only, 'false');
       assert.equal(fallback.archive, 'true');
       assert.equal(fallback.backup, 'true');
+      assert.equal(fallback.schemas, 'true');
       assert.deepEqual(fallback.scopes, fullPlugin);
       assert.equal(fallback.evidence.force_full, true);
     }
@@ -123,6 +133,13 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const sql = 'ops/postgres/history-partition-indexes.sql';
     const docs = '.github/workflows/docs.yml';
     const requestOnly = { ...full, browser_contracts: 'false' };
+    const requestTestsOnly = { ...requestOnly, web: 'false', migration: 'false' };
+    const proxyTests = 'src/api/proxy/tests.rs';
+    const statsTests = 'src/db/tests/terminal_stats_write.rs';
+    const archiveTest = 'src/api/proxy/tests/archive_terminal.rs';
+    const recovery = 'src/db/tests/terminal_stats_write/recovery.rs';
+    const semantic = 'src/db/tests/terminal_stats_write/semantic_isolation.rs';
+    const statsTest = 'src/db/tests/terminal_stats_write/exact_recovery/finished.rs';
     const runtimeOnly = { ...requestOnly, migration: 'false' };
     const statsLock = 'src/db/stats_lock.rs';
     const terminal = 'src/db/requests/terminal_stats_write.rs';
@@ -130,7 +147,18 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const manifest = 'schemas/plugin-manifest.schema.json';
     const matrix: [paths: string[], verified: typeof full, fileListScope?: typeof full][] = [
       [['src/worker/oauth_refresh_cas_tests.rs'], { ...staticContractsOnly, rust: 'true' }],
-      [['src/api/proxy/tests/soonest_reset.rs'], { ...staticContractsOnly, rust: 'true', memory: 'true' }],
+      [['src/api/proxy/tests/soonest_reset.rs'], requestTestsOnly],
+      [[proxyTests], requestTestsOnly],
+      [[statsTests], requestTestsOnly],
+      [[statsTest], requestTestsOnly],
+      [[archiveTest], requestTestsOnly],
+      [[proxyTests, 'src/api/proxy/tests/cancellation.rs', 'src/api/proxy/tests/chat_sse_usage/settlement.rs',
+        statsTests, statsTest], requestTestsOnly],
+      [[statsTests, terminal], requestOnly],
+      [[proxyTests, 'src/api/proxy/tests_extra.rs'], requestOnly],
+      [[proxyTests, 'src/db/tests/terminal_stats_write_extra.rs'], rustWithoutBrowser],
+      [[statsTest, 'web/App.tsx'], fullPlugin],
+      [[proxyTests, 'migrations/common/0174_change.sql'], fullPlugin],
       [['tests/cucumber.rs', 'tests/steps/request_steps.rs'], { ...staticContractsOnly, rust: 'true' },
         { ...full, memory: 'false' }],
       [['src/api/proxy/tests/soonest_reset.rs', 'src/api/proxy/routing.rs'], requestOnly],
@@ -138,17 +166,18 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [['src/archive/objects.rs', 'src/worker.rs'], rustWithoutBrowser],
       [requestPaths, requestOnly],
       [['src/db/migrations/mod.rs', 'src/db/migrations/online173_tests.rs', 'src/db/migrations/terminal_order.rs',
-        terminal, 'src/db/tests/terminal_stats_write/recovery.rs', 'src/worker.rs'], requestOnly],
+        terminal, recovery, 'src/worker.rs'], requestOnly],
       [[statsLock, 'scripts/maintenance/reconcile-observability-day.sql', 'tests/ops/request-stats-reconcile-static.ts'], runtimeOnly],
       [['src/db/requests/lifecycle.rs', 'src/db/requests/metered_usage_write.rs',
         'src/db/requests/metered_usage_write/daily.rs', terminal], runtimeOnly],
-      [[conversation], full],
+      [[conversation], requestOnly],
+      [[conversation, 'tests/ops/helm-packaging-contract.test.ts'], rustWithoutBrowser],
       [[manifest, 'src/provider/catalog.rs', 'src/oauth.rs'], fullPlugin],
-      [['src/db/migrations/observation_prefix.rs', conversation, 'src/db/requests/conversations/prefix_storage.rs'], full],
+      [['src/db/migrations/observation_prefix.rs', conversation, 'src/db/requests/conversations/prefix_storage.rs'], requestOnly],
       [['src/db/requests/conversations/prefix_storage.rs'], requestOnly],
       [[manifest, 'src/api/codex_transport/bad_request.rs', 'src/api/proxy/routing.rs', 'src/api/proxy/routing/codex/retry.rs',
         'src/plugin/provider_forward.rs', 'src/plugin/provider_forward/retry.rs'], { ...runtimeOnly, plugin_installer: 'true' }],
-      [[conversation, 'src/db/requests/conversations/archive_readiness_tests.rs', terminal, 'src/worker.rs'], full],
+      [[conversation, 'src/db/requests/conversations/archive_readiness_tests.rs', terminal, 'src/worker.rs'], requestOnly],
       [['src/db/allocation.rs', 'src/db/allocation_history.rs'], runtimeOnly],
       ...['src/config.rs', 'src/db/stats_lock_extra.rs']
         .map((other): [string[], typeof full] => [[statsLock, other], rustWithoutBrowser]),
@@ -162,7 +191,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[docs, 'docs/docs/guide.md'], staticContractsOnly],
       [[docs, leaf], fullPlugin],
       [['src/db/requests/stats.rs'], requestOnly],
-      [[leaf, 'src/db/requests/conversations.rs'], full],
+      [[leaf, 'src/db/requests/conversations.rs'], requestOnly],
       [[sql, 'ops/postgres/README.md', 'ops/postgres/history-partition-backfill.sql'], staticContractsOnly],
       [['ops/postgres/unknown.sql'], full],
       [[sql, 'ops/postgres/unknown.sql'], full],
@@ -171,10 +200,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[sql, 'migrations/postgres/0001_init.sql'], fullPlugin],
     ];
     for (const other of [
-      'web/App.tsx', 'openapi/openapi.yaml', 'src/db/credentials/service_tokens.rs', 'src/db/session_analytics.rs',
+      'web/App.tsx', 'openapi/openapi.yaml', 'src/db/credentials/service_tokens.rs',
       'src/db/requests/data.sql', 'unknown.txt', sql,
     ]) matrix.push([[leaf, other], fullPlugin]);
-    for (const other of ['src/bin/install-plugin-oci.rs', 'src/api/routes/control.rs',
+    for (const other of ['src/bin/install-plugin-oci.rs', 'src/api/routes/control.rs', 'src/db/session_analytics.rs',
       'src/db/plugin_installer_network.rs', 'src/db/requests_extra.rs']) matrix.push([[leaf, other], rustWithoutBrowser]);
     for (const [paths, expected, fileListScope] of matrix) {
       git('read-tree', actualBase);
@@ -188,6 +217,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      assert.equal(result.unit_only, String(expected.rust === 'true' && expected.web === 'false'
+        && paths.every(path => path.startsWith('src/'))), paths.join(', '));
       if (paths.some(path => path.startsWith('src/db/') || path === 'src/api/proxy.rs')) {
         assert.equal(result.archive, 'true', paths.join(', '));
       }
@@ -199,15 +230,22 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
       assert.deepEqual(scopes('push', changes), fullPlugin);
     }
-    const backupCases: readonly [string[], string][] = [
+    const scopeCases: readonly [paths: string[], backup: string, schemas?: string, archive?: string][] = [
       [['README.md'], 'false'],
       [['tests/deployment/cnpg-backup/contract.test.ts'], 'true'],
       [['charts/memeloop-token-center/templates/deployment.yaml'], 'true'],
-      [['.github/workflows/ci.yml'], 'true'],
+      [['.github/workflows/ci.yml'], 'true', 'false', 'true'],
+      [['scripts/ci/detect-expensive-ci-scopes.ts', 'tests/ops/ci-scope-contract.test.ts'], 'true', 'false'],
+      [[archiveTest, 'src/api/proxy/tests/gateway_persistence.rs', recovery, 'src/db/tests/proxy_lifecycle.rs'], 'false'],
+      [[archiveTest, recovery, statsTests], 'false', 'false', 'true'],
+      [[semantic, recovery], 'false', 'false', 'true'],
+      [['.github/actions/archive-contract/archive.ts'], 'true', 'false', 'true'],
+      [['scripts/deploy/render.ts'], 'true'],
+      [['tests/ops/helm-packaging-contract.test.ts'], 'false', 'true'],
       [['scripts/ci/fixture-image.ts'], 'true'],
       [['package-lock.json'], 'true'],
     ];
-    for (const [paths, expected] of backupCases) {
+    for (const [paths, expected, expectedSchemas = expected, expectedArchive = 'false'] of scopeCases) {
       git('read-tree', actualBase);
       for (const path of paths) {
         mkdirSync(join(temporary, path.slice(0, path.lastIndexOf('/') + 1)), { recursive: true });
@@ -217,10 +255,21 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const candidate = commit('backup scope candidate', actualBase);
       const checkout = commit('backup scope merge', actualBase, candidate);
       git('update-ref', 'HEAD', checkout);
-      assert.equal(resolve(checkout, candidate).backup, expected, paths.join(', '));
+      const result = resolve(checkout, candidate);
+      assert.equal(result.backup, expected, paths.join(', '));
+      assert.equal(result.schemas, expectedSchemas, paths.join(', '));
+      assert.equal(result.archive, expectedArchive, paths.join(', '));
     }
-    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf], [sql, 'migrations/moved.sql'], ['migrations/moved.sql', sql],
-      [statsLock, 'src/config.rs'], ['src/config.rs', statsLock]] as const) {
+    for (const [from, to, expected, archive] of [
+      [leaf, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', leaf, fullPlugin, false],
+      [sql, 'migrations/moved.sql', fullPlugin, false], ['migrations/moved.sql', sql, fullPlugin, false],
+      [statsLock, 'src/config.rs', rustWithoutBrowser, true], ['src/config.rs', statsLock, rustWithoutBrowser, true],
+      [proxyTests, statsTest, requestTestsOnly, true],
+      [archiveTest, 'src/api/proxy/tests/renamed.rs', requestTestsOnly, false],
+      [recovery, semantic, requestTestsOnly, true], [semantic, recovery, requestTestsOnly, true],
+      [terminal, statsTests, requestOnly, true], [statsTests, terminal, requestOnly, true],
+      [proxyTests, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', proxyTests, fullPlugin, false],
+    ] as const) {
       git('read-tree', actualBase);
       mkdirSync(join(temporary, from.slice(0, from.lastIndexOf('/'))), { recursive: true });
       writeFileSync(join(temporary, from), 'identical rename payload\n'); git('add', from);
@@ -232,8 +281,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const checkout = commit('verified rename', base, candidate); git('update-ref', 'HEAD', checkout);
       assert.match(git('diff', '--name-status', '--find-renames=100%', base, checkout), /^R100\t/m);
       const renamed = resolve(checkout, candidate);
-      assert.deepEqual(renamed.scopes, from === statsLock || to === statsLock ? rustWithoutBrowser : fullPlugin, `${from} -> ${to}`);
-      assert.equal(renamed.archive, String(from === statsLock || to === statsLock));
+      assert.deepEqual(renamed.scopes, expected, `${from} -> ${to}`);
+      assert.equal(renamed.archive, String(archive), `${from} -> ${to}`);
     }
     git('update-ref', 'HEAD', prHead);
     assert.deepEqual(resolve(prHead, prHead).scopes, fullPlugin, 'one-parent checkout must not grant skips');

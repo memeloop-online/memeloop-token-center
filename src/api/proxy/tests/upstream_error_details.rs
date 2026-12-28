@@ -1,5 +1,7 @@
 use super::*;
 
+const DIAGNOSTIC_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 // An operational receipt may precede the independently published diagnostic.
 // Observe only this authorized request; absence remains a bounded test failure.
 pub(super) async fn wait_for_rejection_summary(
@@ -17,7 +19,7 @@ pub(super) async fn wait_for_rejection_summary(
             if refs.view.supplier_error.is_some() {
                 return refs;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(DIAGNOSTIC_POLL_INTERVAL).await;
         }
     })
     .await
@@ -49,7 +51,7 @@ async fn restored_rejection(fixture: &CodexRouteFixture, request_id: Uuid) -> By
                     .await
                     .unwrap();
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(DIAGNOSTIC_POLL_INTERVAL).await;
         }
     })
     .await
@@ -127,7 +129,7 @@ async fn supplier_explanation_reaches_client_and_archive_without_logging_request
             assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
             let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY).await.unwrap();
             assert_eq!(bytes.as_ref(), wire.as_slice());
-            cancellation::assert_single_unknown_receipt(&fixture, 402, Some("http_402")).await;
+            cancellation::assert_unknown_receipt_after_eof(&fixture, 402, "http_402").await;
             let records = fixture.state.db.list_requests(fixture.key_id, 10).await.unwrap();
             let archived = restored_rejection(&fixture, records[0].request_id).await;
             assert_eq!(archived, bytes);
@@ -234,10 +236,10 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
-        cancellation::assert_single_unknown_receipt(
+        cancellation::assert_unknown_receipt_after_eof(
             &fixture,
             i64::from(status),
-            Some(&format!("http_{status}")),
+            &format!("http_{status}"),
         )
         .await;
         let records = fixture
@@ -399,7 +401,7 @@ async fn compatible_http_402_preserves_unclassified_details_without_inventing_pl
             .await
             .unwrap();
         assert_eq!(bytes.as_ref(), body.as_slice(), "{label}");
-        cancellation::assert_single_unknown_receipt(&fixture, 402, Some("http_402")).await;
+        cancellation::assert_unknown_receipt_after_eof(&fixture, 402, "http_402").await;
         let records = fixture
             .state
             .db
@@ -526,7 +528,7 @@ async fn compatible_http_rejection_keeps_status_when_the_supplier_body_is_trunca
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(DIAGNOSTIC_POLL_INTERVAL).await;
         }
     })
     .await
@@ -601,7 +603,7 @@ async fn supplier_tpm_sse_after_http_200_has_safe_record_and_detail_without_repl
         for forbidden in [CREDENTIAL, REQUEST_MARKER, "[DONE]", "response.completed"] {
             assert!(!delivered.contains(forbidden));
         }
-        cancellation::assert_single_unknown_receipt(&fixture, 502, Some("rate_limited")).await;
+        cancellation::assert_unknown_receipt_after_eof(&fixture, 502, "rate_limited").await;
         let records = fixture
             .state
             .db
@@ -692,8 +694,7 @@ async fn supplier_overload_sse_after_http_200_has_safe_record_and_detail_without
         for forbidden in ["[DONE]", "response.completed"] {
             assert!(!delivered.contains(forbidden), "{forbidden}: {delivered}");
         }
-        cancellation::assert_single_unknown_receipt(&fixture, 502, Some("server_is_overloaded"))
-            .await;
+        cancellation::assert_unknown_receipt_after_eof(&fixture, 502, "server_is_overloaded").await;
         let records = fixture
             .state
             .db
@@ -844,21 +845,28 @@ async fn codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_respon
         let response = send_codex_route(&fixture, &upstream, path, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY).await;
-        if chat {
+        let expected_error = format!("http_{status}");
+        let receipt = if chat {
             assert!(body.is_err(), "Chat retains its transport-error contract");
+            cancellation::assert_single_unknown_receipt(
+                &fixture,
+                i64::from(status),
+                Some(&expected_error),
+            )
+            .await
         } else {
             let body = body.unwrap();
             let text = String::from_utf8_lossy(&body);
             assert!(text.contains("response.failed"));
             assert!(!text.contains("final-only-private-marker"));
             assert!(!text.contains("server_is_overloaded"));
-        }
-        let receipt = cancellation::assert_single_unknown_receipt(
-            &fixture,
-            i64::from(status),
-            Some(&format!("http_{status}")),
-        )
-        .await;
+            cancellation::assert_unknown_receipt_after_eof(
+                &fixture,
+                i64::from(status),
+                &expected_error,
+            )
+            .await
+        };
         assert_eq!(receipt["terminal_cause"], "upstream_http_status");
         let records = fixture
             .state
@@ -916,8 +924,7 @@ async fn codex_retry_http_headers_end_delivery_before_delayed_quota_body() {
     assert!(String::from_utf8_lossy(&delivery).contains("response.failed"));
     release.send(()).unwrap();
     server.await.unwrap();
-    let receipt =
-        cancellation::assert_single_unknown_receipt(&fixture, 429, Some("http_429")).await;
+    let receipt = cancellation::assert_unknown_receipt_after_eof(&fixture, 429, "http_429").await;
     assert_eq!(receipt["terminal_cause"], "upstream_http_status");
     let records = fixture
         .state
@@ -991,12 +998,8 @@ async fn responses_overload_retries_once_and_preserves_exact_diagnostic_without_
                 .unwrap();
             assert!(String::from_utf8_lossy(&body).contains(code));
             assert!(!String::from_utf8_lossy(&body).contains("must not replay"));
-            cancellation::assert_single_unknown_receipt(
-                &fixture,
-                502,
-                Some("server_is_overloaded"),
-            )
-            .await;
+            cancellation::assert_unknown_receipt_after_eof(&fixture, 502, "server_is_overloaded")
+                .await;
             assert_eq!(
                 restored_rejection(
                     &fixture,
@@ -1231,7 +1234,7 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
             fixture.state.routing_persistence.drain_for_test().await;
             let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM session_routing_terminals WHERE request_id=$1 AND key_pair_signal='overload' AND has_explicit_session=0").bind(Uuid::nil().to_string()).fetch_one(&pool).await.unwrap();
             if count==1 {break;}
-            tokio::task::yield_now().await;
+            tokio::time::sleep(DIAGNOSTIC_POLL_INTERVAL).await;
         }
     }).await.expect("raw exact failure must reach the existing terminal queue");
     let candidates = fixture

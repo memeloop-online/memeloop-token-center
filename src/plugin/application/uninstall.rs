@@ -120,6 +120,8 @@ impl ApplicationPlugins {
                 .await?;
         }
         // The source revision is never refreshed/rebased after preparation.
+        #[cfg(test)]
+        tests::before_publication().await;
         self.db
             .publish_application_plugin_action(
                 &id,

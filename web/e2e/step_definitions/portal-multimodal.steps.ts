@@ -619,16 +619,21 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   await credentialForm.locator('#root_currency').selectOption('USD');
   await credentialForm.locator('#root_initial_balance').fill('10');
   await assertNoCount(credentialForm.locator('#root_policy_allowed_models'));
-  const newCredentialRoutes = credentialPanel.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
   await waitForIndividualAuthorization(credentialPanel, 'model');
-  await newCredentialRoutes.fill(imageModel);
-  await newCredentialRoutes.press('Enter');
-  await newCredentialRoutes.fill(videoModel);
-  await newCredentialRoutes.press('Enter');
+  // The picker can open before its directory arrives, and a key with no grants is valid.
+  const routePicker = credentialPanel.locator('.multi-combobox').filter({
+    has: page.getByRole('combobox', { name: '单独授权的中转模型', exact: true }),
+  });
+  for (const model of [imageModel, videoModel]) {
+    await routePicker.getByRole('combobox').fill(model);
+    await routePicker.getByRole('option').filter({ hasText: model }).click();
+    await assertVisible(routePicker.locator('.selection-chip').filter({ hasText: model }));
+  }
   const keyResponsePromise = page.waitForResponse((response) => response.url().endsWith('/internal/v1/keys') && response.request().method() === 'POST');
   await credentialForm.getByRole('button', { name: '创建凭据', exact: true }).click();
   const keyResponse = await keyResponsePromise;
   assert.equal(keyResponse.status(), 201);
+  assert.deepEqual(keyResponse.request().postDataJSON().route_ids, [imageRoute.id, videoRoute.id]);
   const created = await keyResponse.json() as { key: string; key_id: string };
   assert.match(created.key_id, uuidPattern);
   const oneTimeSecret = page.locator('.one-time code');
