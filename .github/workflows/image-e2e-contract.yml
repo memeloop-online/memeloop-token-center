@@ -6,6 +6,10 @@ on:
         description: Exact candidate image digest
         required: false
         default: ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a
+      burst:
+        description: Exercise simultaneous independent streams and verify their background work
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/image-e2e-contract.yml
@@ -79,6 +83,9 @@ jobs:
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
           docker logs --tail 40 image-e2e-service
           exit 1
+      - name: Measure concurrent delivery and verify usage, events and published conversations
+        if: inputs.burst
+        run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify slow object publication preserves complete stream
