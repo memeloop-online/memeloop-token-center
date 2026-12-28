@@ -275,7 +275,163 @@ async fn exact_finished(db: Database) {
         assert_eq!(totals, (1, 10));
     }
     batch_finished(&db).await;
+    exact_stats_only(&db).await;
     db.close().await;
+}
+
+async fn exact_stats_only(db: &Database) {
+    let (key, reservation, id) = deferred_success(db).await;
+    let (neighbor_key, neighbor_reservation, neighbor) = deferred_success(db).await;
+    enqueue_archive_tail(db, &key, id).await;
+    let tail = archive_tail(db, id).await;
+    assert!(tail.is_some());
+    let identity = TerminalRecoveryIdentity {
+        request_id: id,
+        tenant_id: key.tenant_id,
+        key_id: key.key_id,
+        account_id: key.account_id,
+        reservation_id: reservation.id,
+        created_at: sqlx::query_scalar(
+            "SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+    };
+    let events = async |id: Uuid| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT event_id FROM request_events WHERE request_id=$1 ORDER BY event_id",
+        )
+        .bind(id.to_string())
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    };
+    let original = events(id).await;
+    let preview = db
+        .recover_one_terminal_stats_only(identity, false)
+        .await
+        .unwrap();
+    assert_eq!(preview.state, "eligible");
+    assert!(!preview.applied && !preview.account_acknowledged && !preview.fact_exists);
+    for wrong in [
+        TerminalRecoveryIdentity {
+            request_id: neighbor,
+            ..identity
+        },
+        TerminalRecoveryIdentity {
+            tenant_id: Uuid::now_v7(),
+            ..identity
+        },
+        TerminalRecoveryIdentity {
+            key_id: Uuid::now_v7(),
+            ..identity
+        },
+        TerminalRecoveryIdentity {
+            account_id: Uuid::now_v7(),
+            ..identity
+        },
+        TerminalRecoveryIdentity {
+            reservation_id: neighbor_reservation.id,
+            ..identity
+        },
+        TerminalRecoveryIdentity {
+            created_at: identity.created_at + 1,
+            ..identity
+        },
+    ] {
+        assert!(matches!(
+            db.recover_one_terminal_stats_only(wrong, true).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
+    assert_eq!(pending(db, id).await, (1, 0));
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mut gate = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+        let skipped = tokio::time::timeout(
+            Duration::from_secs(3),
+            db.recover_one_terminal_stats_only(identity, true),
+        )
+        .await
+        .expect("stats-only must skip a locked task")
+        .unwrap();
+        assert_eq!(skipped.state, "not_claimed");
+        gate.rollback().await.unwrap();
+    }
+    for applied in [true, false] {
+        let report = db
+            .recover_one_terminal_stats_only(identity, true)
+            .await
+            .unwrap();
+        assert_eq!(report.state, "event_pending");
+        assert_eq!(report.applied, applied);
+        assert!(
+            !report.replay_applied
+                && report.account_acknowledged
+                && report.statistics_acknowledged
+                && report.fact_exists
+        );
+        assert_eq!(pending(db, id).await, (1, 1));
+        assert_eq!(events(id).await, original);
+        assert_eq!(archive_tail(db, id).await, tail);
+        assert_financial_counts(db, id, reservation.id, 1).await;
+        assert_eq!(pending(db, neighbor).await, (1, 0));
+        assert_financial_counts(db, neighbor, neighbor_reservation.id, 0).await;
+    }
+    let totals: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=$1),
+                (SELECT amount_micros FROM ledger_entries WHERE source=$2 AND kind='usage'),
+                (SELECT requests FROM request_daily_aggregates WHERE key_id=$3)",
+    )
+    .bind(key.account_id.to_string())
+    .bind(reservation.id.to_string())
+    .bind(key.key_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(totals, (10, -10, 1));
+
+    if matches!(db.backend, DatabaseBackend::Sqlite) {
+        // Advance retention at the independent account ACK, after the claim.
+        // This must never fall through to publishing a pruned notification.
+        let original = events(neighbor).await;
+        let identity = TerminalRecoveryIdentity {
+            request_id: neighbor,
+            tenant_id: neighbor_key.tenant_id,
+            key_id: neighbor_key.key_id,
+            account_id: neighbor_key.account_id,
+            reservation_id: neighbor_reservation.id,
+            created_at: sqlx::query_scalar(
+                "SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1",
+            )
+            .bind(neighbor.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+        };
+        sqlx::raw_sql(
+            "CREATE TRIGGER advance_retention AFTER UPDATE OF account_projected_at ON terminal_projection_outbox
+             BEGIN INSERT OR REPLACE INTO observability_prune_boundaries(scope,before_day,recorded_at)
+             VALUES ('global',NEW.created_at/86400000+1,NEW.completed_at); END;"
+        ).execute(&db.pool).await.unwrap();
+        let report = db
+            .recover_one_terminal_stats_only(identity, true)
+            .await
+            .unwrap();
+        assert_eq!(report.state, "pruned");
+        assert!(report.account_acknowledged && !report.applied && !report.statistics_acknowledged);
+        assert_financial_counts(db, neighbor, neighbor_reservation.id, 0).await;
+        assert_eq!(events(neighbor).await, original);
+        assert_eq!(pending(db, neighbor).await, (1, 1));
+    }
 }
 
 async fn batch_finished(db: &Database) {
