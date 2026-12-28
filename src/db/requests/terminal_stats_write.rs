@@ -15,9 +15,54 @@ pub(super) const TERMINAL_FACT_SELECT: &str =
        FROM terminal_projection_outbox WHERE request_id = $1";
 
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
-// Bound the reverse index walk even when all recent requests failed. Older
-// successes remain eligible in the unbounded FIFO pass.
+// Older successes remain eligible in the FIFO sweep.
 const LIVE_STATS_WINDOW_MILLIS: i64 = 15 * 60 * 1_000;
+
+fn paged_terminal_claim(
+    claim: &str,
+    facts_only: bool,
+    live: bool,
+    continuing: bool,
+    direction: &str,
+) -> String {
+    // Match the completion/fact partial indexes. Attempts, leases and event
+    // or settlement probes must not extend either index walk.
+    let pending = if facts_only {
+        "projected_at IS NULL AND statistics_outcome IS NULL AND usage_basis='provider_reported' AND error_code=''"
+    } else {
+        "projected_at IS NULL"
+    };
+    let seek = match (live, continuing) {
+        (_, false) => "",
+        (true, true) => "AND (completed_at,request_id) < ($7,$8)",
+        (false, true) => {
+            "AND (completed_at,request_id) > ($7,$8) AND (completed_at,request_id) <= ($9,$10)"
+        }
+    };
+    let (end, tail) = if !live && !continuing {
+        (
+            ",end_at,end_id",
+            format!(
+                "CROSS JOIN (SELECT completed_at AS end_at, request_id AS end_id
+                 FROM terminal_projection_outbox WHERE {pending}
+                 ORDER BY completed_at DESC, request_id DESC LIMIT 1) tail"
+            ),
+        )
+    } else {
+        ("", String::new())
+    };
+    // Return page boundaries even if no candidate survived the readiness checks.
+    format!(
+        "WITH page AS MATERIALIZED (
+             SELECT completed_at,request_id FROM terminal_projection_outbox AS src
+             WHERE {pending} AND completed_at >= $5 {seek}
+             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6
+         ), claimed AS ({claim})
+         SELECT page.*, claimed.request_id AS picked, claimed.account_projected_at {end}
+         FROM page LEFT JOIN claimed USING (request_id) {tail}
+         ORDER BY page.completed_at {direction}, page.request_id {direction}"
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalStatsClaim {
@@ -910,10 +955,7 @@ impl Database {
         }
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
-        let suffix = match self.backend {
-            DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
-            DatabaseBackend::Sqlite => "",
-        };
+        let pg = matches!(self.backend, DatabaseBackend::PostgreSql);
         let require_events = !facts_only && self.can_drain_deferred_terminal_events();
         let mut eligibility = terminal_claim_eligibility(1, 3, require_events);
         let alias = if facts_only { " AS t" } else { "" };
@@ -939,12 +981,13 @@ impl Database {
         }
         // Always reserve FIFO progress. A single-slot worker alternates across
         // ticks, including when different Database clones service those ticks.
+        let lane = if facts_only {
+            &self.terminal_fifo_turn.facts
+        } else {
+            &self.terminal_fifo_turn.ordered
+        };
         let live_limit = if limit == 1 {
-            let turn = if facts_only {
-                &self.terminal_fifo_turn.facts
-            } else {
-                &self.terminal_fifo_turn.ordered
-            };
+            let turn = &lane.fifo_turn;
             i64::from(!turn.fetch_xor(true, std::sync::atomic::Ordering::Relaxed))
         } else {
             limit - (limit / 4).max(1)
@@ -957,28 +1000,68 @@ impl Database {
         } else {
             " AND statistics_outcome IS NULL"
         };
-        // Our own updated leases exclude prior picks in the same transaction.
-        for (live, filter) in [
-            (true, " AND attempts = 0 AND statistics_outcome IS NULL"),
-            (true, live_retry),
-            (false, ""),
+        let previous = if pg {
+            lane.pages.lock().unwrap().clone()
+        } else {
+            TerminalClaimPages::default()
+        };
+        let mut next = previous.clone();
+        // Leave room for competing claims and for the live picks in this transaction.
+        let window = limit.saturating_mul(2).max(32);
+        // Always probe the newest first attempts. The retry and FIFO passes
+        // can continue through a blocked page, independently of each other.
+        let first_attempt = " AND attempts = 0 AND statistics_outcome IS NULL";
+        for (live, first, filter, wrap) in [
+            (true, true, first_attempt, false),
+            (true, false, live_retry, false),
+            (false, false, "", false),
+            (false, false, "", true),
         ] {
+            // If a partial batch exhausted an old sweep, lend its unused slots
+            // to one fresh FIFO page. Idle polls yield at the wrap as usual.
+            if wrap && (previous.fifo.is_none() || next.fifo.is_some() || tasks.is_empty()) {
+                continue;
+            }
             let capacity = if live { live_limit } else { limit };
             let remaining = capacity - tasks.len() as i64;
             if remaining <= 0 {
                 continue;
             }
-            let (success, order) = if live {
+            let (success, direction) = if live {
                 (
                     " AND completed_at >= $5 AND status_code BETWEEN 200 AND 399 AND error_code = ''",
-                    "completed_at DESC, request_id DESC",
+                    "DESC",
                 )
             } else {
-                ("", "completed_at, request_id")
+                ("", "ASC")
             };
-            let statement = format!(
-                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox{alias} WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id, account_projected_at"
+            let fifo = previous.fifo.as_ref().filter(|_| !live && !wrap);
+            let cursor = if live {
+                previous.live_before.as_ref().filter(|_| !first)
+            } else {
+                fifo.map(|(after, _)| after)
+            };
+            let (scope, lock) = if pg {
+                (
+                    "request_id = ANY(ARRAY(SELECT request_id FROM page)) AND ",
+                    " FOR UPDATE SKIP LOCKED",
+                )
+            } else {
+                ("", "")
+            };
+            let mut statement = format!(
+                "UPDATE terminal_projection_outbox SET lease_owner=$1, lease_expires_at=$2,
+                        attempts=attempts+1
+                 WHERE request_id IN (
+                     SELECT request_id FROM terminal_projection_outbox{alias}
+                     WHERE {scope}{eligibility}{success}{filter}
+                     ORDER BY completed_at {direction}, request_id {direction} LIMIT $4{lock}
+                 ) RETURNING request_id, account_projected_at"
             );
+            if pg {
+                statement =
+                    paged_terminal_claim(&statement, facts_only, live, cursor.is_some(), direction);
+            }
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(lease_owner.to_string())
                 .bind(now.saturating_add(TERMINAL_CLAIM_TTL_MILLIS))
@@ -986,6 +1069,17 @@ impl Database {
                 .bind(remaining);
             if live {
                 query = query.bind(now.saturating_sub(LIVE_STATS_WINDOW_MILLIS));
+            } else if pg {
+                query = query.bind(i64::MIN);
+            }
+            if pg {
+                query = query.bind(window);
+                if let Some((at, id)) = cursor {
+                    query = query.bind(*at).bind(id);
+                    if let Some((_, (end_at, end_id))) = fifo {
+                        query = query.bind(*end_at).bind(end_id);
+                    }
+                }
             }
             let rows = query
                 .fetch_all(&mut *transaction)
@@ -1000,15 +1094,52 @@ impl Database {
                     });
                     tracing::error!(sqlstate, "terminal statistics write claim database failure");
                 })?;
-            for row in rows {
+            let mut edge = rows.last();
+            let mut more = rows.len() as i64 == window;
+            for (index, row) in rows.iter().enumerate() {
+                if pg && row.try_get::<Option<String>, _>("picked")?.is_none() {
+                    continue;
+                }
                 tasks.push((
                     row.try_get::<String, _>("request_id")?,
                     row.try_get::<Option<i64>, _>("account_projected_at")?
                         .is_some(),
                 ));
+                if tasks.len() as i64 == capacity {
+                    // Even the first short page may have unexamined siblings.
+                    // A released lease must not win every subsequent poll.
+                    more |= index + 1 < rows.len();
+                    edge = Some(row);
+                    break;
+                }
+            }
+            if pg && !first {
+                let resume = if let Some(row) = edge.filter(|_| more) {
+                    Some((row.try_get("completed_at")?, row.try_get("request_id")?))
+                } else {
+                    None
+                };
+                if live {
+                    next.live_before = resume;
+                } else if let Some(after) = resume {
+                    let through = match fifo {
+                        Some((_, end)) => end.clone(),
+                        None => (rows[0].try_get("end_at")?, rows[0].try_get("end_id")?),
+                    };
+                    next.fifo = (after != through).then_some((after, through));
+                } else {
+                    next.fifo = None;
+                }
             }
         }
         transaction.commit().await?;
+        if pg && next != previous {
+            // Never hold a scheduling lock over I/O or overwrite a concurrent advance.
+            let mut current = lane.pages.lock().unwrap();
+            if *current == previous {
+                *current = next;
+            }
+        }
         // A malformed historical TEXT key keeps its normal lease for inspection
         // and retry. It must neither roll back nor hide valid sibling claims.
         let claimed = tasks.len();
