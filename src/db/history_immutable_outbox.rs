@@ -204,10 +204,9 @@ async fn optional_native_envelope(
     };
     let egress =
         Database::history_egress_from_rows(history_identity.request_id, &captured_rows["egress"])?;
-    let payload =
-        Database::history_view_with_attempts(transaction, &history_identity, Some(&egress)).await?;
-    let archive =
-        Database::history_native_archive_in_transaction(transaction, &history_identity).await?;
+    let (payload, archive) =
+        Database::history_native_views_in_transaction(transaction, &history_identity, &egress)
+            .await?;
     let payload_json = serde_json::to_value(&payload)
         .map_err(|_| AppError::storage("history_envelope_serialization"))?;
     // A facts-first ACK still excludes this fact from history statistics until
