@@ -589,7 +589,6 @@ struct ReceiptNamespaces {
     generation: u64,
     started: tokio::time::Instant,
     names: Arc<[String]>,
-    db_handoff: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -749,6 +748,7 @@ pub(crate) struct Journal {
     database: Database,
     archive: Option<crate::archive::ArchiveStore>,
     receipt_namespaces: tokio::sync::watch::Sender<Option<ReceiptNamespaces>>,
+    db_handoff: tokio::sync::watch::Sender<()>,
     receipt_discovery: Mutex<ReceiptDiscovery>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     awaiting_evidence: Mutex<AwaitingEvidence>,
@@ -1047,6 +1047,7 @@ impl Journal {
             database: database.clone(),
             archive,
             receipt_namespaces: tokio::sync::watch::channel(None).0,
+            db_handoff: tokio::sync::watch::channel(()).0,
             receipt_discovery: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             awaiting_evidence: Mutex::new(AwaitingEvidence::default()),
@@ -1915,7 +1916,6 @@ impl Journal {
             generation,
             started,
             names: discovered.into(),
-            db_handoff: false,
         };
         let changed = !self
             .complete_namespaces()
@@ -2673,12 +2673,8 @@ impl Journal {
         *state = Probe::DatabaseOnly;
         drop(discovery);
         if waiting {
-            // The DB pass raced this local/orphan GET. Coalesce late handoffs
-            // once per inventory, without advancing its verification generation.
-            self.receipt_namespaces.send_if_modified(|current| {
-                let Some(index) = current else { return false };
-                index.generation == generation && !std::mem::replace(&mut index.db_handoff, true)
-            });
+            // A handoff is a wakeup, never a new verification generation.
+            self.db_handoff.send_replace(());
         }
     }
 
@@ -3009,6 +3005,8 @@ impl Journal {
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut inventory = self.receipt_namespaces.subscribe();
+        let mut handoffs = self.db_handoff.subscribe();
+        let mut handoff_delay = RETRY_INTERVAL;
         let mut resume = false;
         let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
         loop {
@@ -3020,11 +3018,24 @@ impl Journal {
                     if self.complete_namespaces().is_err() {
                         continue;
                     }
+                    handoff_delay = RETRY_INTERVAL;
+                }
+                _ = async {
+                    // Start the delay once, not again on every incoming receipt.
+                    if handoffs.changed().await.is_ok() {
+                        tokio::time::sleep(handoff_delay).await;
+                    }
+                }, if resume => {
+                    if self.complete_namespaces().is_err() {
+                        continue;
+                    }
+                    handoff_delay = handoff_delay.saturating_mul(2).min(RECOVERY_MIN_INTERVAL);
                 }
             }
-            // Consume existing updates before scanning. A refresh during the
-            // pass stays visible even if the namespace names did not change.
+            // Coalesce only updates preceding this pass. A late GET that hands
+            // off after the scan passes its row must wake the same worker again.
             drop(inventory.borrow_and_update());
+            drop(handoffs.borrow_and_update());
             let mut report = PendingProxySettlementRecoveryReport::default();
             while !*shutdown.borrow() {
                 match self

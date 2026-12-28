@@ -38,11 +38,20 @@ impl Fixture {
         .await
         .unwrap();
         database.migrate().await.unwrap();
+        Self::admit(directory, database, "pending-recovery", selected).await
+    }
+
+    async fn admit(
+        directory: tempfile::TempDir,
+        database: Database,
+        tenant: &str,
+        selected: Option<(Uuid, Uuid, &str)>,
+    ) -> Self {
         let pepper = b"pending recovery regression pepper";
         let issued = database
             .create_key(
                 crate::db::CreateKeyInput {
-                    tenant_external_id: "pending-recovery".into(),
+                    tenant_external_id: tenant.into(),
                     principal_external_id: "member".into(),
                     alias: "pending-recovery".into(),
                     currency: "USD".into(),
@@ -742,71 +751,84 @@ async fn legacy_v1_empty_dispatch_preserves_both_digests_and_unknown_usage() {
 }
 
 #[tokio::test]
-async fn worker_rechecks_v1_provider_receipt_on_discovery_before_next_reaper_tick() {
+async fn worker_observes_staggered_v1_handoffs_before_the_next_discovery() {
+    async fn wait(journal: &Journal, ready: impl Fn(&ReceiptDiscovery) -> bool) {
+        while !ready(&journal.receipt_discovery.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     let fixture = Fixture::new().await;
-    let snapshot = fixture.snapshot(
-        200,
+    let second = Fixture::admit(
+        tempfile::tempdir().unwrap(),
+        fixture.database.clone(),
+        "pending-recovery-b",
         None,
-        None,
-        crate::model::RequestUsageBasis::ProviderReported,
-        provider_usage(),
-        false,
-    );
-    assert_eq!(
-        fixture.record_operational(&snapshot).await,
-        legacy_empty_dispatch_digest(&snapshot, true)
-    );
-    fixture
-        .store_wire(
-            CURRENT_NAMESPACE,
-            snapshot.receipt_id,
-            serde_json::to_vec(&legacy_v1(&snapshot, true)).unwrap(),
-        )
-        .await;
+    )
+    .await;
+    let store = async |request: &Fixture| {
+        let snapshot = request.snapshot(
+            200,
+            None,
+            None,
+            crate::model::RequestUsageBasis::ProviderReported,
+            provider_usage(),
+            false,
+        );
+        assert_eq!(
+            request.record_operational(&snapshot).await,
+            legacy_empty_dispatch_digest(&snapshot, true)
+        );
+        fixture
+            .store_wire(
+                CURRENT_NAMESPACE,
+                snapshot.receipt_id,
+                serde_json::to_vec(&legacy_v1(&snapshot, true)).unwrap(),
+            )
+            .await;
+        snapshot.receipt_id
+    };
+    let ids = [store(&fixture).await, store(&second).await];
     let journal = fixture.journal();
     assert!(journal.refresh_namespaces(&fixture.archive).await);
     let inventory = journal.complete_namespaces().unwrap();
-    let id = snapshot.receipt_id;
-    // Hold the orphan's probe across the first DB pass, then hand off the
-    // unrecognized wire exactly as current_archive_snapshot does.
-    let sources = journal
-        .verified_archive_sources(&fixture.archive, id, &inventory, ReceiptPath::Orphan)
-        .await
-        .unwrap();
-    assert!(serde_json::from_slice::<Snapshot>(&sources[0].1).is_err());
-    let observed = || {
-        journal
-            .receipt_discovery
-            .lock()
-            .unwrap()
-            .pending
-            .contains_key(&id)
-    };
+    for id in ids {
+        let sources = journal
+            .verified_archive_sources(&fixture.archive, id, &inventory, ReceiptPath::Orphan)
+            .await
+            .unwrap();
+        assert!(serde_json::from_slice::<Snapshot>(&sources[0].1).is_err());
+    }
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let recovery =
         journal.run_settlement_recovery(&fixture.database, Duration::from_secs(300), shutdown);
     let discovery = async {
-        while journal.receipt_discovery.lock().unwrap().probes.get(&id)
-            != Some(&Probe::DatabaseWaiting)
-        {
-            tokio::task::yield_now().await;
-        }
-        journal.defer_probe_to_database(id, inventory.generation);
-        while !observed() {
-            tokio::task::yield_now().await;
+        wait(&journal, |d| {
+            ids.iter()
+                .all(|id| d.probes.get(id) == Some(&Probe::DatabaseWaiting))
+        })
+        .await;
+        for (id, request) in ids.into_iter().zip([&fixture, &second]) {
+            journal.defer_probe_to_database(id, inventory.generation);
+            // finish_pass clears `seen` only after the whole page. In particular,
+            // B cannot be handed off until A's rescan has already passed B.
+            wait(&journal, |d| {
+                d.pending
+                    .get(&id)
+                    .is_some_and(|entry| entry.path == ReceiptPath::Database && !entry.seen)
+            })
+            .await;
+            let pending = request.financial().await;
+            assert_eq!((pending.1, pending.3, pending.4), (None, None, 0));
         }
         assert_eq!(
             journal.complete_namespaces().unwrap().generation,
             inventory.generation
         );
-        let pending = fixture.financial().await;
-        assert_eq!((pending.1, pending.3, pending.4), (None, None, 0));
         // Identical names, new complete generation. Stop only after the
         // second probe consumes the observation; the in-flight page must finish.
         assert!(!journal.refresh_namespaces(&fixture.archive).await);
-        while observed() {
-            tokio::task::yield_now().await;
-        }
+        wait(&journal, |d| d.pending.is_empty()).await;
         stop.send(true).unwrap();
     };
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -814,11 +836,16 @@ async fn worker_rechecks_v1_provider_receipt_on_discovery_before_next_reaper_tic
     })
     .await
     .expect("a fresh discovery must wake pending DB recovery");
-    let applied = fixture.financial().await;
-    assert_eq!(applied.0, "applied");
-    assert_eq!((applied.3, applied.4, applied.5), (Some(12), 1, 1));
+    let applied = [fixture.financial().await, second.financial().await];
+    for row in &applied {
+        assert_eq!(row.0, "applied");
+        assert_eq!((row.3, row.4, row.5), (Some(12), 1, 1));
+    }
     assert_eq!(fixture.recover_page().await.0.settled, 0);
-    assert_eq!(fixture.financial().await, applied);
+    assert_eq!(
+        [fixture.financial().await, second.financial().await],
+        applied
+    );
 }
 
 #[tokio::test]
