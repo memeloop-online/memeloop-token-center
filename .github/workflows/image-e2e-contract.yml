@@ -33,7 +33,7 @@ jobs:
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum
+          sudo apt-get install --no-install-recommends -y b3sum postgresql-client
           b3sum --version
       - name: Generate isolated credentials
         run: |
@@ -67,12 +67,25 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
+      - name: Start the isolated history database
+        if: inputs.burst
+        run: |
+          docker run -d --name image-e2e-history -p 127.0.0.1:8123:8123 \
+            -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
+          for n in $(seq 1 60); do curl -fsS http://127.0.0.1:8123/ping && exit 0; sleep 1; done
+          exit 1
       - name: Start exact candidate
         env:
+          HISTORY: ${{ inputs.burst }}
           IMAGE: ${{ inputs.image || 'ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a' }}
         run: |
           [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
+          history_args=()
+          if [[ "$HISTORY" == true ]]; then
+            history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123)
+          fi
           docker run -d --name image-e2e-service --network host \
+            "${history_args[@]}" \
             -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
             -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
@@ -83,8 +96,17 @@ jobs:
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
           docker logs --tail 40 image-e2e-service
           exit 1
-      - name: Measure concurrent delivery and verify usage, events and published conversations
+      - name: Activate the verified empty history reader and start incremental delivery
         if: inputs.burst
+        env:
+          E2E_HISTORY_IMAGE: '1'
+        run: |
+          node tests/ops/projector-delivery-reader/install.ts
+          docker exec -d image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16
+      - name: Measure concurrent delivery and verify usage, events and published conversations
+        id: burst
+        if: inputs.burst
+        continue-on-error: true
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
         run: node tests/ops/image-e2e/verify.ts
@@ -100,6 +122,9 @@ jobs:
         env:
           E2E_REQUIRE_RETIRED: both
         run: node tests/ops/image-e2e/verify.ts
+      - name: Enforce concurrent verification independently of single-stream checks
+        if: ${{ !cancelled() && inputs.burst && steps.burst.outcome != 'success' }}
+        run: exit 1
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'

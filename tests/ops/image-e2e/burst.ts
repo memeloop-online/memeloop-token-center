@@ -52,19 +52,27 @@ if (streams.size) {
   for (const id of ids) assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
   const sql = `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
-      'request_id',r.id,'key_id',r.key_id,
-      'stats',t.projected_at IS NOT NULL AND t.statistics_outcome='applied'
-        AND f.input_tokens=2 AND f.output_tokens=1 AND f.cost_micros=t.cost_micros,
-      'finished',p.finished_event_envelope_json IS NULL AND COALESCE(o.finished_event_pending,0)=0
+      'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
+      'stats',t.projected_at IS NOT NULL AND t.account_projected_at IS NOT NULL
+        AND t.statistics_outcome='applied' AND t.status_code=200 AND t.created_at=r.created_at
+        AND t.account_id=u.account_id AND t.reservation_id=u.id
+        AND r.completed_at IS NOT NULL AND r.status_code=200 AND f.model=t.model AND t.model=r.model
+        AND f.input_tokens=2 AND f.output_tokens=1 AND t.input_tokens=2 AND t.output_tokens=1
+        AND f.cost_micros=t.cost_micros AND t.cost_micros=r.cost_micros,
+      'finished',o.request_id IS NOT NULL AND o.request_created_at=r.created_at
+        AND o.reservation_id=u.id AND o.account_id=u.account_id AND o.status_code=200
+        AND p.finished_event_envelope_json IS NULL AND o.finished_event_pending=0
         AND o.finished_event_envelope_json IS NULL AND
         (SELECT count(*) FROM request_events e WHERE e.tenant_id=r.tenant_id AND e.key_id=r.key_id
            AND e.request_id=r.id AND e.event_kind='finished')=1,
       'body',c.projected_at IS NOT NULL AND c.statistics_outcome='session_body',
-      'usage',u.status='settled' AND u.actual_micros=f.cost_micros AND
+      'usage',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=f.cost_micros AND
         (SELECT count(*)=1 AND bool_and(l.amount_micros=-u.actual_micros AND l.key_id=u.key_id
            AND l.account_id=u.account_id AND l.idempotency_key='metered-usage:'||u.id)
          FROM ledger_entries l WHERE l.source=u.id AND l.kind='usage'),
-      'cleanup',c.lease_owner
+      'cleanup_stage',c.lease_owner,
+      'protected',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
+         AND a.owner_id=r.id AND a.historical_retirement IS NOT NULL AND a.historical_retirement NOT LIKE 'verified:%')
     )
     FROM request_records r
     JOIN request_record_locators p ON p.id=r.id AND p.key_id=r.key_id AND p.tenant_id=r.tenant_id AND p.created_at=r.created_at
@@ -81,6 +89,7 @@ if (streams.size) {
   for (const row of rows) evidence({ phase: 'burst_readback', ...row });
   assert.equal(rows.length, ids.length);
   assert.deepEqual(new Set(rows.map(r => r.request_id)), new Set(ids));
+  assert.equal(new Set(rows.map(r => r.reservation_id).filter(Boolean)).size, ids.length);
   for (const { requestId, keyId } of complete) assert(rows.some(r => r.request_id === requestId && r.key_id === keyId));
   assert(rows.every(r => [r.stats, r.finished, r.body, r.usage].every(ok => ok === true)));
 }
