@@ -21,49 +21,13 @@ runs:
       run: |
         set -euo pipefail
         printf 'Installing signed fixture %s@%s\n' "$FIXTURE_SOURCE" "$FIXTURE_DIGEST"
-        plugins="$RUNNER_TEMP/host-plugin-fixtures"
-        install_source="$FIXTURE_SOURCE"
-        # Follow the verified installer's choice before invoking cosign.
-        # Neither a signature failure nor an opaque registry error changes source.
-        if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "${MTC_GHCR_MIRROR:-}" &&
-              "$FIXTURE_SOURCE" == ghcr.io/* && ! -f "${MTC_FIXTURE_BIN%/*}/use-ghcr" ]]; then
-          install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"
-        fi
-        proxy=()
-        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
-          dependencies="http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}"
-          proxy=(--egress-proxy "$dependencies")
-          # The pinned installer gives cosign a private HOME and XDG_CACHE_HOME.
-          installer=("${MTC_FIXTURE_BIN:?}")
-          # A pull-through cache can serve the subject but return an empty
-          # referrers index. Fetch the OCI fallback tag and linked manifests
-          # before retrying. These reads never authorize an installation.
-          manifest() {
-            HTTPS_PROXY="$dependencies" NO_PROXY='' no_proxy='' timeout 15 \
-              "${MTC_FIXTURE_BIN%/*}/crane" manifest "$install_source$1"
-          }
-          warm_referrers() {
-            local bundles digest
-            manifest "@$FIXTURE_DIGEST" >/dev/null || return 1
-            bundles=$(manifest ":${FIXTURE_DIGEST/:/-}" | jq -er '
-              limit(4; .manifests[] |
-                select(.artifactType == "application/vnd.dev.sigstore.bundle.v0.3+json") |
-                .digest | strings | select(test("^sha256:[0-9a-f]{64}$")))') || return 2
-            while IFS= read -r digest; do
-              manifest "@$digest" | jq -e --arg subject "$FIXTURE_DIGEST" \
-                '.subject.digest == $subject' >/dev/null || return 3
-            done <<< "$bundles"
-          }
-        else
-          installer=(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges
-            --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
-            --mount "type=bind,src=$plugins,dst=/plugins"
-            --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER")
-          plugins=/plugins
-        fi
         install=(
-          "${installer[@]}" "$install_source@$FIXTURE_DIGEST" "${proxy[@]}" --plugin-dir "$plugins"
-          --allowed-source "$install_source"
+          docker run --rm --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges
+          --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
+          --mount "type=bind,src=$RUNNER_TEMP/host-plugin-fixtures,dst=/plugins"
+          --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER"
+          "$FIXTURE_SOURCE@$FIXTURE_DIGEST" --plugin-dir /plugins
+          --allowed-source "$FIXTURE_SOURCE"
           --cosign-certificate-identity "https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/$FIXTURE_WORKFLOW@refs/heads/master"
           --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
         )
@@ -79,24 +43,10 @@ runs:
           if [[ "$attempt" -eq 2 ]]; then
             exit "$status"
           fi
-          retry=$(jq -erRs 'split("\n") | first(.[] | fromjson? |
+          jq -eRs 'split("\n") | first(.[] | fromjson? |
             select(.mtc_plugin_install == 1 and .stage == "install") |
-            if .category == "registry" then "registry"
-            elif .category == "signature" and .cosign_operation == "verify" and
-              (.exit_code == 1 or .exit_code == 10) and .stderr_class == "unclassified"
-            then "verify" else empty end)' "$log") || exit "$status"
-          if [[ "$retry" == verify && "$install_source" != "$FIXTURE_SOURCE" ]]; then
-            warm_status=0
-            warm_referrers 2>/dev/null || warm_status=$?
-            case "$warm_status" in
-              0) echo 'Mirror signature manifests loaded; verification pending' ;;
-              1) echo '::warning::Mirror subject unavailable' ;;
-              2) echo '::warning::Mirror OCI signature index unavailable or empty' ;;
-              *) echo '::warning::Mirror signature manifest unavailable or subject mismatch' ;;
-            esac
-          elif [[ "$retry" != registry && "$retry" != verify ]]; then
-            exit "$status"
-          fi
+            select(.category == "registry" or (.category == "signature" and .cosign_operation == "verify" and
+              (.exit_code == 1 or .exit_code == 10) and .stderr_class == "unclassified")))' "$log" >/dev/null || exit "$status"
           echo "::warning::Retrying signed fixture installation once in ${attempt}s with the same digest and signature verification"
           sleep "$attempt"
         done
