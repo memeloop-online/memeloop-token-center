@@ -7,8 +7,15 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.E2E_REQUIRE_RETIRED, undefined);
 assert.equal(process.env.E2E_FAULT_MODE, undefined);
 const size = process.env.IMAGE_WAVE || '16';
-assert(['16', '64'].includes(size));
-if (size === '64') {
+assert(['16', '64', 'events-only'].includes(size));
+if (size === 'events-only') {
+  const { runEventsOnly } = await import('./events-only.ts');
+  try { await runEventsOnly(waveSql, assertWave); }
+  catch (error) {
+    const frame = error instanceof Error ? error.stack?.match(/(?:events-only|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    throw new Error(`events-only acceptance failed at ${frame ?? 'unknown stage'}`);
+  }
+} else if (size === '64') {
   const { run64 } = await import('./wave64.ts');
   try { await run64(waveSql, assertWave); }
   catch (error) {
@@ -77,9 +84,10 @@ assert.equal(streams.size, concurrency);
 assert.equal(new Set(complete.map(r => r.keyId)).size, concurrency);
 }
 
-function waveSql(ids: string[]) {
+function waveSql(ids: string[], window?: {lo: number; hi: number}) {
   assert(ids.length > 0 && ids.length <= 64);
   for (const id of ids) assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  if (window) assert(Number.isSafeInteger(window.lo) && Number.isSafeInteger(window.hi) && window.lo < window.hi);
   return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
@@ -98,7 +106,8 @@ function waveSql(ids: string[]) {
         AND p.finished_event_envelope_json IS NULL AND o.finished_event_pending=0
         AND o.finished_event_envelope_json IS NULL AND
         (SELECT count(*) FROM request_events e WHERE e.tenant_id=r.tenant_id AND e.key_id=r.key_id
-           AND e.request_id=r.id AND e.event_kind='finished')=1,
+           AND e.request_id=r.id AND e.event_kind='finished'
+           ${window ? `AND e.event_at >= ${window.lo - 60_000} AND e.event_at < ${window.hi + 86_400_000}` : ''})=1,
       'body',c.projected_at IS NOT NULL AND c.statistics_outcome='session_body',
       'usage',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=f.cost_micros AND
         (SELECT count(*)=1 AND bool_and(l.amount_micros=-u.actual_micros AND l.key_id=u.key_id
@@ -116,7 +125,7 @@ function waveSql(ids: string[]) {
     LEFT JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.key_id=r.key_id AND o.tenant_id=r.tenant_id
     LEFT JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.tenant_id=r.tenant_id AND c.key_id=r.key_id
     LEFT JOIN request_history_identities h ON h.source='native' AND h.request_id=r.id AND h.tenant_id=r.tenant_id AND h.key_id=r.key_id AND h.created_at=r.created_at
-    WHERE r.id IN ('${ids.join("','")}'); ROLLBACK;`;
+    WHERE r.id IN ('${ids.join("','")}') ${window ? `AND r.created_at >= ${window.lo} AND r.created_at < ${window.hi}` : ''}; ROLLBACK;`;
 }
 
 function assertWave(ids: string[], complete: { requestId: string; keyId: string }[], rows: Record<string, any>[], phase = 'burst_readback') {

@@ -17,7 +17,7 @@ export function decode(bytes: Uint8Array): string { return new TextDecoder('utf-
 export function object(bytes: Uint8Array): Value { const value = JSON.parse(decode(bytes)); assert(value && typeof value === 'object' && !Array.isArray(value)); return value; }
 export function segment(value: string): string { return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`); }
 export function evidence(value: Value): void {
-  if (process.env.IMAGE_WAVE === '64') {
+  if (process.env.IMAGE_WAVE === '64' || process.env.IMAGE_WAVE === 'events-only') {
     for (const field of ['request_id', 'revision', 'usage', 'sha256']) delete value[field];
   }
   console.log(JSON.stringify(value));
@@ -89,11 +89,14 @@ export async function prepareImageFixture(options: ImageOptions = {}) {
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
   const http = client('http://127.0.0.1:18080', service);
+  const control = process.env.IMAGE_EVENTS_ONLY === 'true' ? client('http://127.0.0.1:18081', service) : http;
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
-  const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
-  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
-  await http.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
-  const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
+  const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
+  const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+  await control.post(`/internal/v1/prices/USD/${model}`, process.env.IMAGE_WAVE === 'events-only'
+    ? { input_per_million: '1', output_per_million: '2' }
+    : { input_per_million: '0.01', output_per_million: '0.02' });
+  const issued = (await control.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
@@ -101,6 +104,11 @@ export async function prepareImageFixture(options: ImageOptions = {}) {
 }
 
 export async function runImageContract(options: ImageOptions = {}) {
+  const { fixture, requestId, body } = await sendImageStream(options);
+  return verifyImageReadback(fixture, options, requestId, body);
+}
+
+export async function sendImageStream(options: ImageOptions = {}) {
   const fixture = await prepareImageFixture(options);
   const { nonce, session, key, requestWire } = fixture;
   const fault = client('http://127.0.0.1:19001', '');
@@ -120,7 +128,7 @@ export async function runImageContract(options: ImageOptions = {}) {
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
-  return verifyImageReadback(fixture, options, requestId, body);
+  return { fixture, requestId, body };
 }
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
