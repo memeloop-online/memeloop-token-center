@@ -1432,6 +1432,11 @@ jobs:
             test -s "$RUNNER_TEMP/final-licenses/$name"
             cmp "$RUNNER_TEMP/release-service-input/third-party-licenses/$name" "$RUNNER_TEMP/final-licenses/$name"
           done
+      - name: Exercise the assembled installer as its final non-root user
+        if: github.event_name == 'pull_request' && matrix.cache_scope == 'plugin-installer'
+        env:
+          MTC_PLUGIN_INSTALLER_IMAGE: release-license-contract:${{ matrix.cache_scope }}
+        run: node --test tests/ops/plugin-installer-image-contract.test.ts
 
   publish-ghcr:
     if: >-

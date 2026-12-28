@@ -845,6 +845,11 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(verification, /container=\$\(docker create "\$IMAGE"\)/);
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
+  const installerContract = assemblySteps[buildIndex + 2];
+  assert.equal(installerContract?.if, "github.event_name == 'pull_request' && matrix.cache_scope == 'plugin-installer'");
+  assert.deepEqual(installerContract?.env, { MTC_PLUGIN_INSTALLER_IMAGE: localTag });
+  assert.equal(installerContract?.run, 'node --test tests/ops/plugin-installer-image-contract.test.ts');
+  assert.equal(installerContract?.['continue-on-error'], undefined);
   assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
   assert.equal(parsed.jobs?.['archive-contract']?.needs, 'changes');
   assert.equal(parsed.jobs?.['archive-contract']?.if, "github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'");
@@ -906,6 +911,8 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)?.if, backupIf, name);
   }
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
+  assert.equal(cachedPluginBuild?.with?.file, 'Dockerfile.plugin-installer');
+  assert.equal(cachedPluginBuild?.if, "needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')");
   assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
     'type=gha,scope=plugin-installer',
     'type=gha,scope=service-release-input',

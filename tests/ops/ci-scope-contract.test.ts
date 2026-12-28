@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { rejected, repository, run } from './contract-helpers.ts';
 
@@ -44,6 +44,7 @@ test('request test scope stays behind Rust test-only module boundaries', () => {
     assert.match(readFileSync(join(repository, parent), 'utf8'), /^#\[cfg\(test\)\]\s+mod tests;$/m, parent);
   }
   assert.match(readFileSync(join(repository, 'src/db/tests/mod.rs'), 'utf8'), /^mod terminal_stats_write;$/m);
+  assert.match(readFileSync(join(repository, 'src/db/requests/conversations.rs'), 'utf8'), /^#\[cfg\(test\)\]\s+mod archive_readiness_tests;$/m);
 });
 
 test('verified merge scope ignores a stale event base and fails closed for an unverified checkout', () => {
@@ -136,6 +137,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const requestTestsOnly = { ...requestOnly, web: 'false', migration: 'false' };
     const proxyTests = 'src/api/proxy/tests.rs';
     const statsTests = 'src/db/tests/terminal_stats_write.rs';
+    const readinessTests = 'src/db/requests/conversations/archive_readiness_tests.rs';
     const archiveTest = 'src/api/proxy/tests/archive_terminal.rs';
     const recovery = 'src/db/tests/terminal_stats_write/recovery.rs';
     const semantic = 'src/db/tests/terminal_stats_write/semantic_isolation.rs';
@@ -158,6 +160,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[proxyTests, 'src/api/proxy/tests_extra.rs'], requestOnly],
       [[proxyTests, 'src/db/tests/terminal_stats_write_extra.rs'], rustWithoutBrowser],
       [[statsTest, 'web/App.tsx'], fullPlugin],
+      [[proxyTests, readinessTests, 'tests/ops/helm-packaging-contract.test.ts', 'web/e2e/example.test.ts'], full],
       [[proxyTests, 'migrations/common/0174_change.sql'], fullPlugin],
       [['tests/cucumber.rs', 'tests/steps/request_steps.rs'], { ...staticContractsOnly, rust: 'true' },
         { ...full, memory: 'false' }],
@@ -260,6 +263,36 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.equal(result.schemas, expectedSchemas, paths.join(', '));
       assert.equal(result.archive, expectedArchive, paths.join(', '));
     }
+    // Exercise the real standalone recipe in both trees, not a path-only CI exemption.
+    const ci = '.github/workflows/ci.yml';
+    const workflow = readFileSync(join(repository, ci), 'utf8');
+    git('read-tree', actualBase);
+    mkdirSync(join(temporary, dirname(ci)), { recursive: true });
+    writeFileSync(join(temporary, ci), workflow);
+    git('add', ci);
+    const recipeBase = commit('existing native installer contract', actualBase);
+    for (const [body, extra, expected] of [
+      [workflow, undefined, 'false'],
+      [workflow.replace('file: Dockerfile.plugin-installer\n', 'file: Dockerfile.other\n'), undefined, 'true'],
+      [workflow.replace('tags: mtc-plugin-installer-contract:', 'tags: other-installer:'), undefined, 'true'],
+      ...['Dockerfile.plugin-installer', 'Dockerfile.plugin-installer.release', 'Dockerfile', '.dockerignore',
+        'Cargo.lock', 'packaging/cosign/patch', 'src/bin/install-plugin-oci.rs',
+        'tests/ops/plugin-installer-image-contract.test.ts', 'unknown-input'].map(path => [workflow, path, 'true'] as const),
+    ] as const) {
+      git('read-tree', recipeBase);
+      writeFileSync(join(temporary, ci), `# unrelated CI edit\n${body}`);
+      git('add', ci);
+      for (const path of [proxyTests, readinessTests, '.github/actions/rust-cache/action.yml', ...(extra ? [extra] : [])]) {
+        mkdirSync(join(temporary, dirname(path)), { recursive: true });
+        writeFileSync(join(temporary, path), 'test change\n');
+        git('add', path);
+      }
+      const candidate = commit('installer scope candidate', recipeBase);
+      const checkout = commit('installer scope merge', recipeBase, candidate);
+      git('update-ref', 'HEAD', checkout);
+      const result = resolve(checkout, candidate);
+      assert.deepEqual(result.scopes, { ...fullPlugin, plugin_installer: expected }, extra ?? 'workflow change');
+    }
     for (const [from, to, expected, archive] of [
       [leaf, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', leaf, fullPlugin, false],
       [sql, 'migrations/moved.sql', fullPlugin, false], ['migrations/moved.sql', sql, fullPlugin, false],
@@ -269,6 +302,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [recovery, semantic, requestTestsOnly, true], [semantic, recovery, requestTestsOnly, true],
       [terminal, statsTests, requestOnly, true], [statsTests, terminal, requestOnly, true],
       [proxyTests, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', proxyTests, fullPlugin, false],
+      [proxyTests, 'web/e2e/moved.rs', full, false], ['src/bin/install-plugin-oci.rs', proxyTests, rustWithoutBrowser, false],
     ] as const) {
       git('read-tree', actualBase);
       mkdirSync(join(temporary, from.slice(0, from.lastIndexOf('/'))), { recursive: true });
