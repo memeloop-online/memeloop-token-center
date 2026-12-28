@@ -614,8 +614,10 @@ async fn install_terminal_fault(fixture: &CodexRouteFixture) {
     pool.close().await;
 }
 
+const OPERATIONAL_TIMEOUT: Duration = Duration::from_secs(3);
+
 async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::RequestView {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
         loop {
             let mut rows = fixture
                 .state
@@ -1933,7 +1935,16 @@ async fn runtime_ack_survives_unknown_annotation_failure_before_journal_publicat
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
+    let deadline = tokio::time::Instant::now() + OPERATIONAL_TIMEOUT;
     let record = wait_for_operational(&fixture).await;
+    // The operational row and owner release precede mark_unknown. Fence the
+    // failed attempt before removing its trigger; keep retries out of the DDL.
+    let annotation_gate = tokio::time::timeout_at(
+        deadline,
+        fixture.state.pending_terminals.hold_operational_for_test(),
+    )
+    .await
+    .expect("the operational writer must finish its failed annotation attempt");
     assert_eq!(record.status_code, Some(499));
     assert_eq!(record.error_code.as_deref(), Some("client_cancelled"));
     assert_eq!(
@@ -1962,6 +1973,7 @@ async fn runtime_ack_survives_unknown_annotation_failure_before_journal_publicat
         .execute(&pool)
         .await
         .unwrap();
+    drop(annotation_gate);
     cancellation::assert_unknown_request(&fixture, record.request_id, 0).await;
     let replayed: (String, String, i64) = sqlx::query_as(
         "SELECT receipt_id, operational_digest, completed_at FROM proxy_operational_terminals WHERE request_id = $1",
