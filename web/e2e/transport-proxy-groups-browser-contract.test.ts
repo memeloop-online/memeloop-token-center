@@ -48,9 +48,7 @@ function fieldLabel(label: string): RegExp {
   return new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\*?$`);
 }
 
-async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab: 'proxies' | 'groups' | 'policies' = 'groups') {
-  const copy = transportProxyGroupCopy(locale);
-  const networkCopy = networkProxyCopy(locale);
+async function installFixture(page: Page, allowed: boolean) {
   await page.evaluate(({ allowed, secret, proxy, selection, strategies, concurrency, observations }) => {
     const previousFetch = window.fetch;
     const state: ProxyGroupFixture = window.proxyGroupFixture = {
@@ -254,16 +252,25 @@ async function installFixture(page: Page, allowed = true, locale = 'zh-CN', tab:
   });
   assert.equal(probe.status, 200, 'fixture self-capability response must be ready before UI interaction');
   assert.equal(probe.canManage, allowed);
+}
+
+async function assertAccessDenied(page: Page, locale: string) {
+  await page.getByText(transportProxyGroupCopy(locale).denied, { exact: true }).waitFor();
+  assert.equal(await page.locator('.transport-proxy-workspace').count(), 0);
+  assert.equal(await page.evaluate(() => window.proxyGroupFixture.reads), 0, 'denied capability checks must not read group or binding data');
+}
+
+async function retryAccess(page: Page, allowed: boolean, locale: string, tab: 'proxies' | 'groups' | 'policies' = 'groups') {
+  const copy = transportProxyGroupCopy(locale);
+  const networkCopy = networkProxyCopy(locale);
   await page.locator('.proxy-groups-page').getByRole('button', { name: copy.retry, exact: true }).click();
   if (allowed) {
     const tabName = tab === 'groups' ? copy.title : tab === 'policies' ? networkCopy.policiesTab : networkCopy.proxiesTab;
     await page.getByRole('tab', { name: tabName, exact: true }).click();
     if (tab === 'policies') await page.getByRole('button', { name: '研发订阅', exact: true }).waitFor();
     else await page.getByRole('button', { name: tab === 'groups' ? copy.create : networkCopy.create, exact: true }).waitFor();
-  }
-  else await page.getByText(copy.denied, { exact: true }).waitFor();
+  } else await assertAccessDenied(page, locale);
   assert.equal(await page.getByText('已具备代理组管理权限。', { exact: true }).count(), 0);
-  if (!allowed) assert.equal(await page.evaluate(() => window.proxyGroupFixture.reads), 0, 'denied capability checks must not read group or binding data');
 }
 
 async function openManager(page: Page) {
@@ -339,13 +346,13 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
       })),
       alerts: Array.from(document.querySelectorAll('.transport-proxy-workspace [role="alert"]')).map(alert => alert.textContent),
       focus: document.activeElement?.tagName,
-      writes: window.proxyGroupFixture.writes.map(write => ({ method: write.method, path: write.path })),
-      reads: window.proxyGroupFixture.reads,
+      writes: window.proxyGroupFixture?.writes.map(write => ({ method: write.method, path: write.path })),
+      reads: window.proxyGroupFixture?.reads,
     }));
     child.diagnostic(JSON.stringify(state));
     await activePage.close();
   });
-  async function prepare(allowed = true, locale = 'zh-CN', tab: 'proxies' | 'groups' | 'policies' = 'groups') {
+  async function newProxyPage(locale: string) {
     const page = await browser.newPage();
     activePage = page;
     page.on('pageerror', error => errors.push(`${page.url()}: ${error.message}`));
@@ -359,16 +366,39 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
       return url.origin === origin && !url.pathname.startsWith('/internal/') ? route.continue() : route.abort();
     });
     await seedNavigationIdentity(page, locale);
+    return page;
+  }
+  async function prepare(allowed = true, locale = 'zh-CN', tab: 'proxies' | 'groups' | 'policies' = 'groups') {
+    const page = await newProxyPage(locale);
     await page.goto(`${origin}/operator?view=proxy-groups`);
     await page.getByText(transportProxyGroupCopy(locale).denied, { exact: true }).waitFor();
-    await installFixture(page, allowed, locale, tab);
+    await installFixture(page, allowed);
+    await retryAccess(page, allowed, locale, tab);
     return page;
   }
   try {
     await context.test('desktop and narrow bilingual screenshots cover all applicable proxy workspace states', async () => {
       for (const locale of ['zh-CN', 'en']) {
         const copy = transportProxyGroupCopy(locale);
-        const page = await prepare(true, locale);
+        const page = await newProxyPage(locale);
+        // Let the lazy page boot normally. A fixed wall time lets pauseAt stop timers
+        // without advancing either pending request toward its deadline during screenshots.
+        const now = new Date();
+        await page.clock.install({ time: now });
+        await page.clock.setFixedTime(now);
+        await page.goto(`${origin}/operator?view=proxy-groups&access=slow`);
+        await page.waitForFunction(() => Boolean(window.releaseNavigationProxyAccess));
+        await page.clock.pauseAt(now);
+        await page.getByLabel(copy.checking, { exact: true }).waitFor();
+        await installFixture(page, false);
+        assert.equal(await page.locator('.transport-proxy-workspace').count(), 0);
+        await captureNavigationIdentity(page, 'proxy-groups', 'initial-loading', locale);
+        await page.evaluate(() => window.releaseNavigationProxyAccess!());
+        await page.clock.resume();
+        await assertAccessDenied(page, locale);
+        await captureNavigationIdentity(page, 'proxy-groups', 'permission-failure', locale);
+        await page.evaluate(() => { window.proxyGroupFixture.allowed = true; });
+        await retryAccess(page, true, locale);
         await page.getByText(copy.empty, { exact: true }).waitFor();
         await captureNavigationIdentity(page, 'proxy-groups', 'empty', locale);
         await page.evaluate(() => { window.proxyGroupFixture.groups = [{
@@ -393,11 +423,13 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
         await page.evaluate(() => { window.proxyGroupFixture.holdNextRead = true; });
         await page.getByRole('button', { name: copy.refresh, exact: true }).click();
         await page.waitForFunction(() => Boolean(window.proxyGroupFixture.releaseRead));
+        await page.clock.pauseAt(now);
         const retainedGroup = page.getByRole('button', { name: copy.edit('Research exits'), exact: true });
         assert.equal(await retainedGroup.isVisible(), true, 'refresh keeps the previous real group visible');
         assert.equal(await retainedGroup.isDisabled(), true, 'refresh prevents stale group writes');
         await captureNavigationIdentity(page, 'proxy-groups', 'background-refresh', locale);
-        await page.evaluate(() => window.proxyGroupFixture.releaseRead?.());
+        await page.evaluate(() => window.proxyGroupFixture.releaseRead!());
+        await page.clock.resume();
         await page.getByRole('button', { name: copy.refresh, exact: true }).waitFor();
         assert.equal(await retainedGroup.isEnabled(), true);
         await page.evaluate(() => { window.proxyGroupFixture.readFailure = true; });
@@ -408,21 +440,6 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
         assert.doesNotMatch(await page.content(), /privateProxySecret|fixture-user/);
         await captureNavigationIdentity(page, 'proxy-groups', 'error', locale);
         await page.close();
-        const denied = await prepare(false, locale);
-        assert.equal(await denied.locator('.transport-proxy-workspace').count(), 0);
-        assert.equal(await denied.evaluate(() => window.proxyGroupFixture.reads), 0);
-        await captureNavigationIdentity(denied, 'proxy-groups', 'permission-failure', locale);
-        await denied.close();
-        const slow = await browser.newPage();
-        await seedNavigationIdentity(slow, locale);
-        await slow.goto(`${origin}/operator?view=proxy-groups&access=slow`);
-        await slow.getByLabel(copy.checking, { exact: true }).waitFor();
-        await slow.waitForFunction(() => Boolean(window.releaseNavigationProxyAccess));
-        assert.equal(await slow.locator('.transport-proxy-workspace').count(), 0);
-        await captureNavigationIdentity(slow, 'proxy-groups', 'initial-loading', locale);
-        await slow.evaluate(() => window.releaseNavigationProxyAccess?.());
-        await slow.getByText(copy.denied, { exact: true }).waitFor();
-        await slow.close();
       }
     });
     await context.test('one standalone workspace has sidebar navigation and guarded drafts without a management dialog', async () => {
@@ -955,22 +972,20 @@ test('transport proxy groups: CRUD, policies, validation, CAS, secrets, permissi
 
     await context.test('denied permission disables entry with explanation, not a failing management dialog', async () => {
       const page = await prepare(false);
-      await page.getByText('你没有管理代理组的权限，请联系管理员开通。', { exact: true }).waitFor();
+      const copy = transportProxyGroupCopy('zh-CN');
+      assert.equal(copy.denied, '你没有管理代理组的权限，请联系管理员开通。');
       assert.equal(await page.getByRole('button', { name: '管理代理组', exact: true }).count(), 0);
-      assert.equal(await page.locator('.transport-proxy-workspace').count(), 0);
       assert.doesNotMatch(await page.content(), /privateProxySecret/);
       assert.equal(await page.evaluate(() => window.proxyGroupFixture.writes.length), 0);
       assert.ok(await page.evaluate(() => window.proxyGroupFixture.accessReads >= 2));
       await page.evaluate(() => { window.proxyGroupFixture.accessFailure = true; });
       await page.getByRole('button', { name: '重试', exact: true }).click();
       await page.getByText('暂时无法打开代理组，请重试。', { exact: true }).waitFor();
-      assert.equal(await page.getByText('你没有管理代理组的权限，请联系管理员开通。', { exact: true }).count(), 0);
+      assert.equal(await page.getByText(copy.denied, { exact: true }).count(), 0);
       assert.equal(await page.getByRole('button', { name: '新建代理组', exact: true }).count(), 0);
       assert.doesNotMatch(await page.content(), /privateProxySecret|providers:write/);
       await page.evaluate(() => { window.proxyGroupFixture.accessFailure = false; });
-      await page.getByRole('button', { name: '重试', exact: true }).click();
-      await page.getByText('你没有管理代理组的权限，请联系管理员开通。', { exact: true }).waitFor();
-      assert.equal(await page.evaluate(() => window.proxyGroupFixture.reads), 0);
+      await retryAccess(page, false, 'zh-CN');
       await page.close();
     });
     await context.test('shared network surfaces preserve three tabs and distinct policy evidence in both themes', async () => {

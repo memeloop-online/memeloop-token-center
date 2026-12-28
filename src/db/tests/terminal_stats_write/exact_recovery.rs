@@ -6,6 +6,16 @@ mod reviewed_body;
 
 async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let (key, reservation, request_id) = admitted(db, true).await;
+    finish_deferred(db, &key, &reservation, request_id).await;
+    (key, reservation, request_id)
+}
+
+async fn finish_deferred(
+    db: &Database,
+    key: &AuthenticatedKey,
+    reservation: &UsageReservation,
+    request_id: Uuid,
+) {
     let owner = ProxyRequestOwner {
         request_id,
         tenant_id: key.tenant_id,
@@ -19,7 +29,7 @@ async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation,
         .await
         .unwrap();
     let receipt = Uuid::now_v7();
-    let input = finish(&key, &reservation, request_id);
+    let input = finish(key, reservation, request_id);
     db.record_pending_proxy_operational_terminal(
         &claim,
         receipt,
@@ -47,7 +57,6 @@ async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation,
     )
     .await
     .unwrap();
-    (key, reservation, request_id)
 }
 
 async fn assert_allocation_once(db: &Database, key: &AuthenticatedKey, now: i64) {
@@ -153,13 +162,16 @@ async fn postgres_event_delivery_shares_live_slots_and_keeps_fifo() {
         .with_terminal_stats_write_enabled(true)
         .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
         .unwrap();
-    // Neither a FIFO-only scan nor a single global newest page can
-    // reach the two different terminal sources between these cohorts.
     async fn starts(db: &Database) {
         for _ in 0..33 {
             admit_request(db, true, None, "gap://terminal-stats_write/request", true).await;
         }
     }
+    starts(&db).await;
+    finished::live_archive_predecessor(&db).await;
+
+    // Neither a FIFO-only scan nor a single global newest page can
+    // reach the two different terminal sources between these cohorts.
     starts(&db).await;
     let (_, _, operational) = deferred_success(&db).await;
     let sync = db.clone().with_terminal_stats_write_enabled(false);
@@ -288,14 +300,24 @@ async fn postgres_worker_commits_new_and_old_facts_while_events_are_blocked() {
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].request_id, middle);
+    assert!(
+        db.claim_terminal_stats_batch(Uuid::now_v7(), 4)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     cursor.rollback().await.unwrap();
     // A settled envelope can follow the operational one on a later pass.
     db.publish_pending_proxy_started_events().await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
-    let owner = Uuid::now_v7();
-    let notifications = db.claim_terminal_stats_write_tasks(owner, 4).await.unwrap();
-    for (id, reservation) in [(oldest, oldest_reservation), (newest, newest_reservation)] {
-        assert!(notifications.contains(&id));
+    // The first ordered turn is live even though both facts are already
+    // applied. The next single-slot turn still serves the FIFO backlog.
+    for (id, reservation) in [(newest, newest_reservation), (oldest, oldest_reservation)] {
+        let owner = Uuid::now_v7();
+        assert_eq!(
+            db.claim_terminal_stats_write_tasks(owner, 1).await.unwrap(),
+            [id]
+        );
         assert!(
             db.write_claimed_terminal_stats_task(owner, id)
                 .await

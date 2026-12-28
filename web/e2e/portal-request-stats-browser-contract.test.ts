@@ -4,8 +4,9 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { fixtureOrigin } from './support/fixture-origin.js';
 
+const getOrigin = fixtureOrigin(['self-request-refresh']);
 const upstreamId = '019f0000-0000-7000-8000-000000000052';
 const routeId = '019f0000-0000-7000-8000-000000000031';
 const bucket = (name: string, requests: number) => ({ name, requests, input_tokens: requests * 10, output_tokens: requests * 2, cost: '0', costs: [] });
@@ -18,10 +19,7 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
   const root = fileURLToPath(new URL('..', import.meta.url));
   const artifacts = `${root}/e2e-artifacts/ui-system/portal-request-stats`;
   await mkdir(artifacts, { recursive: true });
-  const server = await createServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, timezoneId: 'Asia/Shanghai' });
@@ -67,7 +65,7 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
       }
       return route.fulfill({ json: [] });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
+    await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
     await page.getByLabel('Client credential', { exact: true }).fill('fixture-credential');
     await page.getByRole('button', { name: 'Continue', exact: true }).click();
     await page.locator('.self-request-summary .analytics-metric-trend').first().waitFor();
@@ -177,5 +175,5 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
     await page.getByText(/No upstreams or relay models are available/).waitFor();
     assert.match(await page.locator('.self-request-summary').innerText(), /Unknown/);
     await page.screenshot({ path: `${artifacts}/empty.png`, fullPage: true });
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

@@ -16,8 +16,8 @@ env:
   CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
-  SIGNED_HOST_CRANE_URL: https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz
-  SIGNED_HOST_CRANE_SHA256: 5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e
+  MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+  MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
   # Product builds do not run the vendored OCI client's own tests or render the docs site.
   INSTALL_WEB: |
     # A successful npm install can still omit optional native bindings.
@@ -76,23 +76,24 @@ env:
     echo "path=$path" >> "$GITHUB_OUTPUT"
 
 concurrency:
-  # Supersede older runs for the same PR or master push; other events remain independent.
+  # Keep the running master push and only the newest pending push (default queue).
+  # Only a newer run of the same PR may interrupt work in progress.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || format('run-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
-    # Only read-only, Docker-free checks use the ephemeral pool. Forks, tags
-    # and non-master dispatches stay on GitHub-hosted runners.
-    runs-on: >-
-      ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
-          ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User' &&
-            github.triggering_actor == github.actor)) &&
-          'k3s-staging-runner' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     outputs:
-      isolated: ${{ job.status == 'success' && runner.environment == 'self-hosted' && 'true' || 'false' }}
+      # Derive downstream eligibility from GitHub metadata, never checkout or step outputs.
+      # Each consumer also checks the current triggering actor on partial reruns.
+      isolated: >-
+        ${{ job.status == 'success' && github.repository == 'memeloop-online/memeloop-token-center' &&
+            github.triggering_actor == github.actor &&
+            ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+             (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
+            'true' || 'false' }}
       rust: ${{ steps.scope.outputs.rust }}
       unit_only: ${{ steps.scope.outputs.unit_only }}
       web: ${{ steps.scope.outputs.web }}
@@ -124,6 +125,7 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.github/workflows/ci.yml
             /Cargo.toml
             /Cargo.lock
             /package.json
@@ -139,6 +141,12 @@ jobs:
             /scripts/ci/github-release-notes.ts
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
+      # Sparse checkout materializes the merge workflow, not its previous blob.
+      # The offline recipe comparison keeps the standalone build on a miss.
+      - name: Prefetch the merge first parent's installer workflow
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: timeout 30s git --no-replace-objects cat-file blob "$GITHUB_SHA^1:.github/workflows/ci.yml" > /dev/null
       - name: Fetch the exact pre-push commit if missing
         if: github.event_name == 'push'
         env:
@@ -194,6 +202,10 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Enable internal Rust compiler cache
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/archive-contract
 
   web-e2e:
@@ -244,6 +256,7 @@ jobs:
       - uses: ./.github/actions/restore-gateway
         with:
           sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
+          compressed-sha256: ${{ needs.memory-binary.outputs.gateway_xz_sha256 }}
       - run: npm run test:e2e
         env:
           MTC_E2E_BINARY: ${{ env.MTC_RELEASE_GATEWAY_BINARY }}
@@ -483,9 +496,6 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
-      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
-      MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
     services:
       postgres:
         image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
@@ -522,6 +532,10 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Enable internal Rust compiler cache
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/rust-cache
       - name: Fetch locked signed host dependencies before starting fixtures
         timeout-minutes: 6
@@ -548,42 +562,20 @@ jobs:
           ) </dev/null >"$build/log" 2>&1 &
           echo "HOST_BUILD_PID=$!" >> "$GITHUB_ENV"
           echo "HOST_BUILD_DIR=$build" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: runner.environment != 'self-hosted'
+        with:
+          node-version: 24.18.0
       - id: fixture-download
-        if: runner.environment == 'self-hosted' && needs.memory-binary.outputs.fixture_sha256 != ''
-        continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         timeout-minutes: 5
         with:
-          name: signed-host-installer-${{ github.sha }}
-          path: ${{ runner.temp }}/signed-host-installer
-      - uses: ./.github/actions/prepare-signed-host
+          name: signed-host-packages-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/host-plugin-fixtures
+      - name: Verify the same-run package set before using any component
         env:
-          FIXTURE_DOWNLOAD: ${{ steps.fixture-download.outcome }}
           FIXTURE_SHA256: ${{ needs.memory-binary.outputs.fixture_sha256 }}
-      - name: Install signed Preferred Account
-        uses: ./.github/actions/install-signed-host-fixture
-        with:
-          source: ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account
-          digest: sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174
-          workflow: publish-examples.yml
-      - name: Install signed Soonest Reset
-        uses: ./.github/actions/install-signed-host-fixture
-        with:
-          source: ghcr.io/memeloop-online/mtc-soonest-reset
-          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
-          workflow: publish-examples.yml
-      - name: Install signed Codex Reset Planner
-        uses: ./.github/actions/install-signed-host-fixture
-        with:
-          source: ghcr.io/memeloop-online/mtc-codex-expiring-reset
-          digest: sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9
-          workflow: publish-codex-expiring-reset.yml
-      - name: Install signed Model Guard
-        uses: ./.github/actions/install-signed-host-fixture
-        with:
-          source: ghcr.io/memeloop-online/memeloop-token-center-example-model-guard
-          digest: sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd
-          workflow: publish-examples.yml
+        run: node .github/actions/signed-host-packages.ts verify
       - name: Verify that the installed Codex planner has no imports and exports its planner interface
         run: |
           node .github/actions/runner-tool.ts wasm-tools \
@@ -600,6 +592,7 @@ jobs:
         if: needs.memory-binary.outputs.memory == 'true'
         with:
           sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
+          compressed-sha256: ${{ needs.memory-binary.outputs.gateway_xz_sha256 }}
       - name: Check signed host prebuild before starting another Cargo process
         run: |
           while [[ ! -f "$HOST_BUILD_DIR/status" ]] && kill -0 "$HOST_BUILD_PID" 2>/dev/null; do
@@ -731,6 +724,10 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Enable internal Rust compiler cache
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/rust-cache
         id: rust-cache
         with:
@@ -866,7 +863,9 @@ jobs:
           # job volume instead of the container writable layer.
           export TMPDIR="$RUNNER_TEMP"
           if [ "${{ matrix.name }}" = "cucumber" ]; then
-            cargo test --locked --all-features --test archive_s3
+            # One MinIO serves all cases. Keep the readiness deadline independent
+            # of unrelated multipart I/O; the CAS case still races its own writes.
+            cargo test --locked --all-features --test archive_s3 -- --test-threads=1
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
@@ -889,15 +888,6 @@ jobs:
               postgres_fair_terminal_claims postgres_event_partition_locks_
             cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
           fi
-
-      - name: Save ARC dependencies after successful tests
-        if: success() && steps.rust-cache.outputs.target-key != ''
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        timeout-minutes: 2
-        continue-on-error: true
-        with:
-          path: ${{ steps.rust-cache.outputs.target-paths }}
-          key: ${{ steps.rust-cache.outputs.target-key }}
 
   migration-smoke:
     needs: [changes, memory-binary]
@@ -946,10 +936,15 @@ jobs:
         if: needs.memory-binary.outputs.memory == 'true'
         with:
           sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
+          compressed-sha256: ${{ needs.memory-binary.outputs.gateway_xz_sha256 }}
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         if: needs.memory-binary.outputs.memory != 'true' && runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Enable internal Rust compiler cache
+        if: needs.memory-binary.outputs.memory != 'true' && runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
       - uses: ./.github/actions/checkout-plugin-examples
@@ -1231,6 +1226,7 @@ jobs:
       memory: ${{ steps.memory-scope.outputs.memory }}
       fixture_sha256: ${{ steps.fixture-upload.outcome == 'success' && steps.fixture-pack.outputs.sha256 || '' }}
       gateway_sha256: ${{ steps.gateway.outputs.sha256 }}
+      gateway_xz_sha256: ${{ steps.gateway-xz.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -1284,48 +1280,50 @@ jobs:
           GITHUB_EVENT_AFTER: ${{ github.event.after }}
           EVENT_NAME: ${{ github.event_name }}
         run: node scripts/ci/detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"
-      # Stage only the pinned fixture tools, never binaries from the current release build.
-      - id: fixture-pack
-        if: >-
-          steps.memory-scope.outputs.rust == 'true' &&
-          github.repository == 'memeloop-online/memeloop-token-center' &&
-          github.triggering_actor == github.actor &&
-          ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||
-           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User'))
+      # Public, digest-pinned inputs only. Verify once, including on fork PRs.
+      - uses: ./.github/actions/prepare-signed-host
+        if: steps.memory-scope.outputs.rust == 'true'
         timeout-minutes: 2
-        continue-on-error: true
-        env:
-          # The packaging contract enforces equality with the consumer's pins.
-          image: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
-          revision: 1368aae3569989bf268af1c41e2a9c2291f8a36b
-        run: |
-          set -euo pipefail
-          cd "$(mktemp -d "$RUNNER_TEMP/fixture-pack.XXXXXXXX")"
-          docker pull --platform linux/amd64 "$image"
-          docker image inspect "$image" | jq -e --arg image "$image" --arg revision "$revision" '
-            length == 1 and (.[0] | .Os == "linux" and .Architecture == "amd64" and
-              (.RepoDigests | index($image) != null) and .Config.Labels["org.opencontainers.image.revision"] == $revision)'
-          container=$(docker create --pull=never --platform linux/amd64 "$image")
-          trap 'docker rm "$container" >/dev/null' EXIT
-          mkdir -p usr/local/bin
-          for binary in install-plugin-oci cosign; do
-            docker cp "$container:/usr/local/bin/$binary" usr/local/bin/
-            [[ -f "usr/local/bin/$binary" && ! -L "usr/local/bin/$binary" && -s "usr/local/bin/$binary" ]]
-          done
-          printf '%s\n' "$image" "$revision" > source
-          tar -czf "$RUNNER_TEMP/fixture.tar.gz" source usr/local/bin/install-plugin-oci usr/local/bin/cosign
-          sha256sum "$RUNNER_TEMP/fixture.tar.gz" | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+      - name: Install signed Preferred Account
+        if: steps.memory-scope.outputs.rust == 'true'
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account
+          digest: sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174
+          workflow: publish-examples.yml
+      - name: Install signed Soonest Reset
+        if: steps.memory-scope.outputs.rust == 'true'
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-soonest-reset
+          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
+          workflow: publish-examples.yml
+      - name: Install signed Codex Reset Planner
+        if: steps.memory-scope.outputs.rust == 'true'
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/mtc-codex-expiring-reset
+          digest: sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9
+          workflow: publish-codex-expiring-reset.yml
+      - name: Install signed Model Guard
+        if: steps.memory-scope.outputs.rust == 'true'
+        uses: ./.github/actions/install-signed-host-fixture
+        with:
+          source: ghcr.io/memeloop-online/memeloop-token-center-example-model-guard
+          digest: sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd
+          workflow: publish-examples.yml
+      - id: fixture-pack
+        if: steps.memory-scope.outputs.rust == 'true'
+        run: node .github/actions/signed-host-packages.ts seal
       - id: fixture-upload
         if: steps.fixture-pack.outcome == 'success'
-        continue-on-error: true
         timeout-minutes: 1
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
-          name: signed-host-installer-${{ github.sha }}
-          path: ${{ runner.temp }}/fixture.tar.gz
+          name: signed-host-packages-${{ github.run_id }}-${{ github.sha }}
+          path: ${{ runner.temp }}/host-plugin-fixtures/
+          include-hidden-files: true
           overwrite: true
-          compression-level: 0
           if-no-files-found: error
           retention-days: 1
       # Web-only PRs need the same verified gateway and fallback, not release assembly.
@@ -1392,11 +1390,13 @@ jobs:
           chmod 0644 memeloop-token-center
           jq -er --arg rev "$GITHUB_SHA" 'select(.revision == $rev) | .files["memeloop-token-center"] | select(test("^[a-f0-9]{64}$")) | "sha256=\(.)"' release-service-input.json >> "$GITHUB_OUTPUT"
       - name: Compress the gateway for artifact transport
+        id: gateway-xz
         if: steps.release-input.outcome == 'success'
         run: |
           mkdir -p "$RUNNER_TEMP/http-gateway"
           xz -6 -c "$RUNNER_TEMP/memory-binary/memeloop-token-center" \
             > "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"
+          echo "sha256=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Export the compressed gateway for the signed HTTP test
         if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
@@ -1412,46 +1412,6 @@ jobs:
         with:
           name: memory-binary-${{ github.sha }}
           path: ${{ runner.temp }}/memory-binary/
-          if-no-files-found: error
-          retention-days: 1
-      # Stage the signed-host tool separately; the release input never contains it.
-      - name: Cache the pinned signed-host Crane archive
-        id: crane-cache
-        if: steps.memory-scope.outputs.rust == 'true'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ${{ runner.temp }}/signed-host-tool/crane.tar.gz
-          key: signed-host-crane-linux-x64-${{ env.SIGNED_HOST_CRANE_SHA256 }}
-      - name: Verify or fetch the signed-host Crane archive
-        id: crane-verify
-        if: steps.memory-scope.outputs.rust == 'true'
-        continue-on-error: true
-        timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/signed-host-tool"
-          cd "$RUNNER_TEMP/signed-host-tool"
-          if [[ ! -f crane.tar.gz || -L crane.tar.gz ]] ||
-             ! echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict; then
-            archive=$(mktemp ./crane.XXXXXXXX)
-            curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-              "$SIGNED_HOST_CRANE_URL" --output "$archive"
-            echo "$SIGNED_HOST_CRANE_SHA256  $archive" | sha256sum --check --strict
-            mv -T "$archive" crane.tar.gz
-          fi
-      - name: Share the verified signed-host Crane archive
-        id: crane-upload
-        if: steps.memory-scope.outputs.rust == 'true' && steps.crane-verify.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: signed-host-crane-${{ github.sha }}
-          path: ${{ runner.temp }}/signed-host-tool/crane.tar.gz
-          overwrite: true
-          compression-level: 0
           if-no-files-found: error
           retention-days: 1
 
@@ -1511,6 +1471,11 @@ jobs:
             test -s "$RUNNER_TEMP/final-licenses/$name"
             cmp "$RUNNER_TEMP/release-service-input/third-party-licenses/$name" "$RUNNER_TEMP/final-licenses/$name"
           done
+      - name: Exercise the assembled installer as its final non-root user
+        if: github.event_name == 'pull_request' && matrix.cache_scope == 'plugin-installer'
+        env:
+          MTC_PLUGIN_INSTALLER_IMAGE: release-license-contract:${{ matrix.cache_scope }}
+        run: node --test tests/ops/plugin-installer-image-contract.test.ts
 
   publish-ghcr:
     if: >-
@@ -1812,6 +1777,16 @@ jobs:
         id: npm-downloads
         timeout-minutes: 2
         continue-on-error: true
+      - name: Restore pinned strict Helm schemas
+        id: helm-schemas
+        if: needs.changes.outputs.schemas != 'false'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/helm-kubeconform-schemas
+          key: helm-strict-v0.6.7-${{ hashFiles('tests/ops/helm-packaging-contract.test.ts') }}-${{ hashFiles('charts/memeloop-token-center/templates/**') }}
+          restore-keys: helm-strict-v0.6.7-${{ hashFiles('tests/ops/helm-packaging-contract.test.ts') }}-
       - name: Preview bilingual release notes when the version summary changes
         if: github.event_name == 'pull_request'
         id: preview
@@ -1955,3 +1930,15 @@ jobs:
         env:
           MTC_SKIP_DOCKER_BUILD: "1"
         run: node --test tests/ops/plugin-installer-image-contract.test.ts
+      - name: Save validated Helm schemas after successful packaging
+        if: >-
+          success() && github.repository == 'memeloop-online/memeloop-token-center' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          steps.helm-schemas.outcome == 'success' && steps.helm-schemas.outputs.cache-primary-key != '' &&
+          steps.helm-schemas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/helm-kubeconform-schemas
+          key: ${{ steps.helm-schemas.outputs.cache-primary-key }}

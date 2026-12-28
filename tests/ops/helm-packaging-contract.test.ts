@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -10,9 +10,15 @@ import { occurrences, read, repository, run } from './contract-helpers.ts';
 const chart = join(repository, 'charts/memeloop-token-center');
 const helm = process.env.HELM_BIN ?? 'helm';
 const kubeconform = process.env.KUBECONFORM_BIN;
-const schemaCache = kubeconform ? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+// kubeconform's disk keys omit the registry and strictness. Keep this pin in
+// the file hashed by packaging and never share its directory with other suites.
+const schemaRegistry = 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936';
+const persistentCache = process.env.GITHUB_JOB === 'packaging' && process.env.RUNNER_TEMP
+  ? join(process.env.RUNNER_TEMP, 'helm-kubeconform-schemas') : undefined;
+const schemaCache = kubeconform ? persistentCache ?? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+if (kubeconform && persistentCache) mkdirSync(persistentCache, { recursive: true });
 after(() => {
-  if (schemaCache) rmSync(schemaCache, { recursive: true, force: true });
+  if (schemaCache && !persistentCache) rmSync(schemaCache, { recursive: true, force: true });
 });
 
 function onlySchemaDownloads(stdout: string): boolean {
@@ -40,7 +46,8 @@ test('only isolated kubeconform schema download failures allow another pass', ()
 
 function validateManifest(input: string) {
   assert.ok(kubeconform && schemaCache);
-  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-cache', schemaCache, '-output', 'json'];
+  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-schema-location', schemaRegistry,
+    '-cache', schemaCache, '-output', 'json'];
   for (let attempt = 0; ; attempt++) {
     const result = spawnSync(kubeconform, args, { cwd: repository, input, encoding: 'utf8', timeout: 90_000 });
     if (result.error) throw result.error;

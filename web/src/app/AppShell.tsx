@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useI18n, type Locale } from '../i18n';
+import { readPreference, writePreference } from '../preferences.js';
 import { appHref, type AppRouteKey, type AppSurface } from './routes';
 import { RouteErrorBoundary, type RouteErrorCopy } from './RouteErrorBoundary';
 import type { PluginNavigationSection } from '../operator/pluginContributions';
@@ -124,10 +125,12 @@ export function AppShell(props: AppShellProps) {
   return <NavigationGuardProvider controller={props.onNavigate.navigationGuard}><AppShellContent {...props} /></NavigationGuardProvider>;
 }
 
+const sidebarPreferenceKey = 'mtc-sidebar-collapsed';
+
 function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes, account }: AppShellProps) {
   const { locale, t, theme } = useI18n();
   const guardedNavigation = useGuardedNavigation();
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('mtc-sidebar-collapsed') === 'true');
+  const [collapsed, setCollapsed] = useState(() => readPreference(sidebarPreferenceKey) === 'true');
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigationSections = navigation(surface, locale, pluginNavigation, allowedRoutes);
   const navigationItems = navigationSections.flatMap((section) => section.items);
@@ -213,10 +216,11 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     setMobileOpen(false);
   }, [activeLabel, route]);
 
-  const changeCollapsed = () => setCollapsed((current) => {
-    localStorage.setItem('mtc-sidebar-collapsed', String(!current));
-    return !current;
-  });
+  const changeCollapsed = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    writePreference(sidebarPreferenceKey, String(next));
+  };
   const navigate = (nextRoute: AppRouteKey) => {
     if (nextRoute === route) { setMobileOpen(false); return; }
     void guardedNavigation(() => {

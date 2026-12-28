@@ -5,6 +5,10 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 impl super::ArchiveStore {
+    pub(crate) fn cutover_for_test(&self) -> Self {
+        super::cutover::split_memory(self)
+    }
+
     pub(crate) fn writer_memory_for_test() -> Self {
         let mut store = Self::bound_object_memory_for_test();
         let cache = BoundObjectBackend {
@@ -27,6 +31,190 @@ impl super::ArchiveStore {
         store.staging_objects = Some(cache);
         store
     }
+}
+
+fn reader_and_legacy_bridge()
+-> Result<(super::ArchiveStore, super::ArchiveStore), crate::error::AppError> {
+    let mut current = super::ArchiveStore::writer_memory_for_test();
+    let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
+    let cache = &current.staging_objects.as_ref().unwrap().identity;
+    let mut rules = serde_json::json!({
+        "version":1, "rules":[], "staging_rollout":"reader",
+        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":durable}
+    });
+    let parse = |rules: &serde_json::Value| {
+        super::routing::ArchiveWriteRules::parse_backends(
+            Some(&rules.to_string()),
+            Some(durable),
+            Some(cache),
+        )
+    };
+    current.write_rules = Arc::new(parse(&rules)?);
+    assert_eq!(current.root_backend_identity()?, Some(durable));
+    let mut bridge = current.clone();
+    rules["defaults"]["legacy_root_writes"] = true.into();
+    bridge.write_rules = Arc::new(parse(&rules)?);
+    Ok((current, bridge))
+}
+
+#[tokio::test]
+async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generations()
+-> Result<(), crate::error::AppError> {
+    let (current, bridge) = reader_and_legacy_bridge()?;
+    let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
+    assert!(bridge.staging_writer().is_none());
+    let mut writers = bridge.root_sources().filter(|source| source.writer);
+    assert!(Arc::ptr_eq(&writers.next().unwrap().store, &bridge.inner));
+    assert!(writers.next().is_none());
+
+    let tenant = Uuid::now_v7();
+    let id = Uuid::now_v7();
+    let bytes = Bytes::from_static(b"content");
+    let body = bridge.put_tenant_content(tenant, bytes.clone()).await?;
+    let (identity, key) = super::routing::split(&body.object_locator)?.unwrap();
+    assert_eq!(identity, durable);
+    assert!(matches!(
+        bridge.inner.head(&Path::from(key)).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    let attempt = bridge.new_response_staging_key(id, None)?;
+    assert_eq!(attempt.backend_identity_text().as_deref(), Some(durable));
+    let mut upload = bridge
+        .start_writer(&format!("{}/body", attempt.canonical_prefix()))
+        .await?;
+    upload.write(bytes.clone()).await?;
+    let staged = upload.finish_staged().await?;
+    assert_eq!(
+        bridge.promote_staged_text_to_cas(tenant, &staged).await?,
+        body
+    );
+
+    let path = Path::from(format!("tenants/{tenant}/raw/v1/{id}/request.json"));
+    bridge
+        .publish_raw_capture(tenant, id, "request", &body)
+        .await?;
+    bridge.inner.head(&path).await?;
+    assert!(matches!(
+        current.root_writer()?.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    current
+        .publish_raw_capture(tenant, id, "response", &body)
+        .await?;
+    current
+        .root_writer()?
+        .head(&Path::from(format!(
+            "tenants/{tenant}/raw/v1/{id}/response.json"
+        )))
+        .await?;
+    for (reader, side) in [(&current, "request"), (&bridge, "response")] {
+        assert_eq!(
+            reader.raw_capture_reference(tenant, id, side).await?,
+            Some(body.clone())
+        );
+    }
+    let label = bridge
+        .put_terminal_receipt("old", id, bytes.clone())
+        .await?;
+    assert_eq!(label, format!("terminal-receipts/v1/old/{id}.json"));
+    assert_eq!(
+        current.terminal_receipt_at("old", id).await?,
+        Some((label, bytes))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn bridge_control_health_cannot_satisfy_a_writer_probe() {
+    use crate::config::{Config, RuntimeRole};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let (_, bridge) = reader_and_legacy_bridge().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("readiness.db").display()
+    );
+    let mut state = crate::AppState::initialize_for_maintenance(Config::for_test(url))
+        .await
+        .unwrap();
+    state.archive = bridge.clone();
+    let control = crate::api::router_for_role(state.clone(), RuntimeRole::Control);
+    for path in ["/ui-assets/service-status", "/readyz"] {
+        let response = control
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["status"],
+            "ready"
+        );
+    }
+    let before = bridge.readiness_metrics();
+    for operation in ["head", "list"] {
+        assert!(before.contains(&format!(
+            "operation=\"{operation}\",outcome=\"success\"}} 1"
+        )));
+    }
+    for operation in ["multipart_start", "put", "delete"] {
+        assert!(before.contains(&format!(
+            "operation=\"{operation}\",outcome=\"success\"}} 0"
+        )));
+    }
+    // Clones share both cache layers, but a reader's success is not a write proof.
+    let writer = crate::api::router_for_role(state, RuntimeRole::Gateway);
+    let response = writer
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let after = bridge.readiness_metrics();
+    for operation in [
+        "multipart_start",
+        "multipart_part",
+        "multipart_complete",
+        "get",
+        "read",
+        "content",
+        "delete",
+    ] {
+        assert!(after.contains(&format!(
+            "operation=\"{operation}\",outcome=\"success\"}} 1"
+        )));
+    }
+}
+
+#[test]
+fn legacy_root_bridge_rejects_frozen_or_unqualified_placement() {
+    let durable = "a".repeat(64);
+    let cache = "c".repeat(64);
+    let parse = |rules: &serde_json::Value| {
+        super::routing::ArchiveWriteRules::parse_backends(
+            Some(&rules.to_string()),
+            Some(&durable),
+            Some(&cache),
+        )
+    };
+    let mut rules = serde_json::json!({
+        "version":1, "rules":[],
+        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":cache}
+    });
+    assert!(parse(&rules).is_ok());
+    rules["defaults"]["legacy_root_writes"] = true.into();
+    assert!(parse(&rules).is_err());
+    rules["staging_rollout"] = "writer".into();
+    assert!(parse(&rules).is_err());
+    rules["staging_rollout"] = "reader".into();
+    rules["defaults"]["staging_backend_identity"] = serde_json::Value::Null;
+    assert!(parse(&rules).is_err());
+    rules["defaults"]["cas_backend_identity"] = serde_json::Value::Null;
+    assert!(parse(&rules).is_err());
 }
 
 #[tokio::test]
@@ -161,7 +349,7 @@ async fn cutover_rejects_same_bucket_even_with_different_signing_regions() {
 }
 
 #[tokio::test]
-async fn cutover_old_staging_retires_only_the_original_physical_segment() {
+async fn cutover_keeps_bare_staging_readable_but_never_retires_it() {
     use super::staging::ArchiveStagingObjectStore;
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
     let old = memory_store();
@@ -212,9 +400,21 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
             .unwrap(),
         "new"
     );
+    // Both exact and whole-attempt retries must stop before the physical
+    // delete, even with a writable backend and a valid cleanup key.
     assert!(
         archive
             .delete_and_verify_archive_staging_object(key, &locator)
+            .await
+            .is_err()
+    );
+    assert!(archive.delete_archive_staging_segment(key).await.is_err());
+    assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
+    assert_eq!(archive.get(&locator).await.unwrap(), "old");
+
+    // The original, unsplit store still owns its physical segment only.
+    assert!(
+        old.delete_and_verify_archive_staging_object(key, &locator)
             .await
             .unwrap()
     );
@@ -224,7 +424,7 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
         .await
         .unwrap();
     assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
-    archive.delete_archive_staging_segment(key).await.unwrap();
+    old.delete_archive_staging_segment(key).await.unwrap();
     assert!(archive.archive_staging_segment_is_empty(key).await.unwrap());
     assert!(matches!(
         old.inner.head(&path).await,

@@ -170,7 +170,7 @@ impl ArchiveStore {
                     "raw_retirement_conditional_update_unavailable",
                 ));
             }
-            if !origin.writer && self.cas_backend_identity()?.is_none() {
+            if !origin.writer && self.root_backend_identity()?.is_none() {
                 return Err(AppError::Conflict("raw retirement root changed".into()));
             }
             self.restore_durable_root(

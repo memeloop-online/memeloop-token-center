@@ -78,7 +78,7 @@ impl ArchiveStore {
         self.root_writer()?
             .put(&archive_path(&key)?, bytes.into())
             .await?;
-        Ok(match self.cas_backend_identity()? {
+        Ok(match self.root_backend_identity()? {
             Some(identity) => format!("{identity}:{key}"),
             None => key,
         })

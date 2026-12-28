@@ -10,10 +10,22 @@ use std::future::Future;
 
 fn sqlite_database() -> (tempfile::TempDir, String) {
     let directory = tempfile::tempdir().unwrap();
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("test.db").display()
-    );
+    let path = directory.path().join("test.db");
+    // proxy_sqlite_url publishes a closed, migrated, data-free DB atomically.
+    // Never open that file for writing or share a fixture's WAL. A filtered
+    // archive-only run can still start from scratch without a proxy producer.
+    if let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) {
+        let template = std::path::PathBuf::from(temp)
+            .join(format!("proxy-schema-{run_id}"))
+            .join("schema.db");
+        if template.try_exists().unwrap() {
+            std::fs::copy(template, &path).unwrap();
+        }
+    }
+    let url = format!("sqlite://{}?mode=rwc", path.display());
     (directory, url)
 }
 
@@ -1371,7 +1383,8 @@ impl Fixture {
                     .await
                     .unwrap();
                     assert_eq!(released, 1, "deferred archive must release its lease");
-                    tokio::task::yield_now().await;
+                    // Give the source writer a turn before another publish/claim cycle.
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -1937,7 +1950,6 @@ async fn archive_pool_exhaustion_contract(url: String) {
         .options()
         .clone()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(1))
         .connect_lazy_with(worker.db.pool.connect_options().as_ref().clone())
         .into();
     let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
@@ -1988,12 +2000,20 @@ async fn archive_pool_exhaustion_contract(url: String) {
         "handoff needs an idle auxiliary slot"
     );
     let start = unix_millis();
-    let error = tokio::time::timeout(Duration::from_secs(5), async {
-        let (_, result) = tokio::join!(gate.wait(), attempt);
+    let mut handoff = std::pin::pin!(async {
+        let (_, result) = tokio::join!(biased; gate.wait(), attempt);
         result.unwrap_err()
-    })
-    .await
-    .expect("claim handoff must not queue on the exhausted worker pool");
+    });
+    // The worker's acquire timeout also budgets the auxiliary write. Advance
+    // only the blocked locator checkout, then run the handoff in real time.
+    assert!(futures_util::poll!(&mut handoff).is_pending());
+    assert_eq!(worker.db.pool.diagnostics().snapshot().0, 1);
+    tokio::time::pause();
+    tokio::time::advance(worker.db.pool.options().get_acquire_timeout()).await;
+    tokio::time::resume();
+    let error = tokio::time::timeout(Duration::from_secs(5), handoff)
+        .await
+        .expect("claim handoff must not queue on the exhausted worker pool");
     assert!(
         matches!(&error, AppError::Capacity { code: "database_pool_exhausted", facts }
         if facts.kind == Some("pool_timeout"))
@@ -2925,7 +2945,7 @@ async fn fenced_source_upload_contract(database_url: String) {
             if state == "bound" {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -3462,7 +3482,11 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
         .await
         .unwrap();
         assert_eq!(retained.as_deref(), Some("semantic-raw-retire-v1"));
-        db.recover_semantic_raw_retirement().await.unwrap();
+        assert!(db.recover_semantic_raw_retirement().await.unwrap());
+        assert!(
+            !db.recover_semantic_raw_retirement().await.unwrap(),
+            "an empty follow-up page must stop draining"
+        );
         let retired: Option<String> = sqlx::query_scalar(
             "SELECT lease_owner FROM conversation_projection_outbox WHERE request_id=$1",
         )
@@ -3711,13 +3735,15 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     assert!(response_archive_spool::process_one_for_test(&historical.state).await);
     assert!(response_archive_spool::process_one_for_test(&historical.state).await);
     let owner = historical.claim().await;
-    assert!(
-        Database::with_semantic_coverage_fault(
-            "archive_commit_ack",
-            crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
-        )
-        .await
-        .is_err()
+    let fault = Database::with_semantic_coverage_fault(
+        "archive_commit_ack",
+        crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
+    )
+    .await
+    .expect_err("the historical archive must lose its ACK after commit");
+    assert_eq!(
+        fault.diagnostic_category(),
+        "injected_semantic_coverage_boundary"
     );
     let mut fresh = Fixture::new(database_url, true).await;
     // Both tasks use exactly the same backing objects.
@@ -3730,15 +3756,34 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     fresh.capture().await;
     assert!(response_archive_spool::process_one_for_test(&fresh.state).await);
     assert!(response_archive_spool::process_one_for_test(&fresh.state).await);
-    sqlx::query(
-        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=0 WHERE request_id=$1",
-    )
-    .bind(fresh.request_id.to_string())
-    .execute(&fresh.state.db.pool)
-    .await
-    .unwrap();
     let financial_events = fresh.projected_event_ids().await;
     assert_eq!(financial_events.len(), 1);
+    // The full worker starts all its periodic roles on the first tick. Finish
+    // opening and returning its PostgreSQL connections before timing recovery.
+    for mut connection in fresh.state.db.hold_group_snapshot_pool_for_tests().await {
+        connection.return_to_pool().await;
+    }
+    // Hold only the fresh row, on the other pool. The real claim uses SKIP
+    // LOCKED, so it cannot reach the raw read before the historical GET stalls.
+    let mut admission = historical.state.db.pool.begin().await.unwrap();
+    let held = sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=0
+         WHERE request_id=$1 AND projected_at IS NULL AND attempts=0
+           AND terminal_lease_owner IS NULL
+           AND EXISTS (SELECT 1 FROM conversation_projection_outbox h
+                       WHERE h.request_id=$2 AND h.projected_at IS NOT NULL
+                         AND h.lease_owner='semantic-coverage-v2')",
+    )
+    .bind(fresh.request_id.to_string())
+    .bind(historical.request_id.to_string())
+    .execute(&mut *admission)
+    .await
+    .unwrap();
+    assert_eq!(
+        held.rows_affected(),
+        1,
+        "historical coverage must be pending and the fresh body unclaimed before worker startup"
+    );
     let gate = Database::gate_coverage_read_for_test(historical.request_id);
     let fresh_gate = Database::gate_coverage_read_for_test(fresh.request_id);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -3759,6 +3804,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
         .await
         .expect("the real worker must enter historical manifest recovery");
+    admission.commit().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), fresh_gate.0.notified())
         .await
         .expect("a fresh archive must start during historical recovery");
@@ -5936,7 +5982,8 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 ReviewedStagingCleanup::Protected);
             assert_eq!(sqlx::query(set_target).bind(target.to_string()).bind(owner.to_string())
                 .bind(epoch).execute(&db.pool).await.unwrap().rows_affected(), 1);
-            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(!db.recover_semantic_raw_retirement().await.unwrap(),
+                "retry-clock rotation alone must not keep the reaper hot");
             assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
                 "ordinary recovery cannot authorize a Shadow deletion");
             }

@@ -101,6 +101,8 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
       return new Date(window.quotaObservedAt).toLocaleString('en');
     });
     await cycles.first().getByText(`Last observation before reset: ${observed}`, { exact: true }).waitFor();
+    assert.match(await cycles.first().innerText(), /First observed balance: 95% · Weekly remaining then: .*42%/);
+    assert.equal(await cycles.getByText('First observation in cycle: Unknown', { exact: true }).count(), 2);
     assert.match(await cycles.first().innerText(), /Weekly quota remaining at the same observation: .*25%/);
     assert.match(await cycles.last().innerText(), /Weekly quota remaining at the same observation: Unknown/);
     assert.match(await cycles.last().innerText(), /Used: Unknown/);
