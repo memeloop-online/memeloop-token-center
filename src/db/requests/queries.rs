@@ -16,7 +16,6 @@ enum RequestListBind {
 struct PortableRequestListQuery {
     statement: String,
     binds: Vec<RequestListBind>,
-    persistent: bool,
 }
 
 impl PortableRequestListQuery {
@@ -24,7 +23,6 @@ impl PortableRequestListQuery {
         Self {
             statement: statement.to_owned(),
             binds: Vec::new(),
-            persistent: true,
         }
     }
 
@@ -269,13 +267,15 @@ impl Database {
             "SELECT e.* FROM request_events e WHERE e.event_id = $1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at={}",
             identity.created_at
         );
-        let locator: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT l.created_at FROM ({event}) e JOIN request_record_locators l ON l.id=e.request_id AND l.tenant_id=e.tenant_id AND l.key_id=e.key_id"
+        let (locator, generation): (Option<i64>, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT l.created_at, g.created_at FROM ({event}) e
+             LEFT JOIN request_record_locators l ON l.id=e.request_id AND l.tenant_id=e.tenant_id AND l.key_id=e.key_id
+             LEFT JOIN generation_jobs g ON g.id=e.request_id AND g.tenant_id=e.tenant_id AND g.key_id=e.key_id"
         )))
         .persistent(false)
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string())
-        .fetch_optional(&mut **transaction).await?;
+        .fetch_optional(&mut **transaction).await?.unwrap_or_default();
         let rows = sqlx::query(sqlx::AssertSqlSafe(point_request_event_sql(
             &event,
             locator,
@@ -287,20 +287,28 @@ impl Database {
         .bind(identity.key_id.to_string())
         .fetch_all(&mut **transaction)
         .await?;
-        Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id).await
+        Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id, generation)
+            .await
     }
 
     pub(crate) async fn history_draft_event_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         draft: &super::super::history_immutable_outbox::EventDraft,
-    ) -> Result<Option<RequestEventView>, AppError> {
+    ) -> Result<(Option<RequestEventView>, &'static str), AppError> {
         // A join on locator.created_at alone can only prune at execution time.
         // PostgreSQL already locks all candidate partitions when planning a
         // generic statement. Resolve the exact scoped locator before planning.
-        let created_at: Option<i64> = sqlx::query_scalar(
-            "SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3"
-        ).bind(&draft.request_id).bind(&draft.tenant_id).bind(&draft.key_id)
-            .fetch_optional(&mut **transaction).await?;
+        // Generation jobs need not have a native locator. Resolve both scoped
+        // parents together and use the same generation row for archive identity.
+        let (created_at, generation): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3),
+                    (SELECT created_at FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3)",
+        )
+        .bind(&draft.request_id)
+        .bind(&draft.tenant_id)
+        .bind(&draft.key_id)
+        .fetch_one(&mut **transaction)
+        .await?;
         let sql = point_request_event_sql(
             super::super::history_immutable_outbox::EventDraft::VALUES_SQL,
             created_at,
@@ -310,12 +318,34 @@ impl Database {
             .bind(sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false))
             .fetch_all(&mut **transaction)
             .await?;
-        Self::enrich_history_event_in_transaction(
-            transaction,
-            rows,
-            parse_uuid(draft.tenant_id.clone())?,
-        )
-        .await
+        let tenant_id = parse_uuid(draft.tenant_id.clone())?;
+        // For a projected native event the point projection already has all
+        // canonical parent fields except egress. Retired keys still require
+        // the operator view's reservation check; never infer scope from a UUID.
+        if draft.event_kind == "projected"
+            && created_at.is_some()
+            && generation.is_none()
+            && let [row] = rows.as_slice()
+            && row.try_get::<i64, _>("scoped_native_parent")? == 1
+        {
+            let mut event = request_event_view_from_row(row)?;
+            event.egress = egress::request_list_egress_in_transaction(
+                transaction,
+                &[event.request_id.to_string()],
+            )
+            .await?
+            .remove(&event.request_id);
+            return Ok((Some(event), "native"));
+        }
+        let payload =
+            Self::enrich_history_event_in_transaction(transaction, rows, tenant_id, generation)
+                .await?;
+        let source = if generation.is_some() {
+            "generation"
+        } else {
+            "native"
+        };
+        Ok((payload, source))
     }
 
     /// Build sparse event payloads in bounded SQL batches. Parent locator
@@ -372,7 +402,7 @@ impl Database {
                 ),
                 None => (if postgres { "ONLY " } else { "" }, "AND 1 = 0".to_owned()),
             };
-            let sql = request_events_projection_sql(&events, only, &parent_partition, "");
+            let sql = request_events_projection_sql(&events, only, &parent_partition, "", "");
             let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
             for index in bucket {
                 let draft = &drafts[index].0;
@@ -446,6 +476,7 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         rows: Vec<AnyRow>,
         tenant_id: Uuid,
+        generation: Option<i64>,
     ) -> Result<Option<RequestEventView>, AppError> {
         let Some(row) = rows.first() else {
             return Ok(None);
@@ -454,20 +485,8 @@ impl Database {
         let Some(mut event) = request_event_views(rows)?.into_iter().next() else {
             return Ok(None);
         };
-        let created_at = match event.created_at {
-            // Older generation events can carry the original wire protocol.
-            // Never probe the UNION view: it expands both partitioned parents.
-            None if event.protocol != "generation" => sqlx::query_scalar(
-                "SELECT created_at FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3",
-            )
-            .bind(event.request_id.to_string())
-            .bind(tenant_id.to_string())
-            .bind(event.key_id.to_string())
-            .fetch_optional(&mut **transaction)
-            .await?,
-            other => other,
-        };
-        if let Some(created_at) = created_at {
+        // Older generation events can carry the original wire protocol.
+        if let Some(created_at) = event.created_at.or(generation) {
             let identity = crate::request_history::HistoryIdentity {
                 source: if native { "native" } else { "generation" }.into(),
                 request_id: event.request_id,
@@ -621,10 +640,9 @@ impl Database {
         &self,
         query: PortableRequestListQuery,
     ) -> Result<Vec<RequestView>, AppError> {
-        // `$N` placeholders are understood by both native drivers behind sqlx::Any. The
-        // PostgreSQL point reads additionally embed a typed partition timestamp.
-        let mut statement =
-            sqlx::query(sqlx::AssertSqlSafe(query.statement)).persistent(query.persistent);
+        // Both drivers accept `$N`. Native PostgreSQL point reads have one
+        // statement shape per UTC partition day.
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
         for value in query.binds {
             statement = match value {
                 RequestListBind::I64(value) => statement.bind(value),
@@ -688,7 +706,8 @@ impl Database {
             Some(identity),
             transaction.as_mut().backend_name() == "PostgreSQL",
         );
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement)).persistent(false);
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement))
+            .persistent(transaction.as_mut().backend_name() == "PostgreSQL");
         for value in query.binds {
             statement = match value {
                 RequestListBind::I64(value) => statement.bind(value),
@@ -734,14 +753,13 @@ impl Database {
         let mut sql = expand_request_read_model_sql(
             "SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, (CASE WHEN op.request_id IS NOT NULL THEN op.upstream_account_id ELSE r.upstream_account_id END) AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, (CASE WHEN op.request_id IS NOT NULL THEN op.status_code ELSE r.status_code END) AS status_code, CAST(NULL AS TEXT) AS generation_status, (CASE WHEN op.request_id IS NOT NULL THEN op.duration_ms ELSE r.duration_ms END) AS duration_ms, (CASE WHEN op.request_id IS NOT NULL THEN op.first_output_ms ELSE r.first_output_ms END) AS first_output_ms, (CASE WHEN op.request_id IS NOT NULL THEN op.generation_duration_ms ELSE r.generation_duration_ms END) AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, 1 AS billable, (CASE WHEN op.request_id IS NOT NULL THEN op.error_code ELSE r.error_code END) AS error_code, (CASE WHEN op.request_id IS NOT NULL THEN op.terminal_cause_code ELSE r.terminal_cause_code END) AS terminal_cause_code, r.in_flight_stage, CASE WHEN (r.completed_at IS NOT NULL OR op.request_id IS NOT NULL) AND (CASE WHEN op.request_id IS NOT NULL THEN op.status_code ELSE r.status_code END) >= 400 AND (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'inline-json:%' AND LENGTH((CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END)) <= 2048 THEN (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) ELSE NULL END AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, CASE WHEN request_spool.state = 'uploading' OR spool.state = 'uploading' THEN 'uploading' WHEN request_spool.state = 'pending' OR spool.state = 'pending' THEN 'pending' WHEN request_spool.state = 'capturing' OR spool.state = 'capturing' OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN 'capturing' WHEN request_spool.state IS NULL AND spool.state IS NULL AND r.request_object LIKE 'metadata-only-json:%' AND ((CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'metadata-only-json:%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'provider-reference-json:%') THEN 'metadata_only' WHEN request_spool.state = 'gap' OR spool.state = 'gap' OR r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, request_spool.state AS request_spool_state, COALESCE(request_spool.gap_reason, request_spool.last_error_code) AS request_spool_reason, spool.state AS response_spool_state, spool.last_error_code AS response_spool_reason, r.request_object, (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) AS response_object, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id LEFT JOIN conversation_observations observation ON observation.request_id = r.id AND observation.key_id = r.key_id AND observation.cluster_id = r.conversation_cluster_id LEFT JOIN request_archive_spools request_spool ON request_spool.request_id = r.id AND request_spool.tenant_id = r.tenant_id AND request_spool.reservation_id = r.reservation_id LEFT JOIN response_archive_spools spool ON spool.request_id = r.id AND spool.tenant_id = r.tenant_id AND spool.reservation_id = r.reservation_id WHERE r.id = $1 AND r.created_at = $2 AND r.key_id = $3",
         );
-        // As in the immutable list projection, retain the bound identity and
-        // provide a plan-time partition key from the same authoritative i64.
-        sql.push_str(&format!(
-            " AND r.tenant_id = $4 AND r.created_at = {}",
-            identity.created_at
-        ));
+        sql.push_str(" AND r.tenant_id = $4");
+        let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+        if postgres {
+            sql.push_str(&native_day_guard(identity.created_at));
+        }
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .persistent(false)
+            .persistent(postgres)
             .bind(identity.request_id.to_string())
             .bind(identity.created_at)
             .bind(identity.key_id.to_string())
@@ -1232,6 +1250,17 @@ fn build_request_list_query_for_history(
     build_request_list_query_with_partition(scope, filter, identity, false)
 }
 
+// Only supplement the exact, bound identity. Constant day limits prune
+// unrelated partitions even in a generic plan without a new SQL string per
+// request. Clip the two partial days at the edges of the i64 time domain.
+fn native_day_guard(at: i64) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    let offset = at.rem_euclid(DAY_MS);
+    let first = at.saturating_sub(offset);
+    let last = at.saturating_add(DAY_MS - 1 - offset);
+    format!(" AND r.created_at >= {first} AND r.created_at <= {last}")
+}
+
 fn build_request_list_query_with_partition(
     scope: RequestListScope<'_>,
     filter: &RequestListFilter,
@@ -1278,10 +1307,7 @@ fn build_request_list_query_with_partition(
     if prune_postgres
         && let Some(identity) = identity.filter(|identity| identity.source == "native")
     {
-        // Keep the full bound identity check, including time. This additional
-        // typed constant permits plan-time pruning even under force_generic_plan.
-        query.push(&format!(" AND r.created_at = {}", identity.created_at));
-        query.persistent = false;
+        query.push(&native_day_guard(identity.created_at));
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
@@ -2338,7 +2364,7 @@ fn request_session_context_from_row(
 /// Enrich one already-bounded event batch, never one lookup per event. Locator
 /// ownership and receipt time constrain the partitioned history join.
 fn enriched_request_events_sql(events: &str) -> String {
-    request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ")
+    request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ", "")
 }
 
 fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
@@ -2350,12 +2376,15 @@ fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool
             "",
             &format!("AND r.created_at = {at}"),
             "e.protocol = 'generation' AND ",
+            "CAST(CASE WHEN r.protocol = e.protocol AND tenant.id IS NOT NULL AND key_record.id IS NOT NULL
+                  THEN 1 ELSE 0 END AS BIGINT) AS scoped_native_parent,",
         ),
         None => request_events_projection_sql(
             events,
             if postgres { "ONLY " } else { "" },
             "AND 1 = 0",
             "e.protocol = 'generation' AND ",
+            "",
         ),
     }
 }
@@ -2403,10 +2432,11 @@ fn request_events_projection_sql(
     only: &str,
     native_partition: &str,
     generation_protocol: &str,
+    point_columns: &str,
 ) -> String {
     expand_request_read_model_sql(&format!(
         r#"WITH events AS MATERIALIZED ({events})
-SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
+SELECT e.*, {point_columns}COALESCE(r.created_at, g.created_at) AS created_at,
        CAST(CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS native_terminal,
        op.completed_at AS operational_completed_at, op.stage AS operational_stage,
        CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state,
@@ -3279,15 +3309,57 @@ mod history_point_contract_tests {
             },
             Some(&identity),
         );
-        let before_page = query.statement.split("OFFSET 0) r").next().unwrap();
         let pg = build_request_list_query_with_partition(
             RequestListScope::Global,
             &RequestListFilter::default(),
             Some(&identity),
             true,
         );
-        assert!(!pg.persistent);
+        let query_at = |at| {
+            build_request_list_query_with_partition(
+                RequestListScope::Global,
+                &RequestListFilter::default(),
+                Some(&crate::request_history::HistoryIdentity {
+                    created_at: at,
+                    ..identity.clone()
+                }),
+                true,
+            )
+        };
+        let last = query_at(86_399_999);
+        assert_eq!(pg.statement, last.statement);
+        assert_ne!(pg.binds, last.binds);
+        assert!(last.binds.contains(&RequestListBind::I64(86_399_999)));
+        assert_ne!(pg.statement, query_at(86_400_000).statement);
+        assert_ne!(pg.statement, query_at(-1).statement);
+        assert_eq!(native_day_guard(-1), native_day_guard(-86_400_000));
+        assert!(native_day_guard(i64::MIN).contains(&i64::MIN.to_string()));
+        assert!(native_day_guard(i64::MAX).contains(&i64::MAX.to_string()));
         for point in [&pg, &query] {
+            let before_page = point.statement.split("OFFSET 0) r").next().unwrap();
+            for predicate in [
+                "AND r.id =",
+                "AND r.tenant_id =",
+                "AND r.key_id =",
+                "AND r.created_at =",
+            ] {
+                assert!(
+                    before_page.contains(predicate),
+                    "missing identity: {predicate}"
+                );
+            }
+            assert!(
+                point
+                    .binds
+                    .contains(&RequestListBind::I64(identity.created_at))
+            );
+            for value in [identity.request_id, identity.tenant_id, identity.key_id] {
+                assert!(
+                    point
+                        .binds
+                        .contains(&RequestListBind::Text(value.to_string()))
+                );
+            }
             assert!(
                 point
                     .statement
@@ -3321,31 +3393,8 @@ mod history_point_contract_tests {
                 .split("OFFSET 0) r")
                 .next()
                 .unwrap()
-                .contains(" AND r.created_at = 12345 ")
+                .contains(" AND r.created_at >= 0 AND r.created_at <= 86399999 ")
         );
-        for predicate in [
-            "AND r.id =",
-            "AND r.tenant_id =",
-            "AND r.key_id =",
-            "AND r.created_at =",
-        ] {
-            assert!(
-                before_page.contains(predicate),
-                "point identity must constrain the source scan: {predicate}"
-            );
-        }
-        assert!(
-            query
-                .binds
-                .contains(&RequestListBind::I64(identity.created_at))
-        );
-        for value in [identity.request_id, identity.tenant_id, identity.key_id] {
-            assert!(
-                query
-                    .binds
-                    .contains(&RequestListBind::Text(value.to_string()))
-            );
-        }
         let list = build_request_list_query_for_history(
             RequestListScope::Global,
             &RequestListFilter::default(),
