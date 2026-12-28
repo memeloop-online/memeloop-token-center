@@ -269,13 +269,15 @@ impl Database {
             "SELECT e.* FROM request_events e WHERE e.event_id = $1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at={}",
             identity.created_at
         );
-        let locator: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT l.created_at FROM ({event}) e JOIN request_record_locators l ON l.id=e.request_id AND l.tenant_id=e.tenant_id AND l.key_id=e.key_id"
+        let (locator, generation): (Option<i64>, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT l.created_at, g.created_at FROM ({event}) e
+             LEFT JOIN request_record_locators l ON l.id=e.request_id AND l.tenant_id=e.tenant_id AND l.key_id=e.key_id
+             LEFT JOIN generation_jobs g ON g.id=e.request_id AND g.tenant_id=e.tenant_id AND g.key_id=e.key_id"
         )))
         .persistent(false)
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string())
-        .fetch_optional(&mut **transaction).await?;
+        .fetch_optional(&mut **transaction).await?.unwrap_or_default();
         let rows = sqlx::query(sqlx::AssertSqlSafe(point_request_event_sql(
             &event,
             locator,
@@ -287,20 +289,28 @@ impl Database {
         .bind(identity.key_id.to_string())
         .fetch_all(&mut **transaction)
         .await?;
-        Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id).await
+        Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id, generation)
+            .await
     }
 
     pub(crate) async fn history_draft_event_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         draft: &super::super::history_immutable_outbox::EventDraft,
-    ) -> Result<Option<RequestEventView>, AppError> {
+    ) -> Result<(Option<RequestEventView>, &'static str), AppError> {
         // A join on locator.created_at alone can only prune at execution time.
         // PostgreSQL already locks all candidate partitions when planning a
         // generic statement. Resolve the exact scoped locator before planning.
-        let created_at: Option<i64> = sqlx::query_scalar(
-            "SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3"
-        ).bind(&draft.request_id).bind(&draft.tenant_id).bind(&draft.key_id)
-            .fetch_optional(&mut **transaction).await?;
+        // Generation jobs need not have a native locator. Resolve both scoped
+        // parents together and use the same generation row for archive identity.
+        let (created_at, generation): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3),
+                    (SELECT created_at FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3)",
+        )
+        .bind(&draft.request_id)
+        .bind(&draft.tenant_id)
+        .bind(&draft.key_id)
+        .fetch_one(&mut **transaction)
+        .await?;
         let sql = point_request_event_sql(
             super::super::history_immutable_outbox::EventDraft::VALUES_SQL,
             created_at,
@@ -310,12 +320,34 @@ impl Database {
             .bind(sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false))
             .fetch_all(&mut **transaction)
             .await?;
-        Self::enrich_history_event_in_transaction(
-            transaction,
-            rows,
-            parse_uuid(draft.tenant_id.clone())?,
-        )
-        .await
+        let tenant_id = parse_uuid(draft.tenant_id.clone())?;
+        // For a projected native event the point projection already has all
+        // canonical parent fields except egress. Retired keys still require
+        // the operator view's reservation check; never infer scope from a UUID.
+        if draft.event_kind == "projected"
+            && created_at.is_some()
+            && generation.is_none()
+            && let [row] = rows.as_slice()
+            && row.try_get::<i64, _>("scoped_native_parent")? == 1
+        {
+            let mut event = request_event_view_from_row(row)?;
+            event.egress = egress::request_list_egress_in_transaction(
+                transaction,
+                &[event.request_id.to_string()],
+            )
+            .await?
+            .remove(&event.request_id);
+            return Ok((Some(event), "native"));
+        }
+        let payload =
+            Self::enrich_history_event_in_transaction(transaction, rows, tenant_id, generation)
+                .await?;
+        let source = if generation.is_some() {
+            "generation"
+        } else {
+            "native"
+        };
+        Ok((payload, source))
     }
 
     /// Build sparse event payloads in bounded SQL batches. Parent locator
@@ -372,7 +404,7 @@ impl Database {
                 ),
                 None => (if postgres { "ONLY " } else { "" }, "AND 1 = 0".to_owned()),
             };
-            let sql = request_events_projection_sql(&events, only, &parent_partition, "");
+            let sql = request_events_projection_sql(&events, only, &parent_partition, "", "");
             let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
             for index in bucket {
                 let draft = &drafts[index].0;
@@ -446,6 +478,7 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         rows: Vec<AnyRow>,
         tenant_id: Uuid,
+        generation: Option<i64>,
     ) -> Result<Option<RequestEventView>, AppError> {
         let Some(row) = rows.first() else {
             return Ok(None);
@@ -454,20 +487,8 @@ impl Database {
         let Some(mut event) = request_event_views(rows)?.into_iter().next() else {
             return Ok(None);
         };
-        let created_at = match event.created_at {
-            // Older generation events can carry the original wire protocol.
-            // Never probe the UNION view: it expands both partitioned parents.
-            None if event.protocol != "generation" => sqlx::query_scalar(
-                "SELECT created_at FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3",
-            )
-            .bind(event.request_id.to_string())
-            .bind(tenant_id.to_string())
-            .bind(event.key_id.to_string())
-            .fetch_optional(&mut **transaction)
-            .await?,
-            other => other,
-        };
-        if let Some(created_at) = created_at {
+        // Older generation events can carry the original wire protocol.
+        if let Some(created_at) = event.created_at.or(generation) {
             let identity = crate::request_history::HistoryIdentity {
                 source: if native { "native" } else { "generation" }.into(),
                 request_id: event.request_id,
@@ -2338,7 +2359,7 @@ fn request_session_context_from_row(
 /// Enrich one already-bounded event batch, never one lookup per event. Locator
 /// ownership and receipt time constrain the partitioned history join.
 fn enriched_request_events_sql(events: &str) -> String {
-    request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ")
+    request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ", "")
 }
 
 fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
@@ -2350,12 +2371,15 @@ fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool
             "",
             &format!("AND r.created_at = {at}"),
             "e.protocol = 'generation' AND ",
+            "CAST(CASE WHEN r.protocol = e.protocol AND tenant.id IS NOT NULL AND key_record.id IS NOT NULL
+                  THEN 1 ELSE 0 END AS BIGINT) AS scoped_native_parent,",
         ),
         None => request_events_projection_sql(
             events,
             if postgres { "ONLY " } else { "" },
             "AND 1 = 0",
             "e.protocol = 'generation' AND ",
+            "",
         ),
     }
 }
@@ -2403,10 +2427,11 @@ fn request_events_projection_sql(
     only: &str,
     native_partition: &str,
     generation_protocol: &str,
+    point_columns: &str,
 ) -> String {
     expand_request_read_model_sql(&format!(
         r#"WITH events AS MATERIALIZED ({events})
-SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
+SELECT e.*, {point_columns}COALESCE(r.created_at, g.created_at) AS created_at,
        CAST(CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS native_terminal,
        op.completed_at AS operational_completed_at, op.stage AS operational_stage,
        CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state,
