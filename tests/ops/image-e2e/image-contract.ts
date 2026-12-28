@@ -88,7 +88,8 @@ export async function prepareImageFixture(options: ImageOptions = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
-  const http = client('http://127.0.0.1:18080', service);
+  const gateway = client('http://127.0.0.1:18080', service);
+  const http = process.env.IMAGE_WORKER_FAIRNESS === 'true' ? client('http://127.0.0.1:18081', service) : gateway;
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
   const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
   const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
@@ -97,7 +98,7 @@ export async function prepareImageFixture(options: ImageOptions = {}) {
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
-  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
+  return { http: gateway, nonce, session, issued, key, messages, requestWire, requireRetired };
 }
 
 export async function runImageContract(options: ImageOptions = {}) {
@@ -140,7 +141,7 @@ async function matchingSession(fixture: Fixture, options: ImageOptions, requestI
     if (matched.length === 1 || options.waveSnapshot) break;
     await delay(2000);
   }
-  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
+  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, worker_role: process.env.IMAGE_WORKER_FAIRNESS === 'true' ? 'split' : 'all' }); throw new Error('same request did not appear in session list'); }
   return { matched, sessionStatus };
 }
 

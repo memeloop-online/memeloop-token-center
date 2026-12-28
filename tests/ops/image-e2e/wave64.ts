@@ -6,6 +6,7 @@ import { Agent, request } from 'node:http';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { diagnosePublished, evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
+import * as fairness from './worker-fairness.ts';
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 type Row = Record<string, any>;
@@ -15,9 +16,10 @@ const width = parallel * waves;
 const now = () => performance.now();
 const mock = 'http://127.0.0.1:18082';
 const profile = process.env.IMAGE_PGSS === 'true';
+const split = process.env.IMAGE_WORKER_FAIRNESS === 'true';
 
 function distribution(values: number[]) {
-  assert(values.length === width || values.length === parallel);
+  assert(values.length === width || values.length === parallel || (split && values.length === parallel * 2));
   assert(values.every(v => Number.isFinite(v) && v >= 0));
   values.sort((a, b) => a - b);
   return { p50: values[values.length / 2 - 1], p95: values[Math.ceil(values.length * .95) - 1], max: values.at(-1) };
@@ -163,6 +165,7 @@ function resources() {
 export async function run64(waveSql: (ids: string[]) => string,
   assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void) {
   const began = now();
+  if (split) assert(await fairness.startRole('control').ready);
   const fixtures: Fixture[] = [];
   for (let i = 0; i < width; i += 4)
     fixtures.push(...await Promise.all(Array.from({ length: 4 }, () => prepareImageFixture())));
@@ -171,6 +174,9 @@ export async function run64(waveSql: (ids: string[]) => string,
   const agents = fixtures.slice(0, parallel).map(() => new Agent({ keepAlive: true, maxSockets: 1 }));
   const pg = observer();
   const received = new Map<number, string>();
+  let old = new Map<string, Row>();
+  let worker: ReturnType<typeof fairness.startRole> | undefined;
+  let monitor: ReturnType<typeof fairness.monitor> | undefined;
   let sqlRead = false;
   const connections = `SELECT json_build_object('total',count(*),'active',count(*) FILTER (WHERE state='active'))
     FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid();`;
@@ -185,6 +191,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     const snapshot = resources();
     const start = now();
     const samples: Row[] = [];
+    let nextProgress = 0;
     let measuring = true;
     const observe = async () => {
       do {
@@ -192,13 +199,33 @@ export async function run64(waveSql: (ids: string[]) => string,
         assert(row);
         samples.push(row);
         snapshot();
+        if (monitor && now() >= nextProgress) {
+          const rows = await pg.query(fairness.progressSql([...received.values()]));
+          monitor.tick(rows, 'live_streams');
+          nextProgress = now() + 500;
+        }
         if (measuring) await delay(100);
       } while (measuring);
     };
     const attempts: PromiseSettledResult<Awaited<ReturnType<typeof exchange>>>[] = [];
     const started: number[] = [];
     for (let wave = 0; wave < waves; wave++) {
-      if (wave) {
+      if (split && wave === 2) {
+        const first = attempts.map(result => {
+          assert(result.status === 'fulfilled');
+          verifyStream(result.value.body);
+          return result.value;
+        });
+        const ids = first.map(r => r.id);
+        const keyIds = fixtures.slice(0, first.length).map(f => f.issued.key_id as string);
+        const sql = waveSql(ids);
+        old = await fairness.backlog(pg, sql, ids, keyIds);
+        await diagnose('before_worker', first);
+        // Warm the same lanes again after reading the backlog, without retrying a POST.
+        await Promise.all(agents.map(agent => exchange(agent)));
+        const confirmed = await fairness.backlog(pg, sql, ids, keyIds, true);
+        fairness.sameSettlement(old, [...confirmed.values()]);
+      } else if (wave) {
         // Deliberately do not drain background work between launches.
         await delay(Math.max(0, start + 2000 * wave - now()));
         const [pending] = await pg.query(`SELECT json_build_object(
@@ -208,12 +235,18 @@ export async function run64(waveSql: (ids: string[]) => string,
         evidence({phase:'before_next_wave', wave:wave + 1, ...pending});
       }
       await gate('arm');
+      if (split && wave === 2) {
+        worker = fairness.startRole('worker');
+        monitor = fairness.monitor(old, worker.at);
+      }
       started.push(now());
       measuring = true;
       const sampling = observe().catch(() => false);
       const offset = parallel * wave;
       const results = await Promise.allSettled(agents.map((agent, i) =>
         exchange(agent, fixtures[offset + i], id => received.set(offset + i, id))));
+      if (worker) evidence({ phase: 'live_launch', backlog: old.size, live: results.length,
+        after_worker_exec_ms: started[wave]! - worker.at, after_worker_spawn_ms: started[wave]! - worker.launched });
       measuring = false;
       await gate('stop');
       attempts.push(...results);
@@ -223,18 +256,23 @@ export async function run64(waveSql: (ids: string[]) => string,
     const containers = snapshot();
     const report = await fetch(`${mock}/evidence`, { signal: AbortSignal.timeout(5000) });
     const upstream = await report.json() as Row;
-    const { traffic, completedChat, spanMs } = JSON.parse(report.headers.get('x-image-traffic') ?? 'null');
+    const { traffic, completedChat, spanMs, gates } = JSON.parse(report.headers.get('x-image-traffic') ?? 'null');
     const chatPosts = traffic['POST /chat/completions'] ?? 0;
     const ok = attempts.flatMap(a => a.status === 'fulfilled' ? [a.value] : []);
     const elapsed = Math.max(0, ...ok.map(a => a.end - start));
     evidence({ phase: 'gated_synthetic_delivery', target: width, warm_responses: ok.length,
       prepare_ms: prepared - began, warmup_ms: start - prepared, elapsed_ms: elapsed,
       upstream_peak: upstream.peak_streams, scenario_total: upstream.accepted_total,
-      traffic, chat_posts: chatPosts, chat_completed: completedChat,
+      traffic, gates, chat_posts: chatPosts, chat_completed: completedChat,
       pg_baseline: idle, pg_samples: samples.length, pg_peak: Math.max(...samples.map(s => s.total)),
       pg_active_peak: Math.max(...samples.map(s => s.active)), containers });
     const failure = attempts.find(a => a.status === 'rejected');
     if (failure) throw failure.reason;
+    if (split) {
+      assert(worker && await worker.ready);
+      assert.deepEqual(gates, Array.from({ length: waves }, () =>
+        ({ required: parallel, admitted: parallel, released: true, failure: null })));
+    }
     assert.equal(upstream.peak_streams, parallel);
     assert.equal(chatPosts, width);
     assert.equal(completedChat, width);
@@ -260,7 +298,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     // Poll only these identities. ACK has no timestamp: report the observation
     // upper bound for the final acknowledged head, not an invented commit time.
     const seen = new Map<string, { revision: string; ms: number }>();
-    const probe = `SELECT json_build_object('id',h.request_id,'revision',h.head_revision::text)
+    const probe = split ? fairness.progressSql(ids) : `SELECT json_build_object('id',h.request_id,'revision',h.head_revision::text)
       FROM request_history_identities h JOIN terminal_projection_outbox t ON t.request_id=h.request_id
       JOIN conversation_projection_outbox c ON c.request_id=h.request_id
       JOIN proxy_operational_terminals o ON o.request_id=h.request_id
@@ -269,18 +307,22 @@ export async function run64(waveSql: (ids: string[]) => string,
         AND t.projected_at IS NOT NULL
         AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
     const background: Row[] = [];
-    for (let attempt = 0; attempt < 90; attempt++) {
+    const deadline = (worker?.at ?? now()) + 180_000;
+    for (let attempt = 0; split ? now() < deadline : attempt < 90; attempt++) {
       const [load] = await pg.query(connections);
       assert(load);
       background.push(load);
       snapshot();
-      const rows = await pg.query(probe);
+      const progress = await pg.query(probe);
+      const rows = monitor ? monitor.tick(progress) : progress;
       for (const row of rows) if (seen.get(row.id)?.revision !== row.revision)
         seen.set(row.id, { revision: row.revision, ms: now() - start });
       if (rows.length === width) break;
-      await delay(2000);
+      await delay(worker && now() - worker.at < 15_000 ? 500 : 2000);
     }
-    evidence({ phase: 'wave_convergence', observed: seen.size, samples: background.length,
+    const current = monitor ? monitor.tick(await pg.query(probe), 'end_of_drain').length : seen.size;
+    evidence({ phase: 'wave_convergence', observed: current, samples: background.length,
+      ...(monitor ? { observed_projection_overlap: monitor.observedOverlap, remaining: width - current } : {}),
       pg_peak: Math.max(...background.map(s => s.total)), pg_active_peak: Math.max(...background.map(s => s.active)),
       cumulative_containers: snapshot() });
     const rows = await pg.query(sql);
@@ -288,12 +330,35 @@ export async function run64(waveSql: (ids: string[]) => string,
     let final: Row[];
     try {
       assertWave(ids, complete, rows);
-      final = await pg.query(probe);
+      const progress = await pg.query(probe);
+      final = monitor ? monitor.tick(progress, 'projected') : progress;
       assert.equal(final.length, width);
+      assert.deepEqual(new Set(final.map(r => r.id)), new Set(ids));
     } catch (error) {
-      if (rows.length === width && rows.every(r => r.finished === true && r.body === true))
+      if (split || (rows.length === width && rows.every(r => r.finished === true && r.body === true)))
         await diagnose('projection_check_failed');
       throw error;
+    }
+    let interleaved = false;
+    if (worker && monitor) {
+      fairness.sameSettlement(old, rows);
+      interleaved = fairness.fairness(old, rows);
+      for (const cohort of ['old', 'live']) {
+        const batch = rows.filter(r => old.has(r.request_id) === (cohort === 'old'));
+        const times = (field: string) => distribution(batch.map(r => r[field]));
+        const observed = now();
+        evidence({ phase: 'worker_cohort', cohort, requests: batch.length,
+          delivery_ms: distribution(ok.filter(r => old.has(r.id) === (cohort === 'old'))
+            .map(r => r.end - launchById.get(r.id)!)),
+          operational_ms: times('operational_ms'), settled_ms: times('settled_ms'),
+          account_ms: times('account_ms'), terminal_ms: times('terminal_ms'), body_ms: times('body_ms'),
+          finished_observed_since_launch_ms: distribution(batch.map(r =>
+            monitor!.finished.get(r.request_id)! - launchById.get(r.request_id)!)),
+          complete_with_ack_observed_since_worker_ms: distribution(batch.map(r => {
+            const first = seen.get(r.request_id);
+            return (first?.revision === r.head ? start + first!.ms : observed) - worker!.at;
+          })) });
+      }
     }
     for (const [wave, at] of started.entries()) {
       const group = rows.filter(r => launchById.get(r.request_id) === at);
@@ -319,14 +384,14 @@ export async function run64(waveSql: (ids: string[]) => string,
     if (profile) await hotspots(pg, 'converged');
     const audited = now();
     // Fixed sample, two lanes at a time. Never let one failure hide the rest.
-    async function sample<T>(read: (lane: number) => Promise<T>) {
+    async function sample<T>(read: (lane: number) => Promise<T>, count = width) {
       const results: PromiseSettledResult<T>[] = [];
-      for (let i = 0; i < width; i += 16)
+      for (let i = 0; i < count; i += 16)
         results.push(...await Promise.allSettled([i, i + 8].map(read)));
       return results;
     }
-    async function diagnose(checkpoint: string) {
-      const samples = await sample(j => diagnosePublished(fixtures[j]!, ok[j]!.id, ok[j]!.body));
+    async function diagnose(checkpoint: string, items = ok) {
+      const samples = await sample(j => diagnosePublished(fixtures[j]!, items[j]!.id, items[j]!.body), items.length);
       for (const [index, result] of samples.entries())
         evidence({ phase: 'wave_detail', checkpoint, lane: index * 8,
           ...(result.status === 'fulfilled' ? result.value : { failed: true }) });
@@ -358,6 +423,12 @@ export async function run64(waveSql: (ids: string[]) => string,
       await delay(Math.min(2000, Math.max(0, 180_000 - (now() - audited))));
     }
     if (!cleared) await diagnose('cleanup_timeout');
+    if (cleared && split) {
+      const before = await pg.query(sql);
+      assertWave(ids, complete, before, 'before_strict_samples');
+      fairness.verifyFinal(before, old, 'before_strict_samples');
+      await fairness.history(pg, before, 'before_strict_samples');
+    }
     const strict = cleared ? await sample(j => verifyImageReadback(fixtures[j]!,
       { verifyPublished: true, waveSnapshot: true }, ok[j]!.id, ok[j]!.body)) : [];
     if (strict.some(r => r.status === 'rejected')) await diagnose('strict_failed');
@@ -385,9 +456,21 @@ export async function run64(waveSql: (ids: string[]) => string,
       strict_passed: strict.filter(r => r.status === 'fulfilled').length, content_and_recheck_ms: now() - audited });
     if (profile) await hotspots(pg, 'rechecked');
     assertWave(ids, complete, recheck, 'burst_recheck');
+    if (monitor) {
+      assert.equal(monitor.tick(await pg.query(probe), 'after_strict_samples').length, width);
+      fairness.verifyFinal(recheck, old, 'after_strict_samples');
+      fairness.sameSettlement(new Map(rows.map(r => [r.request_id, r])), recheck);
+      await fairness.history(pg, recheck, 'after_strict_samples');
+    }
     assert(cleared && recheck.every(r => r.protected === 0 && r.leases_clear === true), 'cleanup incomplete');
     assert(recheck.every(r => r.pending_cleanup === 0), 'staging cleanup incomplete');
     assert(strict.length === 8 * waves && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
+    if (split) {
+      evidence({ phase: 'worker_fairness', revision_sha: process.env.INPUT_SHA,
+        old: old.size, live: width - old.size, drained: recheck.length, strict_samples: strict.length,
+        observed_projection_overlap: monitor?.observedOverlap, interleaved, accepted: interleaved });
+      assert(interleaved, 'the two groups did not overlap in terminal and body completion');
+    }
   } catch (error) {
     // Even a non-200 or truncated stream can already own a durable receipt.
     // Read each known ID exactly once, keeping its original lane/key mapping.

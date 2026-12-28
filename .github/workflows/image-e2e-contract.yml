@@ -7,10 +7,10 @@ on:
         type: boolean
         default: true
       burst_size:
-        description: '16: original full proof; 64: gated synthetic wave, full SQL and 8 content samples'
+        description: 'worker-fairness: 128 deferred + 64 live, one ordinary Worker; 16/64: existing baselines'
         type: choice
-        options: ['16', '64']
-        default: '16'
+        options: ['worker-fairness', '16', '64']
+        default: 'worker-fairness'
       pg_stat_statements:
         description: '64 only: report cumulative PostgreSQL hotspots by fingerprint'
         type: boolean
@@ -27,23 +27,50 @@ jobs:
     timeout-minutes: 30
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
-      IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
+      IMAGE_WORKER_FAIRNESS: ${{ inputs.burst && inputs.burst_size == 'worker-fairness' }}
+      IMAGE_WAVE: ${{ inputs.burst && (inputs.burst_size == 'worker-fairness' && '64' || inputs.burst_size) || '' }}
+      INPUT_SHA: 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
+      INPUT_RUN: '52378892981'
+      INPUT_ID: '18085482462'
+      INPUT_DIGEST: sha256:1da0d0133e633c0ead20f978676f09d573bed71b30c903d5ea339fe0af0876b4
     steps:
+      - name: Reject an ambiguous worker comparison before provisioning
+        if: ${{ inputs.burst_size == 'worker-fairness' && (!inputs.burst || inputs.pg_stat_statements) }}
+        run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Download the verified combined test input
+      - name: Verify the combined producer and immutable artifact identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1
+              and .path == ".github/workflows/image-e2e-contract.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
+              and .status == "completed" and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
+            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("combined-test-input-" + env.INPUT_SHA)
+              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
+              and .digest == env.INPUT_DIGEST'
+      - name: Download the fixed combined test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: combined-test-input-67a0f22cee5412515f09c1a799ae75f0cd82ff4d
-          run-id: 52378892981
+          artifact-ids: ${{ env.INPUT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: ${{ env.INPUT_RUN }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
-      - name: Verify service input against the exact CI merge commit
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
+      - name: Verify both sealed manifests against the combined revision
+        run: |
+          dir="$RUNNER_TEMP/release-service-input"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
       - uses: ./.github/actions/setup-hosted-buildx
       - name: Assemble a local test image without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
@@ -111,8 +138,12 @@ jobs:
           [[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "Local comparison image: $IMAGE"
           history_args=()
+          service_args=()
           if [[ "$HISTORY" == true ]]; then
             history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
+          fi
+          if [[ "$IMAGE_WORKER_FAIRNESS" == true ]]; then
+            service_args=(serve --role gateway)
           fi
           docker run -d --name image-e2e-service --network host \
             "${history_args[@]}" \
@@ -122,16 +153,17 @@ jobs:
             -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
             -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
             -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            "$IMAGE"
+            "$IMAGE" "${service_args[@]}"
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
-          docker logs --tail 40 image-e2e-service
           exit 1
-      - name: Activate the verified empty history reader and start incremental delivery
+      - name: Activate the verified empty history reader
         if: inputs.burst
         env:
           E2E_HISTORY_IMAGE: '1'
         run: |
           node tests/ops/projector-delivery-reader/install.ts
+          # In the fairness case only the ordinary Worker may drain the backlog.
+          if [[ "$IMAGE_WORKER_FAIRNESS" == true ]]; then exit 0; fi
           docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16 >"$RUNNER_TEMP/history-delivery.log" 2>&1 &
           echo "DELIVERY_PID=$!" >> "$GITHUB_ENV"
       - name: Measure concurrent delivery and verify usage, events and published conversations
@@ -139,25 +171,25 @@ jobs:
         if: inputs.burst
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
+        if: ${{ !cancelled() && env.IMAGE_WORKER_FAIRNESS != 'true' && (success() || steps.burst.outcome == 'failure') }}
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify slow object publication preserves complete stream
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
+        if: ${{ !cancelled() && env.IMAGE_WORKER_FAIRNESS != 'true' && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: slow
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify unavailable object publication preserves complete stream
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
+        if: ${{ !cancelled() && env.IMAGE_WORKER_FAIRNESS != 'true' && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify durable retirement through exact receipts and formal session contents
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
+        if: ${{ !cancelled() && env.IMAGE_WORKER_FAIRNESS != 'true' && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_REQUIRE_RETIRED: both
         run: node tests/ops/image-e2e/verify.ts
       - name: Check history process and report batch counts without source contents
-        if: ${{ !cancelled() && inputs.burst }}
+        if: ${{ !cancelled() && inputs.burst && env.IMAGE_WORKER_FAIRNESS != 'true' }}
         run: |
           kill -0 "$DELIVERY_PID"
           grep -Eo '(attempted|acked)=[0-9]+|batch deadline exceeded|delivery deferred' "$RUNNER_TEMP/history-delivery.log" | sort | uniq -c || true
