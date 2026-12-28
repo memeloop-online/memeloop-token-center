@@ -5184,6 +5184,58 @@ async fn independent_body_with_references(with_parent: bool) {
             .fetch_one(&mut *online)
             .await
             .unwrap();
+    // Prepare the actual projected event under the body lock. Check relation
+    // locks before comparing with the deliberately unbounded legacy lookup.
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *same_session)
+        .await
+        .unwrap();
+    let cursor = crate::db::RequestEventCursor {
+        event_id: Uuid::nil().to_string(),
+        event_at: unix_millis(),
+    };
+    let tenant = fixture.key.tenant_id.to_string();
+    let locked = projected_event_draft(
+        &mut same_session,
+        &cursor,
+        &request,
+        &tenant,
+        &key,
+        Some(expected_at),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        projected_event_draft(
+            &mut same_session,
+            &cursor,
+            &request,
+            &tenant,
+            &key,
+            Some(expected_at ^ 1),
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "a different millisecond in the same partition cannot use the terminal fallback"
+    );
+    let leaves: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT l.relation) FROM pg_locks l JOIN pg_inherits i ON i.inhrelid=l.relation
+         WHERE l.pid=pg_backend_pid() AND l.granted AND i.inhparent='request_records'::regclass",
+    )
+    .fetch_one(&mut *same_session)
+    .await
+    .unwrap();
+    assert_eq!(leaves, 1, "projected event scanned another request day");
+    let ordinary = projected_event_draft(&mut same_session, &cursor, &request, &tenant, &key, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(locked).unwrap(),
+        serde_json::to_value(ordinary).unwrap()
+    );
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
             .bind(format!("{key}:independent-body"))
