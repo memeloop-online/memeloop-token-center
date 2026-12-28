@@ -408,8 +408,12 @@ mod tests {
             .execute(&old.pool)
             .await
             .unwrap();
+        // A serving connection pins 178 on open. Upgrade separately, then
+        // verify a fresh runtime while the old writer is still connected.
+        let migrator = Database::connect_for_migration(&url, 1).await.unwrap();
+        migrator.migrate().await.unwrap();
+        migrator.close().await;
         let db = Database::connect_with_max(&url, 1).await.unwrap();
-        db.migrate().await.unwrap();
         assert_eq!(db.schema_track.get(), Some(&SchemaTrack::Linear179));
         assert!(db.supports_request_bound_receipt());
         sqlx::query(sqlx::AssertSqlSafe(legacy_insert))
