@@ -2364,7 +2364,11 @@ async fn source_contract(database_url: String) {
             .execute(&fixture.state.db.pool)
             .await
             .unwrap();
-            assert_eq!(removed.rows_affected(), 1, "gateway registered the original");
+            assert_eq!(
+                removed.rows_affected(),
+                1,
+                "gateway registered the original"
+            );
             sqlx::query("DELETE FROM archive_staging_attempts WHERE attempt_id = $1")
                 .bind(fixture.request_id.to_string())
                 .execute(&fixture.state.db.pool)
