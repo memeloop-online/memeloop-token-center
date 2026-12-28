@@ -614,9 +614,11 @@ async fn sqlite_exact_finished_recovery() {
 }
 
 #[tokio::test]
-#[ignore = "dedicated PostgreSQL workflow"]
 async fn postgres_exact_finished_recovery() {
-    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
+        return;
+    };
     let isolated = PostgresTestDatabase::create(&url).await;
     exact_finished(Database::connect(isolated.url()).await.unwrap()).await;
     isolated.cleanup().await;
