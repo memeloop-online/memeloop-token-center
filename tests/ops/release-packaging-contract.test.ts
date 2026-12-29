@@ -142,11 +142,13 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(api['runs-on'], 'ubuntu-latest');
   assert.doesNotMatch(JSON.stringify(api), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh/);
   assert.equal(api.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
-  const web = jobs['web-e2e']!;
-  assert.equal(web['runs-on'], 'ubuntu-latest');
-  assert.doesNotMatch(JSON.stringify(web), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh|local-debian-tools/);
-  assert.equal(web.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
-  const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser'];
+  for (const name of ['web-e2e', 'web-browser']) {
+    const web = jobs[name]!;
+    assert.equal(web['runs-on'], 'ubuntu-latest');
+    assert.doesNotMatch(JSON.stringify(web), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh|local-debian-tools/);
+    assert.equal(web.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
+  }
+  const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts'];
   const selector = jobs['rust-suite']!['runs-on']!;
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
   for (const key of downstreamChecks) {
@@ -201,10 +203,12 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(runner('push', master, repo, 'User', 'external/fork'), 'ubuntu-latest');
   assert.equal(jobs.web, undefined, 'Web results must not require a separate runner');
   const browser = jobs['web-browser']!;
+  assert.equal(browser.needs, 'changes');
   assert.equal(browser.strategy?.matrix, undefined);
   assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-contracts-${{ github.sha }}');
   const browserContracts = browser.steps!.find(step => step.name === 'Run browser-backed web contracts');
   assert.ok(browserContracts);
+  assert.equal(browserContracts.run, 'MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts');
   assert.equal(browserContracts['continue-on-error'], undefined);
   const uploads = browser.steps!.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(uploads.length, 1);
@@ -223,12 +227,7 @@ test('both web checks use locked Chromium and hosted E2E retains the OIDC certif
     assert.equal(preparation.length, 1);
     assert.equal(preparation[0]!['timeout-minutes'], 15);
     const index = steps.indexOf(preparation[0]!);
-    if (job === 'web-browser') {
-      const tools = steps[index - 1]!;
-      assert.equal(tools.uses, './.github/actions/local-debian-tools');
-      assert.equal(tools.if, "runner.environment == 'self-hosted'");
-      assert.equal(tools.with?.profile, 'browser');
-    } else {
+    if (job === 'web-e2e') {
       const tools = steps[index + 1]!;
       assert.equal(tools.if, undefined);
       assert.equal(tools['continue-on-error'], undefined);
@@ -400,6 +399,7 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
     assert.equal(inputs['sparse-checkout'], '${{ env.CI_SOURCE_PATHS }}', name);
   }
   assert.ok(jobs['signed-host-contracts']?.steps?.some(step => step.run?.includes('git rev-parse HEAD')));
+  assert.equal(checkout('web-browser')['fetch-depth'], 2);
   const api = checkout('api-contract');
   assert.equal(api['sparse-checkout-cone-mode'], false);
   assert.deepEqual(String(api['sparse-checkout']).trim().split('\n'), [
@@ -516,7 +516,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.doesNotMatch(probe, /MTC_CI_PUT_UNAVAILABLE/);
   assert.ok(restoreScript.trimEnd().endsWith('mv -T "$stage" "$GITHUB_WORKSPACE"'));
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const consumers = ['web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
+  const consumers = ['signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
@@ -550,7 +550,6 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     assert.deepEqual(restore?.env, { SOURCE_SHA256: '${{ steps.source-internal.outputs.sha256 }}' });
     assert.equal(restore?.id, 'source-restore');
     assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
-    if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
     assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
     assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
     assert.equal(fallback?.if, "steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'");

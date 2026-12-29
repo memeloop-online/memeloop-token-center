@@ -8,6 +8,7 @@ mod recovery_object_proxy {
             assert!(prefix.starts_with('/') && prefix.len() > 1);
             let mut faults = self.state.faults.lock().unwrap();
             if enabled {
+                self.state.failed_raw_put.send_replace(None);
                 faults.put_prefixes.insert(prefix.to_owned());
             } else {
                 // Arm observation atomically with lifting the fault. A PUT may
@@ -17,7 +18,14 @@ mod recovery_object_proxy {
                 faults.observed_puts = Some((prefix.to_owned(), observed));
             }
         }
-        pub(crate) async fn wait_for_raw_puts(&self, id: uuid::Uuid) {
+        pub(crate) async fn wait_for_failed_raw_put(&self) {
+            let mut failed = self.state.failed_raw_put.subscribe();
+            failed
+                .wait_for(Option::is_some)
+                .await
+                .expect("raw fault observer closed");
+        }
+        pub(crate) async fn wait_for_raw_puts(&self, id: uuid::Uuid, phase: &mut &'static str) {
             let observed = self
                 .state
                 .faults
@@ -27,10 +35,23 @@ mod recovery_object_proxy {
                 .as_ref()
                 .map(|(_, paths)| paths.subscribe());
             if let Some(mut paths) = observed {
+                assert_eq!(
+                    *self.state.failed_raw_put.borrow(),
+                    Some(id),
+                    "503 must affect this request's raw root"
+                );
                 let request = format!("{id}/request.json");
                 let response = format!("{id}/response.json");
                 paths
-                    .wait_for(|seen| seen.contains(&request) && seen.contains(&response))
+                    .wait_for(|seen| {
+                        *phase = match (seen.contains(&request), seen.contains(&response)) {
+                            (false, false) => "waiting for both raw PUTs",
+                            (false, true) => "waiting for request PUT",
+                            (true, false) => "waiting for response PUT",
+                            (true, true) => return true,
+                        };
+                        false
+                    })
                     .await
                     .expect("raw publication observer closed");
             }
@@ -112,13 +133,10 @@ async fn fail_customer_publication(world: &mut TokenCenterWorld) {
 async fn response_survives_publication_failure(world: &mut TokenCenterWorld) {
     assert_eq!(world.status, Some(StatusCode::OK));
     assert_eq!(world.response["choices"][0]["message"]["content"], "hello");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while world.recovery.as_ref().unwrap().proxy.failed_puts() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("real object PUT must fail at least once");
+    let proxy = &world.recovery.as_ref().unwrap().proxy;
+    tokio::time::timeout(Duration::from_secs(10), proxy.wait_for_failed_raw_put())
+        .await
+        .expect("real raw root PUT must fail at least once");
 }
 
 #[when("object publication recovers")]
