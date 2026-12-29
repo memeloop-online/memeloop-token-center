@@ -78,6 +78,10 @@ async fn three_role_contract() {
         &control.upstream_quota,
         &worker.upstream_quota
     ));
+    assert!(!Arc::ptr_eq(
+        &gateway.upstream_quota,
+        &worker.upstream_quota
+    ));
     let tenant = "oauth-role-fixture";
     let mut ids = Vec::new();
     for (name, driver) in [
@@ -193,6 +197,32 @@ async fn three_role_contract() {
         })
         .await
         .unwrap();
+    // Check both initial generations through the independent, lazy producer
+    // pools before their first timed write contends for SQLite's one writer.
+    for (producer, id) in [(&gateway, ids[0]), (&control, ids[1])] {
+        let context = producer
+            .routing_persistence_db
+            .probe_account_context(id)
+            .await
+            .unwrap();
+        assert_eq!(context.credential_generation, 1);
+    }
+    // Use the worker's catalog rather than rebuilding every provider schema
+    // on each poll of the same current-thread runtime as both publishers.
+    let candidates = async || {
+        worker
+            .routing_persistence_db
+            .oauth_refresh_candidates_for_catalog(
+                crate::db::unix_millis(),
+                100,
+                &mut crate::db::OAuthScanCursor::default(),
+                20,
+                &worker.providers,
+            )
+            .await
+            .unwrap()
+    };
+    assert!(candidates().await.is_empty());
     let (stop, shutdown) = watch::channel(false);
     // Same role lifecycle as serve, with distinct process-local state. No test
     // calls flush and no gateway/control role runs the OAuth refresh worker.
@@ -235,21 +265,24 @@ async fn three_role_contract() {
             .unwrap();
     assert_eq!(body["error_code"], "quota_not_authorized");
     eprintln!("control bearer rejection delivered");
+    let mut published = [false; 2];
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let candidates = worker
-                .db
-                .list_managed_oauth_refresh_candidates(crate::db::unix_millis(), 20)
-                .await
-                .unwrap();
-            if candidates.len() == 2 && ids.iter().all(|id| candidates.contains(&(*id, 1))) {
+            let rows = candidates().await;
+            published = [ids[0], ids[1]].map(|id| rows.contains(&(id, 1)));
+            if rows.len() == 2 && published == [true, true] {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("both producer roles must publish without a manual flush");
+    .unwrap_or_else(|_| {
+        panic!(
+            "both producer roles must publish without a manual flush: gateway={}, control={}",
+            published[0], published[1]
+        )
+    });
     let worker_task = spawn_fixture_role(
         worker.clone(),
         RuntimeRole::Worker,

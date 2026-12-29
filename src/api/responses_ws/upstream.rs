@@ -236,16 +236,36 @@ pub(in crate::api) async fn send(
         .map_err(|_| "websocket_delivery_unknown")
 }
 
-pub(in crate::api) async fn read<E>(
-    socket: &mut (impl futures_util::Stream<Item = Result<Message, E>> + Unpin),
-) -> std::io::Result<serde_json::Value> {
+pub(in crate::api) async fn read(
+    socket: &mut (
+             impl futures_util::Stream<Item = tokio_tungstenite::tungstenite::Result<Message>> + Unpin
+         ),
+) -> Result<serde_json::Value, &'static str> {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(frame))) => {
-                return super::parse_unique_json(frame.as_bytes()).map_err(std::io::Error::other);
+                return super::parse_unique_json(frame.as_bytes()).map_err(|_| "invalid_json");
             }
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            _ => return Err(std::io::Error::other("websocket_stream_interrupted")),
+            None => return Err("eof"),
+            Some(Ok(Message::Close(_))) => return Err("close_frame"),
+            Some(Ok(_)) => return Err("unexpected_frame"),
+            Some(Err(error)) => {
+                return Err(match error {
+                    Error::Io(error) => match error.kind() {
+                        std::io::ErrorKind::ConnectionReset => "connection_reset",
+                        std::io::ErrorKind::UnexpectedEof => "unexpected_eof",
+                        std::io::ErrorKind::TimedOut => "timeout",
+                        _ => "io",
+                    },
+                    Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => "missing_close",
+                    Error::Protocol(_) => "protocol",
+                    Error::Capacity(_) => "capacity",
+                    Error::ConnectionClosed | Error::AlreadyClosed => "closed",
+                    _ => "other",
+                });
+            }
         }
     }
 }
@@ -254,6 +274,22 @@ pub(in crate::api) async fn read<E>(
 mod tests {
     use super::*;
     use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+
+    #[tokio::test]
+    async fn read_failure_classes_do_not_include_frame_or_error_text() {
+        use futures_util::stream;
+        use tokio_tungstenite::tungstenite::Error;
+        for (frame, class) in [
+            (Ok(Message::Close(None)), "close_frame"),
+            (Ok(Message::Binary("private".into())), "unexpected_frame"),
+            (Ok(Message::Text("private".into())), "invalid_json"),
+            (Err(Error::Io(std::io::Error::other("private"))), "io"),
+        ] {
+            let mut frames = stream::iter([Ok(Message::Ping(Default::default())), frame]);
+            assert_eq!(read(&mut frames).await.unwrap_err(), class);
+            assert_eq!(read(&mut frames).await.unwrap_err(), "eof");
+        }
+    }
 
     async fn pair() -> (Socket<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (client, server) = duplex(1024);

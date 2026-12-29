@@ -16,6 +16,26 @@ enum StagingOrigin {
     PublishedBareRequest { digest: String },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RawBinding {
+    Bound,
+    Rejected,
+    Busy { already_bound: bool },
+}
+
+impl RawBinding {
+    pub(crate) fn is_bound(&self) -> bool {
+        matches!(self, Self::Bound)
+    }
+
+    pub(crate) fn busy_locator_match(&self) -> Option<bool> {
+        match self {
+            Self::Busy { already_bound } => Some(*already_bound),
+            Self::Bound | Self::Rejected => None,
+        }
+    }
+}
+
 /// Supply either a live archive claim or the reviewed legacy snapshot digest.
 /// A gap is represented by its original nullable SQL value.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -436,8 +456,10 @@ impl Database {
         side: &str,
         object: &crate::archive::CasArchiveObject,
     ) -> Result<bool, AppError> {
-        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
-            .await
+        Ok(self
+            .bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
+            .await?
+            .is_bound())
     }
 
     pub(crate) async fn bind_raw_capture_for_archive(
@@ -447,7 +469,7 @@ impl Database {
         side: &str,
         object: &crate::archive::CasArchiveObject,
         owner: Uuid,
-    ) -> Result<bool, AppError> {
+    ) -> Result<RawBinding, AppError> {
         self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, Some(owner))
             .await
     }
@@ -459,7 +481,7 @@ impl Database {
         side: &str,
         object: &crate::archive::CasArchiveObject,
         owner: Option<Uuid>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<RawBinding, AppError> {
         let archive = self.body_archive()?;
         let (effective, published) = match archive
             .verified_published_raw_capture(tenant_id, request_id, side, object)
@@ -521,14 +543,14 @@ impl Database {
                                 &old,
                                 &effective.blake3_digest,
                             ) else {
-                                return Ok(false);
+                                return Ok(RawBinding::Rejected);
                             };
                             proof
                         }
-                        None => return Ok(false),
+                        None => return Ok(RawBinding::Rejected),
                     };
                     if !staging.validates_owner(request_id)? {
-                        return Ok(false);
+                        return Ok(RawBinding::Rejected);
                     }
                     // A recovered request has a verified CAS root and a bound
                     // receipt, but its interrupted staging PUT may never have
@@ -553,7 +575,7 @@ impl Database {
                             staging,
                         })
                     } else {
-                        return Ok(false);
+                        return Ok(RawBinding::Rejected);
                     }
                 } else {
                     None
@@ -591,25 +613,45 @@ impl Database {
                 DatabaseBackend::PostgreSql => " FOR UPDATE OF r, o SKIP LOCKED",
                 DatabaseBackend::Sqlite => "",
             };
-            let fenced = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT r.{column} AS locator FROM request_records r
-                 JOIN conversation_projection_outbox o ON o.request_id=r.id AND o.tenant_id=r.tenant_id
-                 WHERE r.id=$1 AND r.tenant_id=$2 AND o.projected_at IS NULL
-                   AND COALESCE(o.terminal_lease_owner,o.lease_owner)=$3
-                   AND COALESCE(o.terminal_lease_expires_at,o.lease_expires_at)>$4
-                   AND (CAST($5 AS TEXT) IS NULL OR o.key_id=$5){}{lock}",
-                partition.qualified()
-            )))
-            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
-            .bind(request_id.to_string())
-            .bind(tenant_id.to_string())
-            .bind(owner.to_string())
-            .bind(unix_millis())
-            .bind(legacy.as_ref().map(|proof| proof.key_id.as_str()))
-            .fetch_optional(&mut *transaction)
-            .await?;
+            let fence = |lock: &str| {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT r.{column} AS locator FROM request_records r
+                     JOIN conversation_projection_outbox o ON o.request_id=r.id AND o.tenant_id=r.tenant_id
+                     WHERE r.id=$1 AND r.tenant_id=$2 AND o.projected_at IS NULL
+                       AND COALESCE(o.terminal_lease_owner,o.lease_owner)=$3
+                       AND COALESCE(o.terminal_lease_expires_at,o.lease_expires_at)>$4
+                       AND (CAST($5 AS TEXT) IS NULL OR o.key_id=$5){}{lock}",
+                    partition.qualified()
+                )))
+                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+                .bind(request_id.to_string())
+                .bind(tenant_id.to_string())
+                .bind(owner.to_string())
+                .bind(unix_millis())
+                .bind(legacy.as_ref().map(|proof| proof.key_id.as_str()))
+            };
+            let fenced = fence(lock).fetch_optional(&mut *transaction).await?;
             let Some(row) = fenced else {
-                return Ok(false);
+                if !matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    return Ok(RawBinding::Rejected);
+                }
+                // SKIP LOCKED can leave a partial join lock. Drop it before
+                // distinguishing contention from an expired/replaced claim.
+                transaction.rollback().await?;
+                if let Some(row) = fence("").fetch_optional(&self.pool).await? {
+                    let locator: Option<String> = row.try_get("locator")?;
+                    let already_bound = locator.as_ref() == Some(&effective.object_locator);
+                    let unchanged = match &legacy {
+                        Some(proof) => locator.as_ref() == Some(&proof.staging.hold.old_locator),
+                        None => locator.as_deref().is_none_or(|old| {
+                            old.is_empty() || old == format!("gap://{request_id}/{side}")
+                        }),
+                    };
+                    if already_bound || unchanged {
+                        return Ok(RawBinding::Busy { already_bound });
+                    }
+                }
+                return Ok(RawBinding::Rejected);
             };
             // A live worker lease excludes this row from the wake-up UPDATE.
             // Recheck the pointer under lock even on the second publication pass.
@@ -618,7 +660,7 @@ impl Database {
                     == Some(&effective.object_locator)
             {
                 transaction.commit().await?;
-                return Ok(true);
+                return Ok(RawBinding::Bound);
             }
         }
         let partition = partition.predicate();
@@ -645,13 +687,13 @@ impl Database {
                 .await?
                 .is_none()
             {
-                return Ok(false);
+                return Ok(RawBinding::Rejected);
             }
             if !Self::hold_verified_legacy_staging(&mut transaction, request_id, &proof.staging)
                 .await?
             {
                 transaction.rollback().await?;
-                return Ok(false);
+                return Ok(RawBinding::Rejected);
             }
         }
         let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}")))
@@ -693,7 +735,7 @@ impl Database {
         };
         if !bound {
             transaction.rollback().await?;
-            return Ok(false);
+            return Ok(RawBinding::Rejected);
         }
         super::requests::conversations::wake_session_body_archive_in_transaction(
             &mut transaction,
@@ -701,7 +743,7 @@ impl Database {
         )
         .await?;
         transaction.commit().await?;
-        Ok(true)
+        Ok(RawBinding::Bound)
     }
 
     /// Rebind only the reviewed request after independently checking both
