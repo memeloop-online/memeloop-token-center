@@ -2,6 +2,7 @@ use super::super::*;
 use super::terminal_recovery::{NO_UNKNOWN_SETTLEMENT, SUCCESS_FACT_MATCH};
 use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
+mod account_wave;
 mod queued_notification;
 
 pub(super) const TERMINAL_FACT_SELECT: &str =

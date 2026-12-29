@@ -1484,7 +1484,7 @@ async fn process_terminal_batch(
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
     tracing::debug!(%lease_owner, stage = "claim_start", "terminal statistics write stage");
-    let tasks = match state
+    let mut tasks = match state
         .db
         .claim_terminal_batch(lease_owner, limit, facts_only)
         .await
@@ -1501,6 +1501,10 @@ async fn process_terminal_batch(
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
         elapsed_ms = started.elapsed().as_millis() as u64, "terminal statistics write stage");
     let claim_ms = started.elapsed().as_millis() as u64;
+    let account_wave = state
+        .db
+        .prepare_ordered_account_wave(lease_owner, &mut tasks, &mut batch)
+        .await;
     let concurrency = if facts_only { tasks.len().max(1) } else { 1 };
     let writes = stream::iter(tasks).map(|claim| async move {
         let request_id = claim.request_id;
@@ -1527,7 +1531,7 @@ async fn process_terminal_batch(
     }
     // Nonempty batches emit one bounded diagnostic; idle passes stay silent.
     if batch.attempted > 0 {
-        tracing::info!(facts_only, concurrency, claim_ms, claimed = batch.attempted, projected = batch.projected,
+        tracing::info!(facts_only, concurrency, claim_ms, account_wave, claimed = batch.attempted, projected = batch.projected,
             deferred = batch.deferred, failed = batch.failed,
             cursor_busy = batch.cursor_busy, events_pending = batch.events_pending,
             batch_wall_ms = batch_started.elapsed().as_millis() as u64,

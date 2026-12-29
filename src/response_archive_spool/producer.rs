@@ -1882,9 +1882,9 @@ async fn publish_captured_response(
         .bind_raw_capture(identity.tenant_id, identity.request_id, "response", &object)
         .await
     {
-        // The immutable root is already the durable authority. The body
-        // worker retries relational binding from that root; a metadata outage
-        // must not relabel this complete original as a failed capture.
+        // The root remains authoritative on a metadata outage. A body worker
+        // can repair the pointer only for requests with a conversation task;
+        // this one-shot writer must not opt into skipping a locked row.
         tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),
             "raw response root awaits relational archive");
     }

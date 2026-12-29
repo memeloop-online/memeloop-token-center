@@ -410,7 +410,7 @@ pub(crate) fn capture(
         let mut db = background.persistence_db.clone();
         loop {
             db.refresh_closed_persistence_pool();
-            let result: Result<(), AppError> = async {
+            let result = async {
                 if durable.is_none() {
                     let staging_key =
                         background
@@ -453,23 +453,26 @@ pub(crate) fn capture(
                     .await?;
                 // The original bytes and admission credit are no longer needed.
                 drop(source.take());
-                if !matches!(
+                if matches!(
                     settlement,
                     crate::archive::RawPublicationSettlement::Retired { .. }
                 ) {
-                    db.bind_raw_capture(
-                        identity.tenant_id,
-                        identity.request_id,
-                        purpose.as_str(),
-                        reference,
-                    )
-                    .await?;
+                    return Ok(None);
                 }
-                Ok(())
+                db.try_bind_buffered_raw_capture(
+                    identity.tenant_id,
+                    identity.request_id,
+                    purpose.as_str(),
+                    reference,
+                )
+                .await
+                .map(Some)
             }
             .await;
             match result {
-                Ok(()) => break,
+                // Retain the durable reference, not a SQL lock or a failure gap.
+                Ok(Some(binding)) if binding.busy_locator_match().is_some() => {}
+                Ok(_) => break,
                 Err(error) => {
                     background.persistence.record_failure_gap();
                     tracing::warn!(request_id = %identity.request_id, error_category = error.diagnostic_category(),

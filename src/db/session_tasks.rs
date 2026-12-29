@@ -195,7 +195,22 @@ impl Database {
                         "CASE WHEN json_valid(labels_json) THEN json_extract(labels_json,'$.mtc_session_identity_source') END"
                     }
                 };
-                include_str!("session_tasks/thread_usage.sql")
+                // Only a single bound pair can omit both identities from every row.
+                let (statement, member_key) = if key.is_some() && batch.len() == 1 {
+                    (include_str!("session_tasks/thread_usage_scoped.sql"), "$2")
+                } else {
+                    (include_str!("session_tasks/thread_usage.sql"), "i.key_id")
+                };
+                statement
+                    .replace(
+                        "__eligible_request__",
+                        include_str!("session_tasks/eligible_request.sql"),
+                    )
+                    .replace("__member_key__", member_key)
+                    .replace(
+                        "__usage_totals__",
+                        include_str!("session_tasks/usage_totals.sql"),
+                    )
                     .replace("__identity_source__", source)
                     .replace("__threads__", &placeholders)
             } else {
