@@ -49,10 +49,14 @@ async function verifySelfThread(page: import('playwright').Page) {
       }
       usageReads++;
       if (usageReads <= 2) return route.fulfill({ status: usageReads === 1 ? 504 : 503, json: {} });
+      const allUnknown = usageReads === 4;
       return route.fulfill({ json: { sessions: [], thread_usage: [{
-        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 3, requests: 1,
-        failed_unknown_requests: 1,
-        input_tokens: 42, output_tokens: 12, cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000,
+        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: usageReads === 3 ? 3 : 2,
+        ...(allUnknown
+          ? { requests: 0, failed_unknown_requests: 2, input_tokens: 0, output_tokens: 0,
+            cached_input_tokens: 0, cache_write_tokens: 0, last_activity_at: null }
+          : { requests: 1, failed_unknown_requests: 1, input_tokens: 42, output_tokens: 12,
+            cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000 }),
       }] } });
     }
     if (url.pathname === '/self/v1/sessions/history') {
@@ -107,6 +111,27 @@ async function verifySelfThread(page: import('playwright').Page) {
   assert.equal(pages.length, 2);
   assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
   assert.equal(await region.locator('.session-detail select').inputValue(), older.request_id);
+  const refreshThread = region.getByRole('button', { name: 'Refresh thread', exact: true });
+  await refreshThread.click();
+  await region.getByText('Failed requests with unknown usage: 2. Excluded from the total.', { exact: true }).waitFor();
+  await region.getByText('Thread usage is unavailable. This does not mean zero usage.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Metered tokens for the whole thread:/).count(), 0);
+  assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(latest)),
+    refreshThread.click(),
+  ]);
+  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).count(), 0);
+  await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
+  await region.getByText(/^Requests listed: 2\./).waitFor();
+  assert.equal(await region.getByText(/^Request history and session totals are out of sync/).count(), 0);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
+    region.getByRole('button', { name: 'Previous request', exact: true }).click(),
+  ]);
   await page.evaluate(path => {
     const original = window.fetch;
     window.fetch = async (input, init) => {

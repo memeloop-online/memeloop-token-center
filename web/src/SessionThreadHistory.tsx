@@ -87,7 +87,7 @@ export function SessionThreadHistory({ reader, threadId, origin, anchorTime, chi
         <div>{t('sessions.threadUsage', { input: number(usage.input_tokens), output: number(usage.output_tokens) })}</div>
       </> : <div role="status">{t(result === 'loading' ? 'common.loading'
         : result === 'empty' ? 'sessions.threadNoRecords'
-        : usage?.requests === 0 ? 'sessions.threadAwaiting' : 'sessions.threadUnknown')}</div>}
+        : usage?.requests === 0 && remaining > 0 ? 'sessions.threadAwaiting' : 'sessions.threadUnknown')}</div>}
       {usage && <>
         <div>{t('sessions.threadCoverage', {
           observed: number(usage.observed_requests), requests: number(usage.requests), clusters: number(usage.clusters),
