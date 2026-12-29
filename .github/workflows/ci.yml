@@ -985,7 +985,7 @@ jobs:
             # Keep a single filter: nextest 0.9.87 drops skip-only exact names.
             filter='not (binary(=cucumber) or binary(=archive_s3))'
             while IFS= read -r name; do
-              filter+=" and not (binary(=memeloop-token-center) and test(=$name))"
+              filter+=" and not (binary(=memeloop_token_center) and test(=$name))"
             done <<< "$HOSTED_PROXY_CASES"
             # Keep real elapsed-time coverage on release tags and manual runs.
             if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
