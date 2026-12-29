@@ -38,8 +38,9 @@ runs:
           `registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`,
           `host=${version.match(/^host: (\S+)/m)[1]}\n`
         ].join('\n'));
+    # Only the designated writer needs the full registry for its locked refresh.
     - id: registry
-      if: runner.environment == 'self-hosted'
+      if: runner.environment == 'self-hosted' && steps.arc.outputs.writer == 'true'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       env:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
@@ -49,10 +50,10 @@ runs:
           ~/.cargo/registry/cache
         key: ${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
         restore-keys: ${{ steps.arc.outputs.registry }}
-    # Never retry the full blob. An exact hit can seed the independent index
-    # on master without downloading it. Keep a usable prefix restore intact.
+    # Readers restore just the sparse index. A writer with a restored registry
+    # already has the index and only needs to check whether it should seed it.
     - id: index
-      if: runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')
+      if: runner.environment == 'self-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       env:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
