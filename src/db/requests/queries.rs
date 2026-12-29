@@ -48,7 +48,7 @@ impl PortableRequestListQuery {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestListFilter {
     pub limit: i64,
     /// Internal-only request for one bounded lookahead row. This keeps the
@@ -77,6 +77,29 @@ pub struct RequestListFilter {
     /// Strict, schema-backed predicates submitted by the professional filter
     /// builder.  They are adapted through a closed SQL-column allow-list.
     pub typed_ast: Option<TypedFilterAst>,
+}
+
+impl RequestListFilter {
+    // A sparse tenant, a filter or a cursor must never lose earlier history.
+    fn recent_operator_page(&self, now: i64) -> Option<Self> {
+        let mut first = Self {
+            limit: self.limit,
+            lookahead: true,
+            typed_ast: self.typed_ast.as_ref().map(|_| TypedFilterAst::default()),
+            ..Self::default()
+        };
+        if self != &first || self.limit <= 0 || self.limit == i64::MAX {
+            return None;
+        }
+        const DAY: i64 = 86_400_000;
+        first.from_created_at = Some(
+            now.div_euclid(DAY)
+                .saturating_sub(1)
+                .saturating_mul(DAY)
+                .max(0),
+        );
+        Some(first)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -659,6 +682,18 @@ impl Database {
     ) -> Result<Vec<RequestView>, AppError> {
         validate_request_filter(filter)?;
         let scope = tenant.map_or(RequestListScope::Global, RequestListScope::Tenant);
+        if matches!(self.backend, DatabaseBackend::PostgreSql)
+            && let Some(recent) = filter.recent_operator_page(unix_millis())
+        {
+            let query = build_request_list_query_with_partition(scope, &recent, None, true);
+            let rows = self.fetch_request_rows(query).await?;
+            // The bound applies to all three sources before sorting. A full
+            // page, including lookahead, proves no older row can displace it.
+            // Otherwise discard it entirely, never splice two snapshots.
+            if rows.len() as i64 > filter.limit {
+                return self.request_rows_with_egress(rows).await;
+            }
+        }
         self.fetch_request_list(build_request_list_query(scope, filter))
             .await
     }
@@ -667,6 +702,14 @@ impl Database {
         &self,
         query: PortableRequestListQuery,
     ) -> Result<Vec<RequestView>, AppError> {
+        let rows = self.fetch_request_rows(query).await?;
+        self.request_rows_with_egress(rows).await
+    }
+
+    async fn fetch_request_rows(
+        &self,
+        query: PortableRequestListQuery,
+    ) -> Result<Vec<AnyRow>, AppError> {
         // Both drivers accept `$N`. Native PostgreSQL point reads have one
         // statement shape per UTC partition day.
         let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
@@ -676,7 +719,13 @@ impl Database {
                 RequestListBind::Text(value) => statement.bind(value),
             };
         }
-        let rows = statement.fetch_all(&self.pool).await?;
+        Ok(statement.fetch_all(&self.pool).await?)
+    }
+
+    async fn request_rows_with_egress(
+        &self,
+        rows: Vec<AnyRow>,
+    ) -> Result<Vec<RequestView>, AppError> {
         let mut native_ids = Vec::new();
         let mut native_indices = Vec::new();
         for (index, row) in rows.iter().enumerate() {
@@ -1454,6 +1503,13 @@ fn build_request_list_query_with_partition(
         && let Some(identity) = identity.filter(|identity| identity.source == "native")
     {
         query.push(&Database::native_day_guard(identity.created_at));
+    } else if prune_postgres
+        && identity.is_none()
+        && let Some(start) = filter.from_created_at
+    {
+        // The server's UTC day is constant across a day of homepage reads.
+        // Prune at plan time even when PostgreSQL reuses a generic plan.
+        query.push(&format!(" AND r.created_at >= {start}"));
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);

@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn first_operator_page_prunes_only_older_days_in_every_source() {
+    const DAY: i64 = 86_400_000;
+    let first = RequestListFilter {
+        limit: 100,
+        lookahead: true,
+        typed_ast: Some(TypedFilterAst::default()),
+        ..Default::default()
+    };
+    let recent = first.recent_operator_page(3 * DAY).unwrap();
+    assert_eq!(recent.from_created_at, Some(2 * DAY));
+    assert_eq!(recent, first.recent_operator_page(4 * DAY - 1).unwrap());
+    assert_eq!(recent.to_created_at, None);
+    for scope in [
+        RequestListScope::Global,
+        RequestListScope::Tenant("default"),
+    ] {
+        let query = build_request_list_query_with_partition(scope, &recent, None, true);
+        assert!(query.statement.contains("AND r.created_at >= 172800000"));
+        assert_eq!(
+            query
+                .binds
+                .iter()
+                .filter(|b| **b == RequestListBind::I64(2 * DAY))
+                .count(),
+            3
+        );
+        assert_eq!(
+            query
+                .binds
+                .iter()
+                .filter(|b| **b == RequestListBind::I64(101))
+                .count(),
+            4
+        );
+        assert!(
+            !build_request_list_query(scope, &first)
+                .statement
+                .contains("172800000")
+        );
+    }
+    for other in [
+        RequestListFilter {
+            lookahead: false,
+            ..first.clone()
+        },
+        RequestListFilter {
+            before_created_at: Some(3 * DAY),
+            before_id: Some(Uuid::nil()),
+            ..first.clone()
+        },
+        RequestListFilter {
+            key_id: Some(Uuid::nil()),
+            ..first.clone()
+        },
+        RequestListFilter {
+            from_created_at: Some(0),
+            ..first.clone()
+        },
+    ] {
+        assert!(other.recent_operator_page(3 * DAY).is_none());
+    }
+}
+
+#[test]
 fn operator_typed_page_only_joins_filter_dependencies_before_limit() {
     use crate::filter_ast::TypedFilterCondition;
     let page = |ast| {
@@ -50,6 +114,16 @@ fn operator_typed_page_only_joins_filter_dependencies_before_limit() {
             ..Default::default()
         };
         ast.validate().unwrap();
+        assert!(
+            RequestListFilter {
+                limit: 100,
+                lookahead: true,
+                typed_ast: Some(ast.clone()),
+                ..Default::default()
+            }
+            .recent_operator_page(1_800_000_000_000)
+            .is_none()
+        );
         let sql = page(Some(ast)).statement;
         // One display join always remains after each bounded source.
         assert_eq!(
