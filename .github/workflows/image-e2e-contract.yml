@@ -16,17 +16,17 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
       DOCKER_BUILD_SUMMARY: 'false'
       # Both synthetic merges must have this first parent. A changes only CI and tests.
-      BASE_SHA: 'ce2cbdd31cf52efbc732b9306f9f093a1a1aa8bc'
-      A_SHA: '72cad269fa81b1aec8c5cdfc92f17ac96777d8b0'
-      A_RUN: '52422519687'
-      A_ID: '18104307553'
-      A_DIGEST: 'sha256:30837ba368439d561ac602889cc5ddff491b4c05b3bad02f641c212654622810'
-      # B: day-scoped point reads and borrowed decoding, ordinary polling.
+      BASE_SHA: '67fb92f3e7155c20d13c8d21d6344efca2253f1b'
+      A_SHA: '13eef9f619d7915fadfcf3fe1462cd3821bc5f22'
+      A_RUN: '52446792159'
+      A_ID: '18115250310'
+      A_DIGEST: 'sha256:8fc0e1f675b3ad5245ee904cea1ecec5624f292f6cb10fa1f5536fa75edf26ed'
+      # B: scoped session directory and no extra read after the last history page.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: '25b19b1152259500436971606a438bed289c89ba'
-      INPUT_RUN: '52427132742'
-      INPUT_ID: '18107075111'
-      INPUT_DIGEST: 'sha256:f84c17f302e5fe25f08d4c5f44bd0a824b13ec55be3e5f9f4cc3076361126e1f'
+      INPUT_SHA: '2cf871b764455093abb4a37b36914139e79090f9'
+      INPUT_RUN: '52447667371'
+      INPUT_ID: ''
+      INPUT_DIGEST: ''
     steps:
       - name: Require a distinct pinned B before contacting either producer
         shell: bash
@@ -47,10 +47,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$INPUT_RUN" in
-            52422519687)
-              export PR=1819 JOB=162161721243 HEAD_SHA=f5101d5c58b1b27a1e368760194655de7b5e489c TREE=3b629339a67f4e3c6e9da3d7030622a12559dc00 ;;
-            52427132742)
-              export PR=1822 JOB=162177318159 HEAD_SHA=002132ad7af73aafaa12b88d9f4e413024ee16ba TREE=58f0729c508c11ff5a47b2d7c8b0525558353ebe ;;
+            52446792159)
+              export PR=1827 JOB=162242870560 HEAD_SHA=4ac4f3c814148c1f2f3bc2b546d56cd0d6e44851 TREE=5bb2a39f103493d3850a9d6e65da55d5d13d26df ;;
+            52447667371)
+              export PR=1828 JOB=162245790700 HEAD_SHA=031a28188b9148735190f9c39f621269dd2273d6 TREE=5d0f4a852db3923c9bd391948ef0fa1e77c83357 ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
@@ -128,10 +128,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y b3sum postgresql-client
           b3sum --version
-      - name: A — isolated 64 streams + 4 live readers with PGSS
+      - name: A (1827) — isolated 64 streams + 4 live readers with PGSS
         id: a
         run: bash tests/ops/image-e2e/mixed-round.sh a
-      - name: B — fresh 64 streams + 4 live readers with PGSS
+      - name: B (1828) — fresh 64 streams + 4 live readers with PGSS
         if: ${{ !cancelled() && steps.a.outputs.cleaned == 'yes' }}
         env:
           INPUT_SHA: ${{ env.B_SHA }}

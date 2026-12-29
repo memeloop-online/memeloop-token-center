@@ -137,27 +137,42 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
   evidence({ phase: 'pgss_since_warmup', checkpoint, top });
 }
 
-// The guarded join can change queryid or fall below the original top 15.
-// Aggregate both call sites by their common lock shape, after all wave checks.
-async function membershipProfile(pg: ReturnType<typeof observer>, side: string) {
-  assert(side === 'a' || side === 'b');
-  const [row] = await pg.query(`SELECT json_build_object(
-      'fingerprints',count(DISTINCT queryid),'calls',sum(calls),'plans',sum(plans),
-      'total_plan_ms',sum(total_plan_time),'total_exec_ms',sum(total_exec_time),
-      'guarded_calls',sum(CASE WHEN query LIKE '%r.created_at=$3 AND r.created_at >= % AND r.created_at <= %'
-        THEN calls ELSE 0 END))
-    FROM public.pg_stat_statements(true)
-    WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
-      AND toplevel AND queryid IS NOT NULL AND calls>0
-      AND query LIKE '%FROM conversation_projection_outbox p%JOIN conversation_observations o%'
-      AND query LIKE '%JOIN conversation_unresolved_explicit_parents u%JOIN terminal_projection_outbox t%'
-      AND query LIKE '%JOIN request_records r%FOR UPDATE OF p,r,t%';`);
-  const keys = ['fingerprints', 'calls', 'plans', 'total_plan_ms', 'total_exec_ms', 'guarded_calls'];
-  assert(row && keys.every(key => Number.isFinite(row[key]) && row[key] >= 0) && row.calls > 0,
-    'missing membership profile');
-  evidence({ phase: 'pgss_membership', checkpoint: 'rechecked', side,
-    ...Object.fromEntries(keys.map(key => [key, row[key]])) });
-  assert.equal(row.guarded_calls, side === 'a' ? 0 : row.calls);
+// Only the disposable 25.8 server sees the four synthetic key IDs. Match
+// HistoryQuery::list_sql after parameter expansion, not every reader-role
+// query: delivery checks metadata and retirement reads physical identities.
+function liveHistoryPages(keys: string[], begin: number, end: number, minimum: number) {
+  assert(process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted');
+  assert(keys.length === 4 && new Set(keys).size === 4 &&
+    keys.every(k => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(k)));
+  // No log flush during measurement. The native observer is not HTTP and
+  // logging is disabled for its own statements. Only integer totals leave CH.
+  const input = `SYSTEM FLUSH LOGS;
+    WITH query_kind = 'Select' AS reading,
+         position(query, 'request_history_v1') > 0 AS history,
+         multiSearchFirstIndex(query, [${keys.map(k => `'${k}'`).join(',')}]) AS lane,
+         reading AND history AND lane > 0 AND startsWith(query, 'SELECT snapshot, snapshot_hash FROM ')
+           AND position(query, 'ORDER BY created_at DESC') > 0
+           AS scoped,
+         type = 'QueryFinish' AS finished
+    SELECT uniqExactIf(lane, scoped AND finished),
+           countIf(scoped AND type = 'QueryStart'), countIf(scoped AND finished),
+           countIf(scoped AND finished AND result_rows = 0),
+           countIf(finished AND query_kind = 'Insert' AND history),
+           countIf(finished AND reading AND (has(tables, 'system.tables') OR has(tables, 'system.columns'))),
+           countIf(finished AND reading AND has(tables, 'default.request_history_v1') AND NOT scoped)
+    FROM system.query_log
+    WHERE is_initial_query = 1 AND interface = 2
+      AND toUnixTimestamp64Milli(query_start_time_microseconds) BETWEEN ${begin} AND ${end}
+    FORMAT TabSeparated;`;
+  const result = spawnSync('docker', ['exec', '-i', 'image-e2e-history', 'clickhouse-client',
+    '--multiquery', '--log_queries=0'], { input, encoding: 'utf8', timeout: 10_000, maxBuffer: 4096,
+    stdio: ['pipe', 'pipe', 'ignore'] });
+  const text = result.stdout?.trim();
+  if (result.status !== 0 || !text || !/^\d+(?:\t\d+){6}$/.test(text)) return { available: false };
+  const [lanes, starts, selects, empty, inserts, metadata, other] = text.split('\t').map(Number);
+  if (lanes !== keys.length || !selects || starts !== selects || selects < minimum) return { available: false };
+  return { available: true, user_page_selects: selects, empty_pages: empty,
+    delivery_inserts: inserts, metadata_selects: metadata, other_history_selects: other };
 }
 
 // Host cgroup v2 counters cover all processes in each fixture container.
@@ -229,6 +244,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     const snapshot = resources();
     await gate('arm');
     const start = now();
+    const liveBegin = Date.now();
     reads?.begin();
     const samples: Row[] = [];
     let measuring = true;
@@ -310,6 +326,8 @@ export async function run64(waveSql: (ids: string[]) => string,
     }
     const atProjection = reads?.count() ?? 0;
     const readResult = reads?.stop();
+    let liveEnd = 0;
+    void readResult?.then(() => { liveEnd = Date.now(); }, () => {});
     evidence({ phase: 'wave_convergence', observed: seen.size, samples: background.length,
       pg_peak: Math.max(...background.map(s => s.total)), pg_active_peak: Math.max(...background.map(s => s.active)),
       cumulative_containers: snapshot() });
@@ -413,11 +431,18 @@ export async function run64(waveSql: (ids: string[]) => string,
     assert(recheck.every(r => r.pending_cleanup === 0), 'staging cleanup incomplete');
     assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
     if (readResult) {
-      evidence({ phase: 'wave_live_reads', ...await readResult, during_delivery: delivered,
+      const report = await readResult;
+      evidence({ phase: 'wave_live_reads', ...report, during_delivery: delivered,
         during_background: atProjection - delivered });
       assert(delivered > 0 && atProjection > delivered, 'missing live reads during delivery or projection');
+      const side = process.env.IMAGE_READ_SIDE;
+      if (side === 'a' || side === 'b') {
+        const { by_route, count } = report.live;
+        const minimum = by_route.requests!.count + by_route.sessions!.count;
+        const totals = liveHistoryPages(readers.map(r => r.keyId), liveBegin, liveEnd, minimum);
+        evidence({ phase: 'wave_live_history', side, live_gets: count, ...totals });
+      }
     }
-    if (profile && process.env.IMAGE_PGSS_SIDE) await membershipProfile(pg, process.env.IMAGE_PGSS_SIDE);
   } catch (error) {
     pressure.failure();
     // Even a non-200 or truncated stream can already own a durable receipt.

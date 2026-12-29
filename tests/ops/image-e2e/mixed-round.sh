@@ -130,7 +130,7 @@ check() {
     if [[ $rc == 0 ]]; then rc=$status; fi
   }
 }
-check wave env IMAGE_PGSS_SIDE="$1" node tests/ops/image-e2e/burst.ts
+check wave env IMAGE_READ_SIDE="$1" node tests/ops/image-e2e/burst.ts
 check normal node tests/ops/image-e2e/verify.ts
 check slow env E2E_FAULT_MODE=slow node tests/ops/image-e2e/verify.ts
 check unavailable env E2E_FAULT_MODE=fail node tests/ops/image-e2e/verify.ts
