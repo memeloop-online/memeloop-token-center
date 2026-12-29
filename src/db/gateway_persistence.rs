@@ -815,17 +815,19 @@ impl Database {
     }
 
     #[cfg(test)]
-    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<bool, AppError> {
         let entry = self.body_archive()?.source_entry(key).await?;
         self.replay_listed_source_receipt(entry).await
     }
 
     /// One cancellable recovery attempt, never a sleeping retry loop. A
     /// conflicting canonical root leaves both exact originals untouched.
+    /// True only after durable retirement of the listed version. A retained receipt is
+    /// durable work, not progress that warrants another immediate full LIST.
     pub(crate) async fn replay_listed_source_receipt(
         &self,
         entry: crate::archive::request_source_recovery::InboxEntry,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let archive = self.body_archive()?;
         let receipt = entry.read(archive).await?;
         // Verified immutable bytes let the replay worker retire only its private scratch.
@@ -849,9 +851,10 @@ impl Database {
             // The canonical root feeds the existing relational fields;
             // discarded attempts own their exact attempt root and no SQL row.
             return if held_carrier {
-                Ok(())
+                Ok(false)
             } else {
-                entry.retire(&receipt).await
+                entry.retire(&receipt).await?;
+                Ok(true)
             };
         }
         // Source CAS integrity is already verified. Retire only the private
@@ -875,7 +878,7 @@ impl Database {
             )
             .await?;
         let Some(_permit) = self.try_request_source_completion() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut database = self.clone();
         database.pool = self.gateway_persistence.pool.clone();
@@ -906,8 +909,9 @@ impl Database {
         };
         if completed && !held_carrier {
             entry.retire(&receipt).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) async fn recover_request_source(

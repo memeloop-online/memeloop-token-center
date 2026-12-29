@@ -1008,22 +1008,27 @@ async fn generation_quota_and_rpm_rejections_do_not_write_the_archive() {
         Decimal::TEN,
     )
     .await;
-    let admitted = post_generation(
-        &rpm,
-        Some("rpm-first"),
-        json!({"parameters": {"prompt": "cat"}}),
-    )
+    // RPM uses fixed wall-clock minutes. The first archive write can straddle
+    // a boundary, so pin only admission time for this pair of real requests.
+    crate::db::Database::with_fixed_generation_admission_time(async {
+        let admitted = post_generation(
+            &rpm,
+            Some("rpm-first"),
+            json!({"parameters": {"prompt": "cat"}}),
+        )
+        .await;
+        assert_eq!(admitted.status(), StatusCode::ACCEPTED);
+        assert_eq!(file_count(&rpm.archive_path), 1);
+        let rejected = post_generation(
+            &rpm,
+            Some("rpm-second"),
+            json!({"parameters": {"prompt": "dog"}}),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(file_count(&rpm.archive_path), 1);
+    })
     .await;
-    assert_eq!(admitted.status(), StatusCode::ACCEPTED);
-    assert_eq!(file_count(&rpm.archive_path), 1);
-    let rejected = post_generation(
-        &rpm,
-        Some("rpm-second"),
-        json!({"parameters": {"prompt": "dog"}}),
-    )
-    .await;
-    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(file_count(&rpm.archive_path), 1);
 }
 
 #[tokio::test]

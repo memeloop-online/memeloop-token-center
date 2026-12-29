@@ -630,7 +630,7 @@ impl Database {
                     scope,
                     &filter,
                     None,
-                    self.history_session_directory(tenant).await?,
+                    self.history_session_directory(tenant, &filter).await?,
                 )
                 .await?);
         }
@@ -860,7 +860,7 @@ impl Database {
                     scope,
                     &filter,
                     Some(identities),
-                    self.history_session_directory(tenant).await?,
+                    self.history_session_directory(tenant, &filter).await?,
                 )
                 .await?);
         }

@@ -1,6 +1,8 @@
 use super::*;
 mod receipt_durability;
 
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+
 async fn owned_enqueued_source(
     fixture: &CodexRouteFixture,
     pool: &sqlx::AnyPool,
@@ -25,7 +27,9 @@ async fn owned_enqueued_source(
             .fetch_optional(pool).await.unwrap() {
                 break locator;
             }
-            tokio::task::yield_now().await;
+            // Dropping the SQL fault doesn't reset the live journal's retry
+            // clock. Don't continuously query SQLite between writer turns.
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     }).await.expect("original identity must retain an enqueued source object");
     assert_eq!(
@@ -42,7 +46,7 @@ async fn owned_enqueued_source(
             if let Ok(raw) = fixture.state.archive.get(&locator).await {
                 break raw;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -375,10 +379,21 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     assert_eq!(price["output_micros_per_million"], 1_000_000);
     assert_eq!(authority.get::<Option<i64>, _>("completed_at"), None);
     assert_eq!(authority.get::<i64, _>("operational_count"), 0);
-    sqlx::query("DROP TRIGGER fail_claim_failure_operational")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Finance stays gated. Fence a failed operational attempt for this request
+    // before changing SQLite's schema, then let the journal retry on its own.
+    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
+        let _retry = fixture
+            .state
+            .pending_terminals
+            .hold_operational_retry_for_test(request_id)
+            .await;
+        sqlx::query("DROP TRIGGER fail_claim_failure_operational")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("the failed operational attempt must yield for fault removal");
     cancellation::assert_unknown_request(&fixture, request_id, 0).await;
     let record = wait_for_operational(&fixture).await;
     assert_eq!(record.request_id, request_id);
@@ -629,7 +644,7 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
                 return rows.remove(0);
             }
             // Leave the writer a turn without continuously reloading the full view.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await

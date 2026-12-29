@@ -43,6 +43,7 @@ Feature: Stable key identity and read-only self-service statistics
     And the client calls model "denied-model"
     Then the response status is 403
 
+  @serial
   Scenario: An imported opaque key keeps its exact credential and historical identity
     Given a token center backed by SQLite and memory object storage
     And the mock OpenAI upstream returns a successful completion

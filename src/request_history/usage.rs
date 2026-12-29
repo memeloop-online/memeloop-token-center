@@ -178,6 +178,8 @@ impl ClickHouse {
     ) -> Result<(), HistoryError> {
         loop {
             let mut page = self.read_snapshots(&query, statistics).await?;
+            // list_sql requests one lookahead row, even for an exactly full last page.
+            let has_more = page.len() > query.limit;
             page.truncate(query.limit);
             let Some(last) = page.last() else {
                 break;
@@ -188,6 +190,9 @@ impl ClickHouse {
             });
             for snapshot in page {
                 visit(snapshot)?;
+            }
+            if !has_more {
+                break;
             }
         }
         Ok(())
