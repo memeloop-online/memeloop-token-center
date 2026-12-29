@@ -8,8 +8,7 @@ import { Popover, PopoverSurface, PopoverTrigger, PortalMountNodeProvider } from
 import { CopyButton } from './CopyButton.js';
 import type { KeyView, RequestView, StatsBucket } from './types.js';
 import type { RequestHistoryAnchor } from './RequestHistory.js';
-import type { useRequestSessionUsage } from './operator/traffic/requestSessionUsage.js';
-import { requestThreadOrigin } from './sessionThread.js';
+import { confirmedThreadId } from './sessionThreadIdentity.js';
 import { useI18n } from './i18n.js';
 import { formatCurrency, formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatMetricNumber, formatMilliseconds, formatNumber } from './format.js';
 import { useAnchoredPopover } from './useAnchoredPopover.js';
@@ -292,7 +291,7 @@ export function RequestDiagnostics({
 
 const requestTableKey = (request: RequestView) => request.request_id;
 const RequestHistory = lazy(() => import('./RequestHistory.js'));
-type SessionAccess = { token: string; tenant: string; total: ReturnType<typeof useRequestSessionUsage>['total'] }
+type SessionAccess = { token: string; tenant: string }
   | { token: string; self: KeyView };
 
 export function RequestTable({
@@ -371,8 +370,11 @@ export function RequestTable({
             const contextualSession = context?.association === 'confirmed' && !context.session_name?.trim();
             const sessionDisplay = contextualSession ? unnamedSessionName(t, locale, request.created_at, sessionCredential, true) : sessionLabel;
             const keyId = self?.key_id ?? request.credential_identity?.key_id;
-            const sessionId = context?.association === 'confirmed' && context.session_id;
-            const total = operator && keyId && sessionId ? operator.total({ key_id: keyId, session_id: sessionId }) : undefined;
+            const sessionId = context?.association === 'confirmed' ? context.session_id : undefined;
+            const threadId = sessionAccess && keyId && (self || operator?.tenant) && context?.captured?.source && context.captured.thread_id
+              && (sessionId || (context?.association === 'unlinked' && context.session_id == null))
+              ? confirmedThreadId(request) : undefined;
+            const displayId = threadId ?? sessionId;
             const sessionMeta = [context?.task_kind, context?.agent_id].filter(Boolean).join(' · ');
             const currencyForRequest = recordedCurrency(request, currency);
             const technicalSummary = [
@@ -409,16 +411,16 @@ export function RequestTable({
                       ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
                       : <DetailTooltip content={sessionLabel}><span className={`request-session-name${contextualSession ? ' request-session-context' : ''}`} tabIndex={0}>{sessionDisplay}</span></DetailTooltip>
                     : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
-                {sessionAccess && keyId && sessionId && <>
-                  <small className="request-session-total">
-                    <DetailTooltip content={sessionId}><code tabIndex={0}>{sessionId.length > 12 ? `…${sessionId.slice(-8)}` : sessionId}</code></DetailTooltip>
-                    {operator && <> · {typeof total === 'number' ? t('request.sessionTotal', { total: formatNumber(total, locale) })
-                      : t(total === 'loading' ? 'common.loading' : 'request.sessionTotalUnavailable')}</>}
+                {sessionAccess && keyId && displayId && <>
+                  <small className="request-session-identity">
+                    {t(threadId ? 'sessions.thread' : 'sessions.logicalSession')} · <DetailTooltip content={displayId}>
+                      <code tabIndex={0}>{displayId.length > 12 ? `…${displayId.slice(-8)}` : displayId}</code>
+                    </DetailTooltip>
                   </small>
-                  <button type="button" className="table-link request-session-history" onClick={() => setHistory({ scope, anchor: {
-                    keyId, sessionId, threadId: requestThreadOrigin(request, self)?.threadId,
-                    request_id: request.request_id, created_at: request.created_at, model: request.model,
-                  } })}>{t('request.sessionHistory')}</button>
+                  <button type="button" className="table-link request-session-history" onClick={() => setHistory({ scope,
+                    anchor: sessionId ? { keyId, sessionId, threadId, request_id: request.request_id, created_at: request.created_at, model: request.model }
+                      : { keyId, threadId: displayId, created_at: request.created_at },
+                  })}>{t(sessionId ? 'request.sessionHistory' : 'sessions.threadShow')}</button>
                 </>}
                 {sessionMeta && <RequestSessionMetadata value={sessionMeta} />}
               </td>}
@@ -433,7 +435,7 @@ export function RequestTable({
       {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
     {sessionAccess && history?.scope === scope && <DrawerFrame title={t('request.sessionHistory')}
-      eyebrow={history.anchor.sessionId} onClose={() => setHistory(undefined)}>
+      eyebrow={history.anchor.threadId ?? history.anchor.sessionId ?? ''} onClose={() => setHistory(undefined)}>
       <Suspense fallback={<div role="status">{t('common.loading')}</div>}>
         <RequestHistory anchor={history.anchor} token={sessionAccess.token} tenant={operator?.tenant} />
       </Suspense>

@@ -25,6 +25,29 @@ const recorded: RequestView = {
   },
 };
 
+test('late thread evidence enriches only the same request, owner and association', () => {
+  const captured = { source: 'header:thread-id', thread_id: '12345678-1234-4123-8123-123456789AbC',
+    client_session_id: null, parent_thread_id: null, declared_id: null };
+  for (const context of [recorded.session_context!, { ...recorded.session_context!, session_id: null, association: 'unlinked' as const }]) {
+    const prior = { ...recorded, session_context: context };
+    const late = { ...event, created_at: prior.created_at, session_context: { ...context, captured } };
+    const enriched = requestViewFromEvent(late, prior)!;
+    assert.deepEqual(enriched.session_context?.captured, captured);
+    assert.equal(enriched.session_context?.session_id, context.session_id);
+    assert.deepEqual(requestViewFromEvent(event, enriched)?.session_context?.captured, captured);
+    for (const other of [
+      { ...late, request_id: 'another' }, { ...late, created_at: 101 }, { ...late, key_id: 'another' },
+      { ...late, credential_identity: { ...recorded.credential_identity!, tenant_external_id: 'other' } },
+      { ...late, session_context: { ...late.session_context, session_id: 'other' } },
+      ...[null, 'body:prompt_cache_key', 'compatibility_session_header'].map(source => ({
+        ...late, session_context: { ...context, captured: { ...captured, source } },
+      })),
+    ]) assert.equal(requestViewFromEvent(other, prior)?.session_context?.captured, undefined);
+    const competing = { ...late, session_context: { ...context, captured: { ...captured, thread_id: captured.thread_id.toLowerCase() } } };
+    assert.equal(requestViewFromEvent(competing, enriched)?.session_context?.captured, null, 'conflicting raw thread IDs cannot authorize a lookup');
+  }
+});
+
 test('sparse SSE preserves REST exit and confirmed session metadata through terminal updates', () => {
   const egress: NonNullable<RequestView['egress']> = {
     selected: { kind: 'direct', group_id: null, group_version: null, group_name: null,
