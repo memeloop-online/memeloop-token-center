@@ -363,33 +363,24 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   assert.match(run, /cargo nextest run --locked --all-targets --all-features .* -E "\$filter"/);
 });
 
-test('only the long ARC suite overlaps a confirmed cold gateway with mandatory nextest', () => {
+test('the Rust suite downloads only source artifacts and propagates PG and nextest failures directly', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  const steps = jobs['rust-suite']!.steps!;
-  const start = steps.findIndex(step => step.id === 'gateway-proof');
-  const [proof, probe, tests, download, seed, result] = steps.slice(start, start + 6);
-  assert.equal(proof?.if, "runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true' && env.MTC_CI_PUT_UNAVAILABLE != 'true'");
-  assert.equal(proof?.with?.name, 'gateway-proof-${{ github.sha }}');
-  assert.equal(probe?.if, "steps.gateway-proof.outcome == 'success'");
-  inOrder(probe!.run!, ['"$revision" == "$GITHUB_SHA"', 'ci-storage.sh get gateway.xz', '[[ $? == 22 ]]', 'error: 404', 'echo "cold=true"']);
-  assert.equal(tests?.id, 'locked-tests');
-  assert.equal(tests?.env?.WARM_GATEWAY, '${{ steps.gateway-probe.outputs.cold }}');
-  inOrder(tests!.run!, ['run_suite() {', 'cargo test --locked --all-features --lib -- --ignored --test-threads=1',
-    'postgres_fair_terminal_claims postgres_event_partition_locks_ || return $?',
-    'cargo nextest run', 'if [[ "$WARM_GATEWAY" != true ]]', 'run_suite', 'else',
-    'run_suite || status=$?', 'mv "$suite/status.tmp" "$suite/status"', 'echo "pid=$!"', 'echo "dir=$suite"']);
-  assert.equal(tests?.['continue-on-error'], undefined);
-  assert.equal(download?.uses, 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c');
-  assert.equal(proof?.uses, download?.uses);
-  assert.equal(download?.if, "steps.gateway-probe.outputs.cold == 'true'");
-  assert.equal(download?.with?.name, 'http-gateway-${{ github.sha }}');
-  assert.equal(seed?.if, "steps.gateway-prefetch.outcome == 'success'");
-  assert.deepEqual(seed?.env, { PACKED: '${{ steps.gateway-probe.outputs.packed }}', BINARY: '${{ steps.gateway-probe.outputs.binary }}' });
-  inOrder(seed!.run!, ['"$PACKED" | sha256sum --check --strict', 'xz -dc', 'grep -Fxq "$BINARY  -"', 'ci-storage.sh put gateway.xz']);
-  for (const step of [proof, probe, download, seed]) assert.equal(step?.['continue-on-error'], true);
-  assert.equal(result?.if, "!cancelled() && steps.gateway-probe.outputs.cold == 'true'");
-  assert.equal(result?.['continue-on-error'], undefined);
-  inOrder(result!.run!, ['kill -0 "$SUITE_PID"', 'cat "$SUITE_DIR/log"', 'test -s "$SUITE_DIR/status"', 'exit "$(<"$SUITE_DIR/status")"']);
+  const suite = jobs['rust-suite']!;
+  assert.equal(suite.needs, 'changes');
+  const steps = suite.steps!;
+  assert.deepEqual(steps.filter(step => step.uses?.startsWith('actions/download-artifact@')).map(step => step.with?.name),
+    ['ci-pack-digest-${{ github.sha }}', 'ci-source-${{ github.sha }}']);
+  assert.doesNotMatch(JSON.stringify(suite), /restore-gateway|gateway\.xz|nextest-run\./);
+  const tests = steps.find(step => step.run?.includes('cargo nextest run'))!;
+  assert.equal(tests.if, undefined);
+  assert.equal(tests['continue-on-error'], undefined);
+  assert.match(tests.run!, /^set -euo pipefail\n/);
+  const commands = tests.run!.trim().replace(/\\\n\s*/g, ' ').split('\n').map(line => line.trim());
+  assert.deepEqual(commands.slice(-3), [
+    'cargo test --locked --all-features --lib -- --ignored --test-threads=1 postgres_fair_terminal_claims postgres_event_partition_locks_',
+    'cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"',
+    'fi',
+  ]);
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
@@ -856,25 +847,29 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(gateway?.with?.['compression-level'], 0);
   const compressGateway = memoryBinary?.steps?.find(step => step.name === 'Compress the gateway for artifact transport');
   const buildGateway = "steps.release-input.outcome == 'success'";
+  const binaryDigest = memoryBinary?.steps?.find(step => step.id === 'gateway');
+  inOrder(binaryDigest!.run!, ['jq -er --arg rev "$GITHUB_SHA"', 'select(.revision == $rev)',
+    '.files["memeloop-token-center"]', 'select(test("^[a-f0-9]{64}$"))', 'release-service-input.json >> "$GITHUB_OUTPUT"']);
   assert.equal(compressGateway?.if, buildGateway);
   assert.equal(compressGateway?.id, 'gateway-xz');
-  assert.equal(compressGateway?.env?.BINARY_SHA256, '${{ steps.gateway.outputs.sha256 }}');
   inOrder(compressGateway!.run!, ['packed=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"',
-    'echo "sha256=$packed" >> "$GITHUB_OUTPUT"', '"$GITHUB_SHA" "$packed" "$BINARY_SHA256" > "$RUNNER_TEMP/gateway.proof"']);
-  const proof = memoryBinary?.steps?.find(step => step.with?.name === 'gateway-proof-${{ github.sha }}');
-  assert.equal(proof?.with?.path, '${{ runner.temp }}/gateway.proof');
-  assert.equal(proof?.['continue-on-error'], true);
+    'echo "sha256=$packed" >> "$GITHUB_OUTPUT"']);
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
   for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {
     const job = parsed.jobs?.[name];
     assert.deepEqual(job?.needs, ['changes', 'memory-binary']);
-    const action: WorkflowStep | undefined = job?.steps?.find(step => step.uses === './.github/actions/restore-gateway');
+    const restores = job!.steps!.filter(step => step.uses === './.github/actions/restore-gateway');
+    assert.equal(restores.length, 1, name);
+    const [action] = restores;
+    assert.ok(!job!.steps!.some(step => step.uses?.startsWith('actions/download-artifact@') &&
+      /^(http-gateway|memory-binary)-/.test(String(step.with?.name))), name);
     assert.equal(action?.if, name === 'web-e2e' ? undefined : "needs.memory-binary.outputs.memory == 'true'");
     assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
     assert.equal(action?.with?.['compressed-sha256'], '${{ needs.memory-binary.outputs.gateway_xz_sha256 }}');
   }
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  assert.equal(restoreGateway.steps.filter(step => step.uses?.startsWith('actions/download-artifact@')).length, 2);
   const [internal, downloadGateway, fallbackGateway, verifyGateway, seed] = restoreGateway.steps;
   assert.equal(internal?.if, "runner.environment == 'self-hosted'");
   assert.equal(internal?.['continue-on-error'], true);
@@ -936,6 +931,13 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(upload?.with?.overwrite, true);
   assert.equal(scopedSteps[0]?.id, 'release-input');
   assert.equal(scopedSteps[0]?.if, "steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'");
+  const gatewayUploads = scopedSteps.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.deepEqual(gatewayUploads.map(step => step.with?.name),
+    ['http-gateway-${{ github.sha }}', 'memory-binary-${{ github.sha }}']);
+  for (const step of gatewayUploads) {
+    assert.equal(step.with?.['if-no-files-found'], 'error');
+    assert.equal(step['continue-on-error'], undefined);
+  }
   for (const step of scopedSteps.slice(1)) {
     assert.equal(step.if, buildGateway, 'both gateway artifacts must cover web-only and memory builds');
   }
