@@ -44,7 +44,7 @@ test('npm readers have no setup-node upload and only trusted packaging saves dow
   assert.deepEqual(writers, ['ci/packaging']);
 });
 
-test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
+test('ARC readers restore only the sparse index and the sole writer refreshes the locked registry', () => {
   const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
@@ -56,13 +56,14 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.doesNotMatch(JSON.stringify(steps), /arc-target-|target\/debug/);
   assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
   assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
+  assert.equal(registry?.if, "runner.environment == 'self-hosted' && steps.arc.outputs.writer == 'true'");
   assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
   assert.equal(steps.filter(step => step.with?.path === registry?.with?.path).length, 1);
   assert.equal(index?.id, 'index');
   assert.equal(index?.uses, registry?.uses);
-  assert.equal(index?.if, "runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')");
+  assert.equal(index?.if, "runner.environment == 'self-hosted'");
   assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
   assert.deepEqual(registry?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
   assert.deepEqual(index?.with, {
@@ -316,15 +317,23 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   });
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
-  const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
+  const steps = suite.steps!;
+  const storage = steps.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
   assert.equal(storage.length, 2);
   for (const step of storage) {
     assert.equal(step.if, "matrix.name == 'cucumber'");
     assert.match(step.run!, /\/opt\/gha-fixtures\//);
     assert.match(step.run!, /sha256sum --check --strict/);
   }
-  const run = suite.steps!.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
-  assert.match(run, /cargo test --locked --all-features --test archive_s3/);
+  const command = 'cargo test --locked --all-features --test archive_s3';
+  const runs = steps.map(step => step.run).join('\n');
+  assert.equal(occurrences(runs, command), 1);
+  inOrder(runs, ['MTC_TEST_S3_ENDPOINT=', `${command} -- --test-threads=1`,
+    'MTC_RUSTFS_TEST_ENDPOINT=', 'cargo test --locked --all-features --test cucumber']);
+  const archive = steps.find(step => step.run?.includes(command))!;
+  assert.equal(archive.if, "matrix.name == 'cucumber'");
+  assert.equal(archive['continue-on-error'], undefined);
+  const run = steps.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
   assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
   assert.match(run, /cargo nextest run --locked --all-targets --all-features .* -E "\$filter"/);
@@ -341,7 +350,9 @@ test('only the long ARC suite overlaps a confirmed cold gateway with mandatory n
   inOrder(probe!.run!, ['"$revision" == "$GITHUB_SHA"', 'ci-storage.sh get gateway.xz', '[[ $? == 22 ]]', 'error: 404', 'echo "cold=true"']);
   assert.equal(tests?.id, 'locked-tests');
   assert.equal(tests?.env?.WARM_GATEWAY, '${{ steps.gateway-probe.outputs.cold }}');
-  inOrder(tests!.run!, ['cargo nextest run', 'if [[ "$WARM_GATEWAY" != true ]]', 'run_suite', 'else',
+  inOrder(tests!.run!, ['run_suite() {', 'cargo test --locked --all-features --lib -- --ignored --test-threads=1',
+    'postgres_fair_terminal_claims postgres_event_partition_locks_ || return $?',
+    'cargo nextest run', 'if [[ "$WARM_GATEWAY" != true ]]', 'run_suite', 'else',
     'run_suite || status=$?', 'mv "$suite/status.tmp" "$suite/status"', 'echo "pid=$!"', 'echo "dir=$suite"']);
   assert.equal(tests?.['continue-on-error'], undefined);
   assert.equal(download?.uses, 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c');
@@ -701,6 +712,10 @@ test('release contains only runtime images and no retired migration delivery sur
   const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
   assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ env.MTC_RELEASE_GATEWAY_BINARY }}');
+  assert.equal(cucumber?.if, undefined);
+  const previews = browserSteps.filter((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path === 'web/dist/');
+  assert.deepEqual(previews.map((step) => step.if), ["github.event_name == 'workflow_dispatch'"]);
+  assert.equal(previews[0]?.with?.name, 'browser-app-${{ github.sha }}');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
   assert.ok(!workflow.includes('Dockerfile.importer'));
   assert.ok(!workflow.includes('memeloop-token-center-importer'));
