@@ -318,6 +318,12 @@ async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
         .await
         .unwrap();
     let grant_ms = started.elapsed().as_millis();
+    assert!(
+        db.authenticate_key(&issued.key, pepper)
+            .await
+            .is_ok_and(|key| key.key_id == issued.key_id && key.account_id == issued.account_id),
+        "initial credential did not authenticate as the issued key and account"
+    );
     let valid: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS (SELECT 1 FROM key_records WHERE id='control')
            AND NOT EXISTS (SELECT 1 FROM ledger_entries WHERE id='control')
@@ -338,7 +344,7 @@ async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
     assert!(valid);
     assert_eq!(db.history_revision().await.unwrap(), revision);
     println!(
-        "credential_history_cost passed partitions=137 create_ms={create_ms} grant_ms={grant_ms} history_locks=0 ledger_reads=0 grants=2"
+        "credential_history_cost passed partitions=137 create_ms={create_ms} grant_ms={grant_ms} history_locks=0 ledger_access_share_locks=0 grants=2"
     );
 }
 
