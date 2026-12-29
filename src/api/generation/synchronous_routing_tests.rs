@@ -1,5 +1,6 @@
 use super::tests::post_openai_image_json;
 use super::*;
+use crate::api::tests::{proxy_sqlite_url, test_state};
 use crate::group_routing::tests::routing_component;
 use crate::{
     config::Config,
@@ -62,14 +63,7 @@ async fn native_codex_image_uses_oauth_transport_and_non_streaming_responses_too
         .mount(&upstream)
         .await;
 
-    let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("codex-images.db").display()
-    );
-    let state = AppState::initialize(Config::for_test(database_url))
-        .await
-        .unwrap();
+    let (state, _directory) = test_state().await;
     let tenant = "native-codex-image";
     let account = state
         .db
@@ -280,10 +274,7 @@ async fn fixture_with_uri(
     archive_backend: crate::config::ArchiveBackend,
 ) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("images.db").display()
-    );
+    let database_url = proxy_sqlite_url(directory.path().join("images.db")).await;
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = archive_backend;
     config.archive_path = Some(directory.path().join("archive").display().to_string());

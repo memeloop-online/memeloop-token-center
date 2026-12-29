@@ -19,9 +19,8 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
   type Profile = { id: string; display_name: string; flow_kind: string; endpoint: string; source: 'builtin' | 'plugin'; config_schema?: Record<string, unknown> };
   const profiles: Profile[] = [
     { id: 'openai-codex', display_name: 'Codex', flow_kind: 'openai_device', endpoint: 'codex', source: 'builtin' },
-    { id: 'cursor', display_name: 'Cursor', flow_kind: 'cursor_pkce', endpoint: 'cursor', source: 'builtin' },
     { id: 'github-copilot', display_name: 'Copilot', flow_kind: 'github_device_copilot', endpoint: 'copilot', source: 'builtin' },
-    { id: 'cloud-subscription', display_name: 'Cloud subscription', flow_kind: 'cursor_pkce', endpoint: 'provider-adapter', source: 'plugin', config_schema: { type: 'object', required: ['workspace'], properties: { workspace: { type: 'string', title: 'Cloud workspace' } } } },
+    { id: 'cloud-subscription', display_name: 'Cloud subscription', flow_kind: 'polling_pkce', endpoint: 'provider-adapter', source: 'plugin', config_schema: { type: 'object', required: ['workspace'], properties: { workspace: { type: 'string', title: 'Cloud workspace' } } } },
   ];
   const screenshotRoot = fileURLToPath(new URL('../e2e-artifacts/upstream-availability', import.meta.url));
   await mkdir(screenshotRoot, { recursive: true });

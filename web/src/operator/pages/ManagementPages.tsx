@@ -587,7 +587,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     providerIdentity: <ProviderAccountIdentity account={editing} editing />,
     providerConnectionTitle: connectionCopy.network,
     providerConnection: <>
-      <UpstreamConnection key={`${token}\0${writeTenant}\0${editing.id}\0${editing.credential_generation}`} embedded account={editing} token={token} tenant={writeTenant} disabled={!canManage(editing) || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} onSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'settings' && current.account.id === updated.id ? { ...current, account: { ...updated, name: current.account.name, config: current.account.config } } : current); }} />
+      <UpstreamConnection key={`${token}\0${writeTenant}\0${editing.id}\0${editing.credential_generation}`} embedded account={editing} pollingProxy={editProvider?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={writeTenant} disabled={!canManage(editing) || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} onSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'settings' && current.account.id === updated.id ? { ...current, account: { ...updated, name: current.account.name, config: current.account.config } } : current); }} />
       {proxyEditorOpen && <p role="status">{t('connection.finishProxyFirst')}</p>}
     </>,
     providerAuthentication: <FormSection title={connectionCopy.authentication}>
@@ -655,7 +655,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
             <ProviderAccountStatus account={value} />
             {needsReauthorization && reauthorizationAction(value, true)}
             <ProviderAccountIdentity account={value} />
-            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
+            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} pollingProxy={providers.find(provider => provider.id === value.driver)?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
             {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} provider={value.driver} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
           </div>
@@ -847,8 +847,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/copilot/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
       } else if (isKimi) {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/kimi/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
-      } else if (flow === 'cursor_pkce' && selectedProvider.source === 'builtin') {
-        await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/cursor/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, provider_driver: selectedProvider.id, provider_config: existing?.config ?? { base_url: 'https://api2.cursor.sh', network_scope: 'public' }, ...proxy, ...target }) }));
       } else {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/provider-adapter/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, provider_driver: selectedProvider.id, provider_config: existing?.config ?? providerConfig, ...proxy, ...target }) }));
       }
@@ -872,7 +870,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
     const path = flow === 'openai_device' ? '/internal/v1/oauth/codex/poll'
       : flow === 'github_device_copilot' ? '/internal/v1/oauth/copilot/poll'
       : isKimi ? '/internal/v1/oauth/kimi/poll'
-      : flow === 'cursor_pkce' && selectedProvider.source === 'builtin' ? '/internal/v1/oauth/cursor/poll'
       : '/internal/v1/oauth/provider-adapter/poll';
     pollLock.current = true;
     const request = new AbortController(); pollRequest.current = request;
@@ -911,7 +908,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       <p>{selectedProvider?.display_name ?? existing.driver} · {t('providers.oauth')}</p>
       <ProviderAccountIdentity account={existing} editing />
       <p>{journeyCopy.network}</p>
-      <UpstreamConnection key={`${existing.id}-${existing.credential_generation}`} account={existing} token={token} tenant={tenant} readOnOpen
+      <UpstreamConnection key={`${existing.id}-${existing.credential_generation}`} account={existing} pollingProxy={selectedProvider?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={tenant} readOnOpen
         disabled={authorizing || Boolean(session) || nativeLocked || listLoading} onChanged={onConnectionChanged} onSaved={onAccountSaved} onEditingChange={setConnectionEditing} />
       {connectionEditing && <p role="status">{journeyCopy.proxyEditing}</p>}
     </>}

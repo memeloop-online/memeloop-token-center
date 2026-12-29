@@ -1,0 +1,12 @@
+{
+  "login_parameters": {},
+  "challenge_parameter": "challenge",
+  "session_parameter": "uuid",
+  "verifier_parameter": "verifier",
+  "pending_status": 404,
+  "access_field": "accessToken",
+  "refresh_field": "refreshToken",
+  "refresh_exchange": "bearer_empty_json",
+  "identity_fields": [],
+  "opaque_ttl_seconds": 3600
+}

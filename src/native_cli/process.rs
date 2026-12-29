@@ -108,7 +108,6 @@ fn spawn(spec: &RuntimeCommand) -> Result<SupervisedChild, RuntimeError> {
         .env_clear()
         .env("HOME", &spec.home)
         .env("NO_OPEN_BROWSER", "1")
-        .env("CURSOR_INVOKED_AS", "cursor-agent")
         .env("COPILOT_AUTO_UPDATE", "false")
         .current_dir(&spec.workspace)
         .stdin(Stdio::piped())
@@ -390,22 +389,12 @@ mod tests {
             .await
             .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
-        let names: Vec<_> = text
+        let mut names: Vec<_> = text
             .lines()
             .map(|line| line.split('=').next().unwrap())
             .collect();
-        assert_eq!(names.len(), 4);
-        for name in names {
-            assert!(
-                [
-                    "HOME",
-                    "NO_OPEN_BROWSER",
-                    "CURSOR_INVOKED_AS",
-                    "COPILOT_AUTO_UPDATE"
-                ]
-                .contains(&name)
-            );
-        }
+        names.sort_unstable();
+        assert_eq!(names, ["COPILOT_AUTO_UPDATE", "HOME", "NO_OPEN_BROWSER"]);
     }
 
     #[tokio::test]

@@ -25,6 +25,8 @@ threads-required = 4
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.
+# The short-idle pair runs two gateways concurrently; the delayed-capacity
+# case holds the upstream body closed throughout the five-second header check.
 # The 750ms headers-to-FIN check includes SQLite authentication on real TCP.
 # Pending delivery keeps its 2s response and 3s annotation checks against
 # real SQLite files, including the concurrent writers inside each fixture.
@@ -32,10 +34,15 @@ threads-required = 4
 # budgets even with a saturated archive queue or concurrent file writes.
 # Keep the 3s unknown-receipt and 5s original-writer recovery checks clear
 # of unrelated fixture I/O, without serializing the writers inside each case.
+# Interrupted resize also drains a real journal after the PostgreSQL commit.
 # Keep these before the broader memory_admission and SQLite overrides (first match).
 [[profile.default.overrides]]
 filter = '''
 test(=api::auth::http1_rejection_tests::http1_declared_oversize_rejects_headers_only_with_and_without_expect)
+or test(=api::proxy::lifecycle::cancellation::tests::postgres_interrupted_resize_uses_committed_hold_and_prior_delivery_evidence)
+or test(=api::proxy::tests::anthropic_bridge::responses_via_anthropic_delivers_non_json_http_rejection_without_translation)
+or test(=api::proxy::tests::buffered_chat_usage_diagnostics_preserve_failure_accounting_and_error_precedence)
+or test(=api::proxy::tests::buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies)
 or test(=api::proxy::tests::chat_sse_usage::recovery::oversized_chat_event_errors_downstream_and_cannot_recover_into_done)
 or test(=api::proxy::tests::chat_sse_usage::recovery::responses_done_then_trailing_partial_is_rejected_with_unknown_responsibility)
 or test(=api::proxy::tests::streaming_text_delivery_does_not_wait_for_an_unavailable_archive_worker)
@@ -44,6 +51,8 @@ or test(=api::proxy::tests::lifecycle_duration::sustained_stream_past_twenty_min
 or test(=worker::oauth_role_tests::oauth_rejection_delivery_crosses_gateway_control_and_worker_process_roles)
 or (binary(=plugin_provider_gateway) and test(=component_provider_forwards_and_archives_the_supplier_http_error))
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
+or test(=api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections)
+or test(=api::proxy::tests::codex_quota::codex_single_route_delayed_capacity_respects_live_delivery_owner)
 or test(=api::operator_inference::tests::control_messages_returns_tool_use_and_settles_selected_billing_key)
 or test(=api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation)
 or test(=api::operator_inference::tests::control_responses_preserves_image_generation_and_archives_the_conversation)

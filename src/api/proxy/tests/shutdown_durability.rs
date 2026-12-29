@@ -89,7 +89,7 @@ async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             match db.replay_source_receipt(&receipt_key).await {
-                Ok(()) => break,
+                Ok(_) => break,
                 Err(AppError::Internal {
                     code: "database_operation_failed",
                     facts,
@@ -229,7 +229,7 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
         .await
         .unwrap();
     let key = receipt.location().unwrap();
-    state.db.replay_source_receipt(&key).await.unwrap();
+    assert!(!state.db.replay_source_receipt(&key).await.unwrap());
     assert_eq!(
         state
             .archive
@@ -279,7 +279,8 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
         state.archive.clone(),
         crate::archive_staging::ArchiveStagingLeaseOwner::new("request-recovery-scan").unwrap(),
     );
-    reaper.replay_source_scan().await.unwrap();
+    assert_eq!(reaper.replay_source_scan().await.unwrap(), 1);
+    assert_eq!(reaper.replay_source_scan().await.unwrap(), 0);
     let remaining = state.archive.source_recovery_keys().await.unwrap();
     assert_eq!(remaining.len(), 9);
     assert!(

@@ -17,12 +17,47 @@ mod metered_cursor;
 mod optional_limits;
 mod request_event_stream;
 
+pub(super) async fn proxy_sqlite_url(path: std::path::PathBuf) -> String {
+    use crate::db::Database;
+
+    let url = Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", path.display()));
+    let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) else {
+        return url;
+    };
+    // Nextest shares a run ID across processes. Actions cleans up the job directory.
+    let root = std::path::PathBuf::from(temp).join(format!("proxy-schema-{run_id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let template = root.join("schema.db");
+    if !template.exists() {
+        // Cold nextest processes can race. Publish only a closed, checkpointed
+        // database, before any AppState or test-specific data exists.
+        let scratch = tempfile::tempdir_in(&root).unwrap();
+        let seed = scratch.path().join("schema.db");
+        let seed_url =
+            Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", seed.display()));
+        let db = Database::connect_for_migration(&seed_url, 1).await.unwrap();
+        Box::pin(db.migrate()).await.unwrap();
+        db.close().await;
+        if scratch.path().join("schema.db-wal").exists() {
+            return url;
+        }
+        match std::fs::hard_link(&seed, &template) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot publish proxy test schema: {e}"),
+        }
+    }
+    // Each test still runs normal startup and migration checks on its own copy.
+    std::fs::copy(template, path).unwrap();
+    url
+}
+
 pub(super) async fn test_state() -> (AppState, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("roles.db").display()
-    );
+    let database_url = proxy_sqlite_url(directory.path().join("roles.db")).await;
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -61,6 +96,7 @@ async fn generic_declared_identity_reauthorization_start_preserves_client_and_ac
             id_pointer: "/account/id".into(),
             headers: Default::default(),
         }),
+        polling: None,
         authorization_code: Some(AuthorizationCodeContribution {
             client_default: Some(public_client),
             ..Default::default()
@@ -1842,7 +1878,7 @@ async fn retired_bridge_is_absent_and_native_codex_rejects_raw_credentials() {
     let retired_oauth = control
         .clone()
         .oneshot(
-            Request::post("/internal/v1/oauth/cursor/start")
+            Request::post("/internal/v1/oauth/provider-adapter/start")
                 .header(header::AUTHORIZATION, "Bearer test-service-token")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -2183,12 +2219,13 @@ async fn plugin_provider_can_contribute_an_oauth_adapter_route() {
             }),
             oauth_adapter: Some(crate::provider::OAuthAdapterContribution {
                 api_version: "oauth-adapter-v1".to_owned(),
-                flow_kind: crate::provider::OAuthFlowKind::CursorPkce,
+                flow_kind: crate::provider::OAuthFlowKind::PollingPkce,
                 login_url: "http://oauth-adapter.default.svc/login".to_owned(),
                 poll_url: "http://oauth-adapter.default.svc/poll".to_owned(),
                 refresh_url: "http://oauth-adapter.default.svc/refresh".to_owned(),
                 response_mode: None,
                 identity: None,
+                polling: Some(crate::oauth::PollingRecipe::fixture()),
                 authorization_code: None,
             }),
             component_adapter: None,

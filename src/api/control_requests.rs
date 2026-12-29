@@ -48,8 +48,9 @@ pub(super) async fn provider_types(
         .iter()
         .map(|provider| DirectoryProvider {
             provider,
-            quota_capabilities: crate::upstream_quota::QuotaCapabilities::for_provider(
+            quota_capabilities: crate::upstream_quota::QuotaCapabilities::for_reader(
                 &provider.id,
+                state.providers.has_connect_reader(&provider.id),
             ),
         })
         .collect();

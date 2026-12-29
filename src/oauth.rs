@@ -6,9 +6,15 @@ mod adapter;
 pub mod authorization_code;
 pub mod codex_device;
 pub mod copilot;
-mod cursor;
+mod polling;
+// A persisted read-only lifecycle must not become a generic proxy target
+// when its provider is disabled or not yet installed.
+pub(crate) const LEGACY_READ_DRIVER: &str = "cursor";
 pub mod kimi_device;
-pub(crate) use cursor::{credential_from_cursor_auth_store, cursor_login_application_revision};
+pub(crate) use polling::{
+    PollingSource, credential_from_auth_store, polling_account_id,
+    polling_login_application_revision, refresh_polling_credential, start_polling_login,
+};
 mod endpoint;
 mod form_refresh;
 mod refresh_diagnostics;
@@ -27,15 +33,19 @@ pub(crate) use adapter::{
     refresh_managed_oauth_credential, resolve_bound_refresh_for_credential,
     resolve_managed_oauth_refresh_adapter,
 };
-pub use cursor::{
-    CursorOAuthEndpoints, CursorPollAuthority, CursorPollResult, DEFAULT_CURSOR_LOGIN_URL,
-    DEFAULT_CURSOR_POLL_URL, DEFAULT_CURSOR_REFRESH_URL, OAuthLoginStart,
-    OAuthReauthorizationTarget, ReadyCursorLogin, StartCursorLogin, cursor_account_id,
-    poll_cursor_login, refresh_cursor_credential, start_cursor_login,
-};
 #[cfg(test)]
 pub(crate) use endpoint::validate_oauth_endpoint;
 pub(crate) use endpoint::{oauth_adapter_endpoint_scope, validate_oauth_adapter_endpoint};
+pub use polling::{
+    OAuthLoginStart, OAuthReauthorizationTarget, PollAuthority, PollResult, PollingEndpoints,
+    PollingRecipe, SourceImport, StartPollingLogin, poll_login,
+};
+#[cfg(test)]
+use polling::{
+    PollAuthority as CursorPollAuthority, PollResult as CursorPollResult,
+    PollingEndpoints as CursorOAuthEndpoints, StartPollingLogin as StartCursorLogin,
+    poll_login as poll_cursor_login, refresh_cursor_credential, start_cursor_login,
+};
 
 const MAX_OAUTH_LOGIN_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_LOGIN_STATE_BYTES: usize = 64 * 1024;
@@ -470,7 +480,20 @@ mod tests {
             .mount(&server)
             .await;
         let (_directory, database) = sqlite_database().await;
-        let providers = ProviderCatalog::builtins();
+        let mut providers = ProviderCatalog::builtins();
+        let mut provider = providers.get("http-json").unwrap().clone();
+        provider.id = "replay-polling".into();
+        provider.oauth_adapter = Some(
+            serde_json::from_value(json!({
+                "api_version":"oauth-adapter-v1", "flow_kind":"polling_pkce",
+                "login_url":format!("{}/auth/login",server.uri()),
+                "poll_url":format!("{}/auth/poll",server.uri()),
+                "refresh_url":format!("{}/auth/refresh",server.uri()),
+                "polling":PollingRecipe::fixture()
+            }))
+            .unwrap(),
+        );
+        providers.extend([provider]).unwrap();
         let now = crate::db::unix_millis();
         let key_material = b"test material with at least 32 bytes";
         let started = start_cursor_login(
@@ -479,14 +502,14 @@ mod tests {
                 application_plugin_revision: None,
                 tenant_external_id: "cursor-replay".to_owned(),
                 account_name: "cursor-primary".to_owned(),
-                provider_driver: "http-json".to_owned(),
+                provider_driver: "replay-polling".to_owned(),
                 provider_config: json!({"base_url": "https://provider.example"}),
                 endpoints: CursorOAuthEndpoints {
                     login_url: format!("{}/auth/login", server.uri()),
                     poll_url: format!("{}/auth/poll", server.uri()),
                     refresh_url: format!("{}/auth/refresh", server.uri()),
                 },
-                oauth_driver: "cursor".to_owned(),
+                oauth_driver: "provider_adapter".to_owned(),
                 proxy_url: None,
                 reauthorize: None,
             },
@@ -593,7 +616,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "configured upstream is unavailable: cursor_oauth_refresh_failed"
+            "configured upstream is unavailable: polling_oauth_refresh_failed"
         );
         let rendered = format!("{error:?} {error}");
         let address = address.to_string();

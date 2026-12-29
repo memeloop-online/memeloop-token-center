@@ -454,7 +454,25 @@ test("settlement adjustments use a dedicated forward-only capability", () => {
 });
 
 test("OAuth reauthorization reuses the unified upstream resource", () => {
-  const document = cloneDocument(); for (const [segment, schema] of [["cursor", "StartCursorOAuthRequest"], ["provider-adapter", "StartProviderAdapterOAuthRequest"], ["codex", "StartCodexOAuthRequest"]] as const) { const start = document.paths[`/internal/v1/oauth/${segment}/start`].post; const poll = document.paths[`/internal/v1/oauth/${segment}/poll`].post; assert.equal(start["x-required-scope"], "oauth:write"); assert.equal(poll["x-required-scope"], "oauth:write"); const target = document.components.schemas[schema].properties.upstream_account_id; assert.deepEqual([target.type, target.format], ["string", "uuid"]); assert.equal(poll.responses["200"].content["application/json"].schema.$ref, "#/components/schemas/UpstreamProvider"); }
+  const document = cloneDocument();
+  for (const [segment, schema] of [["provider-adapter", "StartProviderAdapterOAuthRequest"], ["codex", "StartCodexOAuthRequest"]] as const) {
+    const start = document.paths[`/internal/v1/oauth/${segment}/start`].post;
+    const poll = document.paths[`/internal/v1/oauth/${segment}/poll`].post;
+    assert.equal(start["x-required-scope"], "oauth:write");
+    assert.equal(poll["x-required-scope"], "oauth:write");
+    const target = document.components.schemas[schema].properties.upstream_account_id;
+    assert.deepEqual([target.type, target.format], ["string", "uuid"]);
+    assert.equal(poll.responses["200"].content["application/json"].schema.$ref, "#/components/schemas/UpstreamProvider");
+  }
+  for (const path of ["/internal/v1/oauth/cursor/start", "/internal/v1/oauth/cursor/poll", "/internal/v1/native-oauth-imports/cursor"]) {
+    assert.ok(!(path in document.paths));
+  }
+  assert.ok(!("StartCursorOAuthRequest" in document.components.schemas));
+  const source = document.paths["/internal/v1/native-oauth-imports/provider-adapter"].post;
+  assert.equal(source["x-required-scope"], "upstreams:import:write");
+  assert.equal(source["x-global-service-only"], true);
+  assert.ok(document.components.schemas.ProviderOAuthSourceRequest.required.includes("provider_driver"));
+  assert.ok(!("endpoints" in document.components.schemas.StartProviderAdapterOAuthRequest.properties));
   for (const path of ["/internal/v1/oauth/subscription-bridge/start", "/internal/v1/oauth/subscription-bridge/poll"]) assert.ok(!(path in document.paths)); for (const schema of ["StartSubscriptionBridgeRequest", "SubscriptionBridgeCredential"]) assert.ok(!(schema in document.components.schemas)); assert.equal(document.paths["/internal/v1/oauth/codex/start"].post.responses["200"].content["application/json"].schema.$ref, "#/components/schemas/CodexDeviceLoginStart"); assert.equal(document.components.schemas.CodexDeviceLoginStart.properties.security_notice.const, "only_continue_if_you_started_this_login");
 });
 
