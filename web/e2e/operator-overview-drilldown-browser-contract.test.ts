@@ -303,6 +303,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.getByRole('button', { name: 'Back to originating request', exact: true }).click();
     await trendCanvas.waitFor();
     await page.waitForFunction(() => window.overviewDrilldownFixture.route === 'overview'
+      && document.activeElement?.getAttribute('data-open-session') === '00000000-0000-4000-8000-000000000002'
       && document.activeElement?.textContent === 'Named Codex conversation');
     const restoredScroll = await page.evaluate(() => window.scrollY);
     assert.ok(Math.abs(restoredScroll - requestScroll) <= 1, JSON.stringify({ requestScroll, restoredScroll }));

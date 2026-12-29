@@ -23,7 +23,7 @@ export function restoreRequestSessionOrigin(origin: SessionRequestOrigin) {
   }
   const selector = origin.openDetail
     ? '.request-detail-session .request-diagnostic-session'
-    : `tr[data-request-id="${CSS.escape(origin.requestId)}"] .request-session-cell .table-link`;
+    : `tr[data-request-id="${CSS.escape(origin.requestId)}"] button[data-open-session]`;
   let remainingFrames = 300;
   const restore = () => {
     const target = document.querySelector<HTMLElement>(selector);

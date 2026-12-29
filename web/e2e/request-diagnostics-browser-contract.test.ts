@@ -224,7 +224,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     })), history, current);
     assert.equal(copiedRequestId, requestId);
 
-    await stage('click request session link', () => recordedRow.locator('.request-session-cell .table-link').click({ timeout: stepTimeout }), history, current);
+    await stage('click request session link', () => recordedRow.locator('button[data-open-session]').click({ timeout: stepTimeout }), history, current);
     assert.equal(await stage('read opened session', () => page!.locator('[data-fixture-session-opened]').textContent(), history, current), sessionId);
 
     for (const theme of ['dark', 'light'] as const) {

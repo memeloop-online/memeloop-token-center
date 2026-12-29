@@ -408,7 +408,7 @@ export function RequestTable({
                   ? sessionAccess ? <span className="muted">{t('request.sessionUnavailable')}</span> : '—'
                   : context.association === 'confirmed'
                     ? context.session_id && onOpenSession && (!sessionAccess || keyId)
-                      ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
+                      ? <DetailTooltip content={sessionLabel}><button type="button" data-open-session={context.session_id} className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
                       : <DetailTooltip content={sessionLabel}><span className={`request-session-name${contextualSession ? ' request-session-context' : ''}`} tabIndex={0}>{sessionDisplay}</span></DetailTooltip>
                     : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
                 {sessionAccess && keyId && displayId && <>
