@@ -3,6 +3,7 @@ import {appendFileSync} from 'node:fs';
 import {createStagingMock} from '../../load/staging-peak/mock.ts';
 const {server,state}=createStagingMock();
 const traffic: Record<string, number> = {};
+const gates: { evidence(): unknown }[] = [];
 let firstChat = 0, lastChat = 0, completedChat = 0;
 server.prependListener('request',(req,res)=>{
  // Observe before the shared mock strips /scenario/normal. Never expose raw
@@ -10,7 +11,8 @@ server.prependListener('request',(req,res)=>{
  if (process.env.IMAGE_WAVE === '64') {
   const path = req.url?.split('?', 1)[0] ?? '';
   if (path === '/evidence') {
-   res.setHeader('x-image-traffic', JSON.stringify({ traffic, completedChat, spanMs: lastChat - firstChat }));
+   res.setHeader('x-image-traffic', JSON.stringify({ traffic, completedChat, spanMs: lastChat - firstChat,
+     gates: gates.map(gate => gate.evidence()) }));
   } else if (path !== '/healthz' && path !== '/identity') {
    const route = path.replace(/^\/scenario\/normal(?=\/)/, '').replace(/^\/v1(?=\/)/, '');
    const normalized = route === '/models' || route === '/chat/completions' ? route : 'other';
@@ -25,6 +27,7 @@ server.prependListener('request',(req,res)=>{
  if (process.env.IMAGE_WAVE === '64' && req.url === '/healthz') {
   if (req.headers['x-image-wave'] === 'arm') {
    const gate = state.armStreamStartBarrier(64, 30_000);
+   gates.push(gate);
    // Do not contaminate the later single-stream proofs if the driver exits.
    setTimeout(() => { if (state.streamStartBarrier === gate) state.streamStartBarrier = undefined; }, 30_000).unref();
   }

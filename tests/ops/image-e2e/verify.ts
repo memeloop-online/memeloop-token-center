@@ -1,2 +1,2 @@
-import { runImageContract, verifySafely } from './image-contract.ts';
-await verifySafely(() => runImageContract());
+import { runImageContract } from './image-contract.ts';
+await runImageContract();
