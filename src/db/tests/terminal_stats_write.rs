@@ -1202,6 +1202,92 @@ async fn sqlite_terminal_snapshot_failure_rolls_back_financial_winner() {
 }
 
 #[tokio::test]
+async fn postgres_terminal_account_requires_both_receipts_before_commit() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "PostgreSQL required in CI"
+        );
+        return;
+    };
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(isolated.url()).await.unwrap();
+    db.migrate().await.unwrap();
+    let (key, reservation, id) = admitted(&db, true).await;
+    db.finish_proxy_request_deferred(finish(&key, &reservation, id))
+        .await
+        .unwrap();
+    let owner = Uuid::now_v7();
+    assert_eq!(
+        db.claim_terminal_stats_write_tasks(owner, 1).await.unwrap(),
+        [id]
+    );
+
+    // Suppress each write in turn *after* the initial settlement check. A
+    // zero-row UPDATE is not a SQL error and must still undo the increment.
+    sqlx::raw_sql(
+        "CREATE FUNCTION skip_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER skip_ack BEFORE UPDATE OF projected_at ON metered_usage_projection_outbox
+         FOR EACH ROW EXECUTE FUNCTION skip_ack();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    for next in [
+        "DROP TRIGGER skip_ack ON metered_usage_projection_outbox;
+         CREATE TRIGGER skip_ack BEFORE UPDATE OF account_projected_at ON terminal_projection_outbox
+         FOR EACH ROW EXECUTE FUNCTION skip_ack();",
+        "DROP TRIGGER skip_ack ON terminal_projection_outbox;",
+    ] {
+        assert!(matches!(
+            db.write_claimed_terminal_stats_task(owner, id).await,
+            Err(AppError::Conflict(reason)) if reason == "terminal account receipt ownership changed"
+        ));
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM terminal_projection_outbox t
+             JOIN metered_usage_projection_outbox m ON m.reservation_id=t.reservation_id
+             WHERE t.request_id=$1 AND t.lease_owner=$2 AND t.account_projected_at IS NULL
+               AND m.lease_owner='terminal-v118' AND m.projected_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM account_usage_state a
+                               WHERE a.account_id=t.account_id AND a.settled_lifetime_micros<>0)",
+        )
+        .bind(id.to_string())
+        .bind(owner.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1);
+        assert_financial_counts(&db, id, reservation.id, 0).await;
+        sqlx::raw_sql(next).execute(&db.pool).await.unwrap();
+    }
+    assert!(
+        db.write_claimed_terminal_stats_task(owner, id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !db.write_claimed_terminal_stats_task(owner, id)
+            .await
+            .unwrap()
+    );
+    let lifetime: i64 = sqlx::query_scalar(
+        "SELECT a.settled_lifetime_micros FROM terminal_projection_outbox t
+         JOIN metered_usage_projection_outbox m ON m.reservation_id=t.reservation_id
+         JOIN account_usage_state a ON a.account_id=t.account_id
+         WHERE t.request_id=$1 AND m.projected_at=t.account_projected_at AND m.lease_owner IS NULL",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(lifetime, 10);
+    assert_counts(&db, id, reservation.id, 1).await;
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_locks() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;

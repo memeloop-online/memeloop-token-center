@@ -1741,15 +1741,41 @@ impl Database {
             .await?;
             // Recheck the settlement at the write fence even if the initial
             // statement had to wait for the terminal row lock.
-            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118' AND account_id=$3 AND key_id=$4 AND actual_micros=$5")
-                .bind(now).bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).execute(&mut *transaction).await?;
-            if acknowledged.rows_affected() != 1 {
+            const METERED_ACK: &str = "UPDATE metered_usage_projection_outbox
+                SET projected_at=$1, lease_owner=NULL, lease_expires_at=NULL
+                WHERE reservation_id=$2 AND projected_at IS NULL AND lease_owner='terminal-v118'
+                  AND account_id=$3 AND key_id=$4 AND actual_micros=$5";
+            // The terminal row is already locked. Consume the unique metered
+            // ACK's RETURNING row, not a same-snapshot reread of that table.
+            // Either missing ACK yields zero rows and rolls back the increment.
+            static PG_ACK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                format!(
+                    "WITH acknowledged AS ({METERED_ACK} RETURNING reservation_id)
+                     UPDATE terminal_projection_outbox SET account_projected_at=$1
+                     WHERE request_id=$6 AND account_projected_at IS NULL
+                       AND reservation_id=(SELECT reservation_id FROM acknowledged)"
+                )
+            });
+            let pg = matches!(self.backend, DatabaseBackend::PostgreSql);
+            let statement = if pg { PG_ACK.as_str() } else { METERED_ACK };
+            let mut ack = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(now)
+                .bind(&reservation_id)
+                .bind(&account_id)
+                .bind(&key_id)
+                .bind(cost_micros);
+            if pg {
+                ack = ack.bind(request_id.to_string());
+            }
+            if ack.execute(&mut *transaction).await?.rows_affected() != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt ownership changed".into(),
                 ));
             }
-            sqlx::query("UPDATE terminal_projection_outbox SET account_projected_at = $1 WHERE request_id = $2")
-                .bind(now).bind(request_id.to_string()).execute(&mut *transaction).await?;
+            if !pg {
+                sqlx::query("UPDATE terminal_projection_outbox SET account_projected_at = $1 WHERE request_id = $2")
+                    .bind(now).bind(request_id.to_string()).execute(&mut *transaction).await?;
+            }
         }
         transaction.commit().await?;
         Ok(true)
