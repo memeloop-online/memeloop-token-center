@@ -157,6 +157,6 @@ export function requestColumnFilter(id: string, label: string, locale: string): 
 
 export function requestColumnHint(locale: string) {
   return locale === 'zh-CN'
-    ? '列筛选仅匹配已加载的请求。输入部分文字即可筛选，清空输入框可取消该列筛选。'
-    : 'Column filters match text in loaded requests only. Clear a field to remove its filter.';
+    ? '列筛选仅匹配已加载的请求。会话列也可输入 MTC 会话 ID 或客户端线程、会话 ID。清空输入框可取消筛选。'
+    : 'Column filters match text in loaded requests only. In Session, you can also enter an MTC session ID or a client thread or session ID. Clear a field to remove its filter.';
 }

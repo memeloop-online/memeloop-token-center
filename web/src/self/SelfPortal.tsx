@@ -181,7 +181,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
       page = <RequestsPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
       break;
     case 'sessions':
-      page = <SessionsPage {...pageProps} focusSessionId={sessionFocus?.sessionId} focusRequestId={sessionFocus?.requestId} onOpenRequest={(request) => void openRequest(request)} />;
+      page = <SessionsPage key={sessionFocus?.requestId ?? sessionFocus?.sessionId} {...pageProps} focusSessionId={sessionFocus?.sessionId} focusRequestId={sessionFocus?.requestId} onOpenRequest={(request) => void openRequest(request)} />;
       break;
     case 'usage':
       page = <UsagePage {...pageProps} />;

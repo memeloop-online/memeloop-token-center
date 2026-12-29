@@ -314,6 +314,9 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     assert.ok(requestScroll !== undefined && requestScroll > 0, 'the origin must exercise a nonzero scroll offset');
     await readyDetail();
     const requestFocusCalls = await page.evaluate(() => window.overviewDrilldownFixture.calls);
+    assert.equal(await page.locator('.session-detail select').inputValue(), 'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+    assert.ok(requestFocusCalls.some(call => call.includes('/requests/dddddddd-dddd-4ddd-8ddd-dddddddddddd/semantic-view?')),
+      'open the clicked request even when it predates the current page');
     assert.equal(requestFocusCalls.includes('POST /internal/v1/sessions/summaries'), true, 'request rows carry their credential into exact summary focus');
     assert.equal(requestFocusCalls.some(call => call.includes('/sessions?') && call.includes('q=')), false);
     assert.equal(requestFocusCalls.some(call => call.includes('/sessions/00000000-0000-4000-8000-000000000002?') && call.includes('key_id=5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650')), true);
@@ -342,7 +345,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     });
 
 
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&initial-requests=1`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&initial-requests=1&thread=1`);
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     await page.getByRole('button', { name: 'Add condition', exact: true }).click();
     await page.getByLabel('Field', { exact: true }).selectOption('protocol');
@@ -353,6 +356,30 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await drawerOrigin.waitFor();
     const drawerScroll = await page.evaluate(() => window.scrollY);
     await drawerOrigin.click();
+    await readyDetail();
+    const total = page.getByText('Metered tokens for the whole thread: 176', { exact: true });
+    await total.waitFor();
+    await page.getByText('11 MTC sessions · Linked: 12 · Counted: 11', { exact: true }).waitFor();
+    await page.getByText(/^Latest counted request created at /).waitFor();
+    await page.getByText('History or usage may be incomplete. Refresh the thread later.', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'View whole thread history', exact: true }).click();
+    await page.getByText(/^Requests listed: 1\./).waitFor();
+    await page.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
+    await page.getByText(/^Requests listed: 12\./).waitFor();
+    assert.equal(await page.locator('.session-detail select option').count(), 12);
+    assert.equal(await total.isVisible(), true, 'the aggregate includes cache exactly once and is independent of page size');
+    assert.deepEqual(await page.evaluate(() => window.overviewDrilldownFixture.requestQueryBodies.at(-1)), {
+      tenant_external_id: 'drilldown-tenant', limit: 100, paged: true,
+      before_created_at: Date.UTC(2026, 8, 8, 11, 0, 1), before_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      ast: { logical_operator: 'and', conditions: [
+        { field: 'key_id', operator: 'equals', value: { type: 'uuid', value: '5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650' } },
+        { field: 'client_session_id', operator: 'equals', value: { type: 'text', value: '12345678-1234-4123-8123-123456789abc' } },
+      ] },
+    });
+    await page.getByRole('button', { name: 'Previous request', exact: true }).click();
+    await page.waitForFunction(() => window.overviewDrilldownFixture.calls.some(call =>
+      call.includes('/sessions/bbbbbbbb-bbbb-4bbb-8bbb-000000000010/requests/aaaaaaaa-aaaa-4aaa-8aaa-000000000011/semantic-view?')
+      && call.includes('key_id=5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650') && call.includes('tenant_external_id=drilldown-tenant')));
     await readyDetail();
     await page.getByRole('button', { name: 'Back to originating request', exact: true }).click();
     await page.getByRole('dialog', { name: 'drilled-model', exact: true }).waitFor();

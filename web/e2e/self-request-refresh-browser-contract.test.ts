@@ -278,6 +278,29 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     assert.ok((await region.locator('.session-detail-heading h2').innerText()).endsWith('#00000001-2'));
     await region.locator('.session-detail-heading').getByRole('button', { name: 'Close' }).click();
     assert.ok(await chosen.evaluate(element => element === document.activeElement));
+
+    const exact = history[51]!.session_id;
+    const searches: Array<string | null> = [];
+    await page.route(/\/self\/v1\/sessions\?/, route => {
+      const params = new URL(route.request().url()).searchParams;
+      searches.push(params.get('q'));
+      const tail = params.has('before_session_id');
+      return route.fulfill({ json: {
+        generated_at: 3,
+        sessions: tail ? [] : [{ ...history[0], session_name: exact }, { ...history[51], session_name: 'Exact match' }],
+        next_cursor: tail ? null : { before_session_id: exact, before_key_id: summary.key_id, before_last_activity_at: 1000 },
+      } });
+    });
+    await surface.getByLabel('MTC session ID or session name', { exact: true }).fill(exact);
+    await surface.getByRole('button', { name: 'Search', exact: true }).click();
+    await region.getByRole('heading', { name: 'Exact match', exact: true }).waitFor();
+    await older.click();
+    await older.waitFor({ state: 'detached' });
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/sessions'),
+      refresh.click(),
+    ]);
+    assert.deepEqual(searches, [exact, exact, exact], 'older pages and refresh stay scoped to the same search');
   } finally { await browser.close(); await server.close(); }
 });
 

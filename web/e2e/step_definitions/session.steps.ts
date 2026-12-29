@@ -547,12 +547,16 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
   assert.equal(await context.inputValue(), target);
   assert.equal(await context.locator('option').count(), 3, 'the linked turn remains available outside the latest page');
   const earlier = page.locator('.self-sessions .session-detail').getByRole('button', { name: '加载更早请求' });
+  const incomplete = page.locator('.self-sessions .session-detail').getByText(/已加载 2 条请求，还有更早的对话可查看/);
+  await visible(incomplete);
   // The button changes its accessible name while loading, before the page is merged.
   const manual = requests[1].request_id;
   const manualOption = context.locator(`option[value="${manual}"]`);
   await earlier.click();
   await manualOption.waitFor({ state: 'attached' });
   await earlier.waitFor({ state: 'detached' });
+  await incomplete.waitFor({ state: 'detached' });
+  assert.equal(await context.inputValue(), target, 'loading earlier requests keeps the original selected');
   const labels = await context.locator('option').allTextContents();
   assert.equal(new Set(labels).size, requests.length);
   const checkContext = async (id: string, action: () => Promise<unknown>) => {
@@ -564,6 +568,8 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
     assert.equal(await context.inputValue(), id);
   };
   const latest = requests.at(-1)!.request_id;
+  await checkContext(manual, () => page.getByRole('button', { name: '下一条请求', exact: true }).click());
+  await checkContext(target, () => page.getByRole('button', { name: '上一条请求', exact: true }).click());
   await checkContext(manual, () => context.selectOption(manual));
   await checkContext(latest, () => page.locator('.self-sessions .session-open[aria-pressed="true"]').click());
   assert.equal(await manualOption.count(), 0);
