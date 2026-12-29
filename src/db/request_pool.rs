@@ -613,6 +613,29 @@ mod tests {
     use sqlx::Row;
     use std::time::Duration;
 
+    #[test]
+    fn scoped_reads_bound_waiters_and_release_each_identity_independently() {
+        let reads = ScopedThreads::default();
+        let tenant = uuid::Uuid::now_v7();
+        let key = uuid::Uuid::now_v7();
+        let first = reads.enter(tenant, key, "same").unwrap();
+        let _other_key = reads.enter(tenant, uuid::Uuid::now_v7(), "same").unwrap();
+        let _other_tenant = reads.enter(uuid::Uuid::now_v7(), key, "same").unwrap();
+        let queued: Vec<_> = (3..ScopedThreads::CAPACITY)
+            .map(|i| reads.enter(tenant, key, &i.to_string()).unwrap())
+            .collect();
+        assert_eq!(reads.len(), ScopedThreads::CAPACITY);
+        assert!(matches!(
+            reads.enter(tenant, key, "extra"),
+            Err(AppError::Overloaded)
+        ));
+        drop(first);
+        let _replacement = reads.enter(tenant, key, "extra").unwrap();
+        drop(queued);
+        assert_eq!(reads.len(), 3);
+        assert!(reads.enter(tenant, key, "same").is_ok());
+    }
+
     #[tokio::test]
     async fn postgres_any_statement_cache_respects_zero_and_eviction_on_one_backend() {
         let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
