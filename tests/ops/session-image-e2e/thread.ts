@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { evidence, expectedContents, HttpFailure, keyPolicy, object, prepareImageFixture, segment,
   verifyImageReadback, verifySingleDispatch, verifyStream } from '../image-e2e/image-contract.ts';
 
@@ -37,9 +38,17 @@ for (const turn of [1, 2]) {
   const expected = expectedContents(sent, bytes);
   assert(dialogue.turns.some((item: any) => item.role === 'user' &&
     item.parts.some((part: any) => part.text === expected[0]!.text)));
-  const context = object((await http.request(`${base}/context`, 'GET', undefined, key)).raw);
+  // The first context read queues the derived response. Poll only that part,
+  // within the same bound used by the conversation projector contract.
+  const started = performance.now();
+  let context = object((await http.request(`${base}/context`, 'GET', undefined, key)).raw);
+  for (let attempt = 1; attempt < 60 && ['pending', 'running'].includes(context.response?.state); attempt++) {
+    await delay(1000);
+    context = object((await http.request(`${base}/context?response_only=true`, 'GET', undefined, key)).raw);
+  }
   assert.equal(context.response?.state, 'ready');
   assert.equal(context.response.text, expected[1]!.text);
+  evidence({ turn, response_read_ms: Math.round(performance.now() - started) });
   for (const suffix of ['dialogue', 'context']) {
     await assert.rejects(http.request(`${base}/${suffix}`, 'GET', undefined, other),
       (error: unknown) => error instanceof HttpFailure && error.status === 404);
