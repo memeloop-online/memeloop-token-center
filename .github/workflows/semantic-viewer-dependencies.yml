@@ -13,7 +13,7 @@ on:
         description: Bounded browser contract set
         required: true
         type: choice
-        options: [viewer, account, network]
+        options: [viewer, account, network, browser-focus]
 permissions:
   contents: read
 jobs:
@@ -42,10 +42,56 @@ jobs:
           retention-days: 3
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run typecheck
+        if: inputs.contract != 'browser-focus'
       - run: npm run build
+        if: inputs.contract != 'browser-focus'
       - name: Install Chromium for bounded browser contracts
         if: github.event_name == 'workflow_dispatch'
         run: npx playwright install --with-deps chromium
+      - name: Verify the six browser files without a product build
+        if: github.event_name == 'workflow_dispatch' && inputs.contract == 'browser-focus'
+        shell: bash
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+          MTC_REQUIRE_BROWSER: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          echo "Browser source $SOURCE_REVISION; dispatch $GITHUB_SHA; required=$MTC_REQUIRE_BROWSER"
+          node --import tsx --test --test-concurrency=3 --test-reporter=tap \
+            e2e/analytics-contract.test.ts e2e/app-typography-browser-contract.test.ts \
+            e2e/operator-tenant-management-contract.test.ts e2e/route-loading-contract.test.ts \
+            e2e/self-request-refresh-browser-contract.test.ts e2e/transport-proxy-groups-browser-contract.test.ts \
+            | tee "$RUNNER_TEMP/browser.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/browser.tap"
+          grep -Fx '# cancelled 0' "$RUNNER_TEMP/browser.tap"
+      - name: Check navigation evidence and hashes
+        if: github.event_name == 'workflow_dispatch' && inputs.contract == 'browser-focus'
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, readdirSync } from 'node:fs';
+          const root = 'e2e-artifacts/ui-system/navigation-identity';
+          for (const surface of ['identity','identity-service-credentials','proxy-groups']) {
+            const dir = `${root}/${surface === 'proxy-groups' ? surface : 'identity'}`;
+            const manifest = JSON.parse(readFileSync(`${dir}/${surface}--manifest.json`, 'utf8'));
+            const seen = new Set();
+            assert.equal(manifest.surface, surface);
+            assert.equal(manifest.integrated_sha, process.env.GITHUB_SHA);
+            for (const {file, sha256, assertions} of manifest.screenshots) {
+              assert.equal(assertions, 'passed');
+              assert.ok(!seen.has(file) && file.startsWith(`${surface}--`) && !file.includes('/'));
+              seen.add(file);
+              const png = readFileSync(`${dir}/${file}`);
+              assert.ok(png.length > 0);
+              assert.equal(createHash('sha256').update(png).digest('hex'), sha256);
+            }
+            assert.ok(seen.size);
+            assert.deepEqual(seen, new Set(readdirSync(dir).filter(f => f.startsWith(`${surface}--`) && f.endsWith('.png'))));
+            console.log(`${surface}: ${seen.size} PNGs verified`);
+          }
+          JS
       - name: Verify semantic viewer pages, identity, export and existing session surfaces
         if: inputs.contract == 'viewer'
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/semantic-view-reader-contract.test.ts e2e/semantic-session-browser-contract.test.ts e2e/session-loading-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
