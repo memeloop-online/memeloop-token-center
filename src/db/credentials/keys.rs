@@ -43,6 +43,24 @@ pub(crate) struct CloudCredentialProvisioningInput<'a> {
 }
 
 impl Database {
+    // Only identities minted here can skip dependency fan-out. Never accept
+    // an ID from provisioning, import, replay or a client-supplied field.
+    pub(in crate::db) async fn fresh_credential_id(
+        tx: &mut Transaction<'_, Any>,
+        table: &'static str,
+    ) -> Result<Uuid, AppError> {
+        let id = Uuid::now_v7();
+        if tx.as_mut().backend_name() == "PostgreSQL" {
+            // The AFTER INSERT trigger consumes this exact table/ID pair.
+            // A no-op conflict or older catalog cannot leak it to another tx.
+            sqlx::query("SELECT pg_catalog.set_config('mtc.fresh_credential', $1, true)")
+                .bind(format!("{table}:{id}"))
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(id)
+    }
+
     /// Ensures the stable MemeLoop Cloud credential identity exists without
     /// changing its policy, routing, entitlement, or credit balance.
     pub async fn ensure_cloud_credential(
@@ -119,7 +137,7 @@ impl Database {
                 .await?;
         }
 
-        let tenant_id = crate::db::tenants::resolve_tenant_id(
+        let tenant_id = crate::db::tenants::resolve_credential_tenant_id(
             tx,
             tenant_external_id.trim(),
             now,
@@ -150,10 +168,11 @@ impl Database {
             return Err(AppError::NotFound);
         }
 
+        let principal_id = Self::fresh_credential_id(tx, "principals").await?;
         sqlx::query(
             "INSERT INTO principals (id, tenant_id, external_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(tenant_id, external_id) DO NOTHING",
         )
-        .bind(Uuid::now_v7().to_string())
+        .bind(principal_id.to_string())
         .bind(&tenant_id)
         .bind(principal_external_id.trim())
         .bind(now)
@@ -167,7 +186,7 @@ impl Database {
                 .await?
                 .try_get("id")?;
         let account_id = Uuid::now_v7();
-        let key_id = Uuid::now_v7();
+        let key_id = Self::fresh_credential_id(tx, "key_records").await?;
         let issued = crypto::issue_credential(key_id, pepper);
         let issued_key = IssuedKey {
             key_id,
@@ -448,13 +467,11 @@ impl Database {
             format!("{:x}", Sha256::digest(canonical))
         });
         let now = unix_millis();
-        let principal_id = Uuid::now_v7();
         let account_id = Uuid::now_v7();
-        let key_id = Uuid::now_v7();
-        let issued = crypto::issue_credential(key_id, pepper);
         let policy_json = serde_json::to_string(&input.policy)
             .map_err(|_| AppError::internal("keys_create_key_with_source_1"))?;
         let initial_balance_micros = decimal_to_micros(input.initial_balance)?;
+        let write_started = std::time::Instant::now();
         let mut tx = self.begin_write_transaction().await?;
 
         if let Some(idempotency_key) = idempotency_key {
@@ -494,10 +511,15 @@ impl Database {
             }
         }
 
-        let tenant_id =
-            crate::db::tenants::resolve_tenant_id(&mut tx, &input.tenant_external_id, now, true)
-                .await?;
+        let tenant_id = crate::db::tenants::resolve_credential_tenant_id(
+            &mut tx,
+            &input.tenant_external_id,
+            now,
+            true,
+        )
+        .await?;
 
+        let principal_id = Self::fresh_credential_id(&mut tx, "principals").await?;
         sqlx::query(
             "INSERT INTO principals (id, tenant_id, external_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(tenant_id, external_id) DO NOTHING",
         )
@@ -536,6 +558,8 @@ impl Database {
         .execute(&mut *tx)
         .await?;
 
+        let key_id = Self::fresh_credential_id(&mut tx, "key_records").await?;
+        let issued = crypto::issue_credential(key_id, pepper);
         let issued_key = IssuedKey {
             key_id,
             account_id,
@@ -548,7 +572,7 @@ impl Database {
         let issued_key_ciphertext = idempotency_key
             .map(|_| encode_json(&issued_key))
             .transpose()?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO key_records (id, tenant_id, principal_id, account_id, alias, currency, policy_json, status, credential_generation, provisioning_idempotency_key, provisioning_request_hash, issued_key_ciphertext, created_at, updated_at, creation_source) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', 1, $8, $9, $10, $11, $12, $13)",
         )
         .bind(key_id.to_string())
@@ -609,6 +633,10 @@ impl Database {
         }
 
         tx.commit().await?;
+        // The idempotent read above also commits, but never reaches this point.
+        if inserted.rows_affected() == 1 {
+            self.observe_committed_write(write_started);
+        }
         Ok(issued_key)
     }
     pub async fn update_key_policy(
@@ -1715,10 +1743,25 @@ mod tests {
             idempotency_key: Some("registration-event-1".to_owned()),
         };
 
+        // Fail after the key row is inserted but before its grant can commit.
+        sqlx::query("CREATE TRIGGER fail_initial_grant BEFORE INSERT ON ledger_entries BEGIN SELECT RAISE(ABORT,'grant fault'); END")
+            .execute(&database.pool).await.unwrap();
+        assert!(
+            database
+                .create_key(request("primary"), pepper)
+                .await
+                .is_err()
+        );
+        assert!(database.last_confirmed_write().is_none());
+        sqlx::query("DROP TRIGGER fail_initial_grant")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let first = database
             .create_key(request("primary"), pepper)
             .await
             .unwrap();
+        let confirmed = database.last_confirmed_write().unwrap();
         let replay = database
             .create_key(request("primary"), pepper)
             .await
@@ -1730,6 +1773,17 @@ mod tests {
             database.create_key(request("different"), pepper).await,
             Err(AppError::BadRequest(_))
         ));
+        assert_eq!(database.last_confirmed_write(), Some(confirmed));
+        // Neither a late notification for the old write nor a successful
+        // idempotent replay proves recovery after a failed readiness probe.
+        database.invalidate_write_evidence();
+        database.observe_committed_write(confirmed);
+        let replay = database
+            .create_key(request("primary"), pepper)
+            .await
+            .unwrap();
+        assert_eq!(replay.key_id, first.key_id);
+        assert!(database.last_confirmed_write().is_none());
 
         let count: i64 = sqlx::query("SELECT COUNT(*) AS count FROM key_records")
             .fetch_one(&database.pool)
@@ -1765,6 +1819,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(other_tenant.key_id, first.key_id);
+        assert!(database.last_confirmed_write().is_some());
     }
 
     #[tokio::test]

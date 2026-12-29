@@ -1346,10 +1346,6 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "换取 OAuth 令牌时上游返回了失败状态",
             "the upstream returned an unsuccessful status from the OAuth token endpoint",
         ),
-        "claude_oauth_authorization_failed" => (
-            "请求失败。失败阶段 claude_oauth_authorization_failed",
-            "Claude OAuth authorization failed",
-        ),
         "openai_codex_authorization_failed" => (
             "请求失败。失败阶段 openai_codex_authorization_failed",
             "OpenAI Codex authorization failed",
@@ -1358,29 +1354,29 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "请求失败。失败阶段 github_copilot_authorization_failed",
             "GitHub Copilot authorization failed",
         ),
-        "cursor_oauth_poll_returned" => (
-            "Cursor 登录轮询返回了失败状态",
-            "the Cursor login poll returned an unsuccessful status",
+        "polling_oauth_poll_returned" => (
+            "授权登录轮询返回了失败状态",
+            "the OAuth login poll returned an unsuccessful status",
         ),
-        "cursor_oauth_returned_invalid_json" => (
-            "请求失败。失败阶段 cursor_oauth_returned_invalid_json",
-            "Cursor OAuth returned invalid JSON",
+        "polling_oauth_returned_invalid_json" => (
+            "请求失败。失败阶段 polling_oauth_returned_invalid_json",
+            "OAuth returned invalid JSON",
         ),
-        "cursor_oauth_refresh_failed" => (
-            "请求失败。失败阶段 cursor_oauth_refresh_failed",
-            "Cursor OAuth refresh failed",
+        "polling_oauth_refresh_failed" => (
+            "请求失败。失败阶段 polling_oauth_refresh_failed",
+            "OAuth refresh failed",
         ),
-        "cursor_oauth_refresh_returned" => (
-            "Cursor 登录刷新返回了失败状态",
-            "the Cursor login refresh returned an unsuccessful status",
+        "polling_oauth_refresh_returned" => (
+            "授权登录刷新返回了失败状态",
+            "the OAuth login refresh returned an unsuccessful status",
         ),
-        "cursor_oauth_refresh_returned_invalid_json" => (
-            "请求失败。失败阶段 cursor_oauth_refresh_returned_invalid_json",
-            "Cursor OAuth refresh returned invalid JSON",
+        "polling_oauth_refresh_returned_invalid_json" => (
+            "请求失败。失败阶段 polling_oauth_refresh_returned_invalid_json",
+            "OAuth refresh returned invalid JSON",
         ),
-        "cursor_oauth_did_not_return_a_stable_account_identity" => (
-            "请求失败。失败阶段 cursor_oauth_did_not_return_a_stable_account_identity",
-            "Cursor OAuth did not return a stable account identity",
+        "polling_oauth_did_not_return_a_stable_account_identity" => (
+            "请求失败。失败阶段 polling_oauth_did_not_return_a_stable_account_identity",
+            "OAuth did not return a stable account identity",
         ),
         "kimi_oauth_request_failed" => (
             "请求失败。失败阶段 kimi_oauth_request_failed",
@@ -2058,7 +2054,14 @@ pub enum DatabaseFailure {
     Unavailable,
 }
 
-static LAST_DATABASE_FAILURE: std::sync::Mutex<Option<(DatabaseFailure, u64)>> =
+#[derive(Clone, Copy)]
+struct DatabaseIncident {
+    failure: DatabaseFailure,
+    observed_at: u64,
+    observed: std::time::Instant,
+}
+
+static LAST_DATABASE_FAILURE: std::sync::Mutex<Option<DatabaseIncident>> =
     std::sync::Mutex::new(None);
 
 impl DatabaseFailure {
@@ -2093,15 +2096,24 @@ impl DatabaseFailure {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if let Ok(mut last) = LAST_DATABASE_FAILURE.lock() {
-            *last = Some((self, observed_at));
-        }
+        let mut last = LAST_DATABASE_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Some(DatabaseIncident {
+            failure: self,
+            observed_at,
+            observed: std::time::Instant::now(),
+        });
     }
 
-    pub(crate) fn last_observed() -> Option<serde_json::Value> {
-        let last = LAST_DATABASE_FAILURE.lock().ok()?;
-        let (failure, observed_at) = (*last)?;
-        Some(json!({"code": failure.code(), "observed_at": observed_at}))
+    pub(crate) fn last_observed() -> Option<(std::time::Instant, serde_json::Value)> {
+        let last = (*LAST_DATABASE_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()))?;
+        Some((
+            last.observed,
+            json!({"code": last.failure.code(), "observed_at": last.observed_at}),
+        ))
     }
 }
 

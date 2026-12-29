@@ -142,7 +142,7 @@ async fn signed_claude_gateway_empty_recovery_finalize_matrix() {
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(signed_package.join("plugin.json")).unwrap())
             .unwrap();
-    let driver = crate::oauth::claude::PROVIDER_DRIVER;
+    let driver = "anthropic-claude";
     assert_eq!(manifest["version"], "1.0.1");
     assert_eq!(
         manifest.pointer("/contributions/wire_shim/drivers"),
@@ -298,8 +298,6 @@ async fn signed_claude_gateway_empty_recovery_finalize_matrix() {
                 && candidate.staged
                 && candidate.plugins.is_empty())
     );
-    let (mut gateway, mut gateway_task) =
-        serve(router_for_role(gateway_state.clone(), RuntimeRole::Gateway)).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -361,15 +359,24 @@ async fn signed_claude_gateway_empty_recovery_finalize_matrix() {
                 );
             }
             "restart-empty-revision-3" => {
-                gateway_task.abort();
-                let _ = gateway_task.await;
                 gateway_state = AppState::initialize(config.clone()).await.unwrap();
-                (gateway, gateway_task) =
-                    serve(router_for_role(gateway_state.clone(), RuntimeRole::Gateway)).await;
             }
             _ => {}
         }
         gateway_state.refresh_application_plugins().await.unwrap();
+        // The historical signed package is a finalizer only. Supply the
+        // protocol fixture separately, after pinning each actual inventory.
+        let mut pinned = gateway_state
+            .clone()
+            .pin_application_plugins()
+            .await
+            .unwrap();
+        assert!(!pinned.providers.contains(driver));
+        pinned
+            .providers
+            .extend([crate::provider::ProviderCatalog::messages_fixture(driver)])
+            .unwrap();
+        let (gateway, gateway_task) = serve(router_for_role(pinned, RuntimeRole::Gateway)).await;
         for (index, (name, path, request)) in cases.iter().enumerate() {
             let limits = gateway_state
                 .db
@@ -489,6 +496,8 @@ async fn signed_claude_gateway_empty_recovery_finalize_matrix() {
             assert_finalize_count(&gateway_state, count);
             evidence.push(json!({"phase":phase,"case":name,"capture":capture,"admission_before":admission,"finalize_observations":finalize_observations(&gateway_state)}));
         }
+        gateway_task.abort();
+        let _ = gateway_task.await;
     }
     assert_eq!(
         authority.status().await.unwrap().current.unwrap().revision,
@@ -496,9 +505,7 @@ async fn signed_claude_gateway_empty_recovery_finalize_matrix() {
     );
     let pinned = gateway_state.pin_application_plugins().await.unwrap();
     assert!(pinned.plugins.manifests().is_empty());
-    gateway_task.abort();
     upstream_task.abort();
-    let _ = gateway_task.await;
     let _ = upstream_task.await;
     if let Ok(output) = std::env::var("MTC_CLAUDE_WIRE_EVIDENCE") {
         std::fs::write(output, serde_json::to_vec_pretty(&json!({

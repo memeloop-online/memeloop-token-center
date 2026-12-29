@@ -492,6 +492,7 @@ impl Drop for ResponseArchiveWriter {
 struct CapturedResponse {
     source: Arc<crate::gateway_body::carrier::BodyCarrier>,
     staging: crate::archive_staging::ArchiveStagingKey,
+    write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 struct CaptureChunk {
@@ -800,6 +801,17 @@ pub(crate) enum CaptureTarget {
 }
 
 impl CaptureTarget {
+    pub(crate) fn write_turn(
+        self,
+        state: &AppState,
+        identity: ArchiveSpoolIdentity,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        match self {
+            Self::Response => state.pending_terminals.response_write_turn(identity),
+            Self::DiscardedAttempt(_) => None,
+        }
+    }
+
     /// Reconcile a lost publication acknowledgement. A carrier owner record or
     /// a staging PUT alone cannot transfer the original to a restarted worker.
     async fn confirmed_original(
@@ -924,7 +936,13 @@ impl ResponseArchiveProducer {
         identity: ArchiveSpoolIdentity,
         target: CaptureTarget,
     ) -> impl std::future::Future<Output = Option<Self>> + Send + 'static {
-        Self::admit_target_with_scope(state, identity, target, None)
+        Self::admit_target_with_scope(
+            state,
+            identity,
+            target,
+            None,
+            target.write_turn(state, identity),
+        )
     }
 
     pub(crate) fn admit_target_with_scope(
@@ -932,6 +950,7 @@ impl ResponseArchiveProducer {
         identity: ArchiveSpoolIdentity,
         target: CaptureTarget,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
+        write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) -> impl std::future::Future<Output = Option<Self>> + Send + 'static {
         let scope = scope.filter(|scope| scope.belongs_to(identity.tenant_id));
         let state = state.clone();
@@ -943,7 +962,8 @@ impl ResponseArchiveProducer {
         async move {
             // Capture takes real RAM/object ownership independently of upload
             // admission. The writer retains it until the CAS/root acknowledgement.
-            let producer = Self::begin_admitted(&state, identity, None, None, target, scope);
+            let producer =
+                Self::begin_admitted(&state, identity, None, None, target, scope, write_turn);
             admission.disarm();
             Some(producer)
         }
@@ -956,6 +976,7 @@ impl ResponseArchiveProducer {
         identity: ArchiveSpoolIdentity,
         source: Arc<crate::gateway_body::carrier::BodyCarrier>,
         staging: crate::archive_staging::ArchiveStagingKey,
+        write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) {
         let activity = state.persistence.register_archive();
         let mut state = state.clone();
@@ -975,7 +996,11 @@ impl ResponseArchiveProducer {
                 let result = publish_captured_response(
                     state.clone(),
                     identity,
-                    CapturedResponse { source, staging },
+                    CapturedResponse {
+                        source,
+                        staging,
+                        write_turn,
+                    },
                     memory,
                     CaptureTarget::Response,
                 )
@@ -1021,6 +1046,7 @@ impl ResponseArchiveProducer {
             Some(archive_permit),
             CaptureTarget::Response,
             None,
+            state.pending_terminals.response_write_turn(identity),
         ))
     }
 
@@ -1031,6 +1057,7 @@ impl ResponseArchiveProducer {
         archive_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         target: CaptureTarget,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
+        write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) -> Self {
         // Register before spawn so shutdown/drain cannot overtake an accepted
         // writer after admission has handed off its own activity guard.
@@ -1074,7 +1101,7 @@ impl ResponseArchiveProducer {
                 .with_background_spill(capture_state.persistence.clone())
                 .with_response_spill_groups();
                 let result = tokio::select! {
-                    result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key }),
+                    result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key, write_turn }),
                     () = async {
                         capture_abandoned(capture_progress, capture_active.clone()).await;
                         if capture_drain_accepted.load(Ordering::Acquire) {
@@ -1879,7 +1906,7 @@ async fn publish_captured_response(
     state.db.refresh_closed_persistence_pool();
     if let Err(error) = state
         .db
-        .bind_raw_capture(identity.tenant_id, identity.request_id, "response", &object)
+        .bind_published_response(identity, &object, captured.write_turn.as_deref())
         .await
     {
         // The immutable root is already the durable authority. The body

@@ -284,6 +284,9 @@ pub(in crate::api) struct DeferredOriginalCapture {
 struct OriginalCaptureIntent {
     state: crate::AppState,
     identity: crate::db::ArchiveSpoolIdentity,
+    // The terminal may take the claim before selection, first poll or EOF.
+    // Carry only the original write turn, including an unmatched intent.
+    write_turn: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     scope: Option<crate::archive::TrustedArchiveWriteScope>,
     _activity: super::persistence::ArchiveActivity,
     armed: bool,
@@ -310,6 +313,7 @@ impl DeferredOriginalCapture {
             intent.identity,
             crate::response_archive_spool::CaptureTarget::Response,
             intent.scope,
+            intent.write_turn.take(),
         );
         intent.armed = false;
         response
@@ -374,7 +378,7 @@ impl DeferredOriginalCapture {
                     // EOF and the carrier digest precede both publication and
                     // conversion. Neither consumer duplicates the raw source.
                     crate::response_archive_spool::ResponseArchiveProducer::publish_captured_original(
-                        &intent.state, intent.identity, source.clone(), staging,
+                        &intent.state, intent.identity, source.clone(), staging, intent.write_turn.take(),
                     );
                     intent.armed = false;
                     drop(intent);
@@ -591,6 +595,7 @@ impl UpstreamResponse {
             intent: Some(OriginalCaptureIntent {
                 state: state.clone(),
                 identity,
+                write_turn: state.pending_terminals.response_write_turn(identity),
                 scope: scope.filter(|scope| scope.belongs_to(identity.tenant_id)),
                 _activity: state.persistence.register_archive(),
                 armed: true,
@@ -625,7 +630,8 @@ impl UpstreamResponse {
         identity: crate::db::ArchiveSpoolIdentity,
         target: crate::response_archive_spool::CaptureTarget,
     ) -> Self {
-        self.with_archive_target_scoped(state, identity, target, None)
+        let write_turn = target.write_turn(state, identity);
+        self.with_archive_target_scoped(state, identity, target, None, write_turn)
     }
 
     fn with_archive_target_scoped(
@@ -634,6 +640,7 @@ impl UpstreamResponse {
         identity: crate::db::ArchiveSpoolIdentity,
         target: crate::response_archive_spool::CaptureTarget,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
+        write_turn: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
     ) -> Self {
         if !state.body_backup_enabled() {
             return self;
@@ -644,7 +651,7 @@ impl UpstreamResponse {
         let activity = state.persistence.register_archive();
         let admission =
             crate::response_archive_spool::ResponseArchiveProducer::admit_target_with_scope(
-                state, identity, target, scope,
+                state, identity, target, scope, write_turn,
             );
         Self::from_parts_stream(
             parts.status,

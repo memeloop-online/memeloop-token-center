@@ -1554,6 +1554,23 @@ impl Journal {
             .contains_key(&request_id)
     }
 
+    // Capture before submission moves the claim into a receipt. Share only
+    // the request's write turn, never its ACK cells or settlement authority.
+    pub(crate) fn response_write_turn(
+        &self,
+        identity: crate::db::ArchiveSpoolIdentity,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.claims
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&identity.request_id)
+            .filter(|entry| {
+                entry.claim.tenant_id == identity.tenant_id
+                    && entry.claim.reservation_id == identity.reservation_id
+            })
+            .map(|entry| entry.writes.owner.clone())
+    }
+
     fn take_claim_state(&self, request_id: Uuid) -> Option<ClaimState> {
         self.claims
             .lock()
@@ -1739,6 +1756,48 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) async fn warm_terminal_connections_for_test(&self) {
+        // SQLx can use different connections for the operational ACK and the
+        // unknown-usage annotation. Load the schema on each without writing.
+        for mut writer in self.database.hold_group_snapshot_pool_for_tests().await {
+            sqlx::query(
+                "SELECT EXISTS(SELECT 1 FROM proxy_operational_terminals), \
+                        EXISTS(SELECT 1 FROM pending_proxy_settlements)",
+            )
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+            writer.return_to_pool().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_response_turn_for_test(
+        &self,
+        id: crate::db::ArchiveSpoolIdentity,
+        key_id: Uuid,
+        account_id: Uuid,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.register_claim(
+            crate::db::PendingProxySettlementClaim {
+                request_id: id.request_id,
+                tenant_id: id.tenant_id,
+                reservation_id: id.reservation_id,
+                key_id,
+                account_id,
+                owner_token: Uuid::now_v7(),
+                fence: Uuid::now_v7(),
+                contract_digest: String::new(),
+                input_token_ceiling: 10,
+                output_token_ceiling: 10,
+                requested_service_tier: "default".into(),
+            },
+            true,
+        );
+        self.response_write_turn(id).unwrap()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_writer_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.writer_gate.clone().acquire_owned().await.unwrap()
     }
@@ -1753,6 +1812,27 @@ impl Journal {
     #[cfg(test)]
     pub(crate) async fn hold_operational_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.operational_gate.clone().acquire_owned().await.unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_operational_retry_for_test(
+        &self,
+        request_id: Uuid,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        loop {
+            let progress = self.progress.notified();
+            let gate = self.hold_operational_for_test().await;
+            if self.pending.lock().unwrap().values().any(|entry| {
+                entry.snapshot.request_id == request_id
+                    && entry.operational_attempted
+                    && !entry.writes.operational.initialized()
+                    && !entry.operational_reconcile
+            }) {
+                return gate;
+            }
+            drop(gate);
+            progress.await;
+        }
     }
 
     #[cfg(test)]
@@ -3924,12 +4004,32 @@ mod tests {
             },
             false,
         );
+        let identity = crate::db::ArchiveSpoolIdentity {
+            request_id: snapshot.request_id,
+            tenant_id: snapshot.tenant_id,
+            reservation_id: snapshot.reservation.id,
+        };
+        let response_turn = journal.response_write_turn(identity).unwrap();
+        for wrong in [
+            crate::db::ArchiveSpoolIdentity {
+                tenant_id: Uuid::now_v7(),
+                ..identity
+            },
+            crate::db::ArchiveSpoolIdentity {
+                reservation_id: Uuid::now_v7(),
+                ..identity
+            },
+        ] {
+            assert!(journal.response_write_turn(wrong).is_none());
+        }
         let _held = journal.hold_operational_for_test().await;
         let _finance = journal.hold_writer_for_test().await;
         let id = journal.submit_with_preparation(snapshot, (), None, async { None });
+        assert!(journal.response_write_turn(identity).is_none());
         {
             let mut pending = journal.pending.lock().unwrap();
             let entry = pending.get_mut(&id).unwrap();
+            assert!(Arc::ptr_eq(&entry.writes.owner, &response_turn));
             entry.conversation_pending = false;
             entry.preparation = None;
             entry.published_revision = Some(entry.snapshot_revision);

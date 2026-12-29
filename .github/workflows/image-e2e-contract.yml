@@ -19,6 +19,10 @@ on:
         description: Report planning and execution costs for the 64-stream run
         type: boolean
         default: false
+      live_reads:
+        description: Exercise user history, content and usage APIs throughout the 64-stream run
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/image-e2e-contract.yml
@@ -35,7 +39,13 @@ jobs:
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
+      IMAGE_LIVE_READS: ${{ inputs.live_reads }}
     steps:
+      - name: Require the measured wave for concurrent reads
+        if: inputs.live_reads && (!inputs.burst || inputs.burst_size != '64')
+        run: |
+          echo "::error::live_reads requires burst=true and burst_size=64"
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false

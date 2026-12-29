@@ -9,3 +9,42 @@ interface catalog {
 world upstream-read-plugin {
     export catalog;
 }
+
+interface period-usage {
+    // Only allowlisted numeric fields. Absence is not zero.
+    record evidence {
+        period-end: option<u64>,
+        plan-end: option<u64>,
+        amounts: list<tuple<u32, u64>>,
+        percentages: list<tuple<u32, f64>>,
+    }
+
+    // Select evidence by field number; never supply a synthetic percentage.
+    variant source {
+        unknown,
+        reported(u32),
+        ratio(tuple<u32, u32>),
+    }
+
+    record window {
+        id: string,
+        label: string,
+        basis: source,
+    }
+
+    record usage {
+        reset-at: option<s64>,
+        windows: list<window>,
+    }
+
+    decode-period: func(fields: evidence) -> usage;
+}
+
+world period-usage-plugin {
+    export period-usage;
+}
+
+world account-read-plugin {
+    include upstream-read-plugin;
+    include period-usage-plugin;
+}

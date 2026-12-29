@@ -54,7 +54,11 @@ async fn sealed_response_reuses_its_object_while_all_upload_resources_are_busy()
         publish_captured_response(
             state.clone(),
             identity,
-            CapturedResponse { source, staging },
+            CapturedResponse {
+                source,
+                staging,
+                write_turn: None,
+            },
             memory,
             CaptureTarget::Response,
         ),

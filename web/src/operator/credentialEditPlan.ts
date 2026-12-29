@@ -19,6 +19,8 @@ function stableStringify(value: unknown): string {
   return `{${entries.join(',')}}`;
 }
 
+export { stableStringify as credentialDraftIdentity };
+
 function sameIds(current: string[], draft: string[]): boolean {
   return stableStringify([...current].sort()) === stableStringify([...draft].sort());
 }

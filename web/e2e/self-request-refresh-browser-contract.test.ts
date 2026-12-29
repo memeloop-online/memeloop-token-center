@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { readWindowedTableColumn, revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['self-request-refresh', 'self-operator-refresh-isolation']);
+
+function openFixture(context: TestContext) {
+  const launch = chromium.launch({ headless: true });
+  context.after(() => launch.then(browser => browser.close(), () => {}));
+  return Promise.all([getOrigin(), launch]);
+}
 
 const key = (alias: string, generation: number) => ({
   key_id: `key-${alias.toLowerCase()}`, alias, currency: 'USD', credential_generation: generation, created_at: 1,
@@ -23,17 +30,95 @@ function deferredRoute() {
   return { promise, resolve };
 }
 
+async function verifySelfThread(page: import('playwright').Page) {
+  const threadId = '12345678-1234-4123-8123-123456789AbC';
+  const latest = { request_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', session_id: '11111111-1111-4111-8111-111111111111', created_at: 1000 };
+  const older = { request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', session_id: '22222222-2222-4222-8222-222222222222', created_at: 1000 };
+  const bodies: string[] = [];
+  const violations: string[] = [];
+  const pages: string[] = [];
+  await page.route('**/internal/**', route => { violations.push('management request'); return route.abort(); });
+  await page.route('**/self/v1/**', route => {
+    const request = route.request();
+    if (request.headers().authorization !== 'Bearer second') violations.push('incorrect credential');
+    const url = new URL(request.url());
+    if (url.pathname === '/self/v1/sessions/resolve') {
+      if (request.method() !== 'POST' || url.search || request.postData() !== JSON.stringify({ explicit_session_ids: [threadId] })) {
+        violations.push('unexpected resolve parameters');
+      }
+      return route.fulfill({ json: { sessions: [], thread_usage: [{
+        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 2, requests: 1,
+        input_tokens: 42, output_tokens: 12, cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000,
+      }] } });
+    }
+    if (url.pathname === '/self/v1/sessions/history') {
+      if (request.method() !== 'GET') violations.push('unexpected history method');
+      pages.push(url.search);
+      const more = url.searchParams.has('before_id');
+      const row = more ? older : latest;
+      return route.fulfill({ json: {
+        requests: [{ ...row, session_context: { association: 'confirmed', session_id: row.session_id,
+          captured: { thread_id: threadId, source: 'header:thread-id' } } }],
+        next_cursor: more ? null : { before_id: row.request_id, before_created_at: row.created_at },
+      } });
+    }
+    if (url.pathname.endsWith('/semantic-view')) {
+      bodies.push(url.pathname + url.search);
+      return route.fulfill({ json: { status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+        coverage: { observed_terminal: false, projection_state: 'pending', gaps: [], omissions: [] } } });
+    }
+    return route.fallback();
+  });
+  const region = page.locator('.self-sessions .session-detail-region');
+  await page.getByLabel('MTC session ID or session name', { exact: true }).fill(threadId);
+  const semanticPath = (row: typeof latest) => `/self/v1/sessions/${row.session_id}/requests/${row.request_id}/semantic-view`;
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(latest)),
+    page.getByRole('button', { name: 'Look up thread ID', exact: true }).click(),
+  ]);
+  await region.getByText(/^Requests listed: 1\./).waitFor();
+  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
+  await region.getByText(/^Requests listed: 2\./).waitFor();
+  const query = `?explicit_session_id=${threadId}&limit=100`;
+  assert.deepEqual(pages, [query, `${query}&before_created_at=1000&before_id=${latest.request_id}`]);
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.deepEqual(bodies, [semanticPath(latest)], 'paging only loads the index, not other request bodies');
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
+    region.getByRole('button', { name: 'Previous request', exact: true }).click(),
+  ]);
+  assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  await page.evaluate(path => {
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      if (String(input) !== path) return original(input, init);
+      window.fetch = original;
+      init?.signal?.addEventListener('abort', () => { document.body.dataset.threadAborted = 'true'; });
+      document.body.dataset.threadPending = 'true';
+      await new Promise<void>(resolve => window.addEventListener('release-thread', () => resolve(), { once: true }));
+      return Response.json({ status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+        coverage: { observed_terminal: false, projection_state: 'pending', gaps: [], omissions: [] } });
+    };
+  }, semanticPath(latest));
+  await region.getByRole('button', { name: 'Next request', exact: true }).click();
+  await page.locator('body[data-thread-pending]').waitFor();
+  await page.getByRole('button', { name: 'Clear credential', exact: true }).click();
+  await page.locator('body[data-thread-aborted]').waitFor();
+  await page.evaluate(() => window.dispatchEvent(new Event('release-thread')));
+  await page.getByLabel('Client credential', { exact: true }).waitFor();
+  assert.equal(await page.getByText(threadId, { exact: true }).count(), 0);
+  assert.deepEqual(violations, []);
+}
+
 test('self request polling is accessible, identity-safe, visibility-aware, and history-stable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ headless: true });
   let heldFirstRequest: Route | undefined;
   let heldHistoryRefresh: Route | undefined;
   let listReads = 0;
   let historyRefresh = false;
-  try {
+  await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.route('**/self/v1/**', async route => {
@@ -50,7 +135,7 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       if (historyRefresh) { heldHistoryRefresh = route; return; }
       return route.fulfill({ json: firstPage });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
+    await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
     const credential = page.getByLabel('Client credential', { exact: true });
     await credential.fill('first');
     // Keep the clipboard mock in the browser realm without Node-side
@@ -278,23 +363,43 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     assert.ok((await region.locator('.session-detail-heading h2').innerText()).endsWith('#00000001-2'));
     await region.locator('.session-detail-heading').getByRole('button', { name: 'Close' }).click();
     assert.ok(await chosen.evaluate(element => element === document.activeElement));
-  } finally { await browser.close(); await server.close(); }
+
+    const exact = history[51]!.session_id;
+    const searches: Array<string | null> = [];
+    await page.route(/\/self\/v1\/sessions\?/, route => {
+      const params = new URL(route.request().url()).searchParams;
+      searches.push(params.get('q'));
+      const tail = params.has('before_session_id');
+      return route.fulfill({ json: {
+        generated_at: 3,
+        sessions: tail ? [] : [{ ...history[0], session_name: exact }, { ...history[51], session_name: 'Exact match' }],
+        next_cursor: tail ? null : { before_session_id: exact, before_key_id: summary.key_id, before_last_activity_at: 1000 },
+      } });
+    });
+    await surface.getByLabel('MTC session ID or session name', { exact: true }).fill(exact);
+    await surface.getByRole('button', { name: 'Search', exact: true }).click();
+    await region.getByRole('heading', { name: 'Exact match', exact: true }).waitFor();
+    await older.click();
+    await older.waitFor({ state: 'detached' });
+    await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/sessions'),
+      refresh.click(),
+    ]);
+    await verifySelfThread(page);
+    assert.deepEqual(searches, [exact, exact, exact], 'older pages and refresh stay scoped to the same search');
+  });
 });
 
 test('Portal and Operator refresh preferences stay isolated in both directions', { timeout: 20_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ headless: true });
-  try {
+  await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
     await page.addInitScript(() => {
       localStorage.setItem('mtc-locale', 'en');
       if (localStorage.getItem('mtc.operator.request-refresh-ms.v1') === null) localStorage.setItem('mtc.operator.request-refresh-ms.v1', '0');
       if (localStorage.getItem('mtc.self.request-refresh-ms.v1') === null) localStorage.setItem('mtc.self.request-refresh-ms.v1', '30000');
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-operator-refresh-isolation.html`);
+    await page.goto(`${origin}/e2e/fixtures/self-operator-refresh-isolation.html`);
     const operator = page.locator('[data-refresh-scope="operator"] input[type="range"]');
     const portal = page.locator('[data-refresh-scope="portal"] input[type="range"]');
     assert.equal(await operator.inputValue(), '0', 'Operator restores its live-stream preference');
@@ -322,5 +427,5 @@ test('Portal and Operator refresh preferences stay isolated in both directions',
     assert.equal(await restoredOperator.getAttribute('aria-valuetext'), '5s');
     assert.equal(await restoredPortal.inputValue(), '0', 'Portal preference persists independently');
     assert.equal(await restoredPortal.getAttribute('aria-valuetext'), 'Manual');
-  } finally { await browser.close(); await server.close(); }
+  });
 });

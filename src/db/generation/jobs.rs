@@ -161,7 +161,21 @@ impl Database {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static GENERATION_ADMISSION_TIME: i64;
+}
+
 impl Database {
+    #[cfg(test)]
+    pub(crate) async fn with_fixed_generation_admission_time<F: std::future::Future>(
+        requests: F,
+    ) -> F::Output {
+        GENERATION_ADMISSION_TIME
+            .scope(unix_millis(), requests)
+            .await
+    }
+
     pub(crate) async fn generation_job_by_idempotency(
         &self,
         key_id: Uuid,
@@ -222,6 +236,8 @@ impl Database {
             }
         }
         let now = unix_millis();
+        #[cfg(test)]
+        let now = GENERATION_ADMISSION_TIME.try_with(|at| *at).unwrap_or(now);
         let preparation_expires_at = now.saturating_add(GENERATION_PREPARATION_LEASE_MILLIS);
         let mut transaction = self.begin_write_transaction().await?;
 

@@ -60,7 +60,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
-    use crate::db::semantic_archive_binding::SEMANTIC_RETIREMENT_PAGE;
+    use crate::db::semantic_archive_binding::{SEMANTIC_COVERAGE_PAGE, SEMANTIC_RETIREMENT_PAGE};
 
     let fixture = Fixture::new().await;
     let mut connection = fixture.database.pool.acquire().await.unwrap();
@@ -72,6 +72,12 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
             SELECT i::text,'t','{}',1,CASE WHEN i%10=0 THEN 'semantic-raw-retire-v1' END,i,i
             FROM generate_series(1,10000) i;
          INSERT INTO conversation_projection_outbox VALUES
+            ('cover-pending','t','{}',NULL,'semantic-coverage-v2',NULL,0),
+            ('cover-b','t','{}',1,'semantic-coverage-v2',NULL,1),
+            ('cover-a','t','{}',1,'semantic-coverage-v2',NULL,1),
+            ('cover-c','t','{}',1,'semantic-coverage-v2',NULL,2),
+            ('cover-e','t','{}',1,'semantic-coverage-v2',NULL,4),
+            ('cover-d','t','{}',1,'semantic-coverage-v2',NULL,3),
             ('b','t','{}',1,'semantic-raw-retire-v1',NULL,1),
             ('a','t','{}',1,'semantic-raw-retire-v1',0,1),
             ('c','t','{}',1,'semantic-raw-retire-v1',NULL,2),
@@ -87,6 +93,7 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
     .await
     .unwrap();
     for index in [
+        post_commit_indexes::SEMANTIC_COVERAGE,
         post_commit_indexes::SEMANTIC_RETIREMENT,
         post_commit_indexes::STAGING_WRITER,
     ] {
@@ -98,7 +105,16 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
         .await
         .unwrap();
     assert_eq!(ids, ["a", "b", "c", "10"]);
+    let coverage: Vec<String> = sqlx::query_scalar(SEMANTIC_COVERAGE_PAGE)
+        .fetch_all(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(coverage, ["cover-a", "cover-b", "cover-c", "cover-d"]);
     for (query, expected) in [
+        (
+            SEMANTIC_COVERAGE_PAGE,
+            "conversation_semantic_coverage_order_idx",
+        ),
         (
             SEMANTIC_RETIREMENT_PAGE,
             "conversation_semantic_retirement_due_idx",

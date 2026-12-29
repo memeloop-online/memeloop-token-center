@@ -88,14 +88,14 @@ struct RequestRecordLocator {
 
 #[derive(Clone, Copy)]
 enum RequestListScope<'a> {
-    Key(Uuid),
+    Key(Uuid, Option<Uuid>),
     Tenant(&'a str),
     Global,
 }
 
 impl RequestListScope<'_> {
     fn includes_operator_identity(self) -> bool {
-        !matches!(self, Self::Key(_))
+        !matches!(self, Self::Key(..))
     }
 }
 
@@ -564,13 +564,24 @@ impl Database {
         key_id: Uuid,
         filter: RequestListFilter,
     ) -> Result<Vec<RequestView>, AppError> {
+        self.list_key_requests_filtered(key_id, None, filter).await
+    }
+
+    pub(crate) async fn list_key_requests_filtered(
+        &self,
+        key_id: Uuid,
+        tenant_id: Option<Uuid>,
+        filter: RequestListFilter,
+    ) -> Result<Vec<RequestView>, AppError> {
         validate_request_filter(&filter)?;
         if let Some(client) = self.history_reader().await? {
-            return self
-                .history_request_list(&client, self.history_key_scope(key_id).await?, &filter)
-                .await;
+            let scope = match tenant_id {
+                Some(tenant_id) => crate::request_history::HistoryScope::Key { tenant_id, key_id },
+                None => self.history_key_scope(key_id).await?,
+            };
+            return self.history_request_list(&client, scope, &filter).await;
         }
-        let query = build_request_list_query(RequestListScope::Key(key_id), &filter);
+        let query = build_request_list_query(RequestListScope::Key(key_id, tenant_id), &filter);
         self.fetch_request_list(query).await
     }
 
@@ -779,6 +790,17 @@ impl Database {
         request_archive_refs_from_row(row)
     }
 
+    // Only supplement the exact, bound identity. Constant day limits prune
+    // unrelated partitions even in a generic plan without a new SQL string per
+    // request. Clip the two partial days at the edges of the i64 time domain.
+    pub(in crate::db) fn native_day_guard(at: i64) -> String {
+        const DAY_MS: i64 = 86_400_000;
+        let offset = at.rem_euclid(DAY_MS);
+        let first = at.saturating_sub(offset);
+        let last = at.saturating_add(DAY_MS - 1 - offset);
+        format!(" AND r.created_at >= {first} AND r.created_at <= {last}")
+    }
+
     async fn history_native_row(
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
@@ -788,7 +810,7 @@ impl Database {
         sql.push_str(" AND r.tenant_id = $4");
         let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
         if postgres {
-            sql.push_str(&native_day_guard(identity.created_at));
+            sql.push_str(&Self::native_day_guard(identity.created_at));
         }
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .persistent(postgres)
@@ -1058,7 +1080,7 @@ impl Database {
         request_id: &str,
     ) -> Result<RequestArchiveRefs, AppError> {
         let row = sqlx::query(
-            "SELECT u.archive_request_id AS id, u.source_started_at AS created_at, u.source_completed_at, u.protocol, u.model, u.status_code, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, u.error_code, u.request_object, u.response_object, u.source, u.external_request_id, c.proof_digest, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM session_archive_unlinked_requests u JOIN session_archive_correlations c ON c.tenant_id = u.tenant_id AND c.source = u.source AND c.external_request_id = u.external_request_id AND c.disposition = 'unlinked' LEFT JOIN conversation_observations observation ON observation.request_id = u.archive_request_id AND observation.key_id = u.key_id AND observation.cluster_id = u.conversation_cluster_id WHERE u.archive_request_id = $1 AND u.key_id = $2",
+            "SELECT u.archive_request_id AS id, u.source_started_at AS created_at, u.source_completed_at, u.protocol, u.model, u.status_code, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, u.error_code, u.request_object, u.response_object, u.source, u.external_request_id, c.proof_digest, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, observation.explicit_session_id AS observed_explicit_id, observation.labels_json AS observed_labels_json, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM session_archive_unlinked_requests u JOIN session_archive_correlations c ON c.tenant_id = u.tenant_id AND c.source = u.source AND c.external_request_id = u.external_request_id AND c.disposition = 'unlinked' LEFT JOIN conversation_observations observation ON observation.request_id = u.archive_request_id AND observation.key_id = u.key_id AND observation.cluster_id = u.conversation_cluster_id WHERE u.archive_request_id = $1 AND u.key_id = $2",
         )
         .bind(request_id)
         .bind(key_id.to_string())
@@ -1074,7 +1096,7 @@ impl Database {
         request_id: &str,
     ) -> Result<RequestArchiveRefs, AppError> {
         let row = sqlx::query(
-            "SELECT u.archive_request_id AS id, u.source_started_at AS created_at, u.source_completed_at, u.protocol, u.model, u.status_code, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, u.error_code, u.request_object, u.response_object, u.source, u.external_request_id, c.proof_digest, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM session_archive_unlinked_requests u JOIN session_archive_correlations c ON c.tenant_id = u.tenant_id AND c.source = u.source AND c.external_request_id = u.external_request_id AND c.disposition = 'unlinked' LEFT JOIN conversation_observations observation ON observation.request_id = u.archive_request_id AND observation.key_id = u.key_id AND observation.cluster_id = u.conversation_cluster_id WHERE u.archive_request_id = $1 AND u.key_id = $2",
+            "SELECT u.archive_request_id AS id, u.source_started_at AS created_at, u.source_completed_at, u.protocol, u.model, u.status_code, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, u.error_code, u.request_object, u.response_object, u.source, u.external_request_id, c.proof_digest, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, observation.explicit_session_id AS observed_explicit_id, observation.labels_json AS observed_labels_json, CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id FROM session_archive_unlinked_requests u JOIN session_archive_correlations c ON c.tenant_id = u.tenant_id AND c.source = u.source AND c.external_request_id = u.external_request_id AND c.disposition = 'unlinked' LEFT JOIN conversation_observations observation ON observation.request_id = u.archive_request_id AND observation.key_id = u.key_id AND observation.cluster_id = u.conversation_cluster_id WHERE u.archive_request_id = $1 AND u.key_id = $2",
         )
         .bind(request_id)
         .bind(key_id.to_string())
@@ -1090,7 +1112,7 @@ impl Database {
         request_id: &str,
     ) -> Result<RequestArchiveRefs, AppError> {
         let row = sqlx::query(
-            "SELECT u.archive_request_id AS id, u.source_started_at AS created_at, u.source_completed_at, u.protocol, u.model, u.status_code, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, u.error_code, u.request_object, u.response_object, u.source, u.external_request_id, c.proof_digest, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, t.external_id AS tenant_external_id, u.key_id AS credential_key_id, k.alias AS key_alias, p.external_id AS principal_external_id FROM session_archive_unlinked_requests u JOIN tenants t ON t.id = u.tenant_id JOIN key_records k ON k.id = u.key_id AND k.tenant_id = u.tenant_id JOIN principals p ON p.id = k.principal_id AND p.tenant_id = k.tenant_id JOIN session_archive_correlations c ON c.tenant_id = u.tenant_id AND c.source = u.source AND c.external_request_id = u.external_request_id AND c.disposition = 'unlinked' LEFT JOIN conversation_observations observation ON observation.request_id = u.archive_request_id AND observation.key_id = u.key_id AND observation.cluster_id = u.conversation_cluster_id WHERE u.archive_request_id = $1 AND t.external_id = $2",
+            "SELECT u.archive_request_id AS id, u.source_started_at AS created_at, u.source_completed_at, u.protocol, u.model, u.status_code, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, u.error_code, u.request_object, u.response_object, u.source, u.external_request_id, c.proof_digest, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, observation.explicit_session_id AS observed_explicit_id, observation.labels_json AS observed_labels_json, t.external_id AS tenant_external_id, u.key_id AS credential_key_id, k.alias AS key_alias, p.external_id AS principal_external_id FROM session_archive_unlinked_requests u JOIN tenants t ON t.id = u.tenant_id JOIN key_records k ON k.id = u.key_id AND k.tenant_id = u.tenant_id JOIN principals p ON p.id = k.principal_id AND p.tenant_id = k.tenant_id JOIN session_archive_correlations c ON c.tenant_id = u.tenant_id AND c.source = u.source AND c.external_request_id = u.external_request_id AND c.disposition = 'unlinked' LEFT JOIN conversation_observations observation ON observation.request_id = u.archive_request_id AND observation.key_id = u.key_id AND observation.cluster_id = u.conversation_cluster_id WHERE u.archive_request_id = $1 AND t.external_id = $2",
         )
         .bind(request_id)
         .bind(tenant_external_id)
@@ -1138,6 +1160,8 @@ impl Database {
                       observation.compaction, observation.session_name, observation.task_kind,
                       observation.agent_id,
                       observation.metadata_source AS semantics_source,
+                      observation.explicit_session_id AS observed_explicit_id,
+                      observation.labels_json AS observed_labels_json,
                       t.external_id AS tenant_external_id,
                       u.key_id AS credential_key_id,
                       COALESCE(k.alias,
@@ -1255,8 +1279,11 @@ enum NativeArchiveScope {
     PostgresCapture,
 }
 
+const OBSERVED_IDENTITY: &str = ", observation.explicit_session_id AS observed_explicit_id, observation.labels_json AS observed_labels_json";
+
 fn native_archive_sql(scope: NativeArchiveScope) -> String {
     let mut query = PortableRequestListQuery::new(NATIVE_VIEW_SQL);
+    query.push(OBSERVED_IDENTITY);
     query.push(NATIVE_ARCHIVE_LOCATORS);
     match scope {
         NativeArchiveScope::Key => query.push(", CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id"),
@@ -1336,17 +1363,6 @@ fn build_request_list_query_for_history(
     build_request_list_query_with_partition(scope, filter, identity, false)
 }
 
-// Only supplement the exact, bound identity. Constant day limits prune
-// unrelated partitions even in a generic plan without a new SQL string per
-// request. Clip the two partial days at the edges of the i64 time domain.
-fn native_day_guard(at: i64) -> String {
-    const DAY_MS: i64 = 86_400_000;
-    let offset = at.rem_euclid(DAY_MS);
-    let first = at.saturating_sub(offset);
-    let last = at.saturating_add(DAY_MS - 1 - offset);
-    format!(" AND r.created_at >= {first} AND r.created_at <= {last}")
-}
-
 fn build_request_list_query_with_partition(
     scope: RequestListScope<'_>,
     filter: &RequestListFilter,
@@ -1355,13 +1371,14 @@ fn build_request_list_query_with_partition(
 ) -> PortableRequestListQuery {
     let page_limit = filter.limit + i64::from(filter.lookahead);
     let mut query = PortableRequestListQuery::new(
-        "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (",
+        "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, observed_explicit_id, observed_labels_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (",
     );
     query.push(NATIVE_VIEW_SQL);
+    query.push(OBSERVED_IDENTITY);
     push_identity_columns(&mut query, scope, "r");
     // A full native page establishes an inclusive lower bound for both
     // other sources. Keep all timestamp ties for the final ID ordering.
-    let recent_projection = (matches!(scope, RequestListScope::Key(_))
+    let recent_projection = (!scope.includes_operator_identity()
         && identity.is_none()
         && filter.from_created_at.is_none()
         && archive_branch_can_match(filter))
@@ -1394,7 +1411,7 @@ fn build_request_list_query_with_partition(
     if prune_postgres
         && let Some(identity) = identity.filter(|identity| identity.source == "native")
     {
-        query.push(&native_day_guard(identity.created_at));
+        query.push(&Database::native_day_guard(identity.created_at));
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
@@ -1421,6 +1438,7 @@ fn build_request_list_query_with_partition(
     // guarded by AND 1 = 0 require PostgreSQL relation locks at plan time.
     if identity.is_none_or(|id| id.source == "generation") && generation_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT g.id, g.created_at, g.completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, 'generation' AS protocol, g.public_model AS model, g.upstream_model, g.upstream_account_id, g.model_route_id AS route_id, CAST(NULL AS BIGINT) AS status_code, g.status AS generation_status, CASE WHEN g.completed_at IS NULL THEN NULL ELSE g.completed_at - g.created_at END AS duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, CAST(NULL AS BIGINT) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, CAST(NULL AS BIGINT) AS output_tokens, facts.billed_units, NULLIF(facts.billing_unit, '') AS billing_unit, facts.cost_micros, NULLIF(facts.currency, '') AS currency, CAST(1 AS BIGINT) AS billable, g.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN g.status IN ('preparing', 'queued') THEN 'pending' WHEN g.status IN ('submitting', 'running', 'cancelling') THEN 'uploading' WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, CAST(NULL AS TEXT) AS session_id, CAST(NULL AS TEXT) AS session_association, CAST(NULL AS BIGINT) AS compaction, CAST(NULL AS TEXT) AS session_name, CAST(NULL AS TEXT) AS task_kind, CAST(NULL AS TEXT) AS agent_id, CAST(NULL AS TEXT) AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
+        query.push(", CAST(NULL AS TEXT) AS observed_explicit_id, CAST(NULL AS TEXT) AS observed_labels_json");
         push_identity_columns(&mut query, scope, "g");
         query.push(" FROM (SELECT g.* FROM generation_jobs g");
         if filter.min_cost_micros.is_some()
@@ -1447,6 +1465,7 @@ fn build_request_list_query_with_partition(
 
     if identity.is_none_or(|id| id.source == "archive") && archive_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT u.archive_request_id AS id, u.source_started_at AS created_at, CAST(NULL AS BIGINT) AS completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, u.source_completed_at, u.protocol, u.model, CAST(NULL AS TEXT) AS upstream_model, CAST(NULL AS TEXT) AS upstream_account_id, CAST(NULL AS TEXT) AS route_id, u.status_code, CAST(NULL AS TEXT) AS generation_status, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, CAST(NULL AS BIGINT) AS billed_units, CAST(NULL AS TEXT) AS billing_unit, CAST(NULL AS BIGINT) AS cost_micros, CAST(NULL AS TEXT) AS currency, CAST(0 AS BIGINT) AS billable, u.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN u.request_object IS NULL OR u.request_object LIKE 'gap://%' OR u.response_object IS NULL OR u.response_object LIKE 'gap://%' THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN u.request_object IS NULL OR u.request_object LIKE 'gap://%' OR u.response_object IS NULL OR u.response_object LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
+        query.push(OBSERVED_IDENTITY);
         push_identity_columns(&mut query, scope, "u");
         query.push(" FROM (SELECT u.* FROM session_archive_unlinked_requests u");
         push_identity_filter_joins(&mut query, "u", filter);
@@ -1553,7 +1572,7 @@ fn push_identity_filter_joins(
     // every historical request through identity, observation and spool joins first.
     push_operator_identity_joins(
         query,
-        RequestListScope::Key(Uuid::nil()),
+        RequestListScope::Key(Uuid::nil(), None),
         source_alias,
         filter,
     );
@@ -1597,11 +1616,17 @@ fn push_list_scope_filter(
     source_alias: &str,
 ) {
     match scope {
-        RequestListScope::Key(key_id) => {
+        RequestListScope::Key(key_id, tenant_id) => {
             query.push(" AND ");
             query.push(source_alias);
             query.push(".key_id = ");
             query.bind_text(key_id.to_string());
+            if let Some(tenant_id) = tenant_id {
+                query.push(" AND ");
+                query.push(source_alias);
+                query.push(".tenant_id = ");
+                query.bind_text(tenant_id.to_string());
+            }
         }
         RequestListScope::Tenant(tenant_external_id) => {
             query.push(" AND ");
@@ -1625,7 +1650,7 @@ fn push_request_record_filters(
     query.push(" AND r.created_at <= ");
     query.bind_i64(filter.to_created_at.unwrap_or(i64::MAX));
     push_keyset_cursor(query, "r", filter);
-    if !matches!(scope, RequestListScope::Key(_))
+    if scope.includes_operator_identity()
         && let Some(key_id) = filter.key_id
     {
         query.push(" AND r.key_id = ");
@@ -1690,7 +1715,7 @@ fn push_generation_job_filters(
     query.push(" AND g.created_at <= ");
     query.bind_i64(filter.to_created_at.unwrap_or(i64::MAX));
     push_keyset_cursor(query, "g", filter);
-    if !matches!(scope, RequestListScope::Key(_))
+    if scope.includes_operator_identity()
         && let Some(key_id) = filter.key_id
     {
         query.push(" AND g.key_id = ");
@@ -1753,7 +1778,7 @@ fn push_archive_request_filters(
     query.push(" AND u.source_started_at <= ");
     query.bind_i64(filter.to_created_at.unwrap_or(i64::MAX));
     push_archive_keyset_cursor(query, filter);
-    if !matches!(scope, RequestListScope::Key(_))
+    if scope.includes_operator_identity()
         && let Some(key_id) = filter.key_id
     {
         query.push(" AND u.key_id = ");
@@ -2442,22 +2467,32 @@ fn request_session_context_from_row(
             "queries_request_session_context_from_row_2",
         ));
     }
+    let semantics_source: Option<String> = row.try_get("semantics_source")?;
+    let captured = match row.try_get::<Option<String>, _>("captured_hints_json") {
+        Ok(Some(json)) => super::session_attribution::captured_from_json(Some(&json)),
+        // Legacy archive reads have no transient ingress record. Use only
+        // the observation already joined by request, key and cluster.
+        Ok(None) | Err(sqlx::Error::ColumnNotFound(_))
+            if association == RequestSessionAssociation::Confirmed
+                && semantics_source.as_deref() == Some("declared") =>
+        {
+            super::session_attribution::observed_thread(
+                row.try_get("observed_explicit_id")?,
+                row.try_get::<Option<String>, _>("observed_labels_json")?
+                    .as_deref(),
+            )
+        }
+        Ok(None) | Err(sqlx::Error::ColumnNotFound(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
     Ok(Some(RequestSessionContext {
-        captured: super::session_attribution::captured_from_json(
-            match row.try_get::<Option<String>, _>("captured_hints_json") {
-                Ok(value) => value,
-                // Legacy archive-only queries have no native ingress hints.
-                Err(sqlx::Error::ColumnNotFound(_)) => None,
-                Err(error) => return Err(error.into()),
-            }
-            .as_deref(),
-        ),
+        captured,
         session_id,
         association,
         session_name: row.try_get("session_name")?,
         task_kind: row.try_get("task_kind")?,
         agent_id: row.try_get("agent_id")?,
-        semantics_source: row.try_get("semantics_source")?,
+        semantics_source,
     }))
 }
 
@@ -2479,7 +2514,7 @@ fn point_request_event_sql(
         Some(at) => request_events_projection_sql(
             events,
             "",
-            &format!("AND r.created_at = ${time_parameter}{}", if postgres { native_day_guard(at) } else { String::new() }),
+            &format!("AND r.created_at = ${time_parameter}{}", if postgres { Database::native_day_guard(at) } else { String::new() }),
             "e.protocol = 'generation' AND ",
             "CAST(CASE WHEN r.protocol = e.protocol AND tenant.id IS NOT NULL AND key_record.id IS NOT NULL
                   THEN 1 ELSE 0 END AS BIGINT) AS scoped_native_parent,",
@@ -2582,6 +2617,8 @@ SELECT e.*, {point_columns}COALESCE(r.created_at, g.created_at) AS created_at,
        observation.compaction, observation.session_name, observation.task_kind, observation.agent_id,
        observation.metadata_source AS semantics_source,
        __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json,
+       observation.explicit_session_id AS observed_explicit_id,
+       observation.labels_json AS observed_labels_json,
        tenant.external_id AS tenant_external_id,
        e.key_id AS credential_key_id,
        COALESCE(key_record.alias, '__retired_credential__') AS key_alias,
@@ -3467,9 +3504,12 @@ mod history_point_contract_tests {
         assert!(last.binds.contains(&RequestListBind::I64(86_399_999)));
         assert_ne!(pg.statement, query_at(86_400_000).statement);
         assert_ne!(pg.statement, query_at(-1).statement);
-        assert_eq!(native_day_guard(-1), native_day_guard(-86_400_000));
-        assert!(native_day_guard(i64::MIN).contains(&i64::MIN.to_string()));
-        assert!(native_day_guard(i64::MAX).contains(&i64::MAX.to_string()));
+        assert_eq!(
+            Database::native_day_guard(-1),
+            Database::native_day_guard(-86_400_000)
+        );
+        assert!(Database::native_day_guard(i64::MIN).contains(&i64::MIN.to_string()));
+        assert!(Database::native_day_guard(i64::MAX).contains(&i64::MAX.to_string()));
         for point in [&pg, &query] {
             let before_page = point.statement.split("OFFSET 0) r").next().unwrap();
             for predicate in [

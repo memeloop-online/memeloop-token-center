@@ -22,7 +22,7 @@ use crate::{
     db::unix_millis,
     error::AppError,
     filter_ast::TypedFilterAst,
-    model::{AuthenticatedService, RequestListCursor, RequestListResponse},
+    model::{AuthenticatedService, RequestListCursor, RequestListResponse, RequestView},
 };
 
 const TYPED_FILTER_KV_NAMESPACE: &str = "typed-filter";
@@ -48,8 +48,9 @@ pub(super) async fn provider_types(
         .iter()
         .map(|provider| DirectoryProvider {
             provider,
-            quota_capabilities: crate::upstream_quota::QuotaCapabilities::for_provider(
+            quota_capabilities: crate::upstream_quota::QuotaCapabilities::for_reader(
                 &provider.id,
+                state.providers.has_connect_reader(&provider.id),
             ),
         })
         .collect();
@@ -197,8 +198,11 @@ pub(super) async fn internal_requests(
     if !paged {
         return Ok(Json(serde_json::json!(values)));
     }
-    let has_more = values.len() > limit;
-    let mut requests = values;
+    Ok(Json(json!(request_page(values, limit))))
+}
+
+pub(super) fn request_page(mut requests: Vec<RequestView>, limit: usize) -> RequestListResponse {
+    let has_more = requests.len() > limit;
     if has_more {
         requests.truncate(limit);
     }
@@ -211,10 +215,10 @@ pub(super) async fn internal_requests(
             before_id: last.request_id,
         }
     });
-    Ok(Json(serde_json::json!(RequestListResponse {
+    RequestListResponse {
         requests,
         next_cursor,
-    })))
+    }
 }
 
 /// POST is deliberately separate from the long-lived GET request-history
@@ -256,30 +260,14 @@ pub(super) async fn typed_internal_requests(
     {
         return Ok(Json(value));
     }
-    let mut values = match tenant {
+    let values = match tenant {
         Some(tenant) => state.db.list_all_requests_filtered(&tenant, filter).await?,
         None => state.db.list_global_requests_filtered(filter).await?,
     };
     if !body.paged {
         return Ok(Json(serde_json::json!(values)));
     }
-    let has_more = values.len() > limit;
-    if has_more {
-        values.truncate(limit);
-    }
-    let next_cursor = has_more.then(|| {
-        let last = values
-            .last()
-            .expect("a page with another request has a visible last request");
-        RequestListCursor {
-            before_created_at: last.created_at,
-            before_id: last.request_id,
-        }
-    });
-    Ok(Json(serde_json::json!(RequestListResponse {
-        requests: values,
-        next_cursor,
-    })))
+    Ok(Json(json!(request_page(values, limit))))
 }
 
 #[derive(Debug, Deserialize)]

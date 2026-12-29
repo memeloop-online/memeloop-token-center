@@ -195,7 +195,7 @@ async fn lifecycle_events_contract(fixture: Fixture) {
     let mut transaction = fixture.database.begin_write_transaction().await.unwrap();
     crate::db::requests::conversations::emit_conversation_projected_event_in_transaction(
         &mut transaction,
-        fixture.claim.request_id,
+        (fixture.claim.request_id, None),
         fixture.key.tenant_id,
         fixture.key.key_id,
         true,

@@ -28,6 +28,19 @@ impl Database {
             .into_iter()
             .filter(|d| d.table == "request_egress_attempts" && d.event == "UPDATE"),
         );
+        // The last key INSERT already used a single event pass. Tenant and
+        // principal INSERTs at that revision still match Unlocated above.
+        versions.extend(
+            self.history_capture_catalog(
+                true,
+                true,
+                true,
+                true,
+                DependencyCapture::ChangedEgressAndProjectedKeys,
+            )?
+            .into_iter()
+            .filter(|d| d.table == "key_records" && d.event == "INSERT"),
+        );
         let distinct_predecessor =
             self.history_capture_catalog(true, true, true, false, DependencyCapture::Unlocated)?;
         versions.extend(
@@ -60,7 +73,7 @@ impl Database {
             true,
             true,
             true,
-            DependencyCapture::ChangedEgressAndProjectedKeys,
+            DependencyCapture::FreshCredentialInserts,
         )?;
         for (previous, next) in versions.iter().zip(&current) {
             if previous.body == next.body || next.matches(tx).await? {

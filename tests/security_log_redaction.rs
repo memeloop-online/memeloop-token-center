@@ -31,6 +31,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::fmt::format::FmtSpan;
+#[path = "support/polling.rs"]
+mod polling_fixture;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
@@ -150,9 +152,10 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
 
         let mut config = Config::for_test(database_url);
         config.upstream_openai_url = Some(upstream.uri());
-        let state = AppState::initialize(config)
+        let mut state = AppState::initialize(config)
             .await
             .expect("security log state");
+        polling_fixture::register(&mut state, &format!("{}/oauth", upstream.uri()));
         for uri in [
             format!("/healthz?api_key={QUERY_CANARY}"),
             format!("/ui-assets/{PATH_CANARY}"),
@@ -330,22 +333,17 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
 
         let start_response = api::router_for_role(state.clone(), RuntimeRole::Control)
             .oneshot(
-                Request::post("/internal/v1/oauth/cursor/start")
+                Request::post("/internal/v1/oauth/provider-adapter/start")
                     .header(header::AUTHORIZATION, "Bearer test-service-token")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         serde_json::to_vec(&json!({
                             "tenant_external_id": "security-log-tenant",
                             "account_name": "security-log-oauth",
-                            "provider_driver": "http-json",
+                            "provider_driver": "fixture-polling",
                             "provider_config": {
                                 "base_url": upstream.uri(),
                                 "network_scope": "private"
-                            },
-                            "endpoints": {
-                                "login_url": format!("{}/oauth/login", upstream.uri()),
-                                "poll_url": format!("{}/oauth/poll", upstream.uri()),
-                                "refresh_url": format!("{}/oauth/refresh", upstream.uri())
                             }
                         }))
                         .unwrap(),
@@ -360,7 +358,7 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
         other_bodies.push(start_body);
         let oauth_response = api::router_for_role(state.clone(), RuntimeRole::Control)
             .oneshot(
-                Request::post("/internal/v1/oauth/cursor/poll")
+                Request::post("/internal/v1/oauth/provider-adapter/poll")
                     .header(header::AUTHORIZATION, "Bearer test-service-token")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(

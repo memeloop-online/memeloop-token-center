@@ -407,6 +407,20 @@ upstream.listen(Number(process.env.MTC_E2E_MOCK_PORT ?? 0), '127.0.0.1', async (
   mockPort = upstream.address().port;
   process.send?.({ type: 'mock-listening', mockPort, databasePath: join(testDirectory, 'browser.db') });
   if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
+    const origin = `http://127.0.0.1:${mockPort}/__e2e/oidc-oauth`;
+    const manifest = join(configurablePlugin, 'plugin.json');
+    const fixture = JSON.parse(readFileSync(manifest, 'utf8'));
+    fixture.contributions.providers.push({
+      id: 'browser-polling', display_name: 'Synthetic polling', protocols: ['openai'], modalities: ['text'],
+      config_schema: { type: 'object', properties: { base_url: { type: 'string' } } },
+      credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } },
+      oauth_adapter: {
+        api_version: 'oauth-adapter-v1', flow_kind: 'polling_pkce',
+        login_url: `${origin}/login`, poll_url: `${origin}/poll`, refresh_url: `${origin}/refresh`,
+        polling: JSON.parse(readFileSync(join(repositoryRoot, 'tests/fixtures/polling-wire.json'), 'utf8')),
+      },
+    });
+    writeFileSync(manifest, JSON.stringify(fixture));
     try {
       oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });
       process.send?.({ type: 'oidc-fixture', origin: oidcFixture.origin, issuer: oidcFixture.issuer, chromiumHome: oidcFixture.chromiumHome, ca: oidcFixture.ca });

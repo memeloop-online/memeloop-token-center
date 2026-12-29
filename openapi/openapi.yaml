@@ -168,6 +168,11 @@ paths:
         Contains fixed public diagnostics only; does not authorize data access or forwarding.
         last_database_error is the last failure observed in this process, with Unix seconds.
         Read readiness does not establish that database writes have recovered.
+        checks.database_write is recently_verified only when reads are ready and this
+        serving pool confirmed a real write started within the last five minutes and
+        after the last observed database failure or failed database readiness check
+        (including a timeout). Evidence applies only to this response, not to other
+        replicas or the next write. Missing or unknown is not a write failure.
         Deploy the chart's static-only web Service/routing to retain this path when
         Kubernetes withdraws the API Service's unready endpoints.
       security: []
@@ -2041,7 +2046,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
 
   /internal/v1/upstreams/quota/history:
-    post: {"tags":["Upstream providers"],"operationId":"getUpstreamQuotaHistory","summary":"Read completed upstream quota windows","description":"Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from the corresponding observation. MTC recorded costs use hourly usage aggregates and partial-hour facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.","security":[{"serviceBearer":[]}],"x-required-scopes":["providers:read","requests:read"],"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["tenant_external_id","account_ids","from","to"],"properties":{"tenant_external_id":{"type":"string","minLength":1},"account_ids":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string","format":"uuid"}},"from":{"type":"integer","format":"int64"},"to":{"type":"integer","format":"int64"}}}}}},"responses":{"200":{"description":"Latest observations before each known reset, newest resets first.","headers":{"Cache-Control":{"schema":{"const":"no-store"}}},"content":{"application/json":{"schema":{"type":"object","required":["cost_basis","cost_coverage","results"],"properties":{"cost_basis":{"const":"mtc_recorded"},"cost_coverage":{"const":"recorded_usage","description":"Counts and amounts include only usage records processed by the Worker. Even closed cycles can be incomplete. Empty costs mean no matching usage records, not zero usage or zero cost."},"results":{"type":"array","items":{"type":"object","required":["upstream_account_id","window_id","period_seconds","reset_at","observed_at","remaining_fraction","weekly","costs"],"properties":{"upstream_account_id":{"type":"string","format":"uuid"},"window_id":{"type":"string"},"period_seconds":{"type":"integer"},"reset_at":{"type":"integer"},"observed_at":{"type":"integer"},"first_observation":{"description":"First accepted sample in this cycle, not the reset instant. Missing or null means unknown. Weekly balances are from this same sample.","type":["object","null"],"required":["observed_at","remaining_fraction","weekly"],"properties":{"observed_at":{"type":"integer"},"remaining_fraction":{"type":"number"},"weekly":{"type":"array","items":{"type":"object","required":["id","reset_at","remaining_fraction"],"properties":{"id":{"type":"string"},"reset_at":{"type":"integer"},"remaining_fraction":{"type":"number"}}}}}},"remaining_fraction":{"type":["number","null"]},"weekly":{"type":"array","items":{"type":"object","required":["id","period_seconds","reset_at","reset_is_estimated","remaining_fraction","exhausted"],"properties":{"id":{"type":"string"},"period_seconds":{"const":604800},"reset_at":{"type":["integer","null"]},"reset_is_estimated":{"type":"boolean"},"remaining_fraction":{"type":["number","null"]},"exhausted":{"type":["boolean","null"]}}}},"costs":{"type":"array","items":{"type":"object","required":["model","currency","requests","cost_micros"],"properties":{"model":{"type":"string"},"currency":{"type":"string"},"requests":{"type":"integer","format":"int64"},"cost_micros":{"type":"integer","format":"int64"}}}}}}}}}}}},"400":{"$ref":"#/components/responses/InvalidRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"}}}
+    post: {"tags":["Upstream providers"],"operationId":"getUpstreamQuotaHistory","summary":"Read completed upstream quota windows","description":"Filter supplier-reported cycle ends by [from,to) in epoch milliseconds. These times do not prove a reset occurred. Only accepted observations with absolute resets and known durations are retained. Weekly windows come from the corresponding observation. MTC recorded costs use hourly usage aggregates and partial-hour facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.","security":[{"serviceBearer":[]}],"x-required-scopes":["providers:read","requests:read"],"requestBody":{"required":true,"content":{"application/json":{"schema":{"type":"object","additionalProperties":false,"required":["tenant_external_id","account_ids","from","to"],"properties":{"tenant_external_id":{"type":"string","minLength":1},"account_ids":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"string","format":"uuid"}},"from":{"type":"integer","format":"int64"},"to":{"type":"integer","format":"int64"}}}}}},"responses":{"200":{"description":"Latest observations per reported cycle, newest cycle ends first.","headers":{"Cache-Control":{"schema":{"const":"no-store"}}},"content":{"application/json":{"schema":{"type":"object","required":["cost_basis","cost_coverage","results"],"properties":{"cost_basis":{"const":"mtc_recorded"},"cost_coverage":{"const":"recorded_usage","description":"Counts and amounts include only usage records processed by the Worker. Even closed cycles can be incomplete. Empty costs mean no matching usage records, not zero usage or zero cost."},"results":{"type":"array","items":{"type":"object","required":["upstream_account_id","window_id","period_seconds","reset_at","observed_at","remaining_fraction","weekly","costs"],"properties":{"upstream_account_id":{"type":"string","format":"uuid"},"window_id":{"type":"string"},"period_seconds":{"type":"integer"},"reset_at":{"type":"integer"},"observed_at":{"type":"integer"},"weekly_discontinuity":{"description":"Weekly windows for the same account and window ID overlap or have a gap before the next recorded week, including outside this page. Missing or null does not confirm a reset.","type":["string","null"],"enum":["overlap","gap",null]},"first_observation":{"description":"First accepted sample in this cycle, not the reset instant. Missing or null means unknown. Weekly balances are from this same sample.","type":["object","null"],"required":["observed_at","remaining_fraction","weekly"],"properties":{"observed_at":{"type":"integer"},"remaining_fraction":{"type":"number"},"weekly":{"type":"array","items":{"type":"object","required":["id","reset_at","remaining_fraction"],"properties":{"id":{"type":"string"},"reset_at":{"type":"integer"},"remaining_fraction":{"type":"number"}}}}}},"remaining_fraction":{"type":["number","null"]},"weekly":{"type":"array","items":{"type":"object","required":["id","period_seconds","reset_at","reset_is_estimated","remaining_fraction","exhausted"],"properties":{"id":{"type":"string"},"period_seconds":{"const":604800},"reset_at":{"type":["integer","null"]},"reset_is_estimated":{"type":"boolean"},"remaining_fraction":{"type":["number","null"]},"exhausted":{"type":["boolean","null"]}}}},"costs":{"type":"array","items":{"type":"object","required":["model","currency","requests","cost_micros"],"properties":{"model":{"type":"string"},"currency":{"type":"string"},"requests":{"type":"integer","format":"int64"},"cost_micros":{"type":"integer","format":"int64"}}}}}}}}}}}},"400":{"$ref":"#/components/responses/InvalidRequest"},"401":{"$ref":"#/components/responses/Unauthorized"},"403":{"$ref":"#/components/responses/Forbidden"}}}
 
   /internal/v1/upstreams/quota/windows:
     post: {"tags": ["Upstream providers"], "operationId": "getUpstreamQuotaWindows", "summary": "Read persisted quota window names for configuration", "description": "Reads account window metadata from the authorized tenant in one database query. Historical window names remain available for configuration. Routing freshness is evaluated separately by the routing policy.", "security": [{"serviceBearer": []}], "x-required-scope": "providers:read", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["account_ids", "tenant_external_id"], "properties": {"account_ids": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "string", "format": "uuid"}}, "tenant_external_id": {"type": "string", "minLength": 1}}}}}}, "responses": {"200": {"description": "Known account window names. Accounts awaiting observation have an empty windows array.", "headers": {"Cache-Control": {"schema": {"const": "no-store"}}}, "content": {"application/json": {"schema": {"type": "object", "required": ["results"], "properties": {"results": {"type": "array", "items": {"type": "object", "required": ["upstream_account_id", "provider", "windows"], "properties": {"upstream_account_id": {"type": "string", "format": "uuid"}, "provider": {"type": "string"}, "windows": {"type": "array", "items": {"type": "object", "required": ["id", "label", "period_seconds"], "properties": {"id": {"type": "string"}, "label": {"type": "string"}, "period_seconds": {"type": ["integer", "null"]}}}}}}}}}}}}, "400": {"$ref": "#/components/responses/InvalidRequest"}, "401": {"$ref": "#/components/responses/Unauthorized"}, "403": {"$ref": "#/components/responses/Forbidden"}}}
@@ -3295,61 +3300,6 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '502': { $ref: '#/components/responses/UpstreamError' }
 
-  /internal/v1/oauth/cursor/start:
-    post:
-      tags: [Upstream providers]
-      operationId: startCursorOAuth
-      summary: Start direct Cursor PKCE authorization
-      security: [{ serviceBearer: [] }]
-      x-required-scope: oauth:write
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/StartCursorOAuthRequest' }
-      responses:
-        '200':
-          description: Opaque, expiring login state and authorization URL.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OAuthLoginStart' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-
-  /internal/v1/oauth/cursor/poll:
-    post:
-      tags: [Upstream providers]
-      operationId: pollCursorOAuth
-      summary: Poll direct Cursor authorization and create the upstream when ready
-      security: [{ serviceBearer: [] }]
-      x-required-scope: oauth:write
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/OAuthPollRequest' }
-      responses:
-        '200':
-          description: Existing stable upstream reauthorized; routes and history remain attached.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/UpstreamProvider' }
-        '201':
-          description: Authorization completed and stable upstream created.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/UpstreamProvider' }
-        '202':
-          description: Authorization is still pending.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OAuthPending' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '502': { $ref: '#/components/responses/UpstreamError' }
-
   /internal/v1/oauth/codex/start:
     post:
       tags: [Upstream providers]
@@ -3473,62 +3423,6 @@ paths:
               schema: { $ref: '#/components/schemas/UpstreamProvider' }
         '202':
           description: Another completion owns the session lease.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/OAuthPending' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '502': { $ref: '#/components/responses/UpstreamError' }
-
-  /internal/v1/oauth/claude/start:
-    post:
-      tags: [Upstream providers]
-      operationId: startClaudeOAuth
-      summary: Start native Claude authorization
-      security: [{ serviceBearer: [] }]
-      x-required-scope: oauth:write
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/StartClaudeOAuthRequest' }
-      responses:
-        '200':
-          description: Expiring authorization URL and opaque session state.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ClaudeLoginStart' }
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-
-  /internal/v1/oauth/claude/complete:
-    post:
-      tags: [Upstream providers]
-      operationId: completeClaudeOAuth
-      summary: Complete native Claude authorization and create the upstream
-      security: [{ serviceBearer: [] }]
-      x-required-scope: oauth:write
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/CompleteClaudeOAuthRequest' }
-      responses:
-        '200':
-          description: Existing stable upstream reauthorized or a completed session replayed.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/UpstreamProvider' }
-        '201':
-          description: Authorization completed and stable upstream created.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/UpstreamProvider' }
-        '202':
-          description: Authorization completion is already in progress.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OAuthPending' }
@@ -3732,21 +3626,21 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
-  /internal/v1/native-oauth-imports/cursor:
+  /internal/v1/native-oauth-imports/provider-adapter:
     post:
       tags: [Upstream providers]
-      operationId: importNativeCursorOAuthSource
-      summary: Import a source-bound native Cursor OAuth account
+      operationId: importProviderOAuthSource
+      summary: Import a source-bound provider OAuth account
       description: |
         Global operator-only authentication summary; no provider calls. The source document's
-        accessToken JWT subject and expiry are source-declared, not signature-verified
-        by this endpoint. Only accessToken and refreshToken are projected; legacy file
+        Access token JWT subject and expiry are source-declared, not signature-verified
+        by this endpoint. Only the verified provider mapping selects token fields; file
         layout and unrelated settings do not alter the native account identity.
         A same-document replay returns the current account and generation without
         restoring old tokens. Changed documents require exact account/document/generation
         CAS and cannot replace a generation owned by a refresh lease. Existing name,
         status, config and omitted proxy are preserved. An expired imported token stays
-        expired until the native managed refresh lifecycle succeeds; no grants are added.
+        expired until the managed refresh lifecycle succeeds; no grants are added.
       security: [{ serviceBearer: [] }]
       x-required-scope: upstreams:import:write
       x-global-service-only: true
@@ -3754,18 +3648,18 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/NativeCursorOAuthSourceRequest' }
+            schema: { $ref: '#/components/schemas/ProviderOAuthSourceRequest' }
       responses:
         '200':
           description: Replayed current account or CAS-rotated native credential.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/NativeCursorOAuthSourceResponse' }
+              schema: { $ref: '#/components/schemas/ProviderOAuthSourceResponse' }
         '201':
           description: Native account and provenance created in one transaction.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/NativeCursorOAuthSourceResponse' }
+              schema: { $ref: '#/components/schemas/ProviderOAuthSourceResponse' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -7532,6 +7426,63 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /self/v1/sessions/resolve:
+    post:
+      tags: [Self service]
+      operationId: resolveOwnSessionThreads
+      summary: Summarize linked threads for the authenticated credential
+      description: Always returns thread_usage and an empty sessions array. No tenant, key or query overrides are accepted. Pending accounting and unverified placeholders do not count as settled requests.
+      security: [{ clientBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [explicit_session_ids]
+              properties:
+                explicit_session_ids: { type: array, minItems: 1, items: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Linked observations and counted usage across all matching clusters.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionThreadResolution' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Unsupported fields or malformed request data. }
+
+  /self/v1/sessions/history:
+    get:
+      tags: [Self service]
+      operationId: listOwnSessionThreadHistory
+      summary: Page exact thread members for the authenticated credential
+      description: No date window or caller-supplied scope. Pass both next_cursor fields for older results. Use each request's own session identity for separately authorized content.
+      security: [{ clientBearer: [] }]
+      parameters:
+        - name: explicit_session_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: before_created_at
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: before_id
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Newest first, ordered by creation time and request ID.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestListResponse' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   /self/v1/sessions:
     get:
       tags: [Self service]
@@ -9036,6 +8987,12 @@ components:
         "tenant_external_id": {
           "type": "string"
         },
+        "key_id": { "type": "string", "format": "uuid" },
+        "usage_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return thread_usage instead of individual sessions and titles. Match the stored explicit session ID without expanding parent or related threads."
+        },
         "explicit_session_ids": {
           "type": "array",
           "minItems": 1,
@@ -9053,6 +9010,27 @@ components:
         "sessions"
       ],
       "properties": {
+        "thread_usage": {
+          "type": "array",
+          "description": "Only in usage_only mode; sessions is empty. Per key and explicit thread, observed_requests counts linked observations and requests counts settled native facts in the selected reader. Input includes cache reads and writes. Coverage can lag; a missing row is not evidence of zero usage.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["explicit_session_id", "key_id", "clusters", "observed_requests", "last_activity_at", "requests", "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens"],
+            "properties": {
+              "explicit_session_id": { "type": "string", "format": "uuid" },
+              "key_id": { "type": "string", "format": "uuid" },
+              "clusters": { "type": "integer", "format": "int64" },
+              "observed_requests": { "type": "integer", "format": "int64" },
+              "last_activity_at": { "type": ["integer", "null"], "format": "int64", "description": "Latest counted request creation time in Unix milliseconds, not a delivery watermark." },
+              "requests": { "type": "integer", "format": "int64" },
+              "input_tokens": { "type": "integer", "format": "int64" },
+              "output_tokens": { "type": "integer", "format": "int64" },
+              "cached_input_tokens": { "type": "integer", "format": "int64" },
+              "cache_write_tokens": { "type": "integer", "format": "int64" }
+            }
+          }
+        },
         "sessions": {
           "type": "array",
           "items": {
@@ -9849,6 +9827,10 @@ components:
           properties:
             application: { type: string, enum: [initializing, failed] }
             database: { type: string, enum: [ok, failed, unknown] }
+            database_write:
+              type: string
+              enum: [recently_verified, unknown]
+              description: Passive evidence on service-status only. This endpoint does not issue a database write probe.
             database_schema:
               type: object
               additionalProperties: false
@@ -10270,7 +10252,8 @@ components:
         api_version: { type: string, enum: [oauth-adapter-v1] }
         flow_kind:
           type: string
-          enum: [cursor_pkce, openai_device, claude_manual_pkce, github_device_copilot, kimi_device]
+          enum: [polling_pkce, openai_device, authorization_code_pkce, github_device_copilot, kimi_device]
+        polling: { type: object }
         login_url: { type: string, format: uri }
         poll_url: { type: string, format: uri }
         refresh_url: { type: string, format: uri }
@@ -10398,15 +10381,12 @@ components:
         contract_version: { type: integer, const: 2 }
         source_types:
           type: array
-          prefixItems: [{ const: kimi }, { const: cursor }]
-          minItems: 2
-          maxItems: 2
+          prefixItems: [{ const: kimi }]
+          minItems: 1
+          items: { type: string }
         single_account_contracts:
           type: object
-          additionalProperties: false
-          required: [cursor]
-          properties:
-            cursor: { const: source-bound-native-cursor-v1 }
+          additionalProperties: { type: string }
         source_identity_contract: { const: operator-hmac-sha256-v1 }
         account_name_policies:
           type: object
@@ -10420,12 +10400,13 @@ components:
           minItems: 1
           maxItems: 1
         credential_envelope_contract: { const: chacha20poly1305-hkdf-sha256-v2-aad-v1 }
-    NativeCursorOAuthSourceRequest:
+    ProviderOAuthSourceRequest:
       type: object
       additionalProperties: false
-      required: [contract, tenant_external_id, account_name, source_identity_hash, source_document_sha256, source_layout, source_relative_path, document]
+      required: [provider_driver, contract, tenant_external_id, account_name, source_identity_hash, source_document_sha256, source_layout, source_relative_path, document]
       properties:
-        contract: { const: source-bound-native-cursor-v1 }
+        provider_driver: { type: string, minLength: 1 }
+        contract: { type: string, minLength: 1 }
         tenant_external_id: { type: string, minLength: 1, maxLength: 200 }
         account_name: { type: string, minLength: 1 }
         source_identity_hash: { type: string, pattern: '^[0-9a-f]{64}$' }
@@ -10439,11 +10420,7 @@ components:
         document:
           type: object
           writeOnly: true
-          required: [accessToken, refreshToken]
-          properties:
-            accessToken: { type: string, minLength: 1, writeOnly: true }
-            refreshToken: { type: string, minLength: 1, writeOnly: true }
-    NativeCursorOAuthSourceResponse:
+    ProviderOAuthSourceResponse:
       type: object
       additionalProperties: false
       required: [disposition, account]
@@ -10792,32 +10769,6 @@ components:
             anyOf:
               - required: [last_attempt]
               - required: [last_result]
-    StartCursorOAuthRequest:
-      type: object
-      additionalProperties: false
-      required: [account_name, provider_config]
-      properties:
-        tenant_external_id: { type: string, default: default }
-        account_name: { type: string, minLength: 1 }
-        provider_driver: { type: string, default: http-json }
-        provider_config: { type: object, additionalProperties: true }
-        upstream_account_id: { type: string, format: uuid, description: Existing stable upstream identity to reauthorize. Its tenant, name, driver, and configuration must match this request. }
-        proxy_url:
-          type: string
-          pattern: '^socks5h://'
-          minLength: 1
-          maxLength: 2048
-          writeOnly: true
-          description: Optional account proxy for the complete OAuth and runtime lifecycle. Omit for a direct connection. Reauthorization reuses the current account setting.
-        endpoints:
-          type: [object, 'null']
-          additionalProperties: false
-          required: [login_url, poll_url, refresh_url]
-          properties:
-            login_url: { type: string, format: uri }
-            poll_url: { type: string, format: uri }
-            refresh_url: { type: string, format: uri }
-          description: Custom endpoints are accepted only when the server explicitly enables loopback OAuth for tests.
     StartProviderAdapterOAuthRequest:
       type: object
       additionalProperties: false
@@ -10882,41 +10833,6 @@ components:
             redirect_uri: { type: string, format: uri }
             scopes: { type: array, items: { type: string }, minItems: 1, maxItems: 32 }
             client_secret: { type: string, writeOnly: true }
-    StartClaudeOAuthRequest:
-      type: object
-      additionalProperties: false
-      required: [account_name]
-      properties:
-        tenant_external_id: { type: string, default: default }
-        account_name: { type: string, minLength: 1 }
-        upstream_account_id: { type: string, format: uuid, description: Existing stable Claude upstream identity to reauthorize. }
-        proxy_url:
-          type: [string, 'null']
-          pattern: '^socks5h://'
-          minLength: 1
-          maxLength: 2048
-          writeOnly: true
-          description: Optional account proxy for token exchange, profile lookup, refresh, revocation and runtime traffic. Omit for a direct connection. Reauthorization inherits the current account proxy only when the field is absent; an explicit null clears the proxy and a value replaces it. Setting or clearing the proxy requires a global operator and a private IP-literal socks5h endpoint with remote DNS.
-    CompleteClaudeOAuthRequest:
-      type: object
-      additionalProperties: false
-      required: [session_token, authorization_code]
-      properties:
-        session_token: { type: string, writeOnly: true }
-        authorization_code:
-          type: string
-          minLength: 1
-          description: Authorization completion copied from the Claude callback as code#state.
-    ClaudeLoginStart:
-      type: object
-      additionalProperties: false
-      required: [driver, login_url, session_token, expires_at, security_notice]
-      properties:
-        driver: { const: anthropic-claude }
-        login_url: { type: string, format: uri }
-        session_token: { type: string, writeOnly: true, description: Authenticated, encrypted login state bound to the tenant and operator credential. }
-        expires_at: { type: integer, format: int64 }
-        security_notice: { const: paste_only_the_code_from_the_login_you_started }
     StartKimiOAuthRequest:
       type: object
       additionalProperties: false

@@ -1,6 +1,9 @@
 use super::*;
 mod receipt_durability;
 
+// Leave the background writer a turn between unsuccessful SQLite observations.
+pub(super) const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+
 async fn owned_enqueued_source(
     fixture: &CodexRouteFixture,
     pool: &sqlx::AnyPool,
@@ -25,7 +28,9 @@ async fn owned_enqueued_source(
             .fetch_optional(pool).await.unwrap() {
                 break locator;
             }
-            tokio::task::yield_now().await;
+            // Dropping the SQL fault doesn't reset the live journal's retry
+            // clock. Don't continuously query SQLite between writer turns.
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     }).await.expect("original identity must retain an enqueued source object");
     assert_eq!(
@@ -42,7 +47,7 @@ async fn owned_enqueued_source(
             if let Ok(raw) = fixture.state.archive.get(&locator).await {
                 break raw;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -262,15 +267,18 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     .unwrap();
     let upstream = MockServer::start().await;
     let original = br#"{"error": { "type": "rate_limit_exceeded" }}"#;
+    let primary_reply = std::sync::Arc::new(std::sync::OnceLock::new());
+    let rejected = primary_reply.clone();
     Mock::given(method("POST"))
         .and(path(codex_transport::RESPONSES_PATH))
         .and(header_matcher("chatgpt-account-id", "account-123"))
         .and(body_partial_json(json!({"model": fixture.upstream_model})))
-        .respond_with(
+        .respond_with(move |_: &wiremock::Request| {
+            rejected.set(tokio::time::Instant::now()).unwrap();
             ResponseTemplate::new(429)
                 .set_body_raw(original.as_slice(), "application/json")
-                .insert_header("retry-after", "37"),
-        )
+                .insert_header("retry-after", "37")
+        })
         .expect(1)
         .mount(&upstream)
         .await;
@@ -303,7 +311,11 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     .await
     .unwrap();
     let held = fixture.state.pending_terminals.hold_writer_for_test().await;
-    let (request_id, delivered) = tokio::time::timeout(Duration::from_secs(2), async {
+    // All phases share the original budget. Only report timings on failure.
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    let mut headers = None;
+    let result = tokio::time::timeout_at(deadline, async {
         let response = send_codex_route(
             &fixture,
             &upstream,
@@ -311,6 +323,7 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
             json!({"model": fixture.model, "input": "second candidate claim", "stream": false}),
         )
         .await;
+        headers = Some(start.elapsed());
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         assert_eq!(response.headers()[header::RETRY_AFTER], "37");
@@ -321,8 +334,14 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
             .unwrap();
         (request_id, delivered)
     })
-    .await
-    .expect("primary response headers and body must precede journal and operational ACK");
+    .await;
+    let (request_id, delivered) = result.unwrap_or_else(|_| {
+        let rejected = primary_reply.get().map(|at| at.duration_since(start));
+        panic!(
+            "primary response must precede journal and operational ACK within 2s; \
+             rejected={rejected:?}, headers={headers:?}"
+        )
+    });
     assert_eq!(delivered.as_ref(), original.as_slice());
     assert!(!String::from_utf8_lossy(&delivered).contains("PRIVATE_CANARY"));
     let authority = sqlx::query(
@@ -375,10 +394,21 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     assert_eq!(price["output_micros_per_million"], 1_000_000);
     assert_eq!(authority.get::<Option<i64>, _>("completed_at"), None);
     assert_eq!(authority.get::<i64, _>("operational_count"), 0);
-    sqlx::query("DROP TRIGGER fail_claim_failure_operational")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Finance stays gated. Fence a failed operational attempt for this request
+    // before changing SQLite's schema, then let the journal retry on its own.
+    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
+        let _retry = fixture
+            .state
+            .pending_terminals
+            .hold_operational_retry_for_test(request_id)
+            .await;
+        sqlx::query("DROP TRIGGER fail_claim_failure_operational")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("the failed operational attempt must yield for fault removal");
     cancellation::assert_unknown_request(&fixture, request_id, 0).await;
     let record = wait_for_operational(&fixture).await;
     assert_eq!(record.request_id, request_id);
@@ -594,7 +624,8 @@ async fn wait_for_receipt(fixture: &CodexRouteFixture) -> (Uuid, Value) {
                 let receipt_id = Uuid::parse_str(receipt["receipt_id"].as_str().unwrap()).unwrap();
                 return (receipt_id, receipt);
             }
-            tokio::task::yield_now().await;
+            // The probe also scans the on-disk journal on this runtime thread.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -617,8 +648,11 @@ async fn install_terminal_fault(fixture: &CodexRouteFixture) {
 const OPERATIONAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::RequestView {
+    let mut reads = 0;
+    let mut last = None;
     tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
         loop {
+            reads += 1;
             let mut rows = fixture
                 .state
                 .db
@@ -628,15 +662,29 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
             if rows.len() == 1 && rows[0].operational_terminal.is_some() {
                 return rows.remove(0);
             }
+            // Distinguish a blocked read from an absent row or a missing terminal.
+            last = Some((
+                reads,
+                rows.len(),
+                rows.first().is_some_and(|row| row.completed_at.is_some()),
+            ));
             // Leave the writer a turn without continuously reloading the full view.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
-    .expect("runtime completion must be visible independently of financial acknowledgement")
+    .unwrap_or_else(|_| {
+        panic!(
+            "runtime completion must be visible independently of financial acknowledgement; \
+             started reads={reads}, last (read, rows, completed)={last:?}"
+        )
+    })
 }
 
-async fn assert_pending_usage(fixture: &CodexRouteFixture, receipt: &Value) {
+async fn assert_pending_usage(
+    fixture: &CodexRouteFixture,
+    receipt: &Value,
+) -> crate::model::RequestOperationalTerminalView {
     assert_eq!(receipt["usage"]["input_tokens"], 3);
     assert_eq!(receipt["usage"]["output_tokens"], 2);
     assert_eq!(receipt["usage_basis"], "provider_reported");
@@ -651,8 +699,9 @@ async fn assert_pending_usage(fixture: &CodexRouteFixture, receipt: &Value) {
     assert_eq!(record.completed_at, None);
     assert_eq!(record.billing.cost, None);
     assert!(record.usage.tokens.is_none());
+    let operational = record.operational_terminal.unwrap();
     assert_eq!(
-        record.operational_terminal.unwrap().financial_state,
+        operational.financial_state,
         crate::model::RequestFinancialState::Pending,
     );
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -663,6 +712,7 @@ async fn assert_pending_usage(fixture: &CodexRouteFixture, receipt: &Value) {
         .unwrap();
     assert_eq!(ledger, 0);
     pool.close().await;
+    operational
 }
 
 async fn release_fault_and_check_once(fixture: &CodexRouteFixture) {
@@ -921,11 +971,7 @@ async fn durable_receipt_recovers_after_worker_replacement_with_original_usage()
         .await
         .unwrap();
     let (receipt_id, original) = wait_for_receipt(&fixture).await;
-    assert_pending_usage(&fixture, &original).await;
-    let original_operational = wait_for_operational(&fixture)
-        .await
-        .operational_terminal
-        .unwrap();
+    let original_operational = assert_pending_usage(&fixture, &original).await;
     release_fault_and_check_once(&fixture).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while fixture
@@ -933,7 +979,7 @@ async fn durable_receipt_recovers_after_worker_replacement_with_original_usage()
             .pending_terminals
             .contains_receipt_for_test(receipt_id)
         {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

@@ -7,10 +7,18 @@ impl Drop for RelayGuard {
     }
 }
 
+enum RelayCase {
+    Return,
+    Begin,
+    Handoff,
+    Close,
+}
+
 pub(super) async fn postgres_return_health_timeout_releases_slot(url: &str) {
-    run_return_health_case(url, false, false).await;
-    run_return_health_case(url, true, false).await;
-    run_return_health_case(url, false, true).await;
+    run_return_health_case(url, RelayCase::Return).await;
+    run_return_health_case(url, RelayCase::Begin).await;
+    run_return_health_case(url, RelayCase::Handoff).await;
+    run_return_health_case(url, RelayCase::Close).await;
 }
 
 async fn await_disposal(pool: &RequestPool, phase: &str) {
@@ -26,8 +34,129 @@ async fn await_disposal(pool: &RequestPool, phase: &str) {
     assert_eq!(pool.active_transactions(), 0, "{phase}");
 }
 
-async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool) {
+async fn check_cancelled_handoff(
+    url: &str,
+    relay: &str,
+    gate: &tokio::sync::watch::Sender<bool>,
+    blocked: &tokio::sync::Notify,
+) {
+    let db = crate::db::Database::connect_with_max(relay, 1)
+        .await
+        .unwrap();
+    let pool = &db.pool;
+    let observer = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await
+        .unwrap();
+    let mut connection = pool.acquire().await.unwrap();
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+        .fetch_all(&mut *connection)
+        .await
+        .unwrap()[0];
+    let returned = pool.diagnostics().snapshot().4;
+    let mut slot = None;
+    gate.send(true).unwrap();
+    {
+        let mut begin = Box::pin(
+            db.begin_write_for_handoff(Some(db.completed_read(connection)), Some(&mut slot)),
+        );
+        tokio::select! {
+            _ = blocked.notified() => {},
+            _ = &mut begin => panic!("handoff completed before BEGIN reached the relay gate"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing BEGIN response"),
+        }
+        assert_eq!(pool.active_transactions(), 0);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE pid=$1 AND state='idle in transaction' AND query='BEGIN')",
+            )
+            .bind(pid)
+            .fetch_one(&observer)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server accepted BEGIN before cancellation");
+    }
+    // Resume transport immediately, so a return-health timeout cannot mask reuse.
+    gate.send(false).unwrap();
+    assert!(slot.is_none(), "an unconfirmed checkout must not escape");
+    await_disposal(pool, "cancelled handoff BEGIN").await;
+    assert_eq!(pool.diagnostics().snapshot().4, returned);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
+        )
+        .bind(pid)
+        .fetch_one(&observer)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled backend must exit");
+    check_confirmed_handoff(&db, pid).await;
+    observer.close().await;
+    db.close().await;
+}
+
+async fn check_confirmed_handoff(db: &crate::db::Database, cancelled_pid: i32) {
+    let pool = &db.pool;
+    let mut slot = None;
+    let mut tx = db
+        .begin_write_for_handoff(None, Some(&mut slot))
+        .await
+        .unwrap();
+    assert_eq!(pool.active_transactions(), 1);
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_ne!(pid, cancelled_pid);
+    tx.commit().await.unwrap();
+    assert_eq!(pool.active_transactions(), 0);
+    assert!(slot.is_some());
+    drop(slot.take());
+
+    let mut connection = pool.acquire().await.unwrap();
+    let reused: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(reused, pid, "a confirmed handoff can return normally");
+    connection.close_on_drop();
+    let tx = db
+        .begin_write_for_handoff(Some(db.completed_read(connection)), Some(&mut slot))
+        .await
+        .unwrap();
+    assert_eq!(pool.active_transactions(), 1);
+    tx.rollback().await.unwrap();
+    assert_eq!(pool.active_transactions(), 0);
+    assert!(slot.is_some());
+    drop(slot.take());
+    await_disposal(pool, "handoff preserves explicit close-on-drop").await;
+
+    let tx = db
+        .begin_write_for_handoff(None, Some(&mut slot))
+        .await
+        .unwrap();
+    assert_eq!(pool.active_transactions(), 1);
+    drop(tx);
+    assert_eq!(pool.active_transactions(), 0);
+    assert!(slot.is_some());
+}
+
+async fn run_return_health_case(url: &str, case: RelayCase) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let cancel_begin = matches!(case, RelayCase::Begin);
+    let block_close = matches!(case, RelayCase::Close);
     let mut endpoint = url::Url::parse(url).unwrap();
     let host = endpoint.host_str().unwrap().to_owned();
     let port = endpoint.port().unwrap_or(5432);
@@ -107,6 +236,10 @@ async fn run_return_health_case(url: &str, cancel_begin: bool, block_close: bool
     }));
     endpoint.set_host(Some("127.0.0.1")).unwrap();
     endpoint.set_port(Some(relay_port)).unwrap();
+    if matches!(case, RelayCase::Handoff) {
+        check_cancelled_handoff(url, endpoint.as_str(), &gate, &blocked).await;
+        return;
+    }
     let pool = RequestPool::from(
         AnyPoolOptions::new()
             .max_connections(1)

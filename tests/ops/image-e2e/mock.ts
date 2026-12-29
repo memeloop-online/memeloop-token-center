@@ -24,6 +24,8 @@ server.prependListener('request',(req,res)=>{
  }
  if (process.env.IMAGE_WAVE === '64' && req.url === '/healthz') {
   if (req.headers['x-image-wave'] === 'arm') {
+   // Keep cumulative traffic and marker evidence, but time only gated arrivals.
+   firstChat = lastChat = 0;
    const gate = state.armStreamStartBarrier(64, 30_000);
    // Do not contaminate the later single-stream proofs if the driver exits.
    setTimeout(() => { if (state.streamStartBarrier === gate) state.streamStartBarrier = undefined; }, 30_000).unref();

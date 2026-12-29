@@ -124,6 +124,14 @@ export interface FilterAssistantSettings { model_route_id: string; billing_key_i
 export interface FilterAssistantPlan { model_route_id: string; ast: TypedFilterAst }
 
 export interface RequestSessionContext {
+  /** Client declarations are searchable evidence, never a logical-session link. */
+  captured?: {
+    thread_id: string | null;
+    declared_id: string | null;
+    client_session_id: string | null;
+    parent_thread_id: string | null;
+    source: string | null;
+  } | null;
   session_id: string | null;
   association: 'confirmed' | 'unlinked';
   session_name: string | null;
@@ -984,7 +992,7 @@ export interface ProviderType {
   credential_schema: Record<string, unknown>;
   oauth_adapter?: {
     api_version: 'oauth-adapter-v1';
-    flow_kind: 'cursor_pkce' | 'openai_device' | 'claude_manual_pkce' | 'github_device_copilot' | 'kimi_device' | 'authorization_code_pkce';
+    flow_kind: 'polling_pkce' | 'openai_device' | 'github_device_copilot' | 'kimi_device' | 'authorization_code_pkce';
     login_url: string;
     poll_url: string;
     refresh_url: string;

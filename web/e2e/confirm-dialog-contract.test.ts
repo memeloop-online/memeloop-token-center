@@ -1,10 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { chromium } from 'playwright';
-import { localChromiumExecutable } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { useBrowserFixture } from './support/fixture-origin.js';
 
 // The contract typecheck intentionally excludes TSX browser fixtures.
 declare global {
@@ -28,26 +25,19 @@ test('all destructive confirmation entry points use the scoped application dialo
   }
 });
 
+const fixture = useBrowserFixture('confirm-dialog');
+
 test('confirmation dialog is themed, keyboard-safe, single-flight and scope fenced', { timeout: 30_000 }, async (context) => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for confirmation dialog acceptance');
-    context.skip('Chromium is not installed');
-    return;
-  }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ executablePath, headless: true });
-  try {
-    for (const theme of ['dark', 'light']) {
-      const page = await browser.newPage({ viewport: { width: 320, height: 700 } });
+  const { browser, origin } = fixture();
+  if (!browser) return context.skip('Chromium is not installed');
+  for (const theme of ['dark', 'light']) {
+    const page = await browser.newPage({ viewport: { width: 320, height: 700 } });
+    try {
       await page.addInitScript((value) => {
         localStorage.setItem('mtc-locale', 'en');
         document.addEventListener('DOMContentLoaded', () => { document.documentElement.dataset.theme = value; });
       }, theme);
-      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/confirm-dialog.html`);
+      await page.goto(`${origin}/e2e/fixtures/confirm-dialog.html`);
       const trigger = page.getByRole('button', { name: 'Open confirmation', exact: true });
       const dialog = page.getByRole('dialog');
       const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
@@ -86,10 +76,6 @@ test('confirmation dialog is themed, keyboard-safe, single-flight and scope fenc
       await page.evaluate(() => window.confirmFixture.unmount());
       await dialog.waitFor({ state: 'detached' });
       assert.equal(await page.evaluate(() => window.confirmFixture.accepted), 1);
-      await page.close();
-    }
-  } finally {
-    await browser.close();
-    await server.close();
+    } finally { await page.close(); }
   }
 });

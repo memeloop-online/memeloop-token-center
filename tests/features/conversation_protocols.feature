@@ -17,6 +17,9 @@ Feature: Logical conversations across supported coding clients and protocols
     Then the response status is 200
     And the two Responses requests have a direct continuation edge
 
+  # Isolate the unknown settlement and its successful child from another
+  # scenario's SQLite writes. The client still sends both turns back to back.
+  @serial
   Scenario: A failed streaming Responses id cannot become a lineage parent
     Given a token center backed by SQLite and memory object storage
     And the mock failed streaming Responses upstream returns parent and child events
@@ -48,6 +51,7 @@ Feature: Logical conversations across supported coding clients and protocols
     Then the response status is 200
     And the Anthropic turns have a direct compaction edge
 
+  @serial
   Scenario: Embeddings and token counting do not create conversation observations
     Given a token center backed by SQLite and memory object storage
     And the mock utility and OpenAI upstreams return successful responses

@@ -4,6 +4,13 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
 
+pub(crate) const THREAD_ID_SOURCES: [&str; 4] = [
+    "header:thread-id",
+    "body:client_metadata.thread_id",
+    "body:metadata.thread_id",
+    "body:thread_id",
+];
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversationHints {
     pub session_id: Option<String>,

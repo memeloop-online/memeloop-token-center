@@ -56,7 +56,7 @@ import { upstreamFormTemplates } from '../UpstreamFormTemplates';
 import { providerConfigSchema, providerEditSchema } from '../providerEditSchema';
 import { AuthorizationCodeConnection } from '../AuthorizationCodeConnection';
 import { OAuthLoginLinkActions } from '../OAuthLoginLinkActions';
-import { authorizationCompleteError, canReauthorizeAccount, claudeCompletionLimits, claudeCompletionRetryMillis, claudeCompletionStopReason, parseClaudeCompletion } from '../authorizationCode';
+import { canReauthorizeAccount } from '../authorizationCode';
 import { providerConnectionCopy } from '../providerConnectionCopy';
 import { ProviderAccountIdentity } from '../ProviderAccountIdentity';
 import { mergeProviderRenameReceipt, providerSettingsConfigChanged, providerSettingsUpdate, providerSettingsValidator } from '../providerAccountSettings';
@@ -65,7 +65,7 @@ import { appHref } from '../../app/routes';
 import { useNavigationGuard } from '../../app/NavigationGuard';
 import { credentialFormTemplates } from '../CredentialFormTemplates';
 import { credentialCreatePrincipal } from '../credentialCreatePrincipal';
-import { credentialAliasReady, credentialEditOperations, type CredentialEditSection } from '../credentialEditPlan';
+import { credentialAliasReady, credentialDraftIdentity, credentialEditOperations, type CredentialEditSection } from '../credentialEditPlan';
 import { serviceCredentialCreatePayload, serviceCredentialScopeGroups, serviceCredentialScopeSummary, serviceCredentialStatisticsGroupId, serviceCredentialStatisticsScopes, serviceCredentialUpdatePlan } from '../serviceCredentialScopes';
 import { CredentialRouteAuthorization } from '../CredentialRouteAuthorization';
 import { credentialRouteOptions } from '../credentialRouteOptions';
@@ -587,7 +587,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     providerIdentity: <ProviderAccountIdentity account={editing} editing />,
     providerConnectionTitle: connectionCopy.network,
     providerConnection: <>
-      <UpstreamConnection key={`${token}\0${writeTenant}\0${editing.id}\0${editing.credential_generation}`} embedded account={editing} token={token} tenant={writeTenant} disabled={!canManage(editing) || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} onSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'settings' && current.account.id === updated.id ? { ...current, account: { ...updated, name: current.account.name, config: current.account.config } } : current); }} />
+      <UpstreamConnection key={`${token}\0${writeTenant}\0${editing.id}\0${editing.credential_generation}`} embedded account={editing} pollingProxy={editProvider?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={writeTenant} disabled={!canManage(editing) || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} onSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'settings' && current.account.id === updated.id ? { ...current, account: { ...updated, name: current.account.name, config: current.account.config } } : current); }} />
       {proxyEditorOpen && <p role="status">{t('connection.finishProxyFirst')}</p>}
     </>,
     providerAuthentication: <FormSection title={connectionCopy.authentication}>
@@ -655,7 +655,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
             <ProviderAccountStatus account={value} />
             {needsReauthorization && reauthorizationAction(value, true)}
             <ProviderAccountIdentity account={value} />
-            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
+            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} pollingProxy={providers.find(provider => provider.id === value.driver)?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
             {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} provider={value.driver} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
           </div>
@@ -783,10 +783,8 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   useEffect(() => { setNativeLocked(false); }, [token, tenant]);
   const selectedProvider = oauthProviders.find((provider) => provider.id === providerChoice);
   const journeyCopy = authorizationJourneyCopy(locale, selectedProvider?.id);
-  const isClaude = selectedProvider?.oauth_adapter?.flow_kind === 'claude_manual_pkce';
   const [name, setName] = useState(existing?.name ?? initialProvider?.display_name ?? '');
   const [session, setSession] = useState<NativeAuthorizationSession>();
-  const [manualCode, setManualCode] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
   const [useProxy, setUseProxy] = useState(false);
   const proxyMode = oauthCreationProxyMode(selectedProvider);
@@ -797,8 +795,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   const [pollStopped, setPollStopped] = useState(false);
   const pollLock = useRef(false);
   const pollRequest = useRef<AbortController | undefined>(undefined);
-  const [claudePending, setClaudePending] = useState(false);
-  const claudeCompletion = useRef<{ deadline: number; attempts: number; nextAt: number; code: string; phase: 'pending' | 'dispatched' | 'unknown' } | undefined>(undefined);
   const [nextPollAt, setNextPollAt] = useState(0);
   const [now, setNow] = useState(Date.now);
   const [listRetry, setListRetry] = useState(false);
@@ -807,17 +803,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   useEffect(() => { onLock?.(authorizing || polling || listLoading || Boolean(session) || nativeLocked || listRetry || Boolean(savedAccount.current)); }, [authorizing, polling, listLoading, session, nativeLocked, listRetry, onLock]);
   const scopeVersion = useRef(0);
   useEffect(() => () => { scopeVersion.current += 1; pollRequest.current?.abort(); }, [token, tenant]);
-  useLayoutEffect(() => {
-    if (!isClaude) return;
-    if (!active) {
-      setPolling(false); setAuthorizing(false);
-      if (claudeCompletion.current?.phase === 'dispatched') {
-        claudeCompletion.current.phase = 'unknown';
-        setClaudePending(false); setError(journeyCopy.completeClosedUnknown);
-      }
-    }
-    return () => { scopeVersion.current += 1; pollRequest.current?.abort(); pollLock.current = false; };
-  }, [active, isClaude, token, tenant]);
   const isKimi = isKimiDeviceProvider(selectedProvider);
   const expired = Boolean(!session?.resumed && (!session?.session_id || pollStopped) && session?.expires_at && now >= session.expires_at);
   useEffect(() => {
@@ -828,7 +813,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   }, [session]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const reset = () => { savedAccount.current = undefined; scopeVersion.current += 1; pollRequest.current?.abort(); pollLock.current = false; claudeCompletion.current = undefined; setClaudePending(false); setSession(undefined); setManualCode(''); setProxyUrl(''); setUseProxy(false); setMessage(''); setError(''); setNextPollAt(0); setListRetry(false); setListLoading(false); setAuthorizing(false); setPolling(false); setPollStopped(false); };
+  const reset = () => { savedAccount.current = undefined; scopeVersion.current += 1; pollRequest.current?.abort(); pollLock.current = false; setSession(undefined); setProxyUrl(''); setUseProxy(false); setMessage(''); setError(''); setNextPollAt(0); setListRetry(false); setListLoading(false); setAuthorizing(false); setPolling(false); setPollStopped(false); };
   useEffect(() => {
     reset();
     const recovery = readDeviceLoginRecovery(tenant);
@@ -858,14 +843,10 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       const flow = selectedProvider.oauth_adapter?.flow_kind;
       if (flow === 'openai_device') {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/codex/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
-      } else if (flow === 'claude_manual_pkce') {
-        await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/claude/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
       } else if (flow === 'github_device_copilot') {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/copilot/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
       } else if (isKimi) {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/kimi/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
-      } else if (flow === 'cursor_pkce' && selectedProvider.source === 'builtin') {
-        await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/cursor/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, provider_driver: selectedProvider.id, provider_config: existing?.config ?? { base_url: 'https://api2.cursor.sh', network_scope: 'public' }, ...proxy, ...target }) }));
       } else {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/provider-adapter/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, provider_driver: selectedProvider.id, provider_config: existing?.config ?? providerConfig, ...proxy, ...target }) }));
       }
@@ -889,7 +870,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
     const path = flow === 'openai_device' ? '/internal/v1/oauth/codex/poll'
       : flow === 'github_device_copilot' ? '/internal/v1/oauth/copilot/poll'
       : isKimi ? '/internal/v1/oauth/kimi/poll'
-      : flow === 'cursor_pkce' && selectedProvider.source === 'builtin' ? '/internal/v1/oauth/cursor/poll'
       : '/internal/v1/oauth/provider-adapter/poll';
     pollLock.current = true;
     const request = new AbortController(); pollRequest.current = request;
@@ -917,60 +897,10 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   const pollAction = useRef(poll);
   pollAction.current = poll;
   useEffect(() => {
-    if (!session || polling || pollStopped || expired || selectedProvider?.oauth_adapter?.flow_kind === 'claude_manual_pkce') return;
+    if (!session || polling || pollStopped || expired) return;
     const timer = window.setTimeout(() => void pollAction.current(), Math.max(0, nextPollAt - Date.now()));
     return () => window.clearTimeout(timer);
   }, [session, polling, pollStopped, expired, nextPollAt, selectedProvider?.oauth_adapter?.flow_kind]);
-  const complete = async (automatic = false) => {
-    if (!active || !session || !isClaude || pollLock.current || pollStopped || !manualCode.includes('#') || (!automatic && claudePending)) return;
-    if (automatic && claudeCompletion.current?.phase !== 'pending') return;
-    const budget = claudeCompletion.current ??= { deadline: Date.now() + claudeCompletionLimits.durationMillis, attempts: 0, nextAt: 0, code: manualCode, phase: 'unknown' };
-    const stopped = claudeCompletionStopReason(session.expires_at, budget.deadline, budget.attempts, Date.now());
-    if (stopped) { budget.phase = 'unknown'; setClaudePending(false); setPollStopped(true); setMessage(''); setError(journeyCopy[stopped]); return; }
-    if (Date.now() < budget.nextAt) return;
-    if (!automatic) budget.code = manualCode;
-    budget.phase = 'dispatched'; setClaudePending(false);
-    budget.attempts += 1;
-    pollLock.current = true;
-    const request = new AbortController(); pollRequest.current = request;
-    const attempt = scopeVersion.current;
-    const deadline = Math.min(budget.deadline, Number.isFinite(session.expires_at) ? session.expires_at! : Infinity);
-    const timer = window.setTimeout(() => request.abort(), Math.min(claudeCompletionLimits.requestMillis, deadline - Date.now()));
-    setPolling(true); setError(''); setMessage('');
-    try {
-      const response = await new Promise<unknown>((resolve, reject) => {
-        request.signal.addEventListener('abort', () => reject(new Error('Completion stopped')), { once: true });
-        void api<unknown>('/internal/v1/oauth/claude/complete', token, { method: 'POST', body: JSON.stringify({ session_token: session.session_token, authorization_code: budget.code }), signal: request.signal }).then(resolve, reject);
-      });
-      if (scopeVersion.current !== attempt || request.signal.aborted) return;
-      const elapsed = claudeCompletionStopReason(session.expires_at, budget.deadline, 0, Date.now());
-      if (elapsed) { budget.phase = 'unknown'; setClaudePending(false); setPollStopped(true); setError(journeyCopy[elapsed]); return; }
-      const result = parseClaudeCompletion(response, tenant, existing?.id);
-      if (!('id' in result)) {
-        budget.phase = 'pending';
-        budget.nextAt = Date.now() + claudeCompletionRetryMillis(result.retry_after_seconds);
-        setNextPollAt(budget.nextAt); setClaudePending(true);
-        return;
-      }
-      setMessage(t(existing ? 'providers.reauthorized' : 'providers.ready', { name: result.name }));
-      savedAccount.current = result; claudeCompletion.current = undefined; setClaudePending(false); setSession(undefined); setManualCode(''); await reloadList();
-    } catch (reason) { if (scopeVersion.current === attempt) {
-      budget.phase = 'unknown';
-      const elapsed = claudeCompletionStopReason(session.expires_at, budget.deadline, 0, Date.now());
-      setClaudePending(false); setPollStopped(Boolean(elapsed)); setError(journeyCopy[elapsed ?? authorizationCompleteError(reason)]);
-    } }
-    finally { window.clearTimeout(timer); if (scopeVersion.current === attempt) { pollLock.current = false; setPolling(false); } }
-  };
-  const completeAction = useRef(complete);
-  completeAction.current = complete;
-  useEffect(() => {
-    if (!active || !isClaude || !session || !claudePending || polling || pollStopped || claudeCompletion.current?.phase !== 'pending') return;
-    const budget = claudeCompletion.current;
-    const due = budget.attempts >= claudeCompletionLimits.attempts ? Date.now() : Math.min(budget.nextAt, budget.deadline, Number.isFinite(session.expires_at) ? session.expires_at! : Infinity);
-    const attempt = scopeVersion.current;
-    const timer = window.setTimeout(() => { if (scopeVersion.current === attempt) void completeAction.current(true); }, Math.max(0, due - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [active, isClaude, session, claudePending, polling, pollStopped, nextPollAt]);
   return <div className="authorization-form"><p className="muted">{existing ? t('providers.oauthSecurity') : journeyCopy.setup}</p>
     {journeyCopy.identityHelp && !isKimi && existing && <p>{journeyCopy.identityHelp}</p>}
     {error && <Notice>{error}</Notice>}
@@ -978,7 +908,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       <p>{selectedProvider?.display_name ?? existing.driver} · {t('providers.oauth')}</p>
       <ProviderAccountIdentity account={existing} editing />
       <p>{journeyCopy.network}</p>
-      <UpstreamConnection key={`${existing.id}-${existing.credential_generation}`} account={existing} token={token} tenant={tenant} readOnOpen
+      <UpstreamConnection key={`${existing.id}-${existing.credential_generation}`} account={existing} pollingProxy={selectedProvider?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={tenant} readOnOpen
         disabled={authorizing || Boolean(session) || nativeLocked || listLoading} onChanged={onConnectionChanged} onSaved={onAccountSaved} onEditingChange={setConnectionEditing} />
       {connectionEditing && <p role="status">{journeyCopy.proxyEditing}</p>}
     </>}
@@ -997,15 +927,11 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       <Button appearance="primary" type="button" onClick={() => void start()} disabled={!tenant || !name.trim() || connectionEditing || authorizing || polling || listLoading || Boolean(session) || listRetry || Boolean(savedAccount.current) || !proxyValid}>{authorizing ? t('common.loading') : isKimi && existing ? providerConnectionCopy(locale).signInAgain : t('common.startLogin')}</Button>
       {session && !expired && <>
         <OAuthLoginLinkActions url={session.verification_url ?? session.login_url} />
-        {selectedProvider?.oauth_adapter?.flow_kind !== 'claude_manual_pkce' && !pollStopped && <p role="status">{polling ? journeyCopy.checking : journeyCopy.automatic}</p>}
+        {!pollStopped && <p role="status">{polling ? journeyCopy.checking : journeyCopy.automatic}</p>}
       </>}
       {(expired || pollStopped) && <Button appearance="secondary" type="button" disabled={polling} onClick={reset}>{t('providers.backToLoginSetup')}</Button>}
       {listRetry && <Button appearance="secondary" type="button" disabled={listLoading} onClick={() => void reloadList()}>{t('providers.reloadAccountList')}</Button>}
     </div>}
-    {session && isClaude && <>
-      {expired ? error !== journeyCopy.completeExpired && <p role="status">{journeyCopy.completeExpired}</p> : (polling || claudePending) && <p role="status">{polling ? journeyCopy.completeChecking : journeyCopy.completePending}</p>}
-      <div className="manual-authorization"><label>{t('providers.manualCode')}<Input value={manualCode} disabled={polling || claudePending || expired || pollStopped} onChange={(event) => setManualCode(event.target.value)} placeholder={t('providers.manualCodeHint')} /></label><Button appearance="primary" type="button" disabled={polling || claudePending || expired || pollStopped || !manualCode.includes('#')} onClick={() => void complete()}>{t('providers.completeAuthorization')}</Button></div>
-    </>}
     {session?.user_code && !expired && <div className="device-authorization"><p>{selectedProvider?.oauth_adapter?.flow_kind === 'openai_device' ? t('providers.codexSecurity') : t('providers.deviceSecurity', { provider: selectedProvider?.display_name ?? '' })}</p><DeviceAuthorizationCode key={session.user_code} value={session.user_code} /></div>}
     {isKimi && session && selectedProvider && <p role="status">{expired
       ? t('providers.deviceLoginExpired')
@@ -1506,7 +1432,13 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [writeDenied, setWriteDenied] = useState('');
   const [newRouteIds, setNewRouteIds] = useState<string[]>([]);
   const [createCredentialDraft, setCreateCredentialDraft] = useState<Record<string, unknown>>();
+  // Keep the create draft mounted, but do not read its account directory
+  // until creation is actually opened in this identity and tenant scope.
+  const [createAuthorizationScope, setCreateAuthorizationScope] = useState<number>();
   const [createPrincipalOverride, setCreatePrincipalOverride] = useState('');
+  // A response can be lost after commit. Keep each unresolved draft's key in
+  // this workspace only, including when the operator edits and then reverts it.
+  const pendingCreates = useRef(new Map<string, string>());
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, KeyView['policy']>>({});
   const [newRouteGroupIds, setNewRouteGroupIds] = useState<string[]>([]);
   const [groupFilter, setGroupFilter] = useState('all');
@@ -1703,6 +1635,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   };
   useEffect(() => {
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
+    pendingCreates.current.clear();
     clearPendingKeyRefresh(); editLocks.current.clear(); setEditActions({}); loadedKeyPages.current = 0; editorGeneration.current += 1; routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
     setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant({ amount: '', source: '' }); setBusy('');
     setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setEditError(''); setListNotice(''); setWriteDenied(''); setEditNotice('');
@@ -1974,7 +1907,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const editorOperationWriteTenant = writeTenant;
   const editorOperationScope = renderScope.current.generation;
   const editorOperationGeneration = editorGeneration.current;
-  const journeyError = workspace?.kind === 'edit' ? editError : error;
+  const journeyError = workspace?.kind === 'edit' ? editError : workspace?.kind === 'create' ? '' : error;
   const selectedDeletableKeys = selectedKeys.filter(id => !editActions[id] && !editLocks.current.has(id));
   const credentialEditor = (value: KeyView) => <div ref={activeEditorRegion} className="credential-active-editor">
           {editingEdit === value.key_id && <div className="inline-editor form-panel credential-edit-panel"><h3>{t('credentials.editTitle', { alias: value.alias })}</h3>
@@ -2007,7 +1940,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       {canWrite && <div className="row-actions"><Button appearance="subtle" disabled={Boolean(busy) || Boolean(visibleSecret) || !filteredValues.some(value => canManage(value) && !editActions[value.key_id])} onClick={() => setSelectedKeys(filteredValues.filter(value => canManage(value) && !editActions[value.key_id]).slice(-100).map(value => value.key_id))}>{t('credentials.selectPage')}</Button><Button appearance="subtle" disabled={Boolean(busy) || !selectedKeys.length} onClick={() => setSelectedKeys([])}>{t('credentials.clearSelection')}</Button><Button appearance="secondary" disabled={Boolean(busy) || Boolean(visibleSecret) || !selectedDeletableKeys.length} onClick={() => void deleteKeys(selectedDeletableKeys)}>{t(busy === 'delete-credentials' ? 'credentials.deleting' : 'credentials.deleteSelected', { count: formatNumber(selectedDeletableKeys.length, locale) })}</Button><span className="muted">{t('credentials.selectionHint')}</span></div>}
       <LoadingProgress active={loadingKeys} label={t('credentials.loadingList')} level="page" />
       <div className="credential-list-summary" role={listPresentation === 'loading' ? undefined : 'status'}>{listPresentation === 'loading' ? <LoadingState label={t('credentials.loadingList')} variant="inline" /> : listPresentation === 'loading-more' ? t('credentials.loadingMore', { count: formatNumber(values.length, locale) }) : listPresentation === 'failed' ? t('credentials.loadFailed', { count: formatNumber(values.length, locale) }) : listPresentation === 'filtered' ? t('credentials.filteredLoaded', { shown: formatNumber(filteredValues.length, locale), loaded: formatNumber(values.length, locale) }) : listPresentation === 'more' ? t('credentials.loadedMore', { count: formatNumber(values.length, locale) }) : t('credentials.loadedComplete', { count: formatNumber(values.length, locale) })}</div>
-      {keyError && <Notice>{keyError}</Notice>}{routeError && <Notice>{routeError}</Notice>}{error && <Notice>{error}</Notice>}{listNotice && <Notice>{listNotice}</Notice>}{credentialGroups.error && <Notice>{credentialGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{message && !workspace && <div ref={credentialSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
+      {keyError && <Notice>{keyError}</Notice>}{routeError && <Notice>{routeError}</Notice>}{workspace?.kind !== 'create' && error && <Notice>{error}</Notice>}{listNotice && <Notice>{listNotice}</Notice>}{credentialGroups.error && <Notice>{credentialGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{message && !workspace && <div ref={credentialSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
       <div className="account-list credential-compact-list">{filteredValues.length === 0 && (loadingKeys ? <LoadingState label={t('credentials.loadingList')} variant="list" /> : keyListState === 'failed' ? <div className="empty">{t('credentials.loadFailed', { count: formatNumber(values.length, locale) })}</div> : <ResourceListStatusEmpty totalCount={values.length} normalLabel={t('status.active')} empty={values.length === 0 ? t('credentials.empty') : t('credentials.noFilterResults')} />)}{filteredValues.map((value) => {
         const memberships = credentialGroups.groups.filter((group) => group.member_ids.includes(value.key_id));
         const budget = credentialBudgetPresentation(value, locale, t);
@@ -2037,13 +1970,19 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             { id: 'delete', label: t('credentials.delete'), disabled: !canManage(value) || Boolean(editActions[value.key_id]), onSelect: () => deleteKeys([value.key_id]) },
           ]} /></div>
         </div>})}</div>{keyListState === 'failed' ? <div className="load-more"><button type="button" className="secondary" onClick={() => void load()}>{t('credentials.retryLoad')}</button></div> : nextCursor && (keyListState === 'more' || keyListState === 'loading-more') && <div className="load-more"><button type="button" className="secondary" disabled={!canLoadMore} onClick={() => void loadMore()}>{loadingKeys ? t('common.loading') : t('credentials.loadMore')}</button></div>}</article>
-    <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => { if (open) { editorGeneration.current += 1; setWorkspace({ kind: 'create' }); } else { closeWorkspace(); setEditNotice(''); } }}>
+    <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => {
+      if (open) {
+        editorGeneration.current += 1;
+        setCreateAuthorizationScope(renderScope.current.generation);
+        setWorkspace({ kind: 'create' });
+      } else { closeWorkspace(); setEditNotice(''); }
+    }}>
       {(journeyError || routeError || routeGroups.error) && <Notice>{journeyError || routeError || routeGroups.error}</Notice>}
       {message && workspace && <div className="notice success" role="status">{message}</div>}
       {activeCredential && credentialEditor(activeCredential)}
-      <div hidden={workspace?.kind !== 'create'}>
-      {createFormSchema ? <Form key={`${tenant}-${writeTenant}`} schema={localizeSchema(createFormSchema as RJSFSchema, locale)} formData={createCredentialDraft} onChange={({ formData }) => setCreateCredentialDraft(formData)} uiSchema={{ ...credentialCreateUiSchema, alias: { 'ui:help': t('credentials.aliasHelp') } }} formContext={{ principalField, authorizationFields: <FormSection title={formJourneyCopy(locale).access} description={t('credentials.createRoutingHint')}><CredentialRouteAuthorization token={token} tenant={writeTenant} routes={routeOptions} routesLoading={routesLoading} routesError={routeError} onRetryRoutes={() => void loadRoutes(token, tenant, scopeGeneration.current)} groups={routeGroupOptions} routeIds={newRouteIds} groupIds={newRouteGroupIds} onRoutes={setNewRouteIds} onGroups={setNewRouteGroupIds} /></FormSection> }} fields={credentialFormFields} validator={validator} widgets={fluentFormWidgets} templates={credentialFormTemplates} onSubmit={async ({ formData }) => {
-        if (!writeTenant) return;
+      <div hidden={workspace?.kind !== 'create'} inert={busy === 'create-credential'}>
+      {createFormSchema ? <Form key={`${tenant}-${writeTenant}`} schema={localizeSchema(createFormSchema as RJSFSchema, locale)} formData={createCredentialDraft} onChange={({ formData }) => setCreateCredentialDraft(formData)} uiSchema={{ ...credentialCreateUiSchema, alias: { 'ui:help': t('credentials.aliasHelp') } }} formContext={{ principalField, authorizationFields: createAuthorizationScope === renderScope.current.generation && <FormSection title={formJourneyCopy(locale).access} description={t('credentials.createRoutingHint')}><CredentialRouteAuthorization token={token} tenant={writeTenant} routes={routeOptions} routesLoading={routesLoading} routesError={routeError} onRetryRoutes={() => void loadRoutes(token, tenant, scopeGeneration.current)} groups={routeGroupOptions} routeIds={newRouteIds} groupIds={newRouteGroupIds} onRoutes={setNewRouteIds} onGroups={setNewRouteGroupIds} /></FormSection> }} fields={credentialFormFields} validator={validator} widgets={fluentFormWidgets} templates={credentialFormTemplates} onSubmit={async ({ formData }) => {
+        if (!canWrite || busy || workspace?.kind !== 'create') return;
         const operation = beginSecretOperation();
         if (!operation) return;
         const operationToken = token; const operationTenant = tenant; const operationWriteTenant = writeTenant; const operationScopeGeneration = renderScope.current.generation;
@@ -2051,18 +1990,51 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         const controller = new AbortController();
         secretRequest.current?.abort();
         secretRequest.current = controller;
+        const { signal } = controller;
+        const deadline = window.setTimeout(() => controller.abort(new DOMException('Credential creation timed out', 'TimeoutError')), 15_000);
+        let attempt: { draft: string; key: string } | undefined;
         try {
-          const created = await api<{ key: string; key_id: string }>('/internal/v1/keys', operationToken, { ...secretResponseRequestPolicy, method: 'POST', body: JSON.stringify({ ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds }), signal: controller.signal });
-          if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
+          const payload = { ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds };
+          const draft = credentialDraftIdentity(payload);
+          attempt = { draft, key: pendingCreates.current.get(draft) ?? crypto.randomUUID() };
+          // api may still be waiting for session confirmation before fetch.
+          // Stop waiting here and abort the signal so it cannot send later.
+          const interrupted = new Promise<never>((_, reject) => { signal.onabort = () => reject(signal.reason); });
+          const created = await Promise.race([
+            api<{ key: string; key_id: string }>('/internal/v1/keys', operationToken, {
+              ...secretResponseRequestPolicy, method: 'POST', headers: { 'Idempotency-Key': attempt.key }, body: JSON.stringify(payload), signal,
+            }),
+            interrupted,
+          ]);
+          if (signal.aborted || !ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
+          if (typeof created?.key !== 'string' || !created.key.trim() || typeof created.key_id !== 'string' || !created.key_id.trim()) {
+            throw new TypeError('Incomplete credential response');
+          }
+          pendingCreates.current.delete(draft);
           setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); showSecret({ value: created.key, kind: 'issued', displayId: crypto.randomUUID() });
-          setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes')); await load(true);
+          setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes'));
+          void load(true);
         } catch (reason) {
-          if (!controller.signal.aborted && ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) setError(writeMutationFailure(reason));
+          const timedOut = signal.reason?.name === 'TimeoutError';
+          if ((signal.aborted && !timedOut) || !ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
+          if (timedOut || reason instanceof TypeError || reason instanceof DOMException
+            || (reason instanceof ApiError && (reason.status < 400 || reason.status === 408 || reason.status >= 500))) {
+            if (attempt) pendingCreates.current.set(attempt.draft, attempt.key);
+            setError(`${t(timedOut ? 'credentials.createTimeout' : 'credentials.createUnconfirmed')} ${t('credentials.createRetry')}`);
+            void load(true);
+          } else {
+            setError(reason instanceof ApiError && reason.status === 401 ? t('operator.sessionExpired') : writeMutationFailure(reason));
+          }
         } finally {
+          window.clearTimeout(deadline);
+          signal.onabort = null;
           if (secretRequest.current === controller) secretRequest.current = undefined;
           if (ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) finishSecretOperation(operation);
         }
-      }}><div className="journey-actions"><p>{newRouteIds.length || newRouteGroupIds.length ? t('credentials.createRoutingHint') : formJourneyCopy(locale).draftNoRoutes}</p><Button appearance="primary" type="submit" disabled={!canWrite || Boolean(busy) || Boolean(visibleSecret)}>{busy === 'create-credential' ? t('common.loading') : t('credentials.create')}</Button></div></Form> : <div className="empty">{t('providers.schemaMissing')}</div>}
+      }}>
+        {workspace?.kind === 'create' && error && <Notice>{error}</Notice>}
+        <div className="journey-actions"><p>{newRouteIds.length || newRouteGroupIds.length ? t('credentials.createRoutingHint') : formJourneyCopy(locale).draftNoRoutes}</p><Button appearance="primary" type="submit" disabled={!canWrite || Boolean(busy) || Boolean(visibleSecret)}>{busy === 'create-credential' ? t('credentials.creating') : t('credentials.create')}</Button></div>
+      </Form> : <div className="empty">{t('providers.schemaMissing')}</div>}
       </div>
     </CreateJourney>
   </section>{writeTenant && <section className="credential-group-workspace"><Disclosure title={t('groups.credential.title')}><GroupManager kind="credential" token={token} tenant={writeTenant} groups={credentialGroups.groups} resources={values.filter(canManage).map((value) => ({ value: value.key_id, label: value.alias, description: value.key_id }))} onChanged={credentialGroups.load} /></Disclosure></section>}</>;

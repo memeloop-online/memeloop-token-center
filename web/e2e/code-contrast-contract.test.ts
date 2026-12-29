@@ -63,15 +63,21 @@ const job = {
 
 // Render the production index/main/Application/AppShell/Operator graph, not a
 // hand-assembled page fixture. Only network data is synthetic and core-owned.
-test('production generations table code keeps AA contrast, stays monospace and is not disguised as a link', { timeout: 90_000 }, async () => {
+test('production generations table code keeps AA contrast, stays monospace and is not disguised as a link', { timeout: 90_000 }, async context => {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createServer({ root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  const server = await createServer({
+    root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent',
+    // This test enters the application, not every HTML fixture under web/.
+    optimizeDeps: { entries: ['index.html'] },
+    server: { host: '127.0.0.1', port: 0, warmup: { clientFiles: ['./src/main.tsx'] } },
+  });
+  context.after(() => server.close());
   await server.listen();
   const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;
-  const browser = await chromium.launch({ headless: true });
   const artifacts = `${root}/e2e-artifacts/ui-system/code-contrast`;
   await mkdir(artifacts, { recursive: true });
+  const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const unexpected: string[] = [], errors: string[] = [];
@@ -114,5 +120,5 @@ test('production generations table code keeps AA contrast, stays monospace and i
     }
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

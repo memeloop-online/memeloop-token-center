@@ -151,6 +151,16 @@ impl<DB: Database> PoolConnection<DB> {
         self.live.take().expect(EXPECT_MSG)
     }
 
+    // Move the one live checkout out of a Drop type without detaching it or
+    // releasing its pool permit. The caller's disposal policy travels with it.
+    pub(crate) fn take_for_handoff(&mut self) -> Self {
+        Self {
+            live: Some(self.take_live()),
+            close_on_drop: self.replace_close_on_drop(false),
+            pool: self.pool.clone(),
+        }
+    }
+
     /// Test the connection to make sure it is still live before returning it to the pool.
     ///
     /// This effectively runs the drop handler eagerly instead of spawning a task to do it.

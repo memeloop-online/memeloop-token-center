@@ -138,6 +138,24 @@ where
         })
     }
 
+    /// Keep pooled ownership through BEGIN, then lend the confirmed transaction
+    /// its checkout from the caller's slot. The transaction retains its rollback
+    /// guard and active count; the slot alone does not extend either lifetime.
+    #[doc(hidden)]
+    pub async fn begin_for_handoff(
+        connection: crate::pool::PoolConnection<DB>,
+        statement: Option<SqlStr>,
+        slot: &'c mut Option<crate::pool::PoolConnection<DB>>,
+    ) -> Result<Self, Error> {
+        let mut tx = Self::begin(connection, statement).await?;
+        let MaybePoolConnection::PoolConnection(owned) = &mut tx.connection else {
+            unreachable!("BEGIN received an owned pool connection");
+        };
+        tx.connection =
+            MaybePoolConnection::Connection(&mut **slot.insert(owned.take_for_handoff()));
+        Ok(tx)
+    }
+
     /// Commits this transaction or savepoint.
     pub async fn commit(mut self) -> Result<(), Error> {
         DB::TransactionManager::commit(&mut self.connection).await?;

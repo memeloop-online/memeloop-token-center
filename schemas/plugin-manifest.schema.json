@@ -200,14 +200,75 @@
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9-]+$" }
             },
-            "operations": { "const": ["model_catalog"] }
-          }
+            "operations": {
+              "oneOf": [
+                { "const": ["model_catalog"] },
+                { "const": ["model_catalog", "period_usage"] }
+              ]
+            },
+            "connect": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["protocol", "catalog_path", "usage_path", "plan_path", "headers", "fields", "source_import"],
+              "properties": {
+                "source_import": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["contract", "access_field", "refresh_field", "config"],
+                  "properties": {
+                    "contract": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,128}$"},
+                    "access_field": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,128}$"},
+                    "refresh_field": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,128}$"},
+                    "config": {"type":"object","required":["base_url","network_scope"],"properties":{"network_scope":{"const":"public"}}}
+                  }
+                },
+                "protocol": { "type": "string", "minLength": 1 },
+                "catalog_path": { "type": "string" },
+                "usage_path": { "type": "string" },
+                "plan_path": { "type": "string" },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                "fields": {
+                  "type": "object",
+                  "required": ["models", "model_id", "plan", "plan_name", "plan_end", "period_end", "usage", "amounts", "percentages"],
+                  "maxProperties": 9,
+                  "properties": {
+                    "amounts": {"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":536870911}},
+                    "percentages": {"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":536870911}}
+                  },
+                  "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 536870911 }
+                }
+              }
+            }
+          },
+          "if": { "properties": { "operations": { "const": ["model_catalog", "period_usage"] } } },
+          "then": { "required": ["connect"], "properties": { "drivers": { "maxItems": 1 } } },
+          "else": { "not": { "required": ["connect"] } }
         },
         "wire_shim": {
           "type": ["object", "null"],
           "additionalProperties": false,
           "required": ["drivers", "protocols"],
           "properties": {
+            "client_headers": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["session_id", "forward"],
+              "description": "Verified provider only. Exact inbound names in one client namespace; no guest header access.",
+              "properties": {
+                "session_id": {
+                  "type": "string", "maxLength": 96,
+                  "pattern": "^x-[a-z0-9]+-[a-z0-9-]+-session-id$",
+                  "not": { "pattern": "--" }
+                },
+                "forward": {
+                  "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
+                  "items": {
+                    "type": "string", "maxLength": 96,
+                    "pattern": "^x-[a-z0-9]+-[a-z0-9-]+-(session-id|agent-id|parent-agent-id|client-extension)$",
+                    "not": { "pattern": "--" }
+                  }
+                }
+              }
+            },
             "drivers": {
               "type": "array",
               "minItems": 1,
@@ -504,6 +565,22 @@
                       "additionalProperties": false,
                       "properties": {
                         "token_encoding": { "enum": ["form", "json"], "default": "form" },
+                        "revocation_url": { "type": "string", "format": "uri", "pattern": "^https://" },
+                        "legacy_credentials": {
+                          "type": "array", "uniqueItems": true,
+                          "items": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["schema", "oauth_driver", "provider_driver", "identity_pointer", "original_client", "original_refresh_url"],
+                            "properties": {
+                              "schema": { "type": "string", "minLength": 1 },
+                              "oauth_driver": { "type": "string", "minLength": 1 },
+                              "provider_driver": { "type": "string", "minLength": 1 },
+                              "identity_pointer": { "type": "string", "pattern": "^/[^/]+", "maxLength": 256 },
+                              "original_client": { "$ref": "#/properties/contributions/properties/providers/items/properties/oauth_adapter/properties/authorization_code/properties/client_default" },
+                              "original_refresh_url": { "type": "string", "format": "uri" }
+                            }
+                          }
+                        },
                         "include_state": { "type": "boolean", "default": false },
                         "client_default": {
                           "type": "object", "additionalProperties": false,
@@ -531,7 +608,23 @@
                       },
                       "description": "Declared account-identity read used for same-account reauthorization. The URL is reviewed at plugin install time and never accepted from runtime payloads."
                     },
-                    "flow_kind": { "enum": ["cursor_pkce", "authorization_code_pkce"] },
+                    "polling": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["login_parameters", "challenge_parameter", "session_parameter", "verifier_parameter", "pending_status", "access_field", "refresh_field", "refresh_exchange", "identity_fields", "opaque_ttl_seconds"],
+                      "properties": {
+                        "login_parameters": {"type":"object","maxProperties":8,"additionalProperties":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"}},
+                        "challenge_parameter": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                        "session_parameter": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                        "verifier_parameter": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                        "pending_status": {"enum":[202,404]},
+                        "access_field": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                        "refresh_field": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                        "refresh_exchange": {"const":"bearer_empty_json"},
+                        "identity_fields": {"type":"array","minItems":0,"maxItems":8,"uniqueItems":true,"items":{"type":"string","pattern":"^([a-zA-Z0-9_-]{1,64}\\.)?(id|accountId|userId|account_id|user_id|sub)$"}},
+                        "opaque_ttl_seconds": {"type":"integer","minimum":1,"maximum":3600}
+                      }
+                    },
+                    "flow_kind": { "enum": ["polling_pkce", "cursor_pkce", "authorization_code_pkce"] },
                     "login_url": { "type": "string", "format": "uri" },
                   "poll_url": { "type": "string", "format": "uri" },
                   "refresh_url": { "type": "string", "format": "uri" }

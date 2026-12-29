@@ -12,6 +12,7 @@ use super::{
 // bounded instead of sending an entire 500-row page as one block, while still
 // packing rows together so ClickHouse receives batches rather than tiny parts.
 pub(super) const APPEND_BATCH_TARGET_BYTES: usize = 1024 * 1024;
+const WAIT_END: (&str, &str) = ("wait_end_of_query", "1");
 
 pub(super) struct AppendBatch {
     pub(super) snapshot_indices: Vec<usize>,
@@ -120,6 +121,18 @@ impl ClickHouse {
         })
     }
 
+    pub(super) fn read_url_bytes(&self, query: &BoundQuery) -> usize {
+        let mut url = self.endpoint.clone();
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in &query.parameters {
+                pairs.append_pair(name, value);
+            }
+            pairs.append_pair(WAIT_END.0, WAIT_END.1);
+        }
+        url.as_str().len()
+    }
+
     async fn execute(
         &self,
         query: BoundQuery,
@@ -127,7 +140,7 @@ impl ClickHouse {
     ) -> Result<reqwest::Response, HistoryError> {
         let mut parameters = query.parameters;
         // HTTP buffering is independent of the settings locked by readonly=1.
-        parameters.push(("wait_end_of_query".into(), "1".into()));
+        parameters.push((WAIT_END.0.into(), WAIT_END.1.into()));
         let body = match data {
             Some(data) => {
                 parameters.extend([

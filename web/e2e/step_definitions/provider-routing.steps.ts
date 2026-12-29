@@ -12,7 +12,7 @@ import { withCredentialListRead } from './dogfood.support.js';
 import { directoryPath, waitForOverview } from './operator-directory.support.js';
 
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
-When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
+When('上游授权方式包含内建和插件提供的可用接入方式', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   await connectOperator(this, 'dark');
   // Let Chromium send the original request so its own Fetch Metadata reaches
@@ -34,6 +34,28 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
   assert.equal(response.status(), 200, 'native authenticated provider-types response must succeed');
   const providerTypes: unknown = await response.json();
   assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
+  assert.ok(!providerTypes.some(provider => provider.id === 'cursor'), 'uninstalled providers must not be advertised');
+  assert.ok(providerTypes.some(provider => provider.id === 'browser-polling' && provider.oauth_adapter?.flow_kind === 'polling_pkce'));
+  assert.equal(providerTypes.some(provider => provider.id === 'anthropic-claude'), false,
+    'the host without the subscription plugin must not advertise Claude Code');
+  // Model only the operator-facing DTO. The external package runs its own host contract.
+  providerTypes.push({
+    id: 'anthropic-claude',
+    display_name: 'Claude Code subscription (community)',
+    source: 'plugin:claude-code-wire@1.2.0',
+    protocols: ['anthropic', 'openai'],
+    modalities: ['text', 'image'],
+    config_schema: { type: 'object', properties: {} },
+    credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } },
+    oauth_adapter: {
+      api_version: 'oauth-adapter-v1',
+      flow_kind: 'authorization_code_pkce',
+      response_mode: 'fragment_manual',
+      login_url: 'https://authorization.example.test/start',
+      poll_url: 'https://authorization.example.test/token',
+      refresh_url: 'https://authorization.example.test/token',
+    },
+  });
   providerTypes.push({
     id: 'browser-dual-method',
     display_name: 'Browser dual method',
@@ -341,6 +363,13 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertContains(providerAccount, '1 个中转模型');
   await providerAccount.getByRole('button', { name: '管理账号', exact: true }).click();
   const providerWorkspace = page.locator(`[id="provider-details-${seed.upstreamId}"]`);
+  const returnToProviderList = async () => {
+    // Each detail mount reads its own catalog. The initial idle render has
+    // no count yet; even an empty successfully parsed catalog shows one.
+    await assertVisible(providerWorkspace.locator('.provider-model-catalog > .muted').filter({ hasText: '个模型' }));
+    await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
+    await assertNoCount(providerWorkspace);
+  };
   await assertVisible(providerWorkspace);
   assert.equal(await page.locator('.provider-list').isVisible(), false);
   await providerWorkspace.getByRole('button', { name: '近期可用性', exact: true }).click();
@@ -379,8 +408,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   assert.equal((await disabledProvider).status(), 200);
   await assertContains(providerWorkspace, '已停用');
   await assertNotContains(providerWorkspace, '上游限流中');
-  await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
-  await assertNoCount(providerWorkspace);
+  await returnToProviderList();
   await page.locator('[data-resource-list-status-filter]').getByRole('button', { name: /显示非正常状态/ }).click();
   await assertContains(providerAccount, '已停用');
   await assertNotContains(providerAccount, '上游限流中');
@@ -389,8 +417,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
   await providerWorkspace.getByRole('button', { name: '启用', exact: true }).click();
   await assertContains(providerWorkspace, '正常');
-  await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
-  await assertNoCount(providerWorkspace);
+  await returnToProviderList();
   const enabledAccountStatus = providerAccount.locator('.provider-directory-summary > .status');
   await assertVisible(enabledAccountStatus);
   await assertExactText(enabledAccountStatus, '已启用');
@@ -461,17 +488,19 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await assertVisible(onboarding.getByRole('button', { name: 'API 凭据', exact: true }));
   await onboarding.getByLabel('服务提供商').click();
   await assertVisible(onboarding.getByRole('option', { name: /Browser dual method/ }));
+  await assertNoCount(onboarding.getByRole('option', { name: /^Claude Code subscription/ }));
   await page.keyboard.press('Escape');
   await onboarding.getByRole('button', { name: '账户授权', exact: true }).click();
   await assertVisible(onboarding.getByLabel('服务提供商'));
   await onboarding.getByLabel('服务提供商').click();
-  for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
+  const availableProviders = ['Browser dual method', 'Synthetic polling', 'Claude Code subscription', 'GitHub Copilot', 'OpenAI Codex'];
+  for (const provider of availableProviders) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await onboarding.getByRole('option', { name: /^OpenAI Codex/ }).click();
   await setAppPreference(page, 'en');
   await onboarding.getByLabel('Service provider').click();
-  for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
+  for (const provider of availableProviders) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await page.keyboard.press('Escape');

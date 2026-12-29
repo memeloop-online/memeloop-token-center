@@ -40,6 +40,8 @@ const now = Date.UTC(2026, 8, 8, 12, 0, 0);
 const bucketStart = now - 3_600_000;
 const usageSessions = new URLSearchParams(location.search).has('usage-sessions');
 const requestSession = new URLSearchParams(location.search).has('request-session');
+const threadSession = new URLSearchParams(location.search).has('thread');
+const explicitThread = '12345678-1234-4123-8123-123456789AbC';
 const initialSessions = new URLSearchParams(location.search).has('initial-sessions');
 const initialRequests = new URLSearchParams(location.search).has('initial-requests');
 const sessionKey = '5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650';
@@ -100,7 +102,11 @@ const drilledRequest: RequestView = {
   input_tokens: 12, cached_input_tokens: 2, cache_write_tokens: 1, output_tokens: 4,
   cost: '0.001', currency: 'USD', error_code: null,
   credential_identity: { tenant_external_id: tenant, key_id: sessionKey, key_alias: 'Codex credential', principal_external_id: 'Codex user' },
-  ...(requestSession ? { session_context: { session_id: realSession, association: 'confirmed' as const, session_name: 'Named Codex conversation', task_kind: 'interactive', agent_id: 'codex', semantics_source: 'declared' } } : {}),
+  ...(requestSession ? { session_context: { session_id: realSession, association: 'confirmed' as const,
+    session_name: 'Named Codex conversation', task_kind: 'interactive', agent_id: 'codex', semantics_source: 'declared',
+    ...(threadSession ? { captured: { thread_id: explicitThread, source: 'header:thread-id', declared_id: null,
+      client_session_id: '55555555-5555-4555-8555-555555555555', parent_thread_id: null } } : {}),
+  } } : {}),
 };
 const drilledRequestDetail: RequestDetail = { ...drilledRequest, request_body: { model: drilledRequest.model }, response_body: { id: 'fixture-response' }, archive_complete: true };
 
@@ -162,9 +168,22 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === `/internal/v1/sessions/${realSession}`) return json({
     session_id: realSession, cluster_id: realSession, unlinked: false,
     requests: [{ ...drilledRequest, source: 'live', provenance: 'native', unlinked: false,
+      ...(requestSession ? { request_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', created_at: now } : {}),
+      ...(threadSession ? { structure: { session_id: '55555555-5555-4555-8555-555555555555' },
+        execution: { labels: { mtc_session_identity_source: 'body:prompt_cache_key' } } } : {}),
       session_context: { session_id: realSession, association: 'confirmed', session_name: 'Named Codex conversation', task_kind: 'interactive', agent_id: 'codex', semantics_source: 'declared' } }],
-    edges: [], has_more: false, next_cursor: null, edges_truncated: false,
+    edges: [], has_more: requestSession,
+    next_cursor: requestSession ? { before_request_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', before_created_at: now } : null,
+    edges_truncated: false,
   });
+  if (threadSession && url.pathname === '/internal/v1/sessions/resolve' && method === 'POST') {
+    const body = JSON.parse(String(init?.body));
+    if (body.key_id !== sessionKey || body.tenant_external_id !== tenant || body.usage_only !== true
+      || JSON.stringify(body.explicit_session_ids) !== JSON.stringify([explicitThread])) return json({}, 400);
+    return json({ sessions: [], thread_usage: [{ key_id: sessionKey, explicit_session_id: explicitThread,
+      clusters: 11, observed_requests: 12, requests: 11, last_activity_at: drilledRequest.created_at,
+      input_tokens: 132, output_tokens: 44, cached_input_tokens: 22, cache_write_tokens: 11 }] });
+  }
   if (url.pathname.endsWith('/semantic-view')) {
     if (url.searchParams.has('parts_cursor')) return json({ manifest_revision: '1', instance_id: 'checklist-answer', role: 'assistant', next_cursor: null,
       parts: [{ part_index: 0, kind: 'text', fields: [{ name: 'text', format: 'text', content_cursor: 'checklist-text' }] }] });
@@ -173,7 +192,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (url.searchParams.has('atom_cursor')) return json({ role: 'assistant', parts: [{ kind: 'text', text: 'The checklist is ready for review.' }] });
     return json({ status: 'published', manifest_revision: '1',
       coverage: { observed_terminal: true, projection_state: 'complete', gaps: [], omissions: [] },
-      instances: [{ instance_id: 'checklist-answer', request_id: drilledRequest.request_id, branch_id: null,
+      instances: [{ instance_id: 'checklist-answer', request_id: url.pathname.split('/').at(-2), branch_id: null,
         ordinal: 1, role: 'assistant', atom_hash: 'a'.repeat(64), node_hash: 'b'.repeat(64), origin: 'return', terminal_state: 'complete', atom_cursor: 'fixture-signed-atom' }], next_cursor: null });
   }
   if (url.pathname === `/internal/v1/sessions/${realSession}/relationships`) return json({ relationships: [] });
@@ -192,6 +211,15 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === '/internal/v1/requests/query' && method === 'POST') {
     const body = JSON.parse(String(init?.body ?? '{}'));
     window.overviewDrilldownFixture.requestQueryBodies.push(body);
+    if (threadSession && body.ast?.conditions?.some((item: { field: string }) => item.field === 'client_session_id')) {
+      const requests = [drilledRequest, ...Array.from({ length: 11 }, (_, i) => ({
+        ...drilledRequest, request_id: `aaaaaaaa-aaaa-4aaa-8aaa-${String(11 - i).padStart(12, '0')}`,
+        session_context: { ...drilledRequest.session_context, session_id: i === 10 ? realSession
+          : `bbbbbbbb-bbbb-4bbb-8bbb-${String(10 - i).padStart(12, '0')}` },
+      }))];
+      return body.before_id ? json({ requests: requests.slice(1), next_cursor: null })
+        : json({ requests: [drilledRequest], next_cursor: { before_id: drilledRequest.request_id, before_created_at: drilledRequest.created_at } });
+    }
     if (window.overviewDrilldownFixture.holdNextQuery) {
       window.overviewDrilldownFixture.holdNextQuery = false;
       return new Promise<Response>(resolve => {

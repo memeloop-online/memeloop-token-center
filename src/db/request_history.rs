@@ -31,6 +31,7 @@ enum DependencyCapture {
     Located,
     DistinctRequests,
     ChangedEgressAndProjectedKeys,
+    FreshCredentialInserts,
 }
 
 struct CaptureDefinition {
@@ -190,10 +191,21 @@ impl Database {
     pub(crate) async fn history_session_directory(
         &self,
         tenant_id: Uuid,
+        filter: &LogicalSessionListFilter,
     ) -> Result<Vec<crate::request_history::SessionDirectory>, HistoryError> {
         use futures_util::TryStreamExt;
-        let mut stream=sqlx::query("SELECT p.key_id,p.cluster_id,p.updated_at,COALESCE(k.alias,'__retired_credential__') AS key_alias,title.title FROM conversation_key_clusters p JOIN conversation_clusters c ON c.id=p.cluster_id LEFT JOIN key_records k ON k.id=p.key_id AND k.tenant_id=c.tenant_id LEFT JOIN session_generated_titles title ON title.tenant_id=c.tenant_id AND title.key_id=p.key_id AND title.session_id=p.cluster_id WHERE c.tenant_id=$1 AND NOT EXISTS (SELECT 1 FROM key_records wrong WHERE wrong.id=p.key_id AND wrong.tenant_id<>c.tenant_id)")
-            .bind(tenant_id.to_string()).fetch(&self.pool);
+        let key_id = filter.key_id.map(|key| key.to_string()).unwrap_or_default();
+        let mut stream = sqlx::query(
+            "SELECT p.key_id,p.cluster_id,p.updated_at,COALESCE(k.alias,'__retired_credential__') AS key_alias,title.title
+             FROM conversation_key_clusters p JOIN conversation_clusters c ON c.id=p.cluster_id
+             LEFT JOIN key_records k ON k.id=p.key_id AND k.tenant_id=c.tenant_id
+             LEFT JOIN session_generated_titles title ON title.tenant_id=c.tenant_id AND title.key_id=p.key_id AND title.session_id=p.cluster_id
+             WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2)
+             AND NOT EXISTS (SELECT 1 FROM key_records wrong WHERE wrong.id=p.key_id AND wrong.tenant_id<>c.tenant_id)",
+        )
+        .bind(tenant_id.to_string())
+        .bind(&key_id)
+        .fetch(&self.pool);
         let mut directory = Vec::new();
         while let Some(row) = stream.try_next().await? {
             directory.push(crate::request_history::SessionDirectory {
@@ -206,13 +218,24 @@ impl Database {
             });
         }
         drop(stream);
+        // Historical observation names are search terms only. Display uses the
+        // generated title above or the latest request's session context.
+        if filter.query.is_none() || directory.is_empty() {
+            return Ok(directory);
+        }
         let indexes = directory
             .iter()
             .enumerate()
             .map(|(index, d)| ((d.key_id.to_string(), d.session_id.clone()), index))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut names=sqlx::query("SELECT o.key_id,o.cluster_id,o.session_name FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id WHERE c.tenant_id=$1 AND o.session_name IS NOT NULL")
-            .bind(tenant_id.to_string()).fetch(&self.pool);
+        let mut names = sqlx::query(
+            "SELECT o.key_id,o.cluster_id,o.session_name FROM conversation_observations o
+             JOIN conversation_clusters c ON c.id=o.cluster_id
+             WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.session_name IS NOT NULL",
+        )
+        .bind(tenant_id.to_string())
+        .bind(&key_id)
+        .fetch(&self.pool);
         while let Some(row) = names.try_next().await? {
             let identity = (
                 row.try_get::<String, _>("key_id")?,
@@ -262,7 +285,7 @@ impl Database {
             generation_receipt_guard,
             distinct_terminal_ids,
             if terminal_lease_guard {
-                DependencyCapture::ChangedEgressAndProjectedKeys
+                DependencyCapture::FreshCredentialInserts
             } else {
                 DependencyCapture::Located
             },
@@ -277,6 +300,13 @@ impl Database {
         distinct_terminal_ids: bool,
         dependencies: DependencyCapture,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        // Keep every other function byte-identical to the preceding catalog.
+        let fresh_credentials = matches!(dependencies, DependencyCapture::FreshCredentialInserts);
+        let dependencies = if fresh_credentials {
+            DependencyCapture::ChangedEgressAndProjectedKeys
+        } else {
+            dependencies
+        };
         let sources = [
             ("request_events", Some(("event", "event_id", "event_at"))),
             ("request_records", Some(("native", "id", "created_at"))),
@@ -475,7 +505,13 @@ impl Database {
                     );
                 // History joins keys by ID and tenant, then reads alias and principal.
                 // Check values, not SET targets: policy edits may repeat the same alias.
-                let change_guard = if key_update {
+                let change_guard = if fresh_credentials
+                    && current_pg
+                    && event == "INSERT"
+                    && matches!(table, "tenants" | "principals" | "key_records")
+                {
+                    "IF pg_catalog.current_setting('mtc.fresh_credential', true) = (TG_TABLE_NAME::text || ':' || NEW.id) THEN PERFORM pg_catalog.set_config('mtc.fresh_credential', '', true); RETURN NULL; END IF; "
+                } else if key_update {
                     "IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.tenant_id IS NOT DISTINCT FROM NEW.tenant_id AND OLD.principal_id IS NOT DISTINCT FROM NEW.principal_id AND OLD.alias IS NOT DISTINCT FROM NEW.alias THEN RETURN NULL; END IF; "
                 } else if current_pg && table == "tenants" && event == "UPDATE" {
                     "IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF; "

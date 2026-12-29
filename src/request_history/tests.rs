@@ -66,6 +66,76 @@ fn append_preparation_bounds_requests_and_deduplicates_exact_rows() {
 }
 
 #[tokio::test]
+async fn thread_usage_splits_only_at_the_encoded_http_limit() {
+    use axum::http::{StatusCode, Uri};
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let received = calls.clone();
+    let key = Uuid::now_v7();
+    let tenant = Uuid::now_v7();
+    let router =
+        axum::Router::new().route(
+            "/",
+            axum::routing::post(move |uri: Uri, body: String| {
+                let received = received.clone();
+                async move {
+                    assert!(body.contains("FINAL PREWHERE"));
+                    let ids = url::form_urlencoded::parse(uri.query().unwrap().as_bytes())
+                        .find_map(|(_, value)| serde_json::from_str::<Vec<Uuid>>(&value).ok())
+                        .unwrap();
+                    let first = ids[0];
+                    let mut log = received.lock().unwrap();
+                    log.push((uri.to_string().len(), ids));
+                    if log.len() == 6 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+                    }
+                    (StatusCode::OK, json!({
+                "explicit_session_id":first,"key_id":key,"clusters":1,"observed_requests":1,
+                "requests":1,"last_activity_at":1,"input_tokens":1,"output_tokens":0,
+                "cached_input_tokens":0,"cache_write_tokens":0
+            }).to_string())
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = ClickHouse::new(
+        reqwest::Client::new(),
+        &endpoint,
+        "default".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    let ids = (1..=2_000).map(Uuid::from_u128).collect::<Vec<_>>();
+    let strings = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let threads = strings.iter().collect::<Vec<_>>();
+    for (size, expected) in [(1, 1), (1000, 1), (2000, 2)] {
+        let rows = client
+            .thread_usage(tenant, Some(key), &threads[..size])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), expected);
+    }
+    assert!(matches!(
+        client.thread_usage(tenant, Some(key), &threads).await,
+        Err(HistoryError::Rejected { status: 503, .. })
+    ));
+    server.abort();
+    let log = calls.lock().unwrap();
+    assert_eq!(log.len(), 6);
+    assert!(
+        log.iter()
+            .all(|(len, _)| endpoint.len() + len < u16::MAX as usize)
+    );
+    assert_eq!(log[0].1, ids[..1]);
+    assert_eq!(log[1].1, ids[..1000]);
+    assert!(log[2].1.iter().chain(&log[3].1).eq(ids.iter()));
+}
+
+#[tokio::test]
 async fn maintenance_retries_only_the_overloaded_read() {
     use axum::http::StatusCode;
     use std::sync::{Arc, Mutex};
@@ -250,6 +320,66 @@ async fn request_history_real_services_acceptance_readonly_reader() {
             .revision,
         2
     );
+    // A terminal-only revision already carries a fact. A later receipt can
+    // also be visible before its nonzero replacement fact is projected.
+    let thread = Uuid::new_v4().to_string();
+    let cluster = Uuid::new_v4();
+    snapshot.identity.request_id = Uuid::new_v4();
+    for (revision, state, completed, input, projected, count) in [
+        (1, "unknown", None, 0, 0, 0),
+        (2, "pending", None, 0, 0, 0),
+        (3, "applied", Some(2), 5, 0, 0),
+        (4, "applied", Some(2), 5, 5, 1),
+        (5, "applied", Some(2), 0, 0, 1),
+    ] {
+        snapshot.revision = revision;
+        snapshot.payload = Some(json!({
+            "session_context":{"session_id":cluster}, "input_tokens":input,
+            "completed_at":completed, "operational_terminal":{"financial_state":state},
+        }));
+        snapshot.read_model = json!({
+            "structure":{"session_id":thread},
+            "execution":{"source":"declared","labels":{"mtc_session_identity_source":"body:thread_id"}},
+            "fact":{"settled_fact":true, "input_tokens":projected, "output_tokens":0, "cost_micros":0}
+        });
+        writer
+            .append(std::slice::from_ref(&snapshot))
+            .await
+            .unwrap();
+        let rows = reader
+            .thread_usage(
+                snapshot.identity.tenant_id,
+                Some(snapshot.identity.key_id),
+                &[&thread],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].observed_requests, 1);
+        assert_eq!(rows[0].requests, count);
+        assert_eq!(rows[0].input_tokens, projected);
+        assert_eq!(rows[0].last_activity_at, (count == 1).then_some(1));
+    }
+    // A later revision can invalidate the original thread provenance. It
+    // must win before filtering, even when the explicit ID remains identical.
+    snapshot.revision += 1;
+    snapshot.read_model["execution"]["labels"]["mtc_session_identity_source"] =
+        json!("body:prompt_cache_key");
+    writer
+        .append(std::slice::from_ref(&snapshot))
+        .await
+        .unwrap();
+    assert!(
+        reader
+            .thread_usage(
+                snapshot.identity.tenant_id,
+                Some(snapshot.identity.key_id),
+                &[&thread]
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
     admin(format!("DROP USER {user}")).await;
 }
 
@@ -355,6 +485,92 @@ fn session_association_uses_identity_nullness_with_equal_and_not_equal() {
         assert!(sql.sql.ends_with(&format!("AND session_id {suffix}")));
         assert!(!sql.sql.contains("session_name"));
     }
+}
+
+#[tokio::test]
+async fn history_scan_uses_lookahead_without_an_empty_tail_request() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let row = |revision| {
+        let mut snapshot = batchable_snapshot(revision, 0);
+        snapshot.statistics = Some(HistoryStatistics {
+            status: "success".into(),
+            input_tokens: revision,
+            output_tokens: 1,
+            cache_known_read_tokens: None,
+            cache_known_input_tokens: None,
+            cost_micros: Some(revision),
+            currency: Some("USD".into()),
+        });
+        json!({
+            "snapshot": serde_json::to_string(&snapshot).unwrap(),
+            "snapshot_hash": canonical_hash(&snapshot).unwrap(),
+        })
+        .to_string()
+    };
+    let pages = [
+        [row(3), row(2), row(1)].join("\n"),
+        row(1),
+        [row(2), row(1)].join("\n"),
+        [row(4), row(3), row(2)].join("\n"),
+        [row(2), row(1)].join("\n"),
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            let body = pages.get(index).cloned().unwrap_or_default();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = ClickHouse::new(
+        reqwest::Client::new(),
+        &format!("http://{address}"),
+        "fixture".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    let query = HistoryQuery {
+        scope: HistoryScope::Key {
+            tenant_id: Uuid::from_u128(1),
+            key_id: Uuid::from_u128(2),
+        },
+        from_created_at: None,
+        to_created_at: None,
+        cursor: None,
+        limit: 2,
+        predicates: vec![],
+    };
+    for (statistics, expected, requests) in [(false, vec![3, 2, 1], 2), (true, vec![2, 1], 3)] {
+        let mut seen = Vec::new();
+        client
+            .scan_mode(query.clone(), statistics, |snapshot| {
+                seen.push(snapshot.revision);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), requests);
+    }
+    // The lookahead row (2) reappears on the last, exactly full page.
+    let stats = client.statistics(&query).await.unwrap().summary;
+    assert_eq!(stats.total_requests, 4);
+    assert_eq!((stats.input_tokens, stats.output_tokens), (10, 4));
+    assert_eq!(stats.total_cost.as_deref(), Some("0.00001"));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    server.abort();
 }
 
 #[tokio::test]

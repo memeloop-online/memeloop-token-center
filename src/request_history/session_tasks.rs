@@ -7,6 +7,28 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) struct ThreadUsage {
+    pub explicit_session_id: String,
+    pub key_id: Uuid,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub clusters: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub observed_requests: i64,
+    #[serde(deserialize_with = "super::clickhouse::nullable_integer")]
+    pub last_activity_at: Option<i64>,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub requests: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub input_tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub output_tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub cached_input_tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub cache_write_tokens: i64,
+}
+
 #[derive(Default, Serialize)]
 struct TaskUsage {
     requests: i64,
@@ -42,6 +64,92 @@ impl TaskUsage {
 }
 
 impl ClickHouse {
+    pub(crate) async fn thread_usage(
+        &self,
+        tenant: Uuid,
+        key: Option<Uuid>,
+        threads: &[&String],
+    ) -> Result<Vec<ThreadUsage>, HistoryError> {
+        let mut sql = HistoryQuery {
+            scope: key.map_or(HistoryScope::Tenant(tenant), |key_id| HistoryScope::Key {
+                tenant_id: tenant,
+                key_id,
+            }),
+            from_created_at: None,
+            to_created_at: None,
+            cursor: None,
+            limit: 500,
+            predicates: vec![],
+        }
+        .latest()?;
+        let ids_index = sql.parameters.len();
+        let ids = sql.bind("[]", "String");
+        let sources = sql.bind(
+            serde_json::to_string(&crate::conversation::THREAD_ID_SOURCES)?,
+            "String",
+        );
+        // Membership and accounting can both change between revisions. A
+        // projected operational failure alone can already have a zero fact.
+        sql.sql = format!(
+            "SELECT explicit_session_id, key_id, uniqExact(session_id) AS clusters,
+                    count() AS observed_requests,
+                    if(countIf(settled)=0,NULL,maxIf(created_at,settled)) AS last_activity_at,
+                    countIf(settled) AS requests,
+                    sumIf(JSONExtractInt(fact,'input_tokens'),settled) AS input_tokens,
+                    sumIf(JSONExtractInt(fact,'output_tokens'),settled) AS output_tokens,
+                    sumIf(JSONExtractInt(fact,'cached_input_tokens'),settled) AS cached_input_tokens,
+                    sumIf(JSONExtractInt(fact,'cache_write_tokens'),settled) AS cache_write_tokens
+             FROM (
+                 SELECT key_id, session_id, created_at, JSONExtractString(snapshot,'read_model','structure','session_id') AS explicit_session_id,
+                        JSONExtractRaw(snapshot,'read_model','fact') AS fact,
+                        source='native' AND JSONExtractBool(fact,'settled_fact')
+                        AND JSONExtract(snapshot,'payload','completed_at','Nullable(Int64)') IS NOT NULL
+                        AND (settlement_state='applied' OR JSONExtractRaw(snapshot,'payload','operational_terminal') IN ('','null'))
+                        AND NOT (
+                            (ifNull(h.input_tokens,0)>0 OR ifNull(h.output_tokens,0)>0 OR ifNull(h.filter_cost_micros,0)>0)
+                            AND JSONExtractInt(fact,'input_tokens')=0 AND JSONExtractInt(fact,'output_tokens')=0
+                            AND JSONExtractInt(fact,'cost_micros')=0
+                        )
+                        AS settled
+                 FROM ({}) AS h WHERE source IN ('native','archive') AND session_id IS NOT NULL
+                   AND JSONExtractString(snapshot,'read_model','execution','source')='declared'
+                   AND JSONExtractString(snapshot,'read_model','execution','labels','mtc_session_identity_source')
+                       IN (SELECT arrayJoin(JSONExtract({sources},'Array(String)')))
+             ) WHERE explicit_session_id IN (SELECT arrayJoin(JSONExtract({ids},'Array(String)')))
+             GROUP BY explicit_session_id, key_id ORDER BY explicit_session_id, key_id FORMAT JSONEachRow",
+            sql.sql
+        );
+        // http::Uri stores offsets below u16::MAX. Reserve the endpoint, all
+        // other query parameters and both encoded array brackets. The caller
+        // has already deduplicated and ordered the IDs across the whole set.
+        let budget = (u16::MAX as usize - 1).saturating_sub(self.read_url_bytes(&sql));
+        let mut usage = Vec::new();
+        let mut start = 0;
+        let mut bytes = 0;
+        for (index, id) in threads.iter().enumerate() {
+            let encoded =
+                url::form_urlencoded::byte_serialize(serde_json::to_string(id)?.as_bytes())
+                    .map(str::len)
+                    .sum::<usize>();
+            if encoded > budget {
+                return Err(HistoryError::Invalid("thread query URL"));
+            }
+            if index > start && bytes + "%2C".len() + encoded > budget {
+                let mut batch = sql.clone();
+                batch.parameters[ids_index].1 = serde_json::to_string(&threads[start..index])?;
+                usage.extend(self.rows::<ThreadUsage>(batch).await?);
+                start = index;
+                bytes = 0;
+            }
+            bytes += encoded + if index > start { "%2C".len() } else { 0 };
+        }
+        if start < threads.len() {
+            sql.parameters[ids_index].1 = serde_json::to_string(&threads[start..])?;
+            usage.extend(self.rows::<ThreadUsage>(sql).await?);
+        }
+        Ok(usage)
+    }
+
     /// Input is the exact, already-authorized union produced by PR699. Empty
     /// selection stays empty. There is no credential-wide unlinked fallback.
     pub async fn session_task_activity(
