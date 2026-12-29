@@ -118,7 +118,7 @@ pub(super) async fn inspect(
     else {
         return Ok(None);
     };
-    db.body_archive()?.validate_staging_key(key)?;
+    db.body_archive()?.validate_staging_read_key(key)?;
     Ok(Some(VerifiedLegacyStaging {
         hold,
         origin: StagingOrigin::QualifiedSource(Proof {

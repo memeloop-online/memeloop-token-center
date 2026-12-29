@@ -126,7 +126,108 @@ async fn contract(database_url: &str) {
         Some(locator.as_str()),
     );
     frozen_cleanup_contract(&database, &legacy).await.unwrap();
+    frozen_reader_cleanup_contract(&database).await.unwrap();
     database.pool.close().await;
+}
+
+async fn frozen_reader_cleanup_contract(database: &Database) -> Result<(), AppError> {
+    let writer = ArchiveStore::writer_memory_for_test();
+    let frozen = writer.frozen_reader_for_test(true);
+    let active = database.clone().with_archive(frozen.clone());
+    let owner = ArchiveStagingLeaseOwner::new("frozen-reaper")?;
+    let mut protected = Vec::new();
+    // A full page of cache attempts, the former durable bucket and an
+    // unconfigured identity all precede the new writer's first attempt.
+    for identity in std::iter::repeat_n("c", crate::archive_reaper::ARCHIVE_REAPER_CLAIM_BATCH)
+        .chain(["a", "d"])
+    {
+        let mut old = input();
+        old.key = ArchiveStagingKey::new(
+            ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
+            ArchiveStagingPurpose::Response,
+            old.key.attempt_id,
+        )?
+        .with_backend_identity(Some(&identity.repeat(64)))?;
+        let BeginArchiveStagingResult::Created(lease) =
+            database.begin_archive_staging_attempt(old).await?
+        else {
+            panic!("fresh old attempt")
+        };
+        assert!(database.abandon_archive_staging_attempt(&lease).await?);
+        let evidence = serde_json::json!({
+            "old_locator": format!("{}/body", lease.key.canonical_prefix()),
+            "attempt_id": lease.key.attempt_id,
+            "backend_identity": lease.key.backend_identity_text(),
+            "purpose": "response", "bare": false,
+        })
+        .to_string();
+        verified_historical_staging_locator(lease.key, &evidence)?;
+        let marker = format!("verified:{evidence}");
+        sqlx::query("UPDATE archive_staging_attempts SET created_at=0, next_cleanup_at=0, historical_retirement=$1 WHERE attempt_id=$2")
+            .bind(&marker).bind(lease.key.attempt_id.to_string()).execute(&database.pool).await?;
+        protected.push(
+            database
+                .archive_staging_attempt(lease.key.attempt_id)
+                .await?
+                .unwrap(),
+        );
+        assert!(
+            active
+                .claim_reviewed_staging_cleanup(
+                    owner.clone(),
+                    lease.key,
+                    &marker,
+                    frozen.staging_cleanup_scope()
+                )
+                .await?
+                .is_none()
+        );
+    }
+    assert!(
+        active
+            .claim_archive_staging_cleanup(owner.clone())
+            .await?
+            .is_none()
+    );
+    let BeginArchiveStagingResult::Created(live) =
+        active.begin_archive_staging_attempt(input()).await?
+    else {
+        panic!("fresh durable attempt")
+    };
+    assert_eq!(live.key.backend_identity_text(), Some("b".repeat(64)));
+    let locator = format!("{}/asset", live.key.canonical_prefix());
+    frozen
+        .put(&locator, bytes::Bytes::from_static(b"live"))
+        .await?;
+    assert!(active.abandon_archive_staging_attempt(&live).await?);
+    let reaper = crate::archive_reaper::ArchiveReaper::new(
+        database.clone().with_archive(writer),
+        frozen.clone(),
+        owner,
+    );
+    let pass = reaper.reap_once().await?;
+    assert_eq!((pass.claimed, pass.observed_empty), (1, 1));
+    assert!(frozen.archive_staging_segment_is_empty(live.key).await?);
+    sqlx::query(
+        "UPDATE archive_staging_attempts SET created_at=created_at-$1,
+         empty_observed_at=empty_observed_at-$1, next_cleanup_at=next_cleanup_at-$1
+         WHERE attempt_id=$2 AND empty_observed_at IS NOT NULL",
+    )
+    .bind(ARCHIVE_STAGING_EMPTY_STABILITY_MILLIS)
+    .bind(live.key.attempt_id.to_string())
+    .execute(&database.pool)
+    .await?;
+    let pass = reaper.reap_once().await?;
+    assert_eq!((pass.claimed, pass.cleaned), (1, 1));
+    for before in protected {
+        assert_eq!(
+            database
+                .archive_staging_attempt(before.key.attempt_id)
+                .await?,
+            Some(before)
+        );
+    }
+    Ok(())
 }
 
 async fn frozen_cleanup_contract(

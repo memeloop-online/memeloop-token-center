@@ -152,16 +152,38 @@ pub(super) fn split_for_test(
 }
 
 #[cfg(test)]
+impl super::ArchiveStore {
+    /// Reopen the very same stores; optionally rotate the former durable writer.
+    pub(crate) fn frozen_reader_for_test(&self, rotate: bool) -> Self {
+        let mut store = self.clone();
+        if rotate {
+            store.historical_objects =
+                store
+                    .bound_objects
+                    .replace(super::routing::BoundObjectBackend {
+                        store: Arc::new(object_store::memory::InMemory::new()),
+                        identity: "b".repeat(64),
+                    });
+        }
+        frozen_for_test(self, store, true)
+    }
+}
+
+#[cfg(test)]
 fn frozen_for_test(
     previous: &super::ArchiveStore,
     mut store: super::ArchiveStore,
     frozen_reader: bool,
 ) -> super::ArchiveStore {
     let durable = store.bound_objects.as_ref().unwrap();
-    let cache = super::routing::BoundObjectBackend {
-        store: Arc::new(object_store::memory::InMemory::new()),
-        identity: "c".repeat(64),
-    };
+    let cache =
+        store
+            .staging_objects
+            .take()
+            .unwrap_or_else(|| super::routing::BoundObjectBackend {
+                store: Arc::new(object_store::memory::InMemory::new()),
+                identity: "c".repeat(64),
+            });
     let mut rules = serde_json::json!({
         "version": 1, "rules": [], "defaults": {
             "cas_backend_identity": durable.identity,

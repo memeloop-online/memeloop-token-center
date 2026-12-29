@@ -70,6 +70,15 @@ impl ArchiveStore {
         self.legacy_staging.is_some()
     }
 
+    pub(super) fn historical_staging_cleanup(&self) -> Option<&BoundObjectBackend> {
+        self.historical_objects.as_ref().filter(|backend| {
+            self.write_rules
+                .historical_staging_cleanup_identity
+                .as_ref()
+                == Some(&backend.identity)
+        })
+    }
+
     /// Only the typed cleanup path may opt into deleting historical staging.
     /// Raw writes, CAS and generic locator resolution remain active-only.
     pub(super) fn resolve_staging_cleanup(
@@ -92,17 +101,9 @@ impl ArchiveStore {
             return Ok((old, path::archive_path(location)?));
         }
         if let Some((identity, key)) = split_staging(location)?
-            && self
-                .write_rules
-                .historical_staging_cleanup_identity
-                .as_deref()
-                == Some(identity)
+            && let Some(backend) = self.historical_staging_cleanup()
+            && backend.identity == identity
         {
-            let backend = self
-                .historical_objects
-                .as_ref()
-                .filter(|backend| backend.identity == identity)
-                .ok_or_else(invalid)?;
             return Ok((&backend.store, path::archive_path(key)?));
         }
         self.resolve(location)
@@ -197,6 +198,14 @@ impl ArchiveStore {
             Some(cache) if cache.identity == identity => Ok(cache),
             _ => self.bound_backend(identity),
         }
+    }
+
+    /// Resolve the original binding without selecting a writer or granting cleanup.
+    pub(crate) fn validate_staging_read_key(
+        &self,
+        key: crate::archive_staging::ArchiveStagingKey,
+    ) -> Result<(), AppError> {
+        self.resolve_read(&key.canonical_prefix()).map(|_| ())
     }
 
     pub(crate) fn validate_staging_key(

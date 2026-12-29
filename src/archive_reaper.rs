@@ -252,12 +252,13 @@ impl ArchiveReaper {
         key: crate::archive_staging::ArchiveStagingKey,
         marker: &str,
     ) -> Result<ReviewedStagingCleanup, AppError> {
-        if key.backend_identity.is_none() && self.archive.legacy_staging_frozen() {
+        let scope = self.archive.staging_cleanup_scope();
+        if !scope.allows(key) {
             return Ok(ReviewedStagingCleanup::Protected);
         }
         let Some(lease) = self
             .database
-            .claim_reviewed_staging_cleanup(self.owner.clone(), key, marker)
+            .claim_reviewed_staging_cleanup(self.owner.clone(), key, marker, scope)
             .await?
         else {
             return Ok(ReviewedStagingCleanup::RetryLater);
@@ -322,7 +323,7 @@ impl ArchiveReaper {
                 .claim_archive_staging_cleanup_batch(
                     self.owner.clone(),
                     ARCHIVE_REAPER_CLAIM_BATCH - pass.claimed as usize,
-                    self.archive.legacy_staging_frozen(),
+                    self.archive.staging_cleanup_scope(),
                 )
                 .await?;
             if leases.is_empty() {

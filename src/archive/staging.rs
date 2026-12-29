@@ -6,6 +6,23 @@ use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use super::{ArchiveStore, path::archive_path};
 use crate::{archive_staging::ArchiveStagingKey, error::AppError};
 
+/// Cleanup authority comes from the deleting store, not the proof reader.
+/// Unconfigured stores can only handle legacy (NULL) bindings.
+#[derive(Clone, Copy, Default)]
+pub struct StagingCleanupScope<'a> {
+    pub(crate) legacy_frozen: bool,
+    pub(crate) qualified: [Option<&'a str>; 3],
+}
+
+impl StagingCleanupScope<'_> {
+    pub(crate) fn allows(self, key: ArchiveStagingKey) -> bool {
+        match key.backend_identity_text() {
+            None => !self.legacy_frozen,
+            Some(id) => self.qualified.contains(&Some(id.as_str())),
+        }
+    }
+}
+
 /// The narrow object-store capability used by the durable staging reaper.
 ///
 /// Both operations accept a typed key rather than a database or caller supplied
@@ -16,6 +33,13 @@ pub trait ArchiveStagingObjectStore: Send + Sync {
     /// The cleanup store, not the proof reader, owns the physical freeze.
     fn legacy_staging_frozen(&self) -> bool {
         false
+    }
+
+    fn staging_cleanup_scope(&self) -> StagingCleanupScope<'_> {
+        StagingCleanupScope {
+            legacy_frozen: self.legacy_staging_frozen(),
+            ..Default::default()
+        }
     }
 
     /// Resume only durably released carrier objects. Active receipts are not
@@ -166,6 +190,18 @@ impl ArchiveStore {
 impl ArchiveStagingObjectStore for ArchiveStore {
     fn legacy_staging_frozen(&self) -> bool {
         ArchiveStore::legacy_staging_frozen(self)
+    }
+
+    fn staging_cleanup_scope(&self) -> StagingCleanupScope<'_> {
+        StagingCleanupScope {
+            legacy_frozen: self.legacy_staging_frozen(),
+            qualified: [
+                self.bound_objects.as_ref().map(|b| b.identity.as_str()),
+                self.staging_writer().map(|b| b.identity.as_str()),
+                self.historical_staging_cleanup()
+                    .map(|b| b.identity.as_str()),
+            ],
+        }
     }
 
     async fn reap_released_carrier_objects(
