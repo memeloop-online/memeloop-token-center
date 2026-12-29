@@ -93,14 +93,21 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
     await history.click();
     const cycles = page.locator('.upstream-quota-window');
     await cycles.first().getByText('Used: 0%', { exact: true }).waitFor();
-    assert.equal(await cycles.count(), 3);
+    assert.equal(await cycles.count(), 4);
     await page.getByText(/by model and currency include only records processed so far\. Reporting delays/).waitFor();
     await cycles.nth(1).getByText('No costs reported yet. This does not mean zero cost.').waitFor();
     const observed = await page.evaluate(() => {
       if (window.quotaObservedAt === undefined) throw new Error('Missing quota history fixture observation');
       return new Date(window.quotaObservedAt).toLocaleString('en');
     });
-    await cycles.first().getByText(`Last observation before reset: ${observed}`, { exact: true }).waitFor();
+    await cycles.first().getByText(`Last observation in cycle: ${observed}`, { exact: true }).waitFor();
+    assert.equal(await cycles.getByText(/^Supplier-reported cycle end:/).count(), 4);
+    assert.equal(await cycles.getByText(/^(Resets |Last observation before reset:)/).count(), 0);
+    const changed = await cycles.nth(2).innerText();
+    assert.match(changed, /Reported weekly windows overlap\. The actual reset time is unknown\./);
+    assert.match(changed, /First observed balance: 42%/);
+    assert.match(changed, /Weekly quota remaining at the same observation: .*28%/);
+    assert.match(await cycles.last().innerText(), /gap between recorded weekly windows/);
     assert.match(await cycles.first().innerText(), /First observed balance: 95% · Weekly remaining then: .*42%/);
     assert.equal(await cycles.getByText('First observation in cycle: Unknown', { exact: true }).count(), 2);
     assert.match(await cycles.first().innerText(), /Weekly quota remaining at the same observation: .*25%/);

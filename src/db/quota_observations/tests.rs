@@ -1007,4 +1007,58 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         7,
         "migration replay retains all facts"
     );
+    verify_reported_weeks(db, tenant, tenant_id, accepted_value).await;
+}
+
+async fn verify_reported_weeks(
+    db: &Database,
+    tenant: &str,
+    tenant_id: Uuid,
+    mut sample: RoutingQuotaObservation,
+) {
+    let end = unix_millis() - 3_600_000;
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    // A new reset appears before the old one is due. All neighboring
+    // windows are still open and outside the requested reset range.
+    for (id, reset, seen, left) in [
+        ("changed", end, end - 120_000, 0.42),
+        ("changed", end, end - 60_000, 0.28),
+        ("changed", end + 86_400_000, end - 30_000, 0.78),
+        ("adjacent", end, end - 1, 0.37),
+        ("adjacent", end + 604_800_000, end, 0.81),
+        ("missing", end, end - 1, 0.59),
+        ("gap", end, end - 1, 0.25),
+        ("gap", end + 604_801_000, end + 1_000, 0.63),
+    ] {
+        sample.started_at = seen - 1;
+        sample.observed_at = seen;
+        sample.valid_until = reset;
+        sample.windows = vec![RoutingQuotaWindow {
+            id: id.into(),
+            period_seconds: Some(604_800),
+            reset_at: Some(reset),
+            reset_is_estimated: false,
+            remaining_fraction: Some(left),
+            exhausted: None,
+        }];
+        history::record(&mut tx, tenant_id, &sample).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let rows = db
+        .quota_history(tenant, &[sample.account_id], end, end + 1)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    let row = |id: &str| rows.iter().find(|r| r["window_id"] == id).unwrap();
+    let changed = row("changed");
+    assert_eq!(changed["weekly_discontinuity"], "overlap");
+    assert_eq!(changed["reset_at"], end);
+    assert_eq!(changed["observed_at"], end - 60_000);
+    assert_eq!(changed["remaining_fraction"], 0.28);
+    assert_eq!(changed["first_observation"]["remaining_fraction"], 0.42);
+    assert_eq!(changed["weekly"][0]["remaining_fraction"], 0.28);
+    assert_eq!(row("gap")["weekly_discontinuity"], "gap");
+    for id in ["adjacent", "missing"] {
+        assert_eq!(row(id).get("weekly_discontinuity"), Some(&json!(null)));
+    }
 }
