@@ -457,9 +457,20 @@ impl Database {
         object: &crate::archive::CasArchiveObject,
     ) -> Result<bool, AppError> {
         Ok(self
-            .bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
+            .try_bind_raw_capture(tenant_id, request_id, side, object)
             .await?
             .is_bound())
+    }
+
+    pub(crate) async fn try_bind_raw_capture(
+        &self,
+        tenant_id: Uuid,
+        request_id: Uuid,
+        side: &str,
+        object: &crate::archive::CasArchiveObject,
+    ) -> Result<RawBinding, AppError> {
+        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
+            .await
     }
 
     pub(crate) async fn bind_raw_capture_for_archive(
@@ -604,6 +615,20 @@ impl Database {
         } else {
             "response_object"
         };
+        let skipped = |locator: Option<String>| {
+            let already_bound = locator.as_ref() == Some(&effective.object_locator);
+            let unchanged = match &legacy {
+                Some(proof) => locator.as_ref() == Some(&proof.staging.hold.old_locator),
+                None => locator.as_deref().is_none_or(|old| {
+                    old.is_empty() || old == format!("gap://{request_id}/{side}")
+                }),
+            };
+            if already_bound || unchanged {
+                RawBinding::Busy { already_bound }
+            } else {
+                RawBinding::Rejected
+            }
+        };
         let mut transaction = self.begin_write_transaction().await?;
         if let Some(owner) = owner {
             // Gateway settlement can hold the request before waking the outbox.
@@ -639,17 +664,7 @@ impl Database {
                 // distinguishing contention from an expired/replaced claim.
                 transaction.rollback().await?;
                 if let Some(row) = fence("").fetch_optional(&self.pool).await? {
-                    let locator: Option<String> = row.try_get("locator")?;
-                    let already_bound = locator.as_ref() == Some(&effective.object_locator);
-                    let unchanged = match &legacy {
-                        Some(proof) => locator.as_ref() == Some(&proof.staging.hold.old_locator),
-                        None => locator.as_deref().is_none_or(|old| {
-                            old.is_empty() || old == format!("gap://{request_id}/{side}")
-                        }),
-                    };
-                    if already_bound || unchanged {
-                        return Ok(RawBinding::Busy { already_bound });
-                    }
+                    return Ok(skipped(row.try_get("locator")?));
                 }
                 return Ok(RawBinding::Rejected);
             };
@@ -696,7 +711,19 @@ impl Database {
                 return Ok(RawBinding::Rejected);
             }
         }
-        let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}")))
+        // Only a verified root can hand the bind back to the body worker.
+        // Probe the same partition and identity in the UPDATE itself, so a
+        // gateway publisher never queues ahead of settlement on a busy row.
+        let yield_to_owner =
+            owner.is_none() && published && matches!(self.backend, DatabaseBackend::PostgreSql);
+        let guard = if yield_to_owner {
+            format!(
+                " AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$3{partition} FOR UPDATE SKIP LOCKED)"
+            )
+        } else {
+            String::new()
+        };
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}{guard}")))
             .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(&effective.object_locator)
             .bind(request_id.to_string())
@@ -715,7 +742,9 @@ impl Database {
             // A retry waiting for the other side must not fire the native and
             // event history triggers again. Preserve the old row lock through
             // commit (SQLite already holds BEGIN IMMEDIATE) and the owner fence.
-            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            let lock = if yield_to_owner {
+                " FOR UPDATE SKIP LOCKED"
+            } else if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 " FOR UPDATE"
             } else {
                 ""
@@ -735,6 +764,20 @@ impl Database {
         };
         if !bound {
             transaction.rollback().await?;
+            // A buffered publisher also serves requests with no body worker.
+            // Retain its existing retry only for a still-eligible pointer.
+            if yield_to_owner
+                && let Some(locator) = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT {column} FROM request_records WHERE id=$1 AND tenant_id=$2{partition}"
+                )))
+                .persistent(false)
+                .bind(request_id.to_string())
+                .bind(tenant_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+            {
+                return Ok(skipped(locator));
+            }
             return Ok(RawBinding::Rejected);
         }
         super::requests::conversations::wake_session_body_archive_in_transaction(

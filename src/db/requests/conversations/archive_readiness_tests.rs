@@ -2216,12 +2216,22 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
             .unwrap();
         let bind =
             |lease| db.bind_raw_capture_for_archive(tenant, request, "response", &object, lease);
+        let gateway = || db.try_bind_raw_capture(tenant, request, "response", &object);
         let mut writer = db.pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
             .bind(request.to_string())
             .fetch_one(&mut *writer)
             .await
             .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gateway())
+                .await
+                .expect("the gateway must not queue its first bind behind settlement")
+                .unwrap(),
+            RawBinding::Busy {
+                already_bound: false
+            }
+        );
         let busy = tokio::time::timeout(std::time::Duration::from_secs(5), bind(owner))
             .await
             .expect("binding must yield before the settlement transaction ends")
@@ -2247,6 +2257,7 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
         let before = versions().await.unwrap();
         assert_eq!(bind(Uuid::now_v7()).await.unwrap(), RawBinding::Rejected);
         assert_eq!(bind(owner).await.unwrap(), RawBinding::Bound);
+        assert_eq!(gateway().await.unwrap(), RawBinding::Bound);
         assert_eq!(versions().await.unwrap(), before);
 
         // Hold the opposite side's bind through the worker's release. The
@@ -2268,6 +2279,15 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
         wake_session_body_archive_in_transaction(&mut writer, request)
             .await
             .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gateway())
+                .await
+                .expect("a matching gateway replay must also yield, without acknowledging")
+                .unwrap(),
+            RawBinding::Busy {
+                already_bound: true
+            }
+        );
         let started = unix_millis();
         assert!(
             !tokio::time::timeout(
@@ -3139,7 +3159,7 @@ async fn rejected_raw_bind_contract(url: String) {
                 .await
                 .unwrap();
             if side == rejected_side {
-                expected = Some(object.object_locator);
+                expected = Some(object);
             }
         }
         // A published capture cannot replace a different, unverified pointer.
@@ -3163,14 +3183,15 @@ async fn rejected_raw_bind_contract(url: String) {
                 .unwrap();
             assert_eq!(result.rows_affected(), 1);
         };
-        replace(
-            &changed.object_locator,
-            &format!("gap://{id}/{rejected_side}"),
-        )
-        .await;
+        let gap = format!("gap://{id}/{rejected_side}");
+        let expected = expected.unwrap();
+        let gateway = || db.try_bind_raw_capture(tenant, id, rejected_side, &expected);
+        replace(&changed.object_locator, &gap).await;
+        assert_eq!(gateway().await.unwrap(), RawBinding::Rejected);
         let stale = fixture.assert_deferred().await;
-        replace(&expected.unwrap(), &changed.object_locator).await;
-        let replacement = fixture.claim().await;
+        replace(&gap, &changed.object_locator).await;
+        assert_eq!(gateway().await.unwrap(), RawBinding::Bound);
+        let replacement = fixture.claim_ready().await;
         db.defer_session_body_archive(stale, id).await.unwrap();
         fixture.assert_completed_by(replacement, true).await;
     }
