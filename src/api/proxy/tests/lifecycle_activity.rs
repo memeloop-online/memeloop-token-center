@@ -151,15 +151,39 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     // Keep one drain waiter. Only committed operational or financial progress
     // for these 65 streams can renew its stall deadline, not journal wakeups.
     let stall = Duration::from_secs(5);
-    let mut previous = terminal_counts().await.unwrap();
+    let mut deadline = tokio::time::Instant::now() + stall;
+    let mut previous = None;
     let mut drain = std::pin::pin!(fixture.state.pending_terminals.drain());
-    while tokio::time::timeout(stall, &mut drain).await.is_err() {
-        let (operational, ready) = terminal_counts().await.unwrap();
+    loop {
+        // A fast drain needs no probe. The same deadline covers the delay,
+        // pool checkout and query, with the drain still polled throughout.
+        let sample = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => panic!("terminal drain stalled: last={previous:?}"),
+            _ = &mut drain => None,
+            counts = async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let at = tokio::time::Instant::now();
+                (at, terminal_counts().await.unwrap())
+            }, if !matches!(previous, Some((_, (65, 65)))) => Some(counts),
+        };
         assert!(
-            operational >= previous.0 && ready >= previous.1 && (operational, ready) != previous,
-            "terminal drain stalled: previous={previous:?}, operational={operational}, ready={ready}"
+            tokio::time::Instant::now() < deadline,
+            "terminal drain stalled: last={previous:?}"
         );
-        previous = (operational, ready);
+        let Some((at, counts)) = sample else { break };
+        if let Some((last_at, (operational, ready))) = previous {
+            assert!(
+                counts.0 >= operational && counts.1 >= ready,
+                "terminal counts regressed: previous=({operational}, {ready}), current={counts:?}"
+            );
+            if counts != (operational, ready) {
+                // The change could have happened just after the previous
+                // read. Never credit the time spent discovering it.
+                deadline = last_at + stall;
+            }
+        }
+        previous = Some((at, counts));
     }
     tokio::time::timeout(stall, fixture.state.responses_request_spool.drain_uploads())
         .await
