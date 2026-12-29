@@ -16,6 +16,20 @@ use serde::Serialize;
 use sqlx::Row;
 use uuid::Uuid;
 
+fn active_deadlines(
+    reset: Option<i64>,
+    cooldown: Option<i64>,
+    legacy_kind: Option<&str>,
+    now: i64,
+) -> [Option<i64>; 2] {
+    [
+        reset.filter(|at| *at > now),
+        cooldown.filter(|at| {
+            *at > now && matches!(legacy_kind, Some("quota_exhausted" | "rate_limited"))
+        }),
+    ]
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SupplierAvailabilityState {
@@ -105,16 +119,9 @@ impl super::super::Database {
                     _ => (SupplierAvailabilityState::Unknown, "no_current_exclusion"),
                 };
                 let next_check_hint = if rank == 2 {
-                    reset
-                        .filter(|deadline| *deadline > now)
+                    active_deadlines(reset, cooldown, legacy_kind.as_deref(), now)
                         .into_iter()
-                        .chain(cooldown.filter(|deadline| {
-                            *deadline > now
-                                && matches!(
-                                    legacy_kind.as_deref(),
-                                    Some("quota_exhausted" | "rate_limited")
-                                )
-                        }))
+                        .flatten()
                         .max()
                 } else {
                     None
@@ -133,4 +140,44 @@ impl super::super::Database {
             })
             .collect()
     }
+}
+
+/// Each candidate must clear both restrictions; any one candidate can reopen
+/// the route. A stale, unclassified or empty snapshot proves no retry time.
+pub(super) fn all_candidates_cooling(
+    rows: &[sqlx::any::AnyRow],
+    now: i64,
+) -> Option<(&'static str, i64)> {
+    let mut retry_at_ms = i64::MAX;
+    let (mut quota, mut rate) = (false, false);
+    for row in rows {
+        if row.try_get::<i64, _>("probe_rank").ok()? != 2 {
+            return None;
+        }
+        let model_kind = row.try_get::<Option<String>, _>("failure_kind").ok()?;
+        let legacy_kind = row.try_get::<Option<String>, _>("last_failure_kind").ok()?;
+        let deadlines = active_deadlines(
+            row.try_get("reset_at").ok()?,
+            row.try_get("cooldown_until").ok()?,
+            legacy_kind.as_deref(),
+            now,
+        );
+        retry_at_ms = retry_at_ms.min(deadlines.into_iter().flatten().max()?);
+        for (deadline, kind) in deadlines.into_iter().zip([model_kind, legacy_kind]) {
+            if deadline.is_some() {
+                match kind.as_deref()? {
+                    "quota_exhausted" => quota = true,
+                    "rate_limited" => rate = true,
+                    _ => return None,
+                }
+            }
+        }
+    }
+    let code = match (quota, rate) {
+        (true, false) => "upstream_quota_exhausted",
+        (false, true) => "upstream_rate_limited",
+        (true, true) => "upstream_quota_or_rate_limited",
+        (false, false) => return None,
+    };
+    Some((code, retry_at_ms))
 }

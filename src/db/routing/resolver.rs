@@ -414,7 +414,8 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                      a.credential_generation, allowance.observation_json AS account_quota,
-                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
+                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank,
+                     quota.reset_at, quota.failure_kind, legacy.cooldown_until, legacy.last_failure_kind
              FROM model_routes r
              {candidates}
              JOIN upstream_accounts a ON a.id = candidates.upstream_account_id AND a.tenant_id = r.tenant_id
@@ -586,17 +587,17 @@ impl Database {
 }
 
 impl DispatchCandidates {
+    pub(crate) fn cooldown_hint(&self) -> Option<(&'static str, i64)> {
+        super::availability::all_candidates_cooling(&self.rows, unix_millis())
+    }
+
     pub(crate) fn select(
-        self,
+        &self,
         selection: RouteSelectionOptions,
         recovery_probe: bool,
     ) -> Result<Vec<AuthorizedUpstreamCandidate>, AppError> {
-        let Self {
-            tenant_id,
-            key_id,
-            rows,
-            ..
-        } = self;
+        let key_id = self.key_id;
+        let tenant_id = self.tenant_id;
         let RouteSelectionOptions {
             upstream_account_hint,
             avoid_route_account,
@@ -606,7 +607,7 @@ impl DispatchCandidates {
         let mut candidates = BTreeMap::<(Uuid, Uuid), RoutingCandidate>::new();
         let mut account_quota = BTreeMap::new();
         let snapshot_now = unix_millis();
-        for row in rows.iter() {
+        for row in self.rows.iter() {
             let candidate = RoutingCandidate::from_row(row, &mut account_quota, snapshot_now)?;
             if !recovery_probe && candidate.probe_rank == 2 {
                 continue;
@@ -693,7 +694,8 @@ impl Database {
                     COALESCE(link.upstream_model, r.upstream_model) AS upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
-                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
+                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank,
+                    quota.reset_at, quota.failure_kind, legacy.cooldown_until, legacy.last_failure_kind
              FROM model_routes r
              JOIN (
                SELECT direct.tenant_id, direct.model_route_id, direct.upstream_account_id,
@@ -774,7 +776,8 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, 100 AS scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
-                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
+                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank,
+                    quota.reset_at, quota.failure_kind, legacy.cooldown_until, legacy.last_failure_kind
              FROM model_routes r
              JOIN upstream_accounts a
                ON a.id = r.upstream_account_id
