@@ -24,6 +24,8 @@ fn paged_terminal_claim(
     live: bool,
     continuing: bool,
     direction: &str,
+    marker: &str,
+    replay: bool,
 ) -> String {
     // Match the completion/fact partial indexes. Attempts, leases and event
     // or settlement probes must not extend either index walk.
@@ -51,13 +53,21 @@ fn paged_terminal_claim(
     } else {
         ("", String::new())
     };
+    let page = if replay {
+        // Exact keys from First, never a second scan of the moving head.
+        "SELECT (k->>0)::bigint AS completed_at,k->>1 AS request_id
+         FROM jsonb_array_elements($6::jsonb) AS keys(k)"
+            .to_owned()
+    } else {
+        format!(
+            "SELECT completed_at,request_id {marker} FROM terminal_projection_outbox AS src
+             WHERE {pending} AND completed_at >= $5 {seek}
+             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6"
+        )
+    };
     // Return page boundaries even if no candidate survived the readiness checks.
     format!(
-        "WITH page AS MATERIALIZED (
-             SELECT completed_at,request_id FROM terminal_projection_outbox AS src
-             WHERE {pending} AND completed_at >= $5 {seek}
-             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6
-         ), claimed AS ({claim})
+        "WITH page AS MATERIALIZED ({page}), claimed AS ({claim})
          SELECT page.*, claimed.request_id AS picked, claimed.account_projected_at {end}
          FROM page LEFT JOIN claimed USING (request_id) {tail}
          ORDER BY page.completed_at {direction}, page.request_id {direction}"
@@ -1031,19 +1041,62 @@ impl Database {
         let window = limit.saturating_mul(2).max(32);
         // Always probe the newest first attempts. The retry and FIFO passes
         // can continue through a blocked page, independently of each other.
-        let first_attempt = " AND attempts = 0 AND statistics_outcome IS NULL";
-        for (live, first, filter, wrap) in [
-            (true, true, first_attempt, false),
-            (true, false, live_retry, false),
-            (false, false, "", false),
-            (false, false, "", true),
+        // The account receipt commits before the fact. Either the fact or
+        // just its notification can become ready behind the retry cursor.
+        // Revisit each acknowledged first claim once at first-attempt priority.
+        let first_attempt = if require_events && previous.live_before.is_some() {
+            " AND ((attempts = 0 AND statistics_outcome IS NULL)
+                 OR (attempts = 1 AND account_projected_at IS NOT NULL
+                     AND (statistics_outcome IS NULL OR statistics_outcome = 'applied')))"
+        } else {
+            " AND attempts = 0 AND statistics_outcome IS NULL"
+        };
+        // A second cursor rollback can leave the account ACK without a fact
+        // behind live_before. Rotate through that head without moving the
+        // forward cursor or borrowing first-attempt or FIFO capacity. Exclude
+        // the edge itself: a released last pick must yield to its siblings.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Pass {
+            First,
+            RetryHead,
+            Forward,
+            Fifo,
+            Wrap,
+        }
+        let track_head = pg && require_events && previous.live_before.is_some();
+        let mut retry_keys = Vec::<TerminalClaimKey>::new();
+        let retry_head = " AND attempts > 1 AND account_projected_at IS NOT NULL
+                           AND statistics_outcome IS NULL";
+        for (pass, filter) in [
+            (Pass::First, first_attempt),
+            (Pass::RetryHead, retry_head),
+            (Pass::Forward, live_retry),
+            (Pass::Fifo, ""),
+            (Pass::Wrap, ""),
         ] {
+            let live = matches!(pass, Pass::First | Pass::RetryHead | Pass::Forward);
+            let wrap = pass == Pass::Wrap;
             // If a partial batch exhausted an old sweep, lend its unused slots
             // to one fresh FIFO page. Idle polls yield at the wrap as usual.
             if wrap && (previous.fifo.is_none() || next.fifo.is_some() || tasks.is_empty()) {
                 continue;
             }
-            let capacity = if live { live_limit } else { limit };
+            let capacity = if pass == Pass::RetryHead {
+                let spare = live_limit - tasks.len() as i64;
+                if !track_head || spare == 0 || (spare == 1 && previous.yield_retry_head) {
+                    continue;
+                }
+                if retry_keys.is_empty() {
+                    next.retry_head_before = None;
+                    continue;
+                }
+                // Leave a forward slot, alternating when only one is free.
+                tasks.len() as i64 + (limit / 4).max(1).min((spare - 1).max(1))
+            } else if live {
+                live_limit
+            } else {
+                limit
+            };
             let remaining = capacity - tasks.len() as i64;
             if remaining <= 0 {
                 continue;
@@ -1057,10 +1110,35 @@ impl Database {
                 ("", "ASC")
             };
             let fifo = previous.fifo.as_ref().filter(|_| !live && !wrap);
-            let cursor = if live {
-                previous.live_before.as_ref().filter(|_| !first)
+            let mark = pass == Pass::First && track_head;
+            let replay = pass == Pass::RetryHead;
+            let cursor = if mark || pass == Pass::Forward {
+                previous.live_before.as_ref()
             } else {
                 fifo.map(|(after, _)| after)
+            };
+            // Apply the rotation key *inside* the same newest page; never
+            // turn a head revisit into a second unbounded retry sweep.
+            let bound = if mark {
+                previous.retry_head_before.as_ref()
+            } else {
+                fifo.map(|(_, end)| end)
+            };
+            let marker = if mark {
+                let rotation = if bound.is_some() {
+                    " AND (completed_at,request_id) < ($9,$10)"
+                } else {
+                    ""
+                };
+                format!(
+                    ", CASE WHEN status_code BETWEEN 200 AND 399 AND error_code=''
+                       AND (lease_owner IS NULL OR lease_owner <> $1)
+                       AND (lease_expires_at IS NULL OR lease_expires_at <= $3)
+                       AND (completed_at,request_id) > ($7,$8)
+                       {retry_head}{rotation} THEN 1 ELSE 0 END AS retry_candidate"
+                )
+            } else {
+                String::new()
             };
             let (scope, lock) = if pg {
                 (
@@ -1070,18 +1148,32 @@ impl Database {
             } else {
                 ("", "")
             };
+            // Keep the same primary-key access path; also fence the completion
+            // key used by the rotation if it changed since First.
+            let same_key = if replay {
+                " AND (completed_at,request_id) IN (SELECT completed_at,request_id FROM page)"
+            } else {
+                ""
+            };
             let mut statement = format!(
                 "UPDATE terminal_projection_outbox SET lease_owner=$1, lease_expires_at=$2,
                         attempts=attempts+1
                  WHERE request_id IN (
                      SELECT request_id FROM terminal_projection_outbox{alias}
-                     WHERE {scope}{eligibility}{success}{filter}
+                     WHERE {scope}{eligibility}{success}{filter}{same_key}
                      ORDER BY completed_at {direction}, request_id {direction} LIMIT $4{lock}
                  ) RETURNING request_id, account_projected_at"
             );
             if pg {
-                statement =
-                    paged_terminal_claim(&statement, facts_only, live, cursor.is_some(), direction);
+                statement = paged_terminal_claim(
+                    &statement,
+                    facts_only,
+                    live,
+                    cursor.is_some() && !mark,
+                    direction,
+                    &marker,
+                    replay,
+                );
             }
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(lease_owner.to_string())
@@ -1094,10 +1186,17 @@ impl Database {
                 query = query.bind(i64::MIN);
             }
             if pg {
-                query = query.bind(window);
+                query = if replay {
+                    query.bind(
+                        serde_json::to_string(&retry_keys)
+                            .map_err(|_| AppError::internal("terminal_retry_keys"))?,
+                    )
+                } else {
+                    query.bind(window)
+                };
                 if let Some((at, id)) = cursor {
                     query = query.bind(*at).bind(id);
-                    if let Some((_, (end_at, end_id))) = fifo {
+                    if let Some((end_at, end_id)) = bound {
                         query = query.bind(*end_at).bind(end_id);
                     }
                 }
@@ -1116,8 +1215,13 @@ impl Database {
                     tracing::error!(sqlstate, "terminal statistics write claim database failure");
                 })?;
             let mut edge = rows.last();
-            let mut more = rows.len() as i64 == window;
+            // Only a cut-short head has unseen siblings. At the end of a
+            // full head page reset the rotation, even if every row was locked.
+            let mut more = pass != Pass::RetryHead && rows.len() as i64 == window;
             for (index, row) in rows.iter().enumerate() {
+                if mark && row.try_get::<i32, _>("retry_candidate")? == 1 {
+                    retry_keys.push((row.try_get("completed_at")?, row.try_get("request_id")?));
+                }
                 if pg && row.try_get::<Option<String>, _>("picked")?.is_none() {
                     continue;
                 }
@@ -1134,14 +1238,21 @@ impl Database {
                     break;
                 }
             }
-            if pg && !first {
+            if pg && pass != Pass::First {
                 let resume = if let Some(row) = edge.filter(|_| more) {
                     Some((row.try_get("completed_at")?, row.try_get("request_id")?))
                 } else {
                     None
                 };
-                if live {
+                if pass == Pass::RetryHead {
+                    next.retry_head_before = resume;
+                    next.yield_retry_head = tasks.len() as i64 == live_limit;
+                } else if live {
                     next.live_before = resume;
+                    next.yield_retry_head = false;
+                    if next.live_before.is_none() {
+                        next.retry_head_before = None;
+                    }
                 } else if let Some(after) = resume {
                     let through = match fifo {
                         Some((_, end)) => end.clone(),
@@ -1390,7 +1501,18 @@ impl Database {
         let _key_id: String = task.try_get("key_id")?;
         // The claimed outbox row and its acknowledgement are the financial
         // publication fence; semantic archive also use this event kind.
-        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats(_)) && !pruned;
+        let mut defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats(_)) && !pruned;
+        // A projected ACK also advances native history. On cursor contention
+        // discard that entire suffix, never undo projected_at with a second UPDATE.
+        let keep_fresh_fact = matches!(mode, TerminalWriteMode::Worker)
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
+            && self.can_drain_deferred_terminal_events()
+            && !pruned && !daily_replaced && !notification_only
+            && task.try_get::<Option<String>, _>("statistics_outcome")?.is_none();
+        if keep_fresh_fact {
+            sqlx::query("SAVEPOINT terminal_fact_written").execute(&mut *transaction).await?;
+        }
+        let (pending_started, prepared, cursor_busy) = loop {
         // Build the event from the exact row acknowledged by this owner.
         let draft_row = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL
@@ -1447,14 +1569,54 @@ impl Database {
             // publication. Never acquire the event cursor with these rows held.
             timings.enter(StatsWriteStage::Commit);
             transaction.commit().await?;
-            return Ok(true);
+            // An ordered claim is still incomplete until its notification commits.
+            return Ok(matches!(mode, TerminalWriteMode::HistoricalStats(_)));
         }
         timings.enter(StatsWriteStage::EventPrepare);
+        let cursor_busy = self.can_drain_deferred_terminal_events()
+            && !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
+        if cursor_busy && keep_fresh_fact && pending_started.is_none() {
+            sqlx::query("ROLLBACK TO SAVEPOINT terminal_fact_written")
+                .execute(&mut *transaction).await?;
+            // The original lease, stats fence and new fact predate the savepoint.
+            // Recheck the facts-only contract without waiting on settlement.
+            // A skipped started duty is not proof that there is no predecessor.
+            let eligible = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT t.request_id FROM terminal_projection_outbox t
+                 JOIN request_stats_facts f ON {SUCCESS_FACT_MATCH}
+                 JOIN usage_reservations u ON u.id=t.reservation_id AND u.account_id=t.account_id
+                   AND u.key_id=t.key_id AND u.status='settled' AND u.actual_micros=t.cost_micros
+                 WHERE t.request_id=$1 AND t.lease_owner=$2 AND t.lease_expires_at>$3
+                   AND t.account_projected_at IS NOT NULL AND t.projected_at IS NULL
+                   AND t.statistics_outcome IS NULL AND {NO_UNKNOWN_SETTLEMENT}
+                   AND (SELECT COUNT(*)=1 AND SUM(l.amount_micros)+t.cost_micros=0
+                               AND MIN(l.currency)=t.currency
+                        FROM ledger_entries l WHERE l.account_id=t.account_id AND l.key_id=t.key_id
+                          AND l.source=t.reservation_id AND l.kind='usage')
+                   AND NOT EXISTS (SELECT 1 FROM request_started_event_duties WHERE request_id=$1)
+                   AND EXISTS (SELECT 1 FROM request_started_duty_receipt WHERE singleton=1
+                               AND (NOT legacy_column OR legacy_sweep_complete))
+                 FOR SHARE OF u SKIP LOCKED"
+            ))).bind(&request_id).bind(&owner).bind(unix_millis())
+                .fetch_optional(&mut *transaction).await?;
+            if eligible.is_some() && terminal_events_are_delivered_in_transaction(
+                &mut transaction, &request_id, self.can_drain_archive_events(),
+            ).await? {
+                timings.cursor_busy = true;
+                timings.enter(StatsWriteStage::AckUpdate);
+                defer_notification = true;
+                continue;
+            }
+        }
+        break (pending_started, prepared, cursor_busy);
+        };
         if self.can_drain_deferred_terminal_events() {
-            let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
-            if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
+            let events_pending = !cursor_busy && !terminal_events_are_delivered_in_transaction(
+                &mut transaction, &request_id, self.can_drain_archive_events(),
+            ).await?;
+            if cursor_busy || events_pending {
                 timings.cursor_busy = cursor_busy;
-                timings.events_pending = !cursor_busy;
+                timings.events_pending = events_pending;
                 transaction.rollback().await?;
                 // Only a committed fact can cross the rollback boundary. A
                 // started duty still belongs to its original transaction.
