@@ -656,15 +656,14 @@ impl Database {
                     if !deferred || exact.is_some() {
                         continue;
                     }
-                    let still_live: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                        "SELECT COUNT(*) {scope}"
-                    )))
-                    .bind(&id)
-                    .bind(created_at)
-                    .bind(&tenant_id)
-                    .bind(&key_id)
-                    .fetch_one(&mut *transaction)
-                    .await?;
+                    let still_live: i64 =
+                        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {scope}")))
+                            .bind(&id)
+                            .bind(created_at)
+                            .bind(&tenant_id)
+                            .bind(&key_id)
+                            .fetch_one(&mut *transaction)
+                            .await?;
                     if still_live != 0 {
                         continue;
                     }
