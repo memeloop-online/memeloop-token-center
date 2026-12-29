@@ -1795,6 +1795,20 @@ pub async fn deliver_exact_request_archive_copy(
     db: &crate::db::Database,
     exact: &crate::db::ExactRequestArchiveCopy,
 ) -> Result<bool, AppError> {
+    deliver_exact_request_archive_copy_at_revision(db, exact, None).await
+}
+
+/// Pinning an export also requires the reviewed target and archive binding.
+pub async fn deliver_exact_request_archive_copy_at_revision(
+    db: &crate::db::Database,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    expected_revision: Option<i64>,
+) -> Result<bool, AppError> {
+    if expected_revision.is_some_and(|revision| {
+        revision <= 0 || !exact.has_expected_history_target() || !exact.has_valid_archive_identity()
+    }) {
+        return Err(AppError::storage("exact_request_archive_review_invalid"));
+    }
     if !db.exact_request_archive_copy_is_bound(exact).await?
         || !db.exact_request_archive_root_is_readable(exact).await?
     {
@@ -1813,6 +1827,7 @@ pub async fn deliver_exact_request_archive_copy(
         &exact.request.object_locator,
         exact.response_gap.as_deref(),
         exact.expected_history_target.as_ref(),
+        expected_revision,
     )
     .await?;
     db.exact_request_archive_copy_is_bound(exact).await
@@ -1859,6 +1874,7 @@ pub async fn deliver_exact_secondary_session_history(
         &sources[0].object_locator,
         Some(&sources[1].object_locator),
         exact.expected_history_target.as_ref(),
+        None,
     )
     .await?;
     Ok(db.reviewed_history_binding(exact).await?.as_ref() == Some(&binding))
@@ -1870,6 +1886,7 @@ async fn deliver_reviewed_archive_history(
     request: &str,
     response: Option<&str>,
     expected: Option<&crate::request_history::HistoryTargetIdentity>,
+    expected_revision: Option<i64>,
 ) -> Result<(), AppError> {
     let http = db
         .http_clients
@@ -1878,9 +1895,17 @@ async fn deliver_reviewed_archive_history(
         .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
     let reader = crate::request_history::ClickHouse::reader_from_env(http)?
         .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
-    let history =
-        crate::request_history::exact_native::deliver(db, &writer, &reader, identity, expected)
-            .await?;
+    let pin = expected_revision.map(
+        |revision| crate::request_history::exact_native::ArchivePin {
+            revision,
+            request,
+            response,
+        },
+    );
+    let history = crate::request_history::exact_native::deliver(
+        db, &writer, &reader, identity, expected, pin,
+    )
+    .await?;
     if !reviewed_archive_matches(&history.read_model["archive"], request, response) {
         return Err(AppError::storage("exact_session_body_history_changed"));
     }

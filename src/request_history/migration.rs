@@ -410,6 +410,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
                     &client,
                     page_size,
                     exact_scope.as_slice(),
+                    None,
                 )
                 .await
                 {
@@ -486,7 +487,7 @@ pub(super) async fn export_batch(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<ExportReport, ExportFailure> {
-    export_batch_scoped(database, lease_database, client, page_size, &[]).await
+    export_batch_scoped(database, lease_database, client, page_size, &[], None).await
 }
 
 pub(super) async fn export_batch_scoped(
@@ -495,6 +496,7 @@ pub(super) async fn export_batch_scoped(
     client: &ClickHouse,
     page_size: i64,
     scopes: &[super::ExactHistoryExport],
+    pin: Option<super::exact_native::ArchivePin<'_>>,
 ) -> Result<ExportReport, ExportFailure> {
     export_ordered(
         database,
@@ -503,6 +505,7 @@ pub(super) async fn export_batch_scoped(
         page_size,
         scopes,
         PageOrder::Oldest,
+        pin,
     )
     .await
 }
@@ -529,6 +532,7 @@ async fn export_ordered(
     page_size: i64,
     scopes: &[super::ExactHistoryExport],
     order: PageOrder,
+    pin: Option<super::exact_native::ArchivePin<'_>>,
 ) -> Result<ExportReport, ExportFailure> {
     let started = std::time::Instant::now();
     let failure = |stage, error| ExportFailure {
@@ -539,6 +543,11 @@ async fn export_ordered(
         revision: None,
         error,
     };
+    if let Some(pin) = pin
+        && !matches!(scopes, [scope] if scope.identity.source == "native" && scope.revision == pin.revision)
+    {
+        return Err(failure("scope", HistoryError::Mismatch));
+    }
     database
         .history_check_export_target(client)
         .await
@@ -567,6 +576,17 @@ async fn export_ordered(
             for (scope, rows) in window.iter().zip(prepared) {
                 let rows = rows.map_err(|error| failure("capture_materialize", error))?;
                 if rows.iter().any(|row| !scope.matches(row)) {
+                    return Err(failure("scope", HistoryError::Mismatch));
+                }
+                if let Some(pin) = pin
+                    && rows.iter().any(|row| {
+                        !crate::worker::reviewed_archive_matches(
+                            &row.read_model["archive"],
+                            pin.request,
+                            pin.response,
+                        )
+                    })
+                {
                     return Err(failure("scope", HistoryError::Mismatch));
                 }
                 if scope.identity.source == "native" {
@@ -619,7 +639,7 @@ async fn export_ordered(
             .map(|index| &snapshots[index])
             .collect::<Vec<_>>();
         acked += database
-            .history_acknowledge_refs(&acknowledged)
+            .history_acknowledge_refs(&acknowledged, pin.map(|pin| pin.revision))
             .await
             .map_err(|error| failure("acknowledge", None, error))?;
         acknowledge_ms += phase.elapsed().as_millis() as u64;
@@ -696,7 +716,7 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
                 if let Some(client) = &client {
                     let result = match database.history_mode().await {
                         Ok(mode) if mode == "off" => Ok(ExportReport { attempted:0, acked:0 }),
-                        Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap()).await,
+                        Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap(), None).await,
                         Err(error) => Err(ExportFailure { stage:"mode",attempted:0,acked:Some(0),source:None,revision:None,error }),
                     };
                     {

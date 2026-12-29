@@ -1758,6 +1758,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     &reader,
                     &native.identity,
                     Some(&other),
+                    None,
                 )
                 .await
                 .map_err(crate::error::AppError::from),
@@ -1766,12 +1767,38 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     ..
                 })
             ));
+            // Even a matching revision and target cannot authorize another
+            // archive. Reject the frozen snapshot before appending anything.
+            assert!(matches!(
+                crate::request_history::exact_native::deliver(
+                    &database,
+                    &writer,
+                    &reader,
+                    &native.identity,
+                    Some(&target),
+                    Some(crate::request_history::exact_native::ArchivePin {
+                        revision: native.revision,
+                        request: "not-the-reviewed-request",
+                        response: None,
+                    }),
+                )
+                .await,
+                Err(crate::request_history::HistoryError::Mismatch)
+            ));
+            assert!(
+                reader
+                    .baseline_snapshot(&native.identity)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let delivered = crate::request_history::exact_native::deliver(
                 &database,
                 &writer,
                 &reader,
                 &native.identity,
                 Some(&target),
+                None,
             )
             .await
             .unwrap();
@@ -1784,6 +1811,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     &writer,
                     &native.identity,
                     None,
+                    None,
                 )
                 .await
                 .is_err(),
@@ -1795,6 +1823,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                 &reader,
                 &native.identity,
                 Some(&target),
+                None,
             )
             .await
             .unwrap();
