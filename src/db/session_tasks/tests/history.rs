@@ -273,6 +273,67 @@ async fn self_thread_scope_and_cursor_never_expand_to_a_shared_cluster_or_anothe
     );
 }
 
+// A settled request can still be waiting for its declared conversation
+// identity. Preserve the real fact/rollup and queue the metadata, not a body.
+async fn unprojected_thread(
+    db: &Database,
+    owner: &crate::model::AuthenticatedKey,
+    thread: Uuid,
+    at: i64,
+) -> Uuid {
+    use crate::db::requests::conversations::{
+        ConversationArchiveEnqueueInput, enqueue_conversation_archive_in_transaction,
+    };
+    let request_id = native(db, owner, None, at, "USD").await;
+    let mut tx = db.pool.begin().await.unwrap();
+    enqueue_conversation_archive_in_transaction(
+        &mut tx,
+        ConversationArchiveEnqueueInput {
+            request_id,
+            key: owner,
+            hints: &ConversationHints {
+                session_id: Some(thread.to_string()),
+                labels: [(
+                    "mtc_session_identity_source".into(),
+                    "header:thread-id".into(),
+                )]
+                .into(),
+                ..Default::default()
+            },
+            client_name: None,
+            upstream_response_id: None,
+            observed_at: at,
+        },
+    )
+    .await
+    .unwrap();
+    // native() writes the fact inline. Supply the worker's matching, already
+    // projected terminal so the normal identity publisher can move that fact.
+    let session: String = sqlx::query_scalar(
+        "INSERT INTO terminal_projection_outbox
+         (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,model,protocol,
+          status_code,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,
+          cached_input_tokens,cache_write_tokens,generation_units,billing_unit,service_tier,currency,
+          cost_micros,usage_basis,session_id,response_object,account_projected_at,projected_at,statistics_outcome)
+         SELECT r.id,r.reservation_id,r.tenant_id,r.key_id,$2,r.created_at,r.completed_at,r.model,r.protocol,
+                r.status_code,f.error_code,f.upstream_account_id,f.model_route_id,f.duration_ms,f.input_tokens,
+                f.output_tokens,f.cached_input_tokens,f.cache_write_tokens,0,'',f.service_tier,f.currency,
+                f.cost_micros,'provider_reported',f.session_id,r.response_object,r.completed_at,r.completed_at,'applied'
+         FROM request_records r JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id
+              AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
+         WHERE r.id=$1 AND r.created_at=$3 AND r.conversation_cluster_id IS NULL RETURNING session_id",
+    )
+    .bind(request_id.to_string())
+    .bind(owner.account_id.to_string())
+    .bind(at)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(session, format!("unlinked:{}", owner.key_id));
+    tx.commit().await.unwrap();
+    request_id
+}
+
 #[tokio::test]
 #[ignore = "existing CI supplies real PostgreSQL and ClickHouse services"]
 async fn session_tasks_history_real_services_acceptance() {
@@ -322,6 +383,15 @@ async fn session_tasks_history_real_services_acceptance() {
     )
     .await
     .unwrap();
+    let other_thread = Uuid::now_v7();
+    let later = 1_773_030_600_001_i64;
+    let pending = [
+        (thread, unprojected_thread(db, &owner, thread, later).await),
+        (
+            other_thread,
+            unprojected_thread(db, &owner, other_thread, later + 1).await,
+        ),
+    ];
     db.history_start().await.unwrap();
     let mut root_requests = Vec::new();
     for timestamp in [1_772_944_200_000, 1_772_947_800_000, 1_773_030_600_000] {
@@ -382,6 +452,11 @@ async fn session_tasks_history_real_services_acceptance() {
         result
     };
     let settled = thread_usage().await;
+    assert_eq!(settled["thread_usage"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        settled["thread_usage"][0]["explicit_session_id"],
+        json!(thread)
+    );
     assert_eq!(settled["thread_usage"][0]["observed_requests"], 3);
     assert_eq!(
         settled["thread_usage"][0]["last_activity_at"],
@@ -389,7 +464,40 @@ async fn session_tasks_history_real_services_acceptance() {
     );
     assert_eq!(settled["thread_usage"][0]["requests"], 3);
     assert_eq!(settled["thread_usage"][0]["input_tokens"], 30);
+    assert_eq!(settled["thread_usage"][0]["output_tokens"], 60);
+    let both_threads = async || {
+        let (status, result) = post(
+            &app,
+            SELF_RESOLVE,
+            &token,
+            json!({"explicit_session_ids":[thread,other_thread]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result
+    };
     let check_self = async || {
+        // Run on both sides of the PG -> ClickHouse switch. The shared bucket
+        // is neither an extra member of the first thread nor a zero-use second thread.
+        for (declared, id) in pending {
+            let view = db
+                .request_archive_refs(owner.key_id, id)
+                .await
+                .unwrap()
+                .view;
+            assert_eq!((view.input_tokens, view.output_tokens), (10, 20));
+            let context = view.session_context.unwrap();
+            assert_eq!(
+                context.association,
+                crate::model::RequestSessionAssociation::Unlinked
+            );
+            assert_eq!(context.session_id, None);
+            assert_eq!(
+                context.captured.unwrap().thread_id,
+                Some(declared.to_string())
+            );
+        }
+        assert_eq!(both_threads().await, settled);
         let (status, result) = post(
             &app,
             SELF_RESOLVE,
@@ -614,6 +722,29 @@ async fn session_tasks_history_real_services_acceptance() {
         thread_usage().await["thread_usage"][0]["input_tokens"],
         10019
     );
+    // Publish only identity, then deliver the replacement revisions. Neither
+    // the old unlinked revision nor the other thread may inflate this total.
+    db.update_declared_conversation_identity_pages(None, None, 2)
+        .await
+        .unwrap();
+    crate::request_history::migration::drain(db, &client, 2)
+        .await
+        .unwrap();
+    let linked = both_threads().await;
+    let rows = linked["thread_usage"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, count, input, last) in [(thread, 4, 10029, later), (other_thread, 1, 10, later + 1)] {
+        let row = rows
+            .iter()
+            .find(|row| row["explicit_session_id"] == json!(id))
+            .unwrap();
+        assert_eq!(row["key_id"], json!(owner.key_id));
+        assert_eq!(row["observed_requests"], count);
+        assert_eq!(row["requests"], count);
+        assert_eq!(row["input_tokens"], input);
+        assert_eq!(row["output_tokens"], count * 20);
+        assert_eq!(row["last_activity_at"], last);
+    }
     state.observation_db.close().await;
     db.close().await;
     drop(app);
