@@ -8482,8 +8482,9 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
     SessionDialoguePending:
-      description: The request is linked to this session but its dialogue is still being prepared. Retry the same GET later. This transient conflict is not an empty dialogue, even if the original request and response archives are complete.
+      description: A confirmed session association does not imply a readable dialogue. Only session_dialogue_pending with retryable true permits retrying the same GET. Other conflicts are not readiness signals.
       headers:
+        Retry-After: { description: Delay in seconds for a pending dialogue only., schema: { type: string } }
         X-MTC-Request-Id: { $ref: '#/components/headers/RequestId' }
         X-MTC-API-Version: { $ref: '#/components/headers/ApiVersion' }
       content:
@@ -8499,6 +8500,8 @@ components:
                   code: { type: string, enum: [conflict] }
                   message: { type: string }
                   message_en: { type: string }
+                  reason: { type: string, const: session_dialogue_pending }
+                  retryable: { type: boolean, const: true }
     Conflict:
       description: The idempotency key has another payload, a version is stale, or the requested stable identity/state conflicts with existing history.
       headers:

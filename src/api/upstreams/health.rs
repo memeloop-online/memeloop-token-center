@@ -171,6 +171,7 @@ fn classify_probe_error(error: &AppError) -> ProbeDisposition {
         | AppError::LimitExceeded { .. }
         | AppError::NotFound
         | AppError::Conflict(_)
+        | AppError::SessionDialoguePending
         | AppError::ProxyGroupConflict(_)
         | AppError::CandidateIncompatible { .. }
         | AppError::CompactionProducerUnavailable
