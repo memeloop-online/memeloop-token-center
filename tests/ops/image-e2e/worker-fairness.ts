@@ -428,16 +428,16 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
   function report(rows: Row[], old: Map<string, Row>) {
     const claims = Array.from(source?.claims.values() ?? []);
     const status = source?.status();
-    const batches = source?.statsBatches ?? [];
+    const statsBatches = source?.statsBatches ?? [];
     const positive = claims.filter(c => c.applied > 0);
-    const valid = !!status?.connected && !status.malformed && !status.dropped && batches.length > 0
+    const valid = !!status?.connected && !status.malformed && !status.dropped && statsBatches.length > 0
       && claims.every(c => c.failed || (c.end !== undefined && c.claimed === c.applied))
-      && positive.length === batches.length && positive.every(c =>
-        positive.filter(p => p.claimed === c.claimed).length === batches.filter(b => b.claimed === c.claimed).length);
+      && positive.length === statsBatches.length && positive.every(c =>
+        positive.filter(p => p.claimed === c.claimed).length === statsBatches.filter(b => b.claimed === c.claimed).length);
     // A single ordered lane cannot start another claim while applying its
     // batch. Use only sizes observed exclusively on that lane. Never infer
     // that an absent start proves a zero-capacity poll.
-    const windows = valid ? positive.filter(c => !batches.some(b => b.facts_only && b.claimed === c.claimed))
+    const windows = valid ? positive.filter(c => !statsBatches.some(b => b.facts_only && b.claimed === c.claimed))
       .map(c => {
         const inside = claims.filter(p => p.start > c.end! && p.start < c.last!);
         return { from_ms: c.end, to_ms: c.last, ordered: c.claimed, fact_starts: inside.length,
