@@ -5,15 +5,8 @@ pub(super) fn captured_identity(
     hints: &ConversationHints,
 ) -> Option<CapturedRequestSessionIdentity> {
     let source = hints.labels.get("mtc_session_identity_source");
-    let thread_source = source.is_some_and(|source| {
-        matches!(
-            source.as_str(),
-            "header:thread-id"
-                | "body:client_metadata.thread_id"
-                | "body:metadata.thread_id"
-                | "body:thread_id"
-        )
-    });
+    let thread_source = source
+        .is_some_and(|source| crate::conversation::THREAD_ID_SOURCES.contains(&source.as_str()));
     let declared_source = source.is_some_and(|source| {
         matches!(
             source.as_str(),
@@ -52,16 +45,16 @@ pub(super) fn observed_thread(
     }
     let id = explicit_id.filter(|id| !id.is_empty())?;
     let source: ObservedSource = serde_json::from_str(labels_json?).ok()?;
-    captured_identity(&ConversationHints {
-        session_id: Some(id),
-        labels: [(
-            "mtc_session_identity_source".to_owned(),
-            source.mtc_session_identity_source,
-        )]
-        .into(),
-        ..ConversationHints::default()
-    })
-    .filter(|identity| identity.thread_id.is_some())
+    let source = source.mtc_session_identity_source;
+    crate::conversation::THREAD_ID_SOURCES
+        .contains(&source.as_str())
+        .then_some(CapturedRequestSessionIdentity {
+            thread_id: Some(id),
+            source: Some(source),
+            declared_id: None,
+            client_session_id: None,
+            parent_thread_id: None,
+        })
 }
 
 #[cfg(test)]

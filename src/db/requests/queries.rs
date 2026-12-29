@@ -2467,11 +2467,15 @@ fn request_session_context_from_row(
             "queries_request_session_context_from_row_2",
         ));
     }
+    let semantics_source: Option<String> = row.try_get("semantics_source")?;
     let captured = match row.try_get::<Option<String>, _>("captured_hints_json") {
         Ok(Some(json)) => super::session_attribution::captured_from_json(Some(&json)),
         // Legacy archive reads have no transient ingress record. Use only
         // the observation already joined by request, key and cluster.
-        Ok(None) | Err(sqlx::Error::ColumnNotFound(_)) if session_id.is_some() => {
+        Ok(None) | Err(sqlx::Error::ColumnNotFound(_))
+            if association == RequestSessionAssociation::Confirmed
+                && semantics_source.as_deref() == Some("declared") =>
+        {
             super::session_attribution::observed_thread(
                 row.try_get("observed_explicit_id")?,
                 row.try_get::<Option<String>, _>("observed_labels_json")?
@@ -2488,7 +2492,7 @@ fn request_session_context_from_row(
         session_name: row.try_get("session_name")?,
         task_kind: row.try_get("task_kind")?,
         agent_id: row.try_get("agent_id")?,
-        semantics_source: row.try_get("semantics_source")?,
+        semantics_source,
     }))
 }
 
