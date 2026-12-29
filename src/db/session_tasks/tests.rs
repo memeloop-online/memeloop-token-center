@@ -43,16 +43,32 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
     let db = Database::connect_with_max("sqlite::memory:", 1)
         .await
         .unwrap();
+    thread_usage_contract(&db).await;
+}
+
+#[tokio::test]
+async fn postgres_thread_usage_matches_batched_membership() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(fixture.url()).await.unwrap();
+    thread_usage_contract(&db).await;
+    db.close().await;
+    fixture.cleanup().await;
+}
+
+async fn thread_usage_contract(db: &Database) {
     db.migrate().await.unwrap();
-    let owner = key(&db, "thread-usage").await;
-    let sibling = key(&db, "thread-usage").await;
-    let foreign = key(&db, "foreign-thread-usage").await;
+    let owner = key(db, "thread-usage").await;
+    let sibling = key(db, "thread-usage").await;
+    let foreign = key(db, "foreign-thread-usage").await;
     let thread = Uuid::now_v7();
     let other = Uuid::now_v7();
-    let pure = session(&db, &owner, thread).await;
-    let mixed = session(&db, &owner, other).await;
-    session(&db, &sibling, thread).await;
-    session(&db, &foreign, thread).await;
+    let pure = session(db, &owner, thread).await;
+    let mixed = session(db, &owner, other).await;
+    session(db, &sibling, thread).await;
+    session(db, &foreign, thread).await;
     // The cluster's representative ID belongs to another thread. The target
     // has only metadata and a settled fact, with no body or request record.
     let mut tx = db.pool.begin().await.unwrap();
@@ -108,6 +124,11 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
     assert_eq!(pending["observed_requests"], 1);
     assert_eq!(pending["requests"], 0);
     assert_eq!(pending["last_activity_at"], Value::Null);
+    let sibling_only = db
+        .resolve_session_threads(owner.tenant_id, Some(sibling.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(&sibling_only["thread_usage"][0], pending);
     let result = db
         .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
         .await
@@ -119,6 +140,24 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
             "observed_requests":2,"last_activity_at":17_280_000_000_i64,
             "input_tokens":4_870_000_000_i64,"output_tokens":40,"cached_input_tokens":12,"cache_write_tokens":4
         }]})
+    );
+    let scoped = &result["thread_usage"][0];
+    assert!(all["thread_usage"].as_array().unwrap().contains(scoped));
+    let batch = db
+        .resolve_session_threads(
+            owner.tenant_id,
+            Some(owner.key_id),
+            &[thread.to_string(), other.to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+    let rows = batch["thread_usage"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(scoped));
+    assert!(
+        rows.iter()
+            .any(|row| row["explicit_session_id"] == json!(other) && row["input_tokens"] == 999)
     );
     let hidden = db
         .resolve_session_threads(owner.tenant_id, Some(foreign.key_id), &ids, true)
@@ -144,6 +183,23 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
             result
         );
     }
+    // Two confirmed members in the mixed cluster: count both requests but
+    // authorize and count the cluster only once.
+    sqlx::query("UPDATE conversation_observations SET labels_json=$1 WHERE key_id=$2 AND cluster_id=$3 AND created_at=1")
+        .bind(r#"{"mtc_session_identity_source":"body:client_metadata.thread_id"}"#)
+        .bind(owner.key_id.to_string()).bind(mixed.session_id.to_string())
+        .execute(&db.pool).await.unwrap();
+    let expanded = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(expanded["thread_usage"][0]["clusters"], 2);
+    assert_eq!(expanded["thread_usage"][0]["observed_requests"], 3);
+    assert_eq!(expanded["thread_usage"][0]["requests"], 3);
+    assert_eq!(
+        expanded["thread_usage"][0]["input_tokens"],
+        4_870_000_999_i64
+    );
     sqlx::query("UPDATE conversation_observations SET labels_json='{}' WHERE key_id=$1")
         .bind(owner.key_id.to_string())
         .execute(&db.pool)
@@ -159,6 +215,18 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
         .await
         .unwrap();
     assert_eq!(legacy["sessions"].as_array().unwrap().len(), 2);
+
+    // The observation and tenant still match, but the key has lost its link.
+    sqlx::query("DELETE FROM conversation_key_clusters WHERE key_id=$1")
+        .bind(sibling.key_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let unlinked = db
+        .resolve_session_threads(owner.tenant_id, Some(sibling.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(unlinked["thread_usage"], json!([]));
 }
 
 #[tokio::test]

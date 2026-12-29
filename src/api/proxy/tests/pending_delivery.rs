@@ -1,7 +1,8 @@
 use super::*;
 mod receipt_durability;
 
-const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+// Leave the background writer a turn between unsuccessful SQLite observations.
+pub(super) const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
 
 async fn owned_enqueued_source(
     fixture: &CodexRouteFixture,

@@ -6,6 +6,7 @@ import { baseURL, eventually, model, requestJson, runtime, tenant } from '../sup
 import type { DogfoodWorld } from '../support/world.js';
 
 import { setAppPreference, openAppRoute, openUsageDimension } from './app-route.support.js';
+import { waitForDirectoryReads } from './operator-directory.support.js';
 import { openScopedSettings, signOutOperator, withCredentialListRead } from './dogfood.support.js';
 import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
 
@@ -76,7 +77,11 @@ Then('下游凭据表单使用本地化校验且模型计费可见', async funct
   await withCredentialListRead(page, () => openAppRoute(page, 'operator', 'credentials'), { status: 'active' });
   const createPanel = page.locator('.create-journey');
   await assertVisible(createPanel.locator('[data-workspace-toggle]'));
-  await createPanel.locator('[data-workspace-toggle]').click();
+  assert.equal(await createPanel.locator('.credential-route-preview').count(), 0, 'the unopened create form must not mount a second account directory');
+  await Promise.all([
+    waitForDirectoryReads(page, { phase: 'open credential creation', directoryReads: new Map() }),
+    createPanel.locator('[data-workspace-toggle]').click(),
+  ]);
   const createButton = page.getByRole('button', { name: '创建凭据', exact: true });
   await assertVisible(createButton);
   await createButton.click();
@@ -98,7 +103,11 @@ Then('管理员在原值读取期间保存别名后凭据原值不变且可查�
 
   const openCredentialEditor = async () => {
     await resource.getByRole('button', { name: '编辑', exact: true }).click();
-    return page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+    const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+    // Saving closes this editor. Its grant preview names the seeded account
+    // only after both directory reads finish, independently of the copy read.
+    await assertVisible(editor.locator('.credential-route-preview').filter({ hasText: seed.upstreamName }));
+    return editor;
   };
   // Hold only the initial read so saving the alias must work before it returns.
   const copyURL = new URL(`/internal/v1/keys/${seed.clientKeyId}/copy`, page.url()).href;
