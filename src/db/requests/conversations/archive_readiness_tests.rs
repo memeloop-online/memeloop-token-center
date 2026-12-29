@@ -948,22 +948,23 @@ async fn declared_identity_before_body_contract(database_url: String) {
             "/internal/v1/sessions/{}/requests/{}/dialogue?tenant_external_id={}&key_id={}",
             scope.session_id, scope.request_id, fixture.key.alias, fixture.key.key_id
         );
-        crate::api::router_for_role(fixture.state.clone(), crate::config::RuntimeRole::All)
-            .oneshot(
-                Request::get(uri)
-                    .header(
-                        "authorization",
-                        format!("Bearer {}", fixture.state.config.service_token),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+        crate::api::router_for_role(fixture.state.clone(), crate::config::RuntimeRole::All).oneshot(
+            Request::get(uri)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", fixture.state.config.service_token),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
     };
     let pending = dialogue().await.unwrap();
     assert_eq!(pending.status(), 409);
     assert_eq!(pending.headers()["retry-after"], "1");
     assert_eq!(pending.headers()["cache-control"], "private, no-store");
-    let body = axum::body::to_bytes(pending.into_body(), 4096).await.unwrap();
+    let body = axum::body::to_bytes(pending.into_body(), 4096)
+        .await
+        .unwrap();
     let pending: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(pending["error"]["code"], "conflict");
     assert_eq!(pending["error"]["reason"], "session_dialogue_pending");
@@ -1019,7 +1020,9 @@ async fn declared_identity_before_body_contract(database_url: String) {
     );
     let ready = dialogue().await.unwrap();
     assert_eq!(ready.status(), 200);
-    let body = axum::body::to_bytes(ready.into_body(), 65536).await.unwrap();
+    let body = axum::body::to_bytes(ready.into_body(), 65536)
+        .await
+        .unwrap();
     let ready: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(ready["request_id"], scope.request_id.to_string());
     assert_eq!(ready["session_id"], scope.session_id.to_string());

@@ -451,7 +451,6 @@ jobs:
       - name: Verify exact terminal receipt recovery and settlement fences
         run: cargo test --locked --all-features --lib -- proxy_lifecycle::pending_terminal::recovery_tests archive::terminal_receipts::tests
       - name: Verify HTTP/2 reuse and concurrent stream settlement on isolated storage
-        shell: bash
         run: |
           set -euo pipefail
           mapfile -t cases <<< "$HOSTED_PROXY_CASES"

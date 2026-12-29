@@ -34,10 +34,15 @@ async fn command_only_contract(db: &Database) {
         // snapshot must yield a command result and no returned DataRow.
         let postgres = matches!(db.backend, DatabaseBackend::PostgreSql);
         let statement = immutable_envelope_insert_sql(postgres);
-        assert_eq!(statement.matches("RETURNING").count(), usize::from(postgres));
+        assert_eq!(
+            statement.matches("RETURNING").count(),
+            usize::from(postgres)
+        );
         if postgres {
             assert!(statement.contains("INSERT INTO request_history_identities"));
-            assert!(statement.contains("RETURNING 1 ) INSERT INTO request_history_immutable_outbox"));
+            assert!(
+                statement.contains("RETURNING 1 ) INSERT INTO request_history_immutable_outbox")
+            );
         }
         let mut output = sqlx::Executor::fetch_many(
             &mut *tx,
