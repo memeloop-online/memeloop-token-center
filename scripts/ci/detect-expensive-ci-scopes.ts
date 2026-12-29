@@ -103,6 +103,36 @@ const postgresOpsInputs = new Set([
   'ops/postgres/history-partition-backfill.sql',
   'ops/postgres/history-partition-indexes.sql',
 ]);
+// Packaging renders these templates, validates schemas and runs backup checks.
+// Its scope contract also checks the raw templates embedded by Rust auth tests.
+// Only the projector is a reviewed addition; moves and deletions stay full.
+const projector = 'charts/memeloop-token-center/templates/conversation-projector.yaml';
+const helmInputs = new Set([
+  projector,
+  'charts/memeloop-token-center/templates/_helpers.tpl',
+  'charts/memeloop-token-center/templates/deployment.yaml',
+  'charts/memeloop-token-center/templates/networkpolicy.yaml',
+  'charts/memeloop-token-center/templates/rustfs.yaml',
+  'charts/memeloop-token-center/values.schema.json',
+  'charts/memeloop-token-center/values.yaml',
+  'tests/ops/helm-packaging-contract.test.ts',
+]);
+function regularHelmInputs(paths: string[]): boolean {
+  // A new symlink or gitlink is also reported as A. Check the merge tree,
+  // not the working directory: changes uses a sparse checkout.
+  try {
+    const modes = execFileSync('git', ['--no-replace-objects', 'ls-tree', '--format=%(objectmode)', 'HEAD', '--', ...paths], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+    });
+    return modes === '100644\n'.repeat(paths.length);
+  } catch {
+    return false;
+  }
+}
+const helmOnlyPr = verifiedPr && paths.some(path => path.startsWith('charts/'))
+  && changes.every(({ status, paths }) => paths.every(path =>
+    (status === 'M' && helmInputs.has(path)) || (status === 'A' && path === projector)))
+  && regularHelmInputs(paths);
 // Docs has its own site build and Chromium preview. Keep release builds on push.
 const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
 const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
@@ -118,7 +148,7 @@ const memory = eventName === 'push' || fullCoverage || (!staticPr && !rustTestsO
 const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
-const staticOnly = staticContractsOnly || staticPr;
+const staticOnly = staticContractsOnly || staticPr || helmOnlyPr;
 const web = fullCoverage || !(staticOnly || rustTestsOnly || requestTestsOnly);
 const rust = fullCoverage || !(staticOnly || presentationOnly);
 // Narrow individual jobs only for verified PRs, including both sides of moves.
@@ -256,4 +286,4 @@ appendFileSync(
   `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nbackup=${String(backup)}\nplugin_installer=${String(pluginInstaller)}\n`,
   'utf8',
 );
-console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, browser_contracts: browserContracts, migration, memory, backup, plugin_installer: pluginInstaller }));
+console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, helm_only_pr: helmOnlyPr, rust, web, browser_contracts: browserContracts, migration, memory, backup, plugin_installer: pluginInstaller }));
