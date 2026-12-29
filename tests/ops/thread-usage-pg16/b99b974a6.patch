@@ -1,0 +1,379 @@
+From b99b974a6269a0d430c639505280f420f2057a9f Mon Sep 17 00:00:00 2001
+From: lin onetwo <linonetwo012@gmail.com>
+Date: Tue, 29 Dec 2026 14:06:42 +0000
+Subject: [PATCH] Read bound PG thread usage in request-owned 128-row
+ classified pages with one permit per pool
+
+
+diff --git a/src/db/request_pool.rs b/src/db/request_pool.rs
+index 2522a934e..6d1feec54 100644
+--- a/src/db/request_pool.rs
++++ b/src/db/request_pool.rs
+@@ -234,0 +235,2 @@ pub(crate) struct RequestPool {
++    // At most one bound thread snapshot per pool, including checkout.
++    pub(super) thread_snapshot: Arc<tokio::sync::Semaphore>,
+@@ -258,0 +261 @@ impl From<SqlxPool> for RequestPool {
++            thread_snapshot: Arc::new(tokio::sync::Semaphore::new(1)),
+diff --git a/src/db/session_tasks.rs b/src/db/session_tasks.rs
+index 798d283b0..8dc1d85a6 100644
+--- a/src/db/session_tasks.rs
++++ b/src/db/session_tasks.rs
+@@ -4,0 +5,4 @@ use std::collections::{BTreeMap, BTreeSet};
++mod thread_snapshot;
++
++const PG_THREAD_SOURCE: &str = "CASE WHEN labels_json IS JSON OBJECT WITH UNIQUE KEYS THEN labels_json::json->>'mtc_session_identity_source' END";
++
+@@ -181,0 +186,6 @@ impl Database {
++        if usage_only
++            && matches!(self.backend, DatabaseBackend::PostgreSql)
++            && let (Some(key), [thread]) = (key, threads.as_slice())
++        {
++            return thread_snapshot::read(&self.pool, tenant, key, thread).await;
++        }
+@@ -191,3 +201 @@ impl Database {
+-                    DatabaseBackend::PostgreSql => {
+-                        "CASE WHEN labels_json IS JSON OBJECT WITH UNIQUE KEYS THEN labels_json::json->>'mtc_session_identity_source' END"
+-                    }
++                    DatabaseBackend::PostgreSql => PG_THREAD_SOURCE,
+diff --git a/src/db/session_tasks/tests/history.rs b/src/db/session_tasks/tests/history.rs
+index b3016a86b..76fc04d46 100644
+--- a/src/db/session_tasks/tests/history.rs
++++ b/src/db/session_tasks/tests/history.rs
+@@ -7,0 +8,2 @@ use tower::ServiceExt;
++mod snapshot;
++
+diff --git a/src/db/session_tasks/tests/history/snapshot.rs b/src/db/session_tasks/tests/history/snapshot.rs
+new file mode 100644
+index 000000000..e375b8219
+--- /dev/null
++++ b/src/db/session_tasks/tests/history/snapshot.rs
+@@ -0,0 +1,155 @@
++use super::*;
++use tokio::time::{Duration, sleep, timeout};
++
++#[tokio::test]
++async fn postgres_thread_snapshot_ties_and_real_http_cancellation() {
++    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
++        return;
++    };
++    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
++    let mut state =
++        crate::AppState::initialize(crate::config::Config::for_test(fixture.url().to_owned()))
++            .await
++            .unwrap();
++    let (owner, token) = credential(&state, "snapshot").await;
++    let (sibling, _) = credential(&state, "snapshot").await;
++    let db = &state.db;
++    let thread = Uuid::now_v7();
++    let other = Uuid::now_v7();
++    session(db, &owner, thread).await;
++    session(db, &sibling, thread).await;
++    let mixed = session(db, &owner, other).await;
++    // One timestamp, mixed thread and source identities in the same cluster.
++    sqlx::query(
++        r#"INSERT INTO conversation_observations
++           (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version,metadata_source,labels_json)
++           SELECT md5('o'||n)::uuid::text,$1,md5('r'||n)::uuid::text,$2,CASE WHEN n<=512 THEN $3 ELSE $4 END,
++                  '{"context_prefix_v1":null,"atom_count":0}',1,2,'declared',
++                  CASE WHEN n<=128 THEN '{"mtc_session_identity_source":"body:prompt_cache_key"}'
++                       ELSE '{"mtc_session_identity_source":"body:metadata.thread_id"}' END
++           FROM generate_series(1,576) n"#,
++    )
++    .bind(mixed.session_id.to_string()).bind(owner.key_id.to_string())
++    .bind(thread.to_string()).bind(other.to_string()).execute(&db.pool).await.unwrap();
++    sqlx::query(
++        "INSERT INTO request_stats_facts
++         (request_id,tenant_id,key_id,session_id,created_at,model,protocol,status_class,error_code,
++          upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros)
++         SELECT request_id,$1,key_id,cluster_id,created_at,'m','openai','success','','','',17,
++                2435000000,20,'USD',7 FROM conversation_observations WHERE key_id=$2",
++    )
++    .bind(owner.tenant_id.to_string()).bind(owner.key_id.to_string())
++    .execute(&db.pool).await.unwrap();
++    let reader = db
++        .clone()
++        .with_auxiliary_pool_max_connections(2)
++        .observation_reader();
++    state.observation_db = std::sync::Arc::new(reader.clone());
++    let app = crate::api::router(state.clone());
++    let scope = json!({"explicit_session_ids":[thread]});
++    let (status, actual) = post(&app, SELF_RESOLVE, &token, scope.clone()).await;
++    assert_eq!(status, StatusCode::OK);
++    let expected = db
++        .resolve_session_threads(
++            owner.tenant_id,
++            Some(owner.key_id),
++            &[thread.to_string(), Uuid::now_v7().to_string()],
++            true,
++        )
++        .await
++        .unwrap();
++    assert_eq!(actual, expected);
++    assert_eq!(actual["thread_usage"][0]["observed_requests"], 385);
++    assert_eq!(actual["thread_usage"][0]["clusters"], 2);
++    assert_eq!(
++        actual["thread_usage"][0]["input_tokens"],
++        385 * 2_435_000_000_i64
++    );
++    for reset in [true, false] {
++        let mut blocker = db.pool.begin().await.unwrap();
++        sqlx::query("LOCK TABLE conversation_observations IN ACCESS EXCLUSIVE MODE")
++            .execute(&mut *blocker)
++            .await
++            .unwrap();
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        let server = tokio::spawn(crate::server::serve(
++            listener,
++            app.clone(),
++            std::future::pending(),
++        ));
++        let socket = tokio::net::TcpStream::connect(address).await.unwrap();
++        let (mut client, connection) = http2::client::handshake(socket).await.unwrap();
++        let connection = tokio::spawn(connection);
++        let request = Request::post(format!("http://{address}{SELF_RESOLVE}"))
++            .header("authorization", format!("Bearer {token}"))
++            .header("content-type", "application/json")
++            .body(())
++            .unwrap();
++        let (response, mut stream) = client.send_request(request, false).unwrap();
++        stream.send_data(scope.to_string().into(), true).unwrap();
++        let pid: i32 = timeout(Duration::from_secs(3), async {
++            loop {
++                if let Some(pid) = sqlx::query_scalar(
++                    "SELECT pid FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
++                     AND relation='conversation_observations'::regclass AND NOT granted")
++                    .fetch_optional(&mut *blocker).await.unwrap() {
++                    break pid;
++                }
++                sleep(Duration::from_millis(10)).await;
++            }
++        }).await.unwrap();
++        assert_eq!(reader.pool.thread_snapshot.available_permits(), 0);
++        let rejected = timeout(
++            Duration::from_secs(1),
++            reader.resolve_session_threads(
++                owner.tenant_id,
++                Some(owner.key_id),
++                &[thread.to_string()],
++                true,
++            ),
++        )
++        .await
++        .unwrap();
++        assert!(matches!(rejected, Err(AppError::Overloaded)));
++        timeout(
++            Duration::from_secs(1),
++            sqlx::query("SELECT 1").execute(&reader.pool),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++        if reset {
++            stream.send_reset(http2::Reason::CANCEL);
++        } else {
++            connection.abort();
++        }
++        drop(response);
++        timeout(Duration::from_secs(3), async {
++            while reader.pool.thread_snapshot.available_permits() != 1
++                || sqlx::query_scalar::<_, bool>(
++                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1)",
++                )
++                .bind(pid)
++                .fetch_one(&mut *blocker)
++                .await
++                .unwrap()
++            {
++                sleep(Duration::from_millis(10)).await;
++            }
++        })
++        .await
++        .expect("cancelled reader must exit before releasing the blocker");
++        if reset {
++            assert!(!connection.is_finished());
++        }
++        connection.abort();
++        let _ = connection.await;
++        blocker.rollback().await.unwrap();
++        server.abort();
++        let _ = server.await;
++    }
++    reader.close().await;
++    db.close().await;
++    fixture.cleanup().await;
++}
+diff --git a/src/db/session_tasks/thread_snapshot.rs b/src/db/session_tasks/thread_snapshot.rs
+new file mode 100644
+index 000000000..22e114062
+--- /dev/null
++++ b/src/db/session_tasks/thread_snapshot.rs
+@@ -0,0 +1,132 @@
++//! One bound PostgreSQL read. The request owns the permit, socket and portal.
++use super::*;
++use crate::request_history::ThreadUsage;
++use sqlx::Connection;
++use tokio::time::{Duration, timeout};
++
++const PAGE: usize = 128;
++const PAGE_LIMIT: Duration = Duration::from_millis(4_500);
++const READ_LIMIT: Duration = Duration::from_secs(12);
++
++pub(super) async fn read(
++    pool: &AnyPool,
++    tenant: Uuid,
++    key: Uuid,
++    thread: &str,
++) -> Result<Value, AppError> {
++    let _permit = pool
++        .thread_snapshot
++        .try_acquire()
++        .map_err(|_| AppError::Overloaded)?;
++    timeout(READ_LIMIT, snapshot(pool, tenant, key, thread))
++        .await
++        .map_err(|_| AppError::Overloaded)?
++}
++
++async fn snapshot(
++    pool: &AnyPool,
++    tenant: Uuid,
++    key: Uuid,
++    thread: &str,
++) -> Result<Value, AppError> {
++    // Borrow rather than transfer the connection. On cancellation dropping
++    // RequestConnection detaches the socket instead of draining abandoned SQL.
++    let mut connection = timeout(PAGE_LIMIT, pool.acquire())
++        .await
++        .map_err(|_| sqlx::Error::PoolTimedOut)??;
++    let mut tx = connection.begin().await?;
++    let result = collect(&mut tx, tenant, key, thread).await;
++    match &result {
++        Ok(_) => tx.commit().await?,
++        Err(AppError::Overloaded) => return result, // An unfinished fetch must not be drained.
++        Err(_) => tx.rollback().await?,
++    }
++    connection.finish();
++    result
++}
++
++async fn collect(
++    tx: &mut Transaction<'_, Any>,
++    tenant: Uuid,
++    key: Uuid,
++    thread: &str,
++) -> Result<Value, AppError> {
++    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
++        .execute(&mut **tx)
++        .await?;
++    sqlx::query(
++        "SELECT set_config('statement_timeout', LEAST($1::bigint,
++             NULLIF(EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000, 0)::bigint)::text, true),
++             set_config('cursor_tuple_fraction','0.001',true)",
++    )
++    .bind(PAGE_LIMIT.as_millis() as i64)
++    .execute(&mut **tx)
++    .await?;
++    let source = include_str!("thread_snapshot.sql")
++        .replace("__identity_source__", PG_THREAD_SOURCE)
++        .replace("__eligible_request__", include_str!("eligible_request.sql"))
++        .replace("__member_key__", "$2");
++    let mut query = sqlx::query(sqlx::AssertSqlSafe(source))
++        .bind(tenant.to_string())
++        .bind(key.to_string());
++    for source in crate::conversation::THREAD_ID_SOURCES {
++        query = query.bind(source);
++    }
++    query.bind(thread).execute(&mut **tx).await?;
++
++    let mut usage = ThreadUsage {
++        explicit_session_id: thread.to_owned(),
++        key_id: key,
++        clusters: 0,
++        observed_requests: 0,
++        failed_unknown_requests: 0,
++        last_activity_at: None,
++        requests: 0,
++        input_tokens: 0,
++        output_tokens: 0,
++        cached_input_tokens: 0,
++        cache_write_tokens: 0,
++    };
++    let mut clusters = BTreeSet::new();
++    loop {
++        let fetch = sqlx::query(sqlx::AssertSqlSafe(format!(
++            "FETCH FORWARD {PAGE} FROM mtc_thread"
++        )));
++        let rows = timeout(PAGE_LIMIT, fetch.fetch_all(&mut **tx))
++            .await
++            .map_err(|_| AppError::Overloaded)??;
++        let done = rows.len() < PAGE;
++        for row in rows {
++            let Some(state) = row.try_get::<Option<String>, _>("usage_state")? else {
++                continue;
++            };
++            clusters.insert(row.try_get::<String, _>("cluster_id")?);
++            usage.observed_requests += 1;
++            usage.failed_unknown_requests += i64::from(state == "failed_unknown");
++            if let Some(at) = row.try_get::<Option<i64>, _>("created_at")? {
++                usage.last_activity_at = usage.last_activity_at.max(Some(at));
++                usage.requests += 1;
++                for (name, total) in [
++                    ("input_tokens", &mut usage.input_tokens),
++                    ("output_tokens", &mut usage.output_tokens),
++                    ("cached_input_tokens", &mut usage.cached_input_tokens),
++                    ("cache_write_tokens", &mut usage.cache_write_tokens),
++                ] {
++                    *total = total
++                        .checked_add(row.try_get::<i64, _>(name)?)
++                        .ok_or_else(|| AppError::internal("thread_usage_overflow"))?;
++                }
++            }
++        }
++        if done {
++            break;
++        }
++    }
++    usage.clusters = clusters.len() as i64;
++    let rows = if clusters.is_empty() {
++        vec![]
++    } else {
++        vec![usage]
++    };
++    Ok(json!({"sessions": [], "thread_usage":rows}))
++}
+diff --git a/src/db/session_tasks/thread_snapshot.sql b/src/db/session_tasks/thread_snapshot.sql
+new file mode 100644
+index 000000000..401950495
+--- /dev/null
++++ b/src/db/session_tasks/thread_snapshot.sql
+@@ -0,0 +1,30 @@
++-- Do not sort, group or filter on provenance before FETCH. Each exact raw
++-- observation takes one slot, even when its source or membership is rejected.
++DECLARE mtc_thread NO SCROLL CURSOR FOR
++SELECT i.cluster_id, e.usage_state, f.created_at, f.input_tokens, f.output_tokens,
++       f.cached_input_tokens, f.cache_write_tokens
++FROM (
++    SELECT o.cluster_id,
++           CASE WHEN o.metadata_source = 'declared' AND __identity_source__ IN ($3,$4,$5,$6)
++                THEN o.request_id END AS request_id
++    FROM conversation_observations o
++    WHERE o.explicit_session_id = $7 AND o.key_id = $2 AND $2 <> ''
++      AND NOT EXISTS (SELECT 1 FROM key_records k WHERE k.id = $2 AND k.tenant_id <> $1)
++    OFFSET 0
++) i
++-- Keep both probes correlated: no eager build over the full facts table.
++LEFT JOIN LATERAL (
++    SELECT __eligible_request__
++    WHERE i.request_id IS NOT NULL
++      AND (SELECT c.tenant_id FROM conversation_clusters c WHERE c.id = i.cluster_id) = $1
++      AND (SELECT p.key_id FROM conversation_key_clusters p
++           WHERE p.key_id = $2 AND p.cluster_id = i.cluster_id) = $2
++    OFFSET 0
++) e ON TRUE
++LEFT JOIN LATERAL (
++    SELECT created_at, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens
++    FROM request_stats_facts
++    WHERE request_id = CASE WHEN e.usage_state = 'eligible' THEN e.request_id END
++      AND tenant_id = $1 AND key_id = $2 AND session_id = i.cluster_id
++    OFFSET 0
++) f ON TRUE
