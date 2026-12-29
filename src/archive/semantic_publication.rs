@@ -224,8 +224,8 @@ impl ArchiveStore {
             if page.previous.is_some() && page.first_ordinal == 0 {
                 return Err(AppError::storage("semantic_instance_sequence_invalid"));
             }
-            // Reverse traversal verifies the immutable head first, then each
-            // parent against its instance. A valid page alone is not coverage proof.
+            // Instance order and canonical prefix order must describe the same
+            // atoms. A valid CAS body or page alone is not coverage proof.
             for instance in page.instances.iter().rev() {
                 let head = expected_node
                     .as_ref()
@@ -252,6 +252,13 @@ impl ArchiveStore {
         }
         if manifest.semantic_head.is_some() != manifest.instances_head.is_some() {
             return Err(AppError::storage("semantic_manifest_invalid"));
+        }
+        // Only a validated depth-one head (ordinal zero, no previous page)
+        // has no intervening await. Recheck after reading any parents.
+        if let Some(head) = &manifest.semantic_head
+            && head.depth != 1
+        {
+            self.get_semantic_prefix_node(manifest, head).await?;
         }
         let encoded = serde_json::to_vec(manifest)
             .map_err(|_| AppError::internal("semantic_manifest_encode"))?;
@@ -381,6 +388,7 @@ mod exact_read_tests {
     struct ObservedStore {
         inner: InMemory,
         gets: Mutex<Vec<String>>,
+        delete_on_get: Mutex<Option<(Path, Path)>>,
         heads: AtomicUsize,
         next_payload: Mutex<Option<object_store::GetResultPayload>>,
         lists: AtomicUsize,
@@ -443,6 +451,14 @@ mod exact_read_tests {
             }
             let head = opts.head;
             let mut result = self.inner.get_opts(path, opts).await?;
+            let deletion = self
+                .delete_on_get
+                .lock()
+                .unwrap()
+                .take_if(|pair| !head && pair.0 == *path);
+            if let Some((_, target)) = deletion {
+                self.inner.delete(&target).await?;
+            }
             if !head && let Some(payload) = self.next_payload.lock().unwrap().take() {
                 result.payload = payload;
             }
@@ -766,6 +782,54 @@ mod exact_read_tests {
         assert_eq!(counts(), (2, 1));
         assert!(publish().await.is_err());
         assert_eq!(counts(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn manifest_rechecks_the_head_if_it_disappears_during_a_parent_read() {
+        let store = Arc::new(ObservedStore::default());
+        let mut archive = super::super::tests::memory_store();
+        archive.inner = store.clone();
+        let tenant = Uuid::now_v7();
+        let prepared = archive
+            .prepare_session_body_streamed(
+                tenant,
+                Uuid::now_v7(),
+                crate::conversation::ConversationHints::default(),
+                r#"inline-json:{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}"#.into(),
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.nodes.len(), 2);
+        let manifest = archive
+            .get_semantic_manifest_streamed(tenant, &prepared.publication.manifest)
+            .await
+            .unwrap();
+        let node = |hash: &str| format!("tenants/{tenant}/semantic/v2/nodes/{hash}.json");
+        let parent = node(&prepared.nodes[0].node_hash);
+        let head = node(&prepared.nodes[1].node_hash);
+        store.gets.lock().unwrap().clear();
+        store.puts.store(0, Ordering::SeqCst);
+        *store.delete_on_get.lock().unwrap() =
+            Some((Path::from(parent.as_str()), Path::from(head.as_str())));
+        let error = archive
+            .prepare_semantic_manifest(&manifest)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, AppError::Storage { code: "object_storage_failed", facts }
+            if facts.kind == Some("not_found"))
+        );
+        assert!(
+            store
+                .gets
+                .lock()
+                .unwrap()
+                .ends_with(&[head.clone(), parent, head])
+        );
+        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
