@@ -1007,7 +1007,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         7,
         "migration replay retains all facts"
     );
-    verify_reported_weeks(db, tenant, tenant_id, accepted_value).await;
+    verify_reported_weeks(db, tenant, tenant_id, accepted_value, reset).await;
 }
 
 async fn verify_reported_weeks(
@@ -1015,11 +1015,13 @@ async fn verify_reported_weeks(
     tenant: &str,
     tenant_id: Uuid,
     mut sample: RoutingQuotaObservation,
+    billed_end: i64,
 ) {
     let end = unix_millis() - 3_600_000;
+    let previous_end = billed_end - 86_400_000;
     let mut tx = db.begin_write_transaction().await.unwrap();
-    // A new reset appears before the old one is due. All neighboring
-    // windows are still open and outside the requested reset range.
+    // A new reset appears before the old one is due. The open neighbors
+    // are outside the requested reset range.
     for (id, reset, seen, left) in [
         ("changed", end, end - 120_000, 0.42),
         ("changed", end, end - 60_000, 0.28),
@@ -1029,6 +1031,10 @@ async fn verify_reported_weeks(
         ("missing", end, end - 1, 0.59),
         ("gap", end, end - 1, 0.25),
         ("gap", end + 604_801_000, end + 1_000, 0.63),
+        // The previous week overlaps; the next starts exactly at the billed boundary.
+        ("billed", previous_end, previous_end - 1, 0.31),
+        ("billed", billed_end, billed_end - 1, 0.24),
+        ("billed", billed_end + 604_800_000, billed_end, 0.93),
     ] {
         sample.started_at = seen - 1;
         sample.observed_at = seen;
@@ -1061,4 +1067,20 @@ async fn verify_reported_weeks(
     for id in ["adjacent", "missing"] {
         assert_eq!(row(id).get("weekly_discontinuity"), Some(&json!(null)));
     }
+    let billed = db
+        .quota_history(tenant, &[sample.account_id], billed_end, billed_end + 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r["window_id"] == "billed")
+        .unwrap();
+    assert_eq!(billed["weekly_discontinuity"], "overlap");
+    // Keep the overlapping usage, but exclude the 8 micro-USD at the boundary.
+    assert_eq!(
+        billed["costs"],
+        json!([
+            {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
+            {"model":"example","currency":"USD","requests":6,"cost_micros":47}
+        ])
+    );
 }
