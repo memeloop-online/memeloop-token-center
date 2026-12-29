@@ -3,12 +3,13 @@ import test from 'node:test';
 import { sharedRouteAccounts } from '../src/operator/sharedRouteAccounts.js';
 import type { ModelRouteView, ProviderType, UpstreamAccount } from '../src/types.js';
 
-const route = {
+const route: ModelRouteView = {
   id: 'source', enabled: true, tenant_external_id: 'alpha', tenant_id: 'a',
   public_model: 'shared', upstream_model: 'default-model', protocol: 'anthropic',
+  priority: 0, created_at: 1, updated_at: 1, grant_revision: 1,
   upstream_account_ids: ['direct', 'excluded'], candidate_upstream_account_ids: ['direct', 'group'],
   upstream_models_by_account: { direct: 'account-model', excluded: 'excluded-model', group: 'not-direct' },
-} as ModelRouteView;
+};
 const account = (id: string, overrides: Partial<UpstreamAccount> = {}) => ({
   id, name: id, tenant_external_id: 'alpha', tenant_id: 'a', driver: 'example', status: 'active', ...overrides,
 }) as UpstreamAccount;
