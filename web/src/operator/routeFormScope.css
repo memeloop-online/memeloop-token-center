@@ -3,3 +3,6 @@
 .route-protocol-heading > label { margin: 0; }
 .route-scope-item { display: block; overflow-wrap: anywhere; }
 .route-scope-item + .route-scope-item { margin-top: 4px; }
+.shared-route-account { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 12px; overflow-wrap: anywhere; }
+.shared-route-account .fui-Select { min-width: 0; max-width: 100%; }
+.shared-route-account .fui-Button { justify-self: start; max-width: 100%; }
