@@ -221,6 +221,14 @@ pub(super) async fn write_metered_request_fact_in_transaction(
     if !audio {
         return Ok(());
     }
+    write_audio_dimensions(transaction, request_id, direction).await
+}
+
+async fn write_audio_dimensions(
+    transaction: &mut Transaction<'_, Any>,
+    request_id: &str,
+    direction: i64,
+) -> Result<(), AppError> {
     for (table, bucket_column, divisor) in [
         (
             "generation_usage_dimensions_hourly",
@@ -313,11 +321,19 @@ async fn update_metered_request_analysis_in_transaction(
 }
 
 fn postgres_analysis_sql(project_session_rollups: bool) -> String {
+    let (steps, daily) = postgres_analysis_steps(project_session_rollups.then_some("fact"));
+    format!(
+        "WITH fact AS MATERIALIZED (SELECT * FROM request_stats_facts WHERE request_id=$1),
+              {steps} {daily}"
+    )
+}
+
+fn postgres_analysis_steps(session_source: Option<&'static str>) -> (String, String) {
     // Consume each prior RETURNING row to preserve the lock order for both
     // addition and reversal: session totals/hour/day, then analysis hour/day.
-    let (session, source) = if project_session_rollups {
+    let (session, source) = if let Some(first) = session_source {
         let [totals, hour, day] = super::super::session_rollup::session_rollup_sql([
-            "fact",
+            first,
             "fact CROSS JOIN session_totals",
             "fact CROSS JOIN session_hour",
         ]);
@@ -339,10 +355,7 @@ fn postgres_analysis_sql(project_session_rollups: bool) -> String {
         86_400_000,
         "fact CROSS JOIN hourly AS done(written_protocol)",
     );
-    format!(
-        "WITH fact AS MATERIALIZED (SELECT * FROM request_stats_facts WHERE request_id=$1),
-              {session} hourly AS ({hourly}) {daily}"
-    )
+    (format!("{session} hourly AS ({hourly})"), daily)
 }
 
 fn analysis_sql(table: &str, bucket_column: &str, divisor: i64, source: &str) -> String {

@@ -240,6 +240,53 @@ static BUCKETS: LazyLock<[Bucket; 2]> = LazyLock::new(|| {
     ]
 });
 
+fn postgres_append_steps(projection: &str) -> (String, &'static str) {
+    let [usage, request] = &*BUCKETS;
+    (
+        format!(
+            "contribution AS MATERIALIZED ({projection}),
+             usage_written AS ({} RETURNING 1 AS written)",
+            usage.append_shared
+        ),
+        request.append_shared.as_str(),
+    )
+}
+
+pub(in crate::db::requests) async fn append_terminal(
+    tx: &mut Transaction<'_, Any>,
+    id: &str,
+) -> Result<(), AppError> {
+    if tx.as_mut().backend_name() != "PostgreSQL" {
+        apply(tx, id).await?;
+        return super::write_metered_request_fact_in_transaction(tx, id, true, 1).await;
+    }
+    // The inserted fact is already fenced by this transaction. Chain the
+    // existing upserts through RETURNING, including the day -> session edge.
+    // Count the request bucket independently of the final protocol result.
+    static APPEND: LazyLock<String> = LazyLock::new(|| {
+        let (days, request) = postgres_append_steps(&contribution("fact"));
+        let (analysis, last) =
+            super::postgres_analysis_steps(Some("fact CROSS JOIN request_written"));
+        format!(
+            "WITH fact AS MATERIALIZED (SELECT * FROM request_stats_facts WHERE request_id=$1),
+                  {days}, request_written AS ({request} RETURNING 1 AS written),
+                  {analysis}, analyzed AS ({last})
+             SELECT (SELECT COUNT(*) FROM request_written), (SELECT protocol FROM analyzed)"
+        )
+    });
+    let (written, protocol): (i64, Option<String>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(APPEND.as_str()))
+            .bind(id)
+            .bind(1_i64)
+            .fetch_one(&mut **tx)
+            .await?;
+    require_one(written as u64)?;
+    if protocol.as_deref() == Some("audio-transcription") {
+        super::write_audio_dimensions(tx, id, 1).await?;
+    }
+    Ok(())
+}
+
 pub(in crate::db::requests) async fn apply(
     tx: &mut Transaction<'_, Any>,
     id: &str,
@@ -248,15 +295,8 @@ pub(in crate::db::requests) async fn apply(
         // Consume usage_written before locking the request bucket. A missing
         // fact or suppressed usage write also leaves the final row count zero.
         static APPEND: LazyLock<String> = LazyLock::new(|| {
-            let [usage, request] = &*BUCKETS;
-            format!(
-                "WITH contribution AS MATERIALIZED ({}),
-                      usage_written AS ({} RETURNING 1 AS written)
-                 {}",
-                CONTRIBUTION.as_str(),
-                usage.append_shared,
-                request.append_shared
-            )
+            let (steps, request) = postgres_append_steps(CONTRIBUTION.as_str());
+            format!("WITH {steps} {request}")
         });
         let result = sqlx::query(sqlx::AssertSqlSafe(APPEND.as_str()))
             .bind(id)
@@ -304,9 +344,90 @@ async fn revise(tx: &mut Transaction<'_, Any>, old: &AnyRow, new: &AnyRow) -> Re
 mod tests {
     use super::*;
 
+    async fn terminal_append_contract(tx: &mut Transaction<'_, Any>) {
+        for protocol in ["openai", "audio-transcription"] {
+            let key = Uuid::now_v7().to_string();
+            assert!(matches!(
+                append_terminal(tx, &key).await,
+                Err(AppError::Conflict(_))
+            ));
+            for n in 1..=2 {
+                let id = Uuid::now_v7().to_string();
+                sqlx::query(
+                    "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, session_id,
+                        created_at, model, protocol, status_class, error_code, upstream_account_id,
+                        model_route_id, duration_ms, input_tokens, cached_input_tokens, cache_write_tokens,
+                        output_tokens, currency, cost_micros, generation_units)
+                     VALUES ($1,$2,$2,$2,0,'daily',$3,'success','','','',10,12,3,2,4,'USD',8,7)",
+                )
+                .bind(&id)
+                .bind(&key)
+                .bind(protocol)
+                .execute(&mut **tx)
+                .await
+                .unwrap();
+                if n == 1 {
+                    // A cursor-busy retry rewinds every bucket, not the fact.
+                    sqlx::query("SAVEPOINT before_rollups")
+                        .execute(&mut **tx)
+                        .await
+                        .unwrap();
+                    append_terminal(tx, &id).await.unwrap();
+                    sqlx::query("ROLLBACK TO SAVEPOINT before_rollups")
+                        .execute(&mut **tx)
+                        .await
+                        .unwrap();
+                    sqlx::query("RELEASE SAVEPOINT before_rollups")
+                        .execute(&mut **tx)
+                        .await
+                        .unwrap();
+                }
+                append_terminal(tx, &id).await.unwrap();
+            }
+            let audio = protocol == "audio-transcription";
+            for table in [
+                "usage_daily_aggregates",
+                "request_daily_aggregates",
+                "session_usage_totals",
+                "session_usage_hourly",
+                "session_usage_daily",
+                "usage_analysis_hourly",
+                "usage_analysis_daily",
+            ] {
+                let rows: Vec<(i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT requests, input_tokens, cost_micros FROM {table} WHERE key_id=$1"
+                )))
+                .bind(&key)
+                .fetch_all(&mut **tx)
+                .await
+                .unwrap();
+                let input = if table.ends_with("_aggregates") {
+                    if audio { 0 } else { 24 }
+                } else {
+                    14
+                };
+                assert_eq!(rows, [(2, input, 16)], "{protocol} {table}");
+            }
+            for table in [
+                "generation_usage_dimensions_hourly",
+                "generation_usage_dimensions_daily",
+            ] {
+                let units: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT units FROM {table} WHERE key_id=$1"
+                )))
+                .bind(&key)
+                .fetch_all(&mut **tx)
+                .await
+                .unwrap();
+                assert_eq!(units, if audio { vec![14] } else { vec![] }, "{table}");
+            }
+        }
+    }
+
     async fn revision_contract(database: &Database) {
         database.migrate().await.unwrap();
         let mut tx = database.begin_write_transaction().await.unwrap();
+        terminal_append_contract(&mut tx).await;
         let id = Uuid::now_v7().to_string();
         sqlx::query(
             "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model,

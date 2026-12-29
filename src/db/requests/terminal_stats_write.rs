@@ -1553,16 +1553,17 @@ impl Database {
         // Replacements already acquired both daily tables before session writes.
         if !notification_only && !pruned {
             timings.enter(StatsWriteStage::FactWrite);
-            if !daily_replaced {
-                super::metered_usage_write::daily::apply(&mut transaction, &request_id).await?;
+            if daily_replaced {
+                super::metered_usage_write::write_metered_request_fact_in_transaction(
+                    &mut transaction,
+                    &request_id,
+                    true,
+                    1,
+                )
+                .await?;
+            } else {
+                super::metered_usage_write::daily::append_terminal(&mut transaction, &request_id).await?;
             }
-            super::metered_usage_write::write_metered_request_fact_in_transaction(
-                &mut transaction,
-                &request_id,
-                true,
-                1,
-            )
-            .await?;
         }
         if defer_notification {
             // Keep projected_at NULL: the normal skip-locked queue now owns
