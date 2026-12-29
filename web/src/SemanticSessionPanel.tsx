@@ -13,15 +13,27 @@ function knownRole(value: unknown): value is ConversationMessageListProjection['
   return value === 'user' || value === 'assistant' || value === 'tool' || value === 'agent' || value === 'error';
 }
 
-export function SemanticSessionPanel({ detail, loader, initialRequestId }: { detail: LogicalSessionDetail; loader: SemanticViewLoader; initialRequestId?: string }) {
+type ContextRequest = Pick<LogicalSessionDetail['requests'][number], 'request_id' | 'created_at'> & {
+  model?: string | null;
+  /** Cross-session history identifies the owner of each request individually. */
+  session_id?: string;
+};
+
+export function SemanticSessionPanel({ detail, loader: source, initialRequestId }: {
+  detail: Pick<LogicalSessionDetail, 'session_id' | 'has_more'> & { requests: ContextRequest[] };
+  loader: SemanticViewLoader | ((sessionId: string) => SemanticViewLoader);
+  initialRequestId?: string;
+}) {
   const { locale, t } = useI18n(); const zh = locale.startsWith('zh');
   const requests = detail.requests;
   // The linked request can predate the loaded detail page. Its semantic endpoint
   // is scoped to the session and does not require paging through newer requests.
   const [selection, setRequestId] = useState(initialRequestId ?? requests.at(-1)?.request_id ?? '');
-  const selected = requests.find(request => request.request_id === selection)
-    ?? (selection === initialRequestId ? undefined : requests.at(-1));
+  const selectionIndex = requests.findIndex(request => request.request_id === selection);
+  const selected = requests[selectionIndex] ?? (selection === initialRequestId ? undefined : requests.at(-1));
   const requestId = selected?.request_id ?? initialRequestId ?? '';
+  const sessionId = typeof source === 'function' ? selected?.session_id ?? detail.session_id : detail.session_id;
+  const loader = useMemo(() => typeof source === 'function' ? source(sessionId) : source, [source, sessionId]);
   // Forget an evicted manual selection so loading history cannot resurrect it.
   if (selection !== requestId) setRequestId(requestId);
   const { page: visiblePage, error, loading, refresh, earlier, newer, hasNewer, host } = useSemanticPages(loader, requestId);
@@ -43,17 +55,25 @@ export function SemanticSessionPanel({ detail, loader, initialRequestId }: { det
     if (!knownRole(role)) return [];
     return [{
     messageId: semanticMessageId(revision, instance), turnId: instance.turn_id ?? instance.instance_id,
-    conversationId: detail.session_id, originNodeId: instance.origin, originSequence: instance.ordinal,
+    conversationId: sessionId, originNodeId: instance.origin, originSequence: instance.ordinal,
     lamportClock: instance.ordinal, timestamp: selected?.created_at ?? 0,
     role, content: '', metadata: { instance_id: instance.instance_id, branch_id: instance.branch_id },
-  }]; }), [visibleInstances, revision, detail.session_id, selected]);
+  }]; }), [visibleInstances, revision, sessionId, selected]);
   return <div ref={host}><DataSurface aria-label={zh ? '会话记录' : 'Conversation record'}>
     <FormSection title={zh ? '会话记录' : 'Conversation record'}>
+    {(requests.length > 1 || detail.has_more) && <p className="muted">{t('sessions.contextHint')}</p>}
     <Field label={zh ? '请求上下文' : 'Request context'}><Select value={requestId} onChange={event => setRequestId(event.target.value)}>
       {initialRequestId && !requests.some(request => request.request_id === initialRequestId) && <option value={initialRequestId}>{zh ? '从列表打开的请求' : 'Linked request'}</option>}
-      {requests.map((request, index) => <option key={request.request_id} value={request.request_id}>{t('sessions.timelinePoint', { index: index + 1, time: new Date(request.created_at).toLocaleString(locale) })} · {request.model}</option>)}
+      {requests.map((request, index) => <option key={request.request_id} value={request.request_id}>{t('sessions.timelinePoint', { index: index + 1, time: new Date(request.created_at).toLocaleString(locale) })}{request.model && ` · ${request.model}`}</option>)}
     </Select></Field>
+    {requests.length > 1 && <div className="button-row">
+      <Button appearance="secondary" disabled={selectionIndex <= 0}
+        onClick={() => setRequestId(requests[selectionIndex - 1]!.request_id)}>{t('sessions.previousRequest')}</Button>
+      <Button appearance="secondary" disabled={selectionIndex < 0 || selectionIndex >= requests.length - 1}
+        onClick={() => setRequestId(requests[selectionIndex + 1]!.request_id)}>{t('sessions.nextRequest')}</Button>
+    </div>}
     <Button appearance="secondary" disabled={loading} onClick={() => void refresh()}>{zh ? '刷新会话记录' : 'Refresh conversation'}</Button>
+    {visiblePage?.next_cursor && <p className="muted">{t('sessions.moreMessages')}</p>}
     {visiblePage?.next_cursor && <Button appearance="secondary" disabled={loading} onClick={() => void earlier()}>{zh ? '较早消息' : 'Earlier messages'}</Button>}
     {hasNewer && <Button appearance="secondary" disabled={loading} onClick={() => void newer()}>{zh ? '较新消息' : 'Newer messages'}</Button>}
     <Button appearance="secondary" disabled={exporting || visiblePage?.status !== 'published'} onClick={() => void exportContext()}>{zh ? '流式导出此上下文' : 'Stream context export'}</Button>
@@ -73,7 +93,7 @@ export function SemanticSessionPanel({ detail, loader, initialRequestId }: { det
     {visiblePage && <SemanticConversationViewer revision={revision} coverage={visiblePage.coverage}
       readOnlyMessage={zh ? '此视图只读' : 'This view is read-only'}
       incompleteMessage={zh ? '语义记录尚未完整发布。' : 'The semantic record is not fully published.'}
-      adapter={{ conversationId: detail.session_id, messages, isRunning: false, isLoading: loading, error,
+      adapter={{ conversationId: sessionId, messages, isRunning: false, isLoading: loading, error,
         residentMessageLimit: 32, residentContentByteLimit: 32 * 64 * 1024, residentRenderRowLimit: 32,
         hasMoreBefore: Boolean(visiblePage.next_cursor), loadMoreBefore: earlier }}
       renderMessageContent={message => {

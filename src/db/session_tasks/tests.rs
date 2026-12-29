@@ -15,6 +15,11 @@ async fn session(
         &json!({"input":[{"role":"user","content":thread.to_string()}]}),
         &ConversationHints {
             session_id: Some(thread.to_string()),
+            labels: [(
+                "mtc_session_identity_source".into(),
+                "header:thread-id".into(),
+            )]
+            .into(),
             ..Default::default()
         },
         Uuid::now_v7(),
@@ -34,6 +39,197 @@ async fn fact(db: &Database, tenant: Uuid, identity: &SessionIdentity, created_a
 }
 
 #[tokio::test]
+async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache() {
+    let db = Database::connect_with_max("sqlite::memory:", 1)
+        .await
+        .unwrap();
+    thread_usage_contract(&db).await;
+}
+
+#[tokio::test]
+async fn postgres_thread_usage_matches_batched_membership() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(fixture.url()).await.unwrap();
+    thread_usage_contract(&db).await;
+    db.close().await;
+    fixture.cleanup().await;
+}
+
+async fn thread_usage_contract(db: &Database) {
+    db.migrate().await.unwrap();
+    let owner = key(db, "thread-usage").await;
+    let sibling = key(db, "thread-usage").await;
+    let foreign = key(db, "foreign-thread-usage").await;
+    let thread = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let pure = session(db, &owner, thread).await;
+    let mixed = session(db, &owner, other).await;
+    session(db, &sibling, thread).await;
+    session(db, &foreign, thread).await;
+    // The cluster's representative ID belongs to another thread. The target
+    // has only metadata and a settled fact, with no body or request record.
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_observations
+         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version,metadata_source,labels_json)
+         VALUES ($1,$2,$3,$4,$5,'{\"context_prefix_v1\":null,\"atom_count\":0}',2,2,'declared',
+                 '{\"mtc_session_identity_source\":\"body:thread_id\"}')",
+    )
+    .bind(Uuid::now_v7().to_string()).bind(mixed.session_id.to_string())
+    .bind(Uuid::now_v7().to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
+    .execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE conversation_key_clusters SET request_count=2 WHERE key_id=$1 AND cluster_id=$2",
+    )
+    .bind(owner.key_id.to_string())
+    .bind(mixed.session_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,session_id,created_at,model,protocol,status_class,
+            error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,currency,cost_micros)
+         SELECT request_id,$1,key_id,cluster_id,created_at*8640000000,'model','openai','success','','','',17,
+            CASE WHEN explicit_session_id=$3 THEN 2435000000 ELSE 999 END,20,6,2,'USD',7
+         FROM conversation_observations WHERE key_id=$2",
+    )
+    .bind(owner.tenant_id.to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
+    .execute(&mut *tx).await.unwrap();
+    for id in [pure.session_id, mixed.session_id] {
+        crate::db::session_rollup::rebuild_request_session_rollup_in_transaction(
+            &mut tx,
+            &owner.tenant_id.to_string(),
+            &owner.key_id.to_string(),
+            &id.to_string(),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let ids = [thread.to_string(), thread.to_string()];
+    let all = db
+        .resolve_session_threads(owner.tenant_id, None, &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(all["thread_usage"].as_array().unwrap().len(), 2);
+    let pending = all["thread_usage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == json!(sibling.key_id))
+        .unwrap();
+    assert_eq!(pending["observed_requests"], 1);
+    assert_eq!(pending["requests"], 0);
+    assert_eq!(pending["last_activity_at"], Value::Null);
+    let sibling_only = db
+        .resolve_session_threads(owner.tenant_id, Some(sibling.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(&sibling_only["thread_usage"][0], pending);
+    let result = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"sessions":[],"thread_usage":[{
+            "key_id":owner.key_id,"explicit_session_id":thread,"clusters":2,"requests":2,
+            "observed_requests":2,"last_activity_at":17_280_000_000_i64,
+            "input_tokens":4_870_000_000_i64,"output_tokens":40,"cached_input_tokens":12,"cache_write_tokens":4
+        }]})
+    );
+    let scoped = &result["thread_usage"][0];
+    assert!(all["thread_usage"].as_array().unwrap().contains(scoped));
+    let batch = db
+        .resolve_session_threads(
+            owner.tenant_id,
+            Some(owner.key_id),
+            &[thread.to_string(), other.to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+    let rows = batch["thread_usage"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(scoped));
+    assert!(
+        rows.iter()
+            .any(|row| row["explicit_session_id"] == json!(other) && row["input_tokens"] == 999)
+    );
+    let hidden = db
+        .resolve_session_threads(owner.tenant_id, Some(foreign.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(hidden["thread_usage"], json!([]));
+    // The other member now carries the very same UUID. Neither a legacy
+    // declaration nor cache affinity may turn its 999 tokens into thread use.
+    for labels in [
+        "{}",
+        r#"{"mtc_session_identity_source":"compatibility_session_header"}"#,
+        r#"{"mtc_session_identity_source":"body:prompt_cache_key"}"#,
+        "{invalid",
+    ] {
+        let update = sqlx::query("UPDATE conversation_observations SET explicit_session_id=$3,labels_json=$4 WHERE key_id=$1 AND cluster_id=$2 AND created_at=1")
+            .bind(owner.key_id.to_string()).bind(mixed.session_id.to_string())
+            .bind(thread.to_string()).bind(labels).execute(&db.pool).await.unwrap();
+        assert_eq!(update.rows_affected(), 1);
+        assert_eq!(
+            db.resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+                .await
+                .unwrap(),
+            result
+        );
+    }
+    // Two confirmed members in the mixed cluster: count both requests but
+    // authorize and count the cluster only once.
+    sqlx::query("UPDATE conversation_observations SET labels_json=$1 WHERE key_id=$2 AND cluster_id=$3 AND created_at=1")
+        .bind(r#"{"mtc_session_identity_source":"body:client_metadata.thread_id"}"#)
+        .bind(owner.key_id.to_string()).bind(mixed.session_id.to_string())
+        .execute(&db.pool).await.unwrap();
+    let expanded = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(expanded["thread_usage"][0]["clusters"], 2);
+    assert_eq!(expanded["thread_usage"][0]["observed_requests"], 3);
+    assert_eq!(expanded["thread_usage"][0]["requests"], 3);
+    assert_eq!(
+        expanded["thread_usage"][0]["input_tokens"],
+        4_870_000_999_i64
+    );
+    sqlx::query("UPDATE conversation_observations SET labels_json='{}' WHERE key_id=$1")
+        .bind(owner.key_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let missing = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(missing["thread_usage"], json!([]));
+    let legacy = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, false)
+        .await
+        .unwrap();
+    assert_eq!(legacy["sessions"].as_array().unwrap().len(), 2);
+
+    // The observation and tenant still match, but the key has lost its link.
+    sqlx::query("DELETE FROM conversation_key_clusters WHERE key_id=$1")
+        .bind(sibling.key_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let unlinked = db
+        .resolve_session_threads(owner.tenant_id, Some(sibling.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(unlinked["thread_usage"], json!([]));
+}
+
+#[tokio::test]
 async fn exact_identity_name_cas_and_manual_priority() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::connect(&format!(
@@ -47,7 +243,7 @@ async fn exact_identity_name_cas_and_manual_priority() {
     let thread = Uuid::now_v7();
     let identity = session(&db, &key, thread).await;
     let resolved = db
-        .resolve_session_threads(key.tenant_id, None, &[thread.to_string()])
+        .resolve_session_threads(key.tenant_id, None, &[thread.to_string()], false)
         .await
         .unwrap();
     assert_eq!(
@@ -150,7 +346,7 @@ async fn exact_identity_name_cas_and_manual_priority() {
         0
     );
     assert_eq!(
-        db.resolve_session_threads(Uuid::now_v7(), None, &[thread.to_string()])
+        db.resolve_session_threads(Uuid::now_v7(), None, &[thread.to_string()], false)
             .await
             .unwrap()["sessions"],
         json!([])
@@ -310,7 +506,7 @@ async fn metadata_batches_exceed_one_hundred_and_retain_unresolved_parents() {
         threads.push(thread.to_string());
     }
     let resolved = db
-        .resolve_session_threads(owner.tenant_id, None, &threads)
+        .resolve_session_threads(owner.tenant_id, None, &threads, false)
         .await
         .unwrap();
     assert_eq!(resolved["sessions"].as_array().unwrap().len(), 101);

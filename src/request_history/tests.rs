@@ -66,6 +66,76 @@ fn append_preparation_bounds_requests_and_deduplicates_exact_rows() {
 }
 
 #[tokio::test]
+async fn thread_usage_splits_only_at_the_encoded_http_limit() {
+    use axum::http::{StatusCode, Uri};
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let received = calls.clone();
+    let key = Uuid::now_v7();
+    let tenant = Uuid::now_v7();
+    let router =
+        axum::Router::new().route(
+            "/",
+            axum::routing::post(move |uri: Uri, body: String| {
+                let received = received.clone();
+                async move {
+                    assert!(body.contains("FINAL PREWHERE"));
+                    let ids = url::form_urlencoded::parse(uri.query().unwrap().as_bytes())
+                        .find_map(|(_, value)| serde_json::from_str::<Vec<Uuid>>(&value).ok())
+                        .unwrap();
+                    let first = ids[0];
+                    let mut log = received.lock().unwrap();
+                    log.push((uri.to_string().len(), ids));
+                    if log.len() == 6 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+                    }
+                    (StatusCode::OK, json!({
+                "explicit_session_id":first,"key_id":key,"clusters":1,"observed_requests":1,
+                "requests":1,"last_activity_at":1,"input_tokens":1,"output_tokens":0,
+                "cached_input_tokens":0,"cache_write_tokens":0
+            }).to_string())
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = ClickHouse::new(
+        reqwest::Client::new(),
+        &endpoint,
+        "default".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    let ids = (1..=2_000).map(Uuid::from_u128).collect::<Vec<_>>();
+    let strings = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let threads = strings.iter().collect::<Vec<_>>();
+    for (size, expected) in [(1, 1), (1000, 1), (2000, 2)] {
+        let rows = client
+            .thread_usage(tenant, Some(key), &threads[..size])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), expected);
+    }
+    assert!(matches!(
+        client.thread_usage(tenant, Some(key), &threads).await,
+        Err(HistoryError::Rejected { status: 503, .. })
+    ));
+    server.abort();
+    let log = calls.lock().unwrap();
+    assert_eq!(log.len(), 6);
+    assert!(
+        log.iter()
+            .all(|(len, _)| endpoint.len() + len < u16::MAX as usize)
+    );
+    assert_eq!(log[0].1, ids[..1]);
+    assert_eq!(log[1].1, ids[..1000]);
+    assert!(log[2].1.iter().chain(&log[3].1).eq(ids.iter()));
+}
+
+#[tokio::test]
 async fn maintenance_retries_only_the_overloaded_read() {
     use axum::http::StatusCode;
     use std::sync::{Arc, Mutex};
@@ -249,6 +319,66 @@ async fn request_history_real_services_acceptance_readonly_reader() {
             .unwrap()
             .revision,
         2
+    );
+    // A terminal-only revision already carries a fact. A later receipt can
+    // also be visible before its nonzero replacement fact is projected.
+    let thread = Uuid::new_v4().to_string();
+    let cluster = Uuid::new_v4();
+    snapshot.identity.request_id = Uuid::new_v4();
+    for (revision, state, completed, input, projected, count) in [
+        (1, "unknown", None, 0, 0, 0),
+        (2, "pending", None, 0, 0, 0),
+        (3, "applied", Some(2), 5, 0, 0),
+        (4, "applied", Some(2), 5, 5, 1),
+        (5, "applied", Some(2), 0, 0, 1),
+    ] {
+        snapshot.revision = revision;
+        snapshot.payload = Some(json!({
+            "session_context":{"session_id":cluster}, "input_tokens":input,
+            "completed_at":completed, "operational_terminal":{"financial_state":state},
+        }));
+        snapshot.read_model = json!({
+            "structure":{"session_id":thread},
+            "execution":{"source":"declared","labels":{"mtc_session_identity_source":"body:thread_id"}},
+            "fact":{"settled_fact":true, "input_tokens":projected, "output_tokens":0, "cost_micros":0}
+        });
+        writer
+            .append(std::slice::from_ref(&snapshot))
+            .await
+            .unwrap();
+        let rows = reader
+            .thread_usage(
+                snapshot.identity.tenant_id,
+                Some(snapshot.identity.key_id),
+                &[&thread],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].observed_requests, 1);
+        assert_eq!(rows[0].requests, count);
+        assert_eq!(rows[0].input_tokens, projected);
+        assert_eq!(rows[0].last_activity_at, (count == 1).then_some(1));
+    }
+    // A later revision can invalidate the original thread provenance. It
+    // must win before filtering, even when the explicit ID remains identical.
+    snapshot.revision += 1;
+    snapshot.read_model["execution"]["labels"]["mtc_session_identity_source"] =
+        json!("body:prompt_cache_key");
+    writer
+        .append(std::slice::from_ref(&snapshot))
+        .await
+        .unwrap();
+    assert!(
+        reader
+            .thread_usage(
+                snapshot.identity.tenant_id,
+                Some(snapshot.identity.key_id),
+                &[&thread]
+            )
+            .await
+            .unwrap()
+            .is_empty()
     );
     admin(format!("DROP USER {user}")).await;
 }

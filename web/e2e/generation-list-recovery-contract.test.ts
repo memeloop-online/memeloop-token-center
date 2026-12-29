@@ -2,18 +2,16 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { useFixtureAddress } from './support/isolated-vite-server.js';
+import { useBrowserFixture } from './support/fixture-origin.js';
 
-const fixtureAddress = useFixtureAddress('e2e/fixtures/generation-list.html', '/e2e/fixtures/generation-list.tsx');
+const fixture = useBrowserFixture('generation-list', async () => {
+  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
+  return existsSync(executablePath) ? executablePath : undefined;
+});
 
 test('generation refresh distinguishes failure, loading and recovered empty data', { timeout: 30_000 }, async context => {
-  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
-  if (!existsSync(executablePath)) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
-    return context.skip('Chromium runtime is required');
-  }
-  const address = fixtureAddress();
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const { browser, origin } = fixture();
+  if (!browser) return context.skip('Chromium runtime is required');
   const runningJob = {
     job_id: '019f0000-0000-7000-8000-0000000000b2',
     created_at: 1_700_000_000_000,
@@ -33,8 +31,8 @@ test('generation refresh distinguishes failure, loading and recovered empty data
     assets: [],
   };
   const cancelledJob = { ...runningJob, status: 'cancelled', can_cancel: false, completed_at: 1_700_000_100_000 };
+  const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
   try {
-    const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     let phase: 'fail' | 'recover' | 'job' = 'fail';
     let release: (() => void) | undefined;
@@ -66,7 +64,7 @@ test('generation refresh distinguishes failure, loading and recovered empty data
       assert.equal(route.request().method(), 'DELETE', 'the only per-job call is the cancellation');
       return route.fulfill({ json: cancelledJob });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/generation-list.html`);
+    await page.goto(`${origin}/e2e/fixtures/generation-list.html`);
     await page.getByRole('alert').waitFor();
     assert.equal(await page.getByText('No generation jobs', { exact: true }).count(), 0, 'failed initial load must not claim an empty result');
     phase = 'recover';
@@ -93,5 +91,5 @@ test('generation refresh distinguishes failure, loading and recovered empty data
     assert.equal(await row.getByText('Cancelled', { exact: true }).count(), 1, 'a stale read must not overwrite the settled cancellation');
     assert.equal(await row.getByText('Running', { exact: true }).count(), 0, 'the job must not regress to its pre-cancellation status');
     await page.getByText('The job was cancelled and its reservation was refunded.').waitFor();
-  } finally { await browser.close(); }
+  } finally { await page.close(); }
 });

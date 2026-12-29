@@ -2,7 +2,9 @@ import { activateOperatorFixtureSession } from '../support/operator-session-fixt
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import { registerOperatorSessionWrites, setOperatorSessionWrites } from '../../src/api';
 import { I18nProvider, useI18n } from '../../src/i18n';
+import { ServiceStatusNotice } from '../../src/app/ServiceStatusNotice';
 import { MtcFluentProvider } from '../../src/design-system';
 import { CredentialsPage, ServiceCredentialsPage } from '../../src/operator/pages/ManagementPages';
 import keyCreateSchema from '../../../schemas/key-create.schema.json';
@@ -42,10 +44,15 @@ declare global {
     releaseServiceDirectoryPage: (status: number) => void;
     releaseClientListPage: () => void;
     releaseCredentialValueSave: (status: number) => void;
+    confirmClientSession: () => void;
+    clientCreateKeys: (string | null)[];
+    firstClientSignal?: AbortSignal | null;
+    releaseClientIssue: () => void;
   }
 }
 
 const parameters = new URLSearchParams(location.search);
+const lastFailureAt = Math.floor(Date.now() / 1000) - 1;
 const scenario = (parameters.get('scenario') ?? 'all-tenants') as Scenario;
 const initialTenant = scenario === 'all-tenants' ? '' : scenario === 'client-lifecycle' ? 'default' : 'tenant-a';
 const deletedClientIds = new Set<string>();
@@ -219,6 +226,10 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
   const call = `${url.pathname}${url.search}`;
   const method = init?.method ?? 'GET';
+  if (parameters.has('write-history') && call === '/ui-assets/service-status') {
+    return json({ status: 'ready', checks: { database: 'ok', database_write: 'unknown' },
+      last_database_error: { code: 'database_unavailable', observed_at: lastFailureAt } });
+  }
   window.credentialFixture.calls.push(call);
   window.credentialFixture.requests.push({
     method,
@@ -383,7 +394,18 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     if (url.pathname === '/internal/v1/keys' && method === 'POST') {
       if (parameters.has('duplicate-alias')) return json({ error: { message: 'fixture duplicate alias' } }, 409);
-      return json({ key_id: 'key-created', key: 'mtc_fixture_created' });
+      if (parameters.has('retry-client-create')) {
+        window.clientCreateKeys.push(new Headers(init?.headers).get('Idempotency-Key'));
+        if (window.clientCreateKeys.length === 1) {
+          window.firstClientSignal = init?.signal;
+          // Deliberately allow a complete response to arrive after cancellation.
+          return new Promise<Response>(resolve => {
+            window.releaseClientIssue = () => resolve(json({ key_id: 'key-created', key: 'mtc_fixture_late' }));
+          });
+        }
+        if (window.clientCreateKeys.length === 2) return json({ key_id: 'key-created' }, 201);
+      }
+      return json({ key_id: 'key-created', key: 'mtc_fixture_created' }, 201);
     }
     if (url.pathname === '/internal/v1/keys/key-form/policy' && method === 'PUT') {
       if (parameters.has('fail-client-policy')) return json({ error: { message: 'fixture client policy failed' } }, 503);
@@ -511,6 +533,7 @@ function Fixture() {
   const [tenant, setTenant] = useState(initialTenant);
   const { locale, setLocale } = useI18n();
   if (scenario === 'client-form') return <main style={{ maxWidth: 960, margin: '0 auto', padding: 12 }}>
+    {parameters.has('write-history') && <ServiceStatusNotice />}
     <button data-change-locale type="button" onClick={() => setLocale(locale === 'en' ? 'zh-CN' : 'en')}>Switch language</button>
     {parameters.has('switch-tenant') && <button type="button" onClick={() => setTenant((current) => current === 'tenant-a' ? 'tenant-b' : 'tenant-a')}>Switch tenant</button>}
     {parameters.has('switch-tenant') && <span>Tenant {tenant}</span>}
@@ -531,5 +554,12 @@ function Fixture() {
   </>;
 }
 
-activateOperatorFixtureSession('mts_fixture');
+if (scenario === 'client-form' && parameters.has('retry-client-create')) {
+  window.clientCreateKeys = [];
+  const owner = {};
+  registerOperatorSessionWrites(owner, 'Synthetic operator session is not confirmed');
+  setOperatorSessionWrites(owner, undefined, new Promise<void>(resolve => {
+    window.confirmClientSession = () => { setOperatorSessionWrites(owner, 'mts_fixture'); resolve(); };
+  }));
+} else activateOperatorFixtureSession('mts_fixture');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);

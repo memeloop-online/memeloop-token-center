@@ -333,7 +333,7 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     // Keep both PUTs live, but fence their final SQL handoff from ingress
     // and cancellation writes. One SQLite busy-BEGIN backoff alone consumes
     // the entire drain budget. No database connection is held by these gates.
-    let handoff = fixture
+    let mut handoff = fixture
         .state
         .db
         .saturate_gateway_persistence_for_test()
@@ -410,13 +410,16 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     }
     // Aborting the HTTP observer must not cancel a submitted original
     // upload. Its request-spool writer owns the last carrier segment.
-    drop(handoff);
-    tokio::time::timeout(
+    // Queue only the final SQL handoffs before SQLite's single archive
+    // connection. A 250 ms pool timeout would cost at least 5 s of backoff.
+    drop(handoff.split(1).expect("one archive metadata slot"));
+    let drained = tokio::time::timeout(
         Duration::from_secs(5),
         fixture.state.responses_request_spool.drain_uploads(),
     )
-    .await
-    .unwrap_or_else(|_| {
+    .await;
+    drop(handoff);
+    drained.unwrap_or_else(|_| {
         panic!(
             "original request writers did not drain: {}",
             fixture.state.db.gateway_persistence_metrics()
@@ -509,7 +512,7 @@ async fn executed_response_rejects_memory_without_waiting_or_replaying_upstream(
             if rows.len() == 1 && rows[0].error_code.is_some() {
                 break rows;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(pending_delivery::OBSERVATION_INTERVAL).await;
         }
     })
     .await

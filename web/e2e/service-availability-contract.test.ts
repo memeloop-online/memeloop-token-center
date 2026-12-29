@@ -30,6 +30,7 @@ test('service notice preserves shell, distinguishes dependency failures and hist
         await route.fulfill({ contentType: 'text/html', body: 'Login required' });
       });
       let status = 503;
+      const checkedAt = 1_792_068_060;
       let body: object = { status: 'not_ready', error: { code: 'database_storage_full' } };
       await page.route('**/ui-assets/service-status', async (route) => {
         statusRequests += 1;
@@ -39,7 +40,8 @@ test('service notice preserves shell, distinguishes dependency failures and hist
           await route.fulfill({ status: 302, headers: { location: `${origin}/login-proof` } });
           return;
         }
-        await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+        await route.fulfill({ status, headers: { date: new Date(checkedAt * 1000).toUTCString() },
+          contentType: 'application/json', body: JSON.stringify(body) });
       });
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/service-availability.html`);
       const notice = page.locator('.fui-MessageBar');
@@ -63,7 +65,7 @@ test('service notice preserves shell, distinguishes dependency failures and hist
       await refresh.click();
       await notice.getByText(/temporarily unknown|暂时无法确认服务状态/).waitFor();
       status = 200;
-      body = { status: 'degraded', checks: { database: 'ok', archive: 'failed' } };
+      body = { status: 'degraded', checks: { database: 'ok', database_write: 'recently_verified', archive: 'failed' } };
       await refresh.click();
       await notice.getByText(/archive check failed|归档检查失败/i).waitFor();
       assert.equal(await notice.getAttribute('role'), 'status');
@@ -74,31 +76,45 @@ test('service notice preserves shell, distinguishes dependency failures and hist
       body = { status: 'degraded', checks: { archive: 'ok' } };
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
       await notice.getByText(/temporarily unknown|暂时无法确认服务状态/).waitFor();
-      body = { status: 'ready', checks: { database: 'ok' }, last_database_error: { code: 'database_storage_full', observed_at: 1_792_068_000 } };
+      const history = { code: 'database_storage_full', observed_at: checkedAt - 60 };
+      body = { status: 'ready', checks: { database: 'ok' }, last_database_error: history };
       await refresh.click();
-      await page.waitForFunction(() => /Writes have not been verified|写入尚未验证/.test(document.querySelector('.fui-MessageBar p')?.textContent ?? ''));
-      assert.equal(await notice.locator('p').first().innerText(), locale === 'en'
-        ? 'Database reads are available. Writes have not been verified.' : '数据库可读取，写入尚未验证。');
-      const history = notice.locator('details');
-      const summary = history.locator('summary');
-      const time = history.locator('time');
-      assert.equal(await summary.innerText(), locale === 'en' ? 'Last database failure' : '最近一次数据库故障');
-      assert.equal(await time.isVisible(), false);
-      await summary.focus();
-      await summary.press('Enter');
+      await notice.getByText(/Database reads are working now|当前数据库读取正常/).waitFor();
+      assert.equal(await notice.getAttribute('role'), 'status');
+      assert.match(await notice.innerText(), locale === 'en' ? /check before submitting/i : /避免重复提交/);
+      const time = notice.locator('time');
       await time.waitFor();
-      assert.equal(await time.getAttribute('datetime'), new Date(1_792_068_000_000).toISOString());
-      assert.match(await history.innerText(), locale === 'en' ? /full storage/ : /存储空间已满/);
+      assert.equal(await time.getAttribute('datetime'), new Date(history.observed_at * 1000).toISOString());
+      assert.match(await notice.innerText(), locale === 'en' ? /full storage/ : /存储空间已满/);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true);
-      body = { status: 'ready', last_database_error: { code: 'database_unavailable', observed_at: 1_792_068_000 } };
-      await refresh.click();
-      await page.waitForFunction(() => /read status is unknown|读取状态尚未确认/.test(document.querySelector('.fui-MessageBar p')?.textContent ?? ''));
-      assert.equal(await time.isVisible(), false);
-      await summary.click();
-      assert.match(await history.innerText(), locale === 'en' ? /connection was unavailable/ : /连接不可用/);
-      body = { status: 'ready', checks: { database: 'ok' }, last_database_error: null };
+      body = { status: 'ready', checks: { database: 'ok', database_write: 'recently_verified' }, last_database_error: history };
       await refresh.click();
       await notice.waitFor({ state: 'detached' });
+      status = 503;
+      body = { status: 'not_ready', checks: { database: 'failed', database_write: 'recently_verified' },
+        error: { code: 'database_unavailable' }, last_database_error: history };
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await notice.getByText(/cannot be verified|无法确认数据和权限/).waitFor();
+      assert.equal(await notice.getAttribute('role'), 'alert');
+      // A different replica, or a new incident in the same second, has no such proof.
+      status = 200;
+      body = { status: 'ready', checks: { database: 'ok', database_write: 'unknown' }, last_database_error: history };
+      await refresh.click();
+      await notice.getByText(/Database reads are working now|当前数据库读取正常/).waitFor();
+      assert.equal(await time.isVisible(), true);
+      body = { status: 'ready', checks: { database: 'ok', database_write: 'unknown' },
+        last_database_error: { ...history, observed_at: checkedAt + 1 } };
+      await refresh.click();
+      await notice.getByText(/Time unknown|时间无法确认/).waitFor();
+      assert.equal(await time.count(), 0);
+      body = { status: 'ready', last_database_error: { code: 'database_unavailable', observed_at: history.observed_at + 30 } };
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      await notice.getByText(/read status is unknown|无法确认数据库读取状态/).waitFor();
+      assert.match(await notice.innerText(), locale === 'en' ? /connection was unavailable/ : /连接不可用/);
+      body = { status: 'ready', checks: { database: 'ok' }, last_database_error: { ...history, observed_at: history.observed_at - 600 } };
+      await refresh.click();
+      await notice.waitFor({ state: 'detached' });
+      body = { status: 'ready', checks: { database: 'ok' }, last_database_error: null };
       await page.getByRole('heading', { name: 'Existing application shell' }).waitFor();
       // A valid same-origin session produces ready JSON and a quiet shell.
       // An expired session must show unknown here without following login.
@@ -107,7 +123,7 @@ test('service notice preserves shell, distinguishes dependency failures and hist
       await page.reload();
       await notice.waitFor();
       assert.equal(await notice.locator('p').innerText(), locale === 'en'
-        ? 'Service status is temporarily unknown.' : '暂时无法确认服务状态。');
+        ? 'Service status is temporarily unknown. Refresh the status in a moment.' : '暂时无法确认服务状态。请稍后刷新状态。');
       assert.ok(statusRequests > beforeReload);
       assert.equal(loginRequests, 0, 'status fetch must stop at the authentication redirect');
       await page.getByRole('heading', { name: 'Existing application shell' }).waitFor();

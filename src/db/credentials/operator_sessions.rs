@@ -27,8 +27,12 @@ impl Database {
         payload: &str,
         expires: i64,
     ) -> Result<(), AppError> {
-        sqlx::query("INSERT INTO operator_browser_sessions(token_hash,payload,expires_at) VALUES ($1,$2,$3)")
+        let started = std::time::Instant::now();
+        let inserted = sqlx::query("INSERT INTO operator_browser_sessions(token_hash,payload,expires_at) VALUES ($1,$2,$3)")
             .bind(key).bind(payload).bind(expires).execute(&self.pool).await?;
+        if inserted.rows_affected() == 1 {
+            self.observe_committed_write(started);
+        }
         Ok(())
     }
     pub(crate) async fn read_operator_session(

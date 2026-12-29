@@ -5,15 +5,8 @@ pub(super) fn captured_identity(
     hints: &ConversationHints,
 ) -> Option<CapturedRequestSessionIdentity> {
     let source = hints.labels.get("mtc_session_identity_source");
-    let thread_source = source.is_some_and(|source| {
-        matches!(
-            source.as_str(),
-            "header:thread-id"
-                | "body:client_metadata.thread_id"
-                | "body:metadata.thread_id"
-                | "body:thread_id"
-        )
-    });
+    let thread_source = source
+        .is_some_and(|source| crate::conversation::THREAD_ID_SOURCES.contains(&source.as_str()));
     let declared_source = source.is_some_and(|source| {
         matches!(
             source.as_str(),
@@ -39,9 +32,53 @@ pub(super) fn captured_identity(
     })
 }
 
+/// Projection jobs are transient. Once their ingress hints have expired,
+/// the observation still preserves the original source and explicit ID.
+/// Recover only an evidenced thread, not arbitrary labels or legacy hints.
+pub(super) fn observed_thread(
+    explicit_id: Option<String>,
+    labels_json: Option<&str>,
+) -> Option<CapturedRequestSessionIdentity> {
+    #[derive(serde::Deserialize)]
+    struct ObservedSource {
+        mtc_session_identity_source: String,
+    }
+    let id = explicit_id.filter(|id| !id.is_empty())?;
+    let source: ObservedSource = serde_json::from_str(labels_json?).ok()?;
+    let source = source.mtc_session_identity_source;
+    crate::conversation::THREAD_ID_SOURCES
+        .contains(&source.as_str())
+        .then_some(CapturedRequestSessionIdentity {
+            thread_id: Some(id),
+            source: Some(source),
+            declared_id: None,
+            client_session_id: None,
+            parent_thread_id: None,
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archived_observation_needs_a_thread_source_and_exposes_no_unrelated_labels() {
+        let identity = |labels| observed_thread(Some("thread-A".into()), Some(labels));
+        let persisted = identity(
+            r#"{"mtc_session_identity_source":"header:thread-id","mtc_client_session_id":"private","mtc_parent_thread_id":"other"}"#,
+        )
+        .unwrap();
+        assert_eq!(persisted.thread_id.as_deref(), Some("thread-A"));
+        assert!(persisted.client_session_id.is_none() && persisted.parent_thread_id.is_none());
+        for labels in [
+            "{}",
+            "{",
+            r#"{"mtc_session_identity_source":"compatibility_session_header"}"#,
+            r#"{"mtc_session_identity_source":"body:prompt_cache_key"}"#,
+        ] {
+            assert!(identity(labels).is_none());
+        }
+    }
+
     #[test]
     fn captured_identity_preserves_provenance_without_confirming_shared_sessions() {
         let mut hints = ConversationHints {

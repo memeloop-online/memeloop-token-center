@@ -20,6 +20,7 @@ mod usage;
 pub use clickhouse::ClickHouse;
 pub use contract::*;
 pub use query::*;
+pub(crate) use session_tasks::ThreadUsage;
 
 pub(crate) const READ_MODEL_VERSION: i64 = 6;
 

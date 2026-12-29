@@ -1,36 +1,17 @@
 import assert from 'node:assert/strict';
-import test, { after, before } from 'node:test';
+import test, { before } from 'node:test';
 
-import { chromium, type Browser, type Page } from 'playwright';
-import { localChromiumExecutable } from './support/browser-executable.js';
-import { fixtureOrigin } from './support/fixture-origin.js';
+import type { Browser, Page } from 'playwright';
+import { useBrowserFixture } from './support/fixture-origin.js';
 
 let fixtureUrl: string;
 let browser: Browser | undefined;
-let startup: Promise<unknown> | undefined;
-// Drain both starts before fixtureOrigin's cleanup, even if the setup hook times out.
-after(async () => {
-  await startup;
-  await browser?.close();
+const fixture = useBrowserFixture('route-loading');
+before(() => {
+  const ready = fixture();
+  browser = ready.browser;
+  fixtureUrl = `${ready.origin}/e2e/fixtures/route-loading.html`;
 });
-const getOrigin = fixtureOrigin(['route-loading']);
-
-async function launchChromium() {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath && process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the route loading CI gate');
-  if (executablePath) browser = await chromium.launch({ executablePath, headless: true, timeout: 30_000 });
-}
-
-before(async () => {
-  // Share only the process. Start it alongside Vite in the existing setup
-  // budget; each browser.newPage() still creates a fresh isolated context.
-  const pending = Promise.allSettled([getOrigin(), launchChromium()]);
-  startup = pending;
-  const [origin, launch] = await pending;
-  if (origin.status === 'rejected') throw origin.reason;
-  if (launch.status === 'rejected') throw launch.reason;
-  fixtureUrl = `${origin.value}/e2e/fixtures/route-loading.html`;
-}, { timeout: 30_000 });
 
 declare global {
   interface Window {

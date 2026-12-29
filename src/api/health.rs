@@ -5,6 +5,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(6);
 
 async fn check_database_readiness(
     database: &crate::db::Database,
+    serve: &crate::db::Database,
     progress: &crate::db::DatabaseReadinessProgress,
 ) -> (
     Result<Result<(), crate::db::DatabaseReadinessError>, tokio::time::error::Elapsed>,
@@ -12,6 +13,11 @@ async fn check_database_readiness(
 ) {
     let result =
         tokio::time::timeout(CHECK_TIMEOUT, database.readiness_check_observed(progress)).await;
+    if !matches!(result, Ok(Ok(()))) {
+        // The probe can use the observation pool, but service-status reports
+        // writes committed through the serving pool, including after a timeout.
+        serve.invalidate_write_evidence();
+    }
     (result, progress.snapshot(database))
 }
 
@@ -118,7 +124,7 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
                 observation.as_ref()
             };
             let ((database, snapshot), archive) = tokio::join!(
-                check_database_readiness(database, &progress),
+                check_database_readiness(database, &serve, &progress),
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
                     async {
@@ -522,6 +528,12 @@ mod tests {
         );
         let database = Database::connect_with_max(&database_url, 1).await.unwrap();
         database.migrate().await.unwrap();
+        let serve = Database::connect_with_max(&database_url, 1).await.unwrap();
+        serve
+            .save_operator_session("before", "{}", i64::MAX)
+            .await
+            .unwrap();
+        assert!(serve.last_confirmed_write().is_some());
         for (stage, expected_stage) in [
             (DatabaseReadinessStage::Ping, "ping"),
             (DatabaseReadinessStage::Schema, "schema"),
@@ -540,9 +552,10 @@ mod tests {
                 progress.stalled_at = Some((stage, phase));
                 let progress = std::sync::Arc::new(progress);
                 let check_database = database.clone();
+                let check_serve = serve.clone();
                 let check_progress = progress.clone();
                 let check = tokio::spawn(async move {
-                    check_database_readiness(&check_database, &check_progress).await
+                    check_database_readiness(&check_database, &check_serve, &check_progress).await
                 });
                 tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
                     .await
@@ -557,6 +570,7 @@ mod tests {
                     result.is_err(),
                     "outer timeout must cancel the pending check"
                 );
+                assert!(serve.last_confirmed_write().is_none());
                 assert_eq!(snapshot.stage, expected_stage);
                 assert_eq!(snapshot.phase, expected_phase);
                 assert!((6000..7000).contains(&snapshot.elapsed_ms));
@@ -575,13 +589,22 @@ mod tests {
             }
         }
         let progress = DatabaseReadinessProgress::new();
-        let (result, snapshot) = check_database_readiness(&database, &progress).await;
+        let (result, snapshot) = check_database_readiness(&database, &serve, &progress).await;
         assert!(
             matches!(result, Ok(Ok(()))),
             "cancelled checks release their connections"
         );
         assert_eq!(snapshot.stage, "archive_shape");
         assert_eq!(snapshot.phase, "query");
+        assert!(
+            serve.last_confirmed_write().is_none(),
+            "read recovery is not a write"
+        );
+        serve
+            .save_operator_session("after", "{}", i64::MAX)
+            .await
+            .unwrap();
+        assert!(serve.last_confirmed_write().is_some());
     }
 
     #[derive(Clone, Default)]
@@ -628,7 +651,7 @@ mod tests {
         let check_database = database.clone();
         let check_progress = progress.clone();
         let check = tokio::spawn(async move {
-            check_database_readiness(&check_database, &check_progress).await
+            check_database_readiness(&check_database, &check_database, &check_progress).await
         });
         tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
             .await

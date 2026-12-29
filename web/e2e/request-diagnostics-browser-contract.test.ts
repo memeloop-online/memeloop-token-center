@@ -1,35 +1,21 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { chromium, type Page } from 'playwright';
-import { useFixtureAddress } from './support/isolated-vite-server.js';
+import type { Page } from 'playwright';
+import { useBrowserFixture } from './support/fixture-origin.js';
 import { revealWindowedTableRow } from './support/windowed-table.js';
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
-const fixtureAddress = useFixtureAddress('e2e/fixtures/request-diagnostics.html', '/e2e/fixtures/request-diagnostics.tsx');
+const getFixture = useBrowserFixture('request-diagnostics');
 const artifactRoot = join(webRoot, 'e2e-artifacts', 'request-diagnostics');
 const stepTimeout = 5_000;
 const requestId = '5a3bc0cc-8d47-4cee-9b5e-2581f8d99d13';
 const sessionId = '726d4c8a-6641-4cb3-98bf-b21a64e4208f';
 const upstreamId = 'e82ea007-9b7f-4be9-bf18-6829426a94e5';
 const routeId = 'a75fc2f6-e145-4596-bc94-9736271c6d7e';
-
-async function localChromiumExecutable() {
-  const defaultExecutable = chromium.executablePath();
-  if (existsSync(defaultExecutable)) return defaultExecutable;
-  const workspaceUserCache = fileURLToPath(new URL('../../../../.cache/ms-playwright', import.meta.url));
-  const installations = await readdir(workspaceUserCache, { withFileTypes: true }).catch(() => []);
-  for (const installation of installations) {
-    if (!installation.isDirectory() || !installation.name.startsWith('chromium-')) continue;
-    const executable = join(workspaceUserCache, installation.name, 'chrome-linux64', 'chrome');
-    if (existsSync(executable)) return executable;
-  }
-  return undefined;
-}
 
 async function stage<T>(name: string, action: () => Promise<T>, history: string[], current: { value: string }) {
   current.value = name;
@@ -58,14 +44,9 @@ async function fixtureDiagnostics(page: Page | undefined, phase: string, history
   return { phase, history, pageErrors, consoleErrors, layout };
 }
 
-test('Request diagnostics remain copyable, session-linked, and contained on narrow light and dark surfaces', { timeout: 60_000 }, async () => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the request diagnostics browser gate');
-    return test.skip('a local Chromium runtime is required for request diagnostics layout assertions');
-  }
-  const address = fixtureAddress();
-  const browser = await chromium.launch({ executablePath, headless: true });
+test('Request diagnostics remain copyable, session-linked, and contained on narrow light and dark surfaces', { timeout: 60_000 }, async t => {
+  const { browser, origin } = getFixture();
+  if (!browser) return t.skip('a local Chromium runtime is required for request diagnostics layout assertions');
   const context = await browser.newContext({ hasTouch: true });
   const history: string[] = [];
   const current = { value: 'create browser context' };
@@ -73,7 +54,6 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
   const consoleErrors: string[] = [];
   let page: Page | undefined;
   try {
-    const origin = `http://127.0.0.1:${address.port}`;
     await stage('grant clipboard permissions', () => context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin }), history, current);
     page = await stage('create fixture page', () => context.newPage(), history, current);
     page.setDefaultTimeout(stepTimeout);
@@ -156,6 +136,12 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.match(await metadata.innerText(), new RegExp(upstreamId));
     await metadata.getByRole('button', { name: 'Copy Final upstream ID', exact: true }).click();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), upstreamId, 'supplemental upstream ID remains copyable');
+    await page.keyboard.press('Escape');
+    await recordedDiagnostics.getByRole('button', { name: 'Session details · Details', exact: true }).click();
+    await metadata.getByText(sessionId, { exact: true }).waitFor();
+    await metadata.getByText('shared-client-fixture', { exact: true }).waitFor();
+    await metadata.getByRole('button', { name: 'Copy Client thread ID', exact: true }).click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'codex-thread-fixture');
     await page.keyboard.press('Escape');
     const modelMetadata = recordedDiagnostics.getByRole('button', { name: /fixture-long-model-name.*Details/ });
     await modelMetadata.focus();
@@ -365,6 +351,5 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     throw reason;
   } finally {
     await context.close();
-    await browser.close();
   }
 });

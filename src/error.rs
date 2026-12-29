@@ -2054,7 +2054,14 @@ pub enum DatabaseFailure {
     Unavailable,
 }
 
-static LAST_DATABASE_FAILURE: std::sync::Mutex<Option<(DatabaseFailure, u64)>> =
+#[derive(Clone, Copy)]
+struct DatabaseIncident {
+    failure: DatabaseFailure,
+    observed_at: u64,
+    observed: std::time::Instant,
+}
+
+static LAST_DATABASE_FAILURE: std::sync::Mutex<Option<DatabaseIncident>> =
     std::sync::Mutex::new(None);
 
 impl DatabaseFailure {
@@ -2089,15 +2096,24 @@ impl DatabaseFailure {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if let Ok(mut last) = LAST_DATABASE_FAILURE.lock() {
-            *last = Some((self, observed_at));
-        }
+        let mut last = LAST_DATABASE_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *last = Some(DatabaseIncident {
+            failure: self,
+            observed_at,
+            observed: std::time::Instant::now(),
+        });
     }
 
-    pub(crate) fn last_observed() -> Option<serde_json::Value> {
-        let last = LAST_DATABASE_FAILURE.lock().ok()?;
-        let (failure, observed_at) = (*last)?;
-        Some(json!({"code": failure.code(), "observed_at": observed_at}))
+    pub(crate) fn last_observed() -> Option<(std::time::Instant, serde_json::Value)> {
+        let last = (*LAST_DATABASE_FAILURE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()))?;
+        Some((
+            last.observed,
+            json!({"code": last.failure.code(), "observed_at": last.observed_at}),
+        ))
     }
 }
 

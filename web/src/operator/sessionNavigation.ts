@@ -1,8 +1,10 @@
 import type { TypedFilterAst } from '../types.js';
+import type { ThreadOrigin } from '../sessionThread.js';
 
 export interface SessionRequestOrigin {
   route: 'overview' | 'requests';
   requestId?: string;
+  thread?: ThreadOrigin;
   filters?: TypedFilterAst;
   openDetail?: boolean;
   scrollY: number;

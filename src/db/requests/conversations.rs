@@ -17,6 +17,7 @@ fn compaction_or_branch_relation(
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use super::super::*;
 
@@ -61,6 +62,7 @@ pub(crate) struct ArchiveWriters {
     locks: archive_retry::ArchiveWriters,
     // Per-database hints only. Losing a cursor just restarts the ordered scan.
     scans: std::sync::Mutex<[ClaimScan; 5]>,
+    isolated_claims_left: AtomicUsize,
 }
 
 // Count actual visits to each lane, not global turns: the weighted schedule
@@ -146,6 +148,22 @@ fn recent_claim_page(resume: bool, revisit: bool, update: &str) -> String {
 pub(in crate::db) const SESSION_CLAIM_ORDER: &str = "( CASE WHEN lease_owner = 'session-body-rebuild'::text THEN observed_at ELSE COALESCE(terminal_lease_expires_at, NULLIF(lease_expires_at, '9223372036854775807'::bigint), observed_at) END), observed_at, request_id";
 
 const CLAIM_PAGE_MIN: i64 = 128;
+
+// LIMIT and SKIP LOCKED don't bound page reads. Match the exact rebuild
+// claim's statement budget, without overriding a shorter deployment timeout.
+async fn bound_archive_claim_pages(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT set_config('statement_timeout', $1, true)
+         WHERE current_setting('statement_timeout')::interval
+               NOT BETWEEN interval '1ms' AND $1::text::interval",
+    )
+    .bind("3s")
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 fn due_claim_page(index: usize, lane: &str, resume: bool, revisit: bool, update: &str) -> String {
     // Only retry and rebuild have matching partial indexes. In particular,
@@ -1237,10 +1255,31 @@ impl Database {
                 .to_owned(),
             format!("{ordinary} AND attempts = 0 AND ({LEGACY_TERMINAL_BODY})"),
         ];
-        let lanes = projection_lane_budgets(limit, turn);
+        let paged = worker && matches!(self.backend, DatabaseBackend::PostgreSql);
+        let lane_count = predicates.len() + 1; // including overflow
+        let isolated = if paged && limit > 0 {
+            bound_archive_claim_pages(&mut transaction).await?;
+            self.archive_writers
+                .isolated_claims_left
+                .fetch_update(Relaxed, Relaxed, |left| left.checked_sub(1))
+                .ok()
+                .map(|left| lane_count - left)
+        } else {
+            None
+        };
+        // One slow page aborts the entire batch. Give each lane one small
+        // transaction on subsequent polls, even if the same page times out
+        // again. This schedule is independent of the commit-only cursors.
+        let lanes = if let Some(index) = isolated {
+            vec![(index, 1)]
+        } else {
+            let mut lanes = projection_lane_budgets(limit, turn);
+            lanes.push((predicates.len(), limit));
+            lanes
+        };
         let mut rows = Vec::new();
         let mut advances = Vec::new();
-        for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
+        for (index, lane_budget) in lanes {
             let index = if !worker && index == 3 { 0 } else { index };
             let lane = predicates.get(index).map_or("1 = 1", String::as_str);
             let recent = index == 3;
@@ -1258,7 +1297,6 @@ impl Database {
             if budget == 0 {
                 continue;
             }
-            let paged = worker && matches!(self.backend, DatabaseBackend::PostgreSql);
             let window = if paged {
                 "AND request_id = ANY(ARRAY(SELECT request_id FROM page))".to_owned()
             } else if recent {
@@ -1330,6 +1368,8 @@ impl Database {
                     .bind(remaining);
                 if paged {
                     if !recent {
+                        // Isolation limits leases, not how far a healthy lane
+                        // can advance past an ineligible prefix in one poll.
                         query = query.bind(budget.max(CLAIM_PAGE_MIN));
                     }
                     for key in cursor
@@ -1344,7 +1384,28 @@ impl Database {
                 }
                 let before = rows.len();
                 let mut next = None;
-                for row in query.fetch_all(&mut *transaction).await? {
+                let page = query
+                    .fetch_all(&mut *transaction)
+                    .await
+                    .inspect_err(|error| {
+                        let kind = crate::error::sqlx_error_kind(error);
+                        if paged && matches!(kind, "query_cancelled" | "lock_unavailable") {
+                            if isolated.is_none() {
+                                let _ = self
+                                    .archive_writers
+                                    .isolated_claims_left
+                                    .compare_exchange(0, lane_count, Relaxed, Relaxed);
+                            }
+                            tracing::warn!(
+                                lane = index,
+                                revisit,
+                                isolated = isolated.is_some(),
+                                kind,
+                                "conversation archive claim page interrupted"
+                            );
+                        }
+                    })?;
+                for row in page {
                     if paged && let Some(due) = row.try_get::<Option<i64>, _>("cursor_due")? {
                         next = Some(ClaimCursor {
                             due,

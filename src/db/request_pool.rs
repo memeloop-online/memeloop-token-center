@@ -18,10 +18,17 @@ use sqlx::{
 
 use super::{DatabaseBackend, request_connection::RequestConnection};
 
+#[derive(Default)]
+struct WriteEvidence {
+    confirmed: Option<std::time::Instant>,
+    invalidated: Option<std::time::Instant>,
+}
+
 /// In-process phase counters; no SQL, body data or connection URL is retained.
 #[derive(Default)]
 pub(super) struct PoolDiagnostics {
     pub(super) label: &'static str,
+    write_evidence: std::sync::Mutex<WriteEvidence>,
     waiters: AtomicUsize,
     wait_epoch: std::sync::OnceLock<tokio::time::Instant>,
     reported_window: AtomicU64,
@@ -40,6 +47,39 @@ pub(super) struct PoolDiagnostics {
     begin_completed: AtomicU64,
     begin_failed: AtomicU64,
     begin_cancelled: AtomicU64,
+}
+
+impl super::Database {
+    // Only callers that know a durable mutation committed may publish evidence.
+    // Never hold up a request for diagnostics. Use the start as a lower bound:
+    // an operation overlapping an incident cannot prove subsequent recovery.
+    pub(super) fn observe_committed_write(&self, started: std::time::Instant) {
+        if let Ok(mut evidence) = self.pool.diagnostics.write_evidence.try_lock() {
+            evidence.confirmed = evidence.confirmed.max(Some(started));
+        }
+    }
+
+    // A readiness timeout need not produce a driver error. Keep a fence rather
+    // than clearing a value that a still-in-flight older write could republish.
+    pub(crate) fn invalidate_write_evidence(&self) {
+        let mut evidence = self
+            .pool
+            .diagnostics
+            .write_evidence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        evidence.invalidated = evidence
+            .invalidated
+            .max(evidence.confirmed)
+            .max(Some(std::time::Instant::now()));
+    }
+
+    pub(crate) fn last_confirmed_write(&self) -> Option<std::time::Instant> {
+        let evidence = self.pool.diagnostics.write_evidence.try_lock().ok()?;
+        evidence
+            .confirmed
+            .filter(|started| evidence.invalidated.is_none_or(|failed| *started > failed))
+    }
 }
 
 impl PoolDiagnostics {

@@ -215,7 +215,7 @@ export function RequestDiagnostics({
 }: {
   request: RequestView;
   currency?: string;
-  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string) => void;
+  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => void;
   upstreamName?: string;
   /** Resolved parent session of a confirmed sub-session, loaded on demand by the owner layer. */
   sessionParent?: { label: string; sessionId: string; keyId?: string };
@@ -272,10 +272,17 @@ export function RequestDiagnostics({
       {context && <section className="request-detail-group request-detail-session" aria-label={t('request.session')}><div className="request-detail-wide"><b>{t('request.session')}</b>
       {context.association === 'confirmed'
         ? context.session_id && onOpenSession
-          ? <button type="button" className="table-link request-diagnostic-session" onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id)}>{sessionLabel}</button>
+          ? <button type="button" className="table-link request-diagnostic-session" onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionLabel}</button>
           : <span>{sessionLabel}</span>
         : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
-      <RequestMetadata label={zh ? '会话信息' : 'Session details'} fields={[[zh ? '会话 ID' : 'Session ID', context.session_id], [zh ? '任务类型' : 'Task kind', context.task_kind], [zh ? '代理 ID' : 'Agent ID', context.agent_id]]} />
+      <RequestMetadata label={zh ? '会话信息' : 'Session details'} fields={[
+        [t('filter.field.session_id'), context.association === 'confirmed' ? context.session_id : null],
+        [t('sessions.clientThread'), context.captured?.thread_id],
+        [t('sessions.reportedSession'), context.captured?.declared_id],
+        [t('sessions.clientSharedSession'), context.captured?.client_session_id],
+        [t('sessions.parentThread'), context.captured?.parent_thread_id],
+        [zh ? '任务类型' : 'Task kind', context.task_kind], [zh ? '代理 ID' : 'Agent ID', context.agent_id],
+      ]} />
     </div></section>}
   </div>;
 }
@@ -292,20 +299,32 @@ export function RequestTable({
 }: {
   requests: RequestView[];
   onSelect?: (request: RequestView) => void;
-  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string) => void;
+  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => void;
   currency?: string;
   credentialAlias?: string;
   upstreamNames?: ReadonlyMap<string, string>;
 }) {
   const { locale, t } = useI18n();
   const showsSession = requests.some((request) => request.session_context !== undefined);
+  const sessionTitle = (request: RequestView) => {
+    const sessionCredential = request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined;
+    return request.session_context?.association === 'confirmed'
+      ? request.session_context.session_name?.trim() || unnamedSessionName(t, locale, request.created_at, sessionCredential)
+      : t('sessions.unlinkedRequests');
+  };
   const columns = useMemo<TableColumn<RequestView>[]>(() => [
     { id: 'receivedAt', label: t('request.receivedAt'), value: request => request.created_at, search: request => new Date(request.created_at).toLocaleString(locale) },
     { id: 'credential', label: t('self.credential'), value: request => { const value = requestCredentialLabel(request, credentialAlias); return 'label' in value ? value.label : t(value.key); } },
     { id: 'model', label: t('request.model'), value: request => request.model },
     { id: 'tokens', label: t('request.tokens'), value: request => requestUsageIsActual(request) ? request.input_tokens + request.output_tokens : null },
     { id: 'cost', label: t('request.cost'), value: request => requestIsPending(request) || requestCostCopy(request, locale).unknown ? null : Number(requestDisplayedCost(request)) },
-    ...(showsSession ? [{ id: 'session', label: t('request.session'), value: (request: RequestView) => request.session_context?.association === 'confirmed' ? request.session_context.session_name?.trim() || unnamedSessionName(t, locale, request.created_at, request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined) : t('sessions.unlinkedRequests') }] : []),
+    ...(showsSession ? [{ id: 'session', label: t('request.session'), value: sessionTitle,
+      search: (request: RequestView) => {
+        const context = request.session_context;
+        return [sessionTitle(request), context?.association === 'confirmed' ? context.session_id : null, context?.captured?.thread_id,
+          context?.captured?.declared_id, context?.captured?.client_session_id].filter(Boolean).join(' ');
+      },
+    }] : []),
     { id: 'status', label: t('request.status'), value: request => request.status_code },
     { id: 'duration', label: t('request.duration'), value: request => request.duration_ms },
     { id: 'tps', label: 'TPS', value: request => generationRequestOutputTps(request) },
@@ -330,9 +349,7 @@ export function RequestTable({
           {(request) => {
             const context = request.session_context;
             const sessionCredential = request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined;
-            const sessionLabel = context?.association === 'confirmed'
-              ? context.session_name?.trim() || unnamedSessionName(t, locale, request.created_at, sessionCredential)
-              : t('sessions.unlinkedRequests');
+            const sessionLabel = sessionTitle(request);
             const contextualSession = context?.association === 'confirmed' && !context.session_name?.trim();
             const sessionDisplay = contextualSession ? unnamedSessionName(t, locale, request.created_at, sessionCredential, true) : sessionLabel;
             const sessionMeta = [context?.task_kind, context?.agent_id].filter(Boolean).join(' · ');
@@ -368,7 +385,7 @@ export function RequestTable({
                   ? '—'
                   : context.association === 'confirmed'
                     ? context.session_id && onOpenSession
-                      ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id)}>{sessionDisplay}</button></DetailTooltip>
+                      ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
                       : <DetailTooltip content={sessionLabel}><span className={`request-session-name${contextualSession ? ' request-session-context' : ''}`} tabIndex={0}>{sessionDisplay}</span></DetailTooltip>
                     : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
                 {sessionMeta && <RequestSessionMetadata value={sessionMeta} />}

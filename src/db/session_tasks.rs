@@ -159,6 +159,7 @@ impl Database {
         tenant: Uuid,
         key: Option<Uuid>,
         threads: &[String],
+        usage_only: bool,
     ) -> Result<Value, AppError> {
         if threads.is_empty()
             || threads
@@ -174,22 +175,79 @@ impl Database {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        if usage_only && let Some(client) = self.history_reader().await? {
+            let usage = client.thread_usage(tenant, key, &threads).await?;
+            return Ok(json!({"sessions": [], "thread_usage": usage}));
+        }
         let mut rows = Vec::new();
         for batch in threads.chunks(100) {
+            let first_thread = if usage_only { 7 } else { 3 };
             let placeholders = (0..batch.len())
-                .map(|index| format!("${}", index + 3))
+                .map(|index| format!("${}", index + first_thread))
                 .collect::<Vec<_>>()
                 .join(",");
-            let statement = format!(
-                "WITH matched AS (SELECT DISTINCT o.key_id,o.cluster_id,o.explicit_session_id FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id JOIN conversation_key_clusters p ON p.key_id=o.key_id AND p.cluster_id=o.cluster_id WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.explicit_session_id IN ({placeholders})) SELECT m.*,t.title,t.title_source,t.revision,(SELECT o.session_name FROM conversation_observations o WHERE o.key_id=m.key_id AND o.cluster_id=m.cluster_id AND o.session_name IS NOT NULL AND TRIM(o.session_name)<>'' ORDER BY o.created_at DESC,o.id DESC LIMIT 1) AS observed_title FROM matched m LEFT JOIN session_generated_titles t ON t.tenant_id=$1 AND t.key_id=m.key_id AND t.session_id=m.cluster_id ORDER BY m.key_id,m.cluster_id,m.explicit_session_id"
-            );
+            let statement = if usage_only {
+                let source = match self.backend {
+                    DatabaseBackend::PostgreSql => {
+                        "CASE WHEN labels_json IS JSON OBJECT WITH UNIQUE KEYS THEN labels_json::json->>'mtc_session_identity_source' END"
+                    }
+                    DatabaseBackend::Sqlite => {
+                        "CASE WHEN json_valid(labels_json) THEN json_extract(labels_json,'$.mtc_session_identity_source') END"
+                    }
+                };
+                // Only a single bound pair can omit both identities from every row.
+                let (statement, member_key) = if key.is_some() && batch.len() == 1 {
+                    (include_str!("session_tasks/thread_usage_scoped.sql"), "$2")
+                } else {
+                    (include_str!("session_tasks/thread_usage.sql"), "i.key_id")
+                };
+                statement
+                    .replace(
+                        "__eligible_request__",
+                        include_str!("session_tasks/eligible_request.sql"),
+                    )
+                    .replace("__member_key__", member_key)
+                    .replace(
+                        "__usage_totals__",
+                        include_str!("session_tasks/usage_totals.sql"),
+                    )
+                    .replace("__identity_source__", source)
+                    .replace("__threads__", &placeholders)
+            } else {
+                format!(
+                    "WITH matched AS (SELECT DISTINCT o.key_id,o.cluster_id,o.explicit_session_id FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id JOIN conversation_key_clusters p ON p.key_id=o.key_id AND p.cluster_id=o.cluster_id WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.explicit_session_id IN ({placeholders})) SELECT m.*,t.title,t.title_source,t.revision,(SELECT o.session_name FROM conversation_observations o WHERE o.key_id=m.key_id AND o.cluster_id=m.cluster_id AND o.session_name IS NOT NULL AND TRIM(o.session_name)<>'' ORDER BY o.created_at DESC,o.id DESC LIMIT 1) AS observed_title FROM matched m LEFT JOIN session_generated_titles t ON t.tenant_id=$1 AND t.key_id=m.key_id AND t.session_id=m.cluster_id ORDER BY m.key_id,m.cluster_id,m.explicit_session_id"
+                )
+            };
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(tenant.to_string())
                 .bind(key.map(|id| id.to_string()).unwrap_or_default());
+            if usage_only {
+                for source in crate::conversation::THREAD_ID_SOURCES {
+                    query = query.bind(source);
+                }
+            }
             for thread in batch {
                 query = query.bind(thread.as_str());
             }
             rows.extend(query.fetch_all(&self.pool).await?);
+        }
+        if usage_only {
+            let mut usage = Vec::with_capacity(rows.len());
+            for row in rows {
+                usage.push(crate::request_history::ThreadUsage {
+                    explicit_session_id: row.try_get("explicit_session_id")?,
+                    key_id: parse_uuid(row.try_get("key_id")?)?,
+                    clusters: row.try_get("clusters")?,
+                    observed_requests: row.try_get("observed_requests")?,
+                    last_activity_at: row.try_get("last_activity_at")?,
+                    requests: row.try_get("requests")?,
+                    input_tokens: row.try_get("input_tokens")?,
+                    output_tokens: row.try_get("output_tokens")?,
+                    cached_input_tokens: row.try_get("cached_input_tokens")?,
+                    cache_write_tokens: row.try_get("cache_write_tokens")?,
+                });
+            }
+            return Ok(json!({"sessions": [], "thread_usage": usage}));
         }
         let mut sessions = Vec::with_capacity(rows.len());
         for row in rows {

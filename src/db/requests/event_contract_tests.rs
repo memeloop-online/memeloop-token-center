@@ -395,6 +395,23 @@ async fn assert_event_enrichment(database: &Database, check_locks: bool) {
     .unwrap();
     let key_id = Uuid::parse_str(&key).unwrap();
     let request_id = Uuid::parse_str(&request).unwrap();
+    // After projection retention expires the same request still has a
+    // durable thread identity. Exercise the same list, detail and event
+    // reads below without creating an independent second fixture.
+    sqlx::query("UPDATE conversation_observations SET explicit_session_id = $1, labels_json = $2 WHERE request_id = $3 AND key_id = $4")
+        .bind("captured-thread")
+        .bind(hints["labels"].to_string())
+        .bind(&request)
+        .bind(&key)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM conversation_projection_outbox WHERE request_id=$1 AND key_id=$2")
+        .bind(&request)
+        .bind(&key)
+        .execute(&database.pool)
+        .await
+        .unwrap();
     for marker in [0_i64, 1, 0] {
         sqlx::query("UPDATE conversation_observations SET compaction = $1 WHERE request_id = $2 AND key_id = $3")
             .bind(marker).bind(&request).bind(&key).execute(&database.pool).await.unwrap();
@@ -430,6 +447,11 @@ async fn assert_event_enrichment(database: &Database, check_locks: bool) {
             serde_json::to_value(&detail.view).unwrap(),
             serde_json::to_value(&events[0]).unwrap(),
         ] {
+            let identity = &value["session_context"]["captured"];
+            assert_eq!(identity["thread_id"], expected_captured["thread_id"]);
+            assert_eq!(identity["source"], "header:thread-id");
+            assert!(identity["client_session_id"].is_null());
+            assert_eq!(value["cached_input_tokens"], 30);
             assert_eq!(value["compaction"], serde_json::to_value(expected).unwrap());
             assert_ne!(value["compaction"], serde_json::json!(false));
         }
