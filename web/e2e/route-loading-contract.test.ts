@@ -5,19 +5,32 @@ import { chromium, type Browser, type Page } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
 import { fixtureOrigin } from './support/fixture-origin.js';
 
-const getOrigin = fixtureOrigin(['route-loading']);
 let fixtureUrl: string;
-let launch: Promise<Browser> | undefined;
-before(async () => {
+let browser: Browser | undefined;
+let startup: Promise<unknown> | undefined;
+// Drain both starts before fixtureOrigin's cleanup, even if the setup hook times out.
+after(async () => {
+  await startup;
+  await browser?.close();
+});
+const getOrigin = fixtureOrigin(['route-loading']);
+
+async function launchChromium() {
   const executablePath = await localChromiumExecutable();
   if (!executablePath && process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the route loading CI gate');
+  if (executablePath) browser = await chromium.launch({ executablePath, headless: true, timeout: 30_000 });
+}
+
+before(async () => {
   // Share only the process. Start it alongside Vite in the existing setup
   // budget; each browser.newPage() still creates a fresh isolated context.
-  if (executablePath) launch = chromium.launch({ executablePath, headless: true, timeout: 30_000 });
-  const [origin] = await Promise.all([getOrigin(), launch]);
-  fixtureUrl = `${origin}/e2e/fixtures/route-loading.html`;
+  const pending = Promise.allSettled([getOrigin(), launchChromium()]);
+  startup = pending;
+  const [origin, launch] = await pending;
+  if (origin.status === 'rejected') throw origin.reason;
+  if (launch.status === 'rejected') throw launch.reason;
+  fixtureUrl = `${origin.value}/e2e/fixtures/route-loading.html`;
 }, { timeout: 30_000 });
-after(async () => { await (await launch)?.close(); });
 
 declare global {
   interface Window {
@@ -31,7 +44,6 @@ declare global {
 }
 
 test('route credentials stay off the list critical path and load inside an opened form', { timeout: 30_000 }, async (context) => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   context.diagnostic('route credentials: opening isolated page');
   const page = await browser.newPage();
@@ -98,7 +110,6 @@ test('route credentials stay off the list critical path and load inside an opene
 
 
 test('route account choices retain the scoped account beyond the first server page', { timeout: 30_000 }, async context => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -117,7 +128,6 @@ test('route account choices retain the scoped account beyond the first server pa
 
 
 test('route first page and route groups render independently while edits preserve existing grants', { timeout: 45_000 }, async context => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -185,7 +195,6 @@ test('route first page and route groups render independently while edits preserv
 
 
 test('route group auto-selection waits for the complete route catalog while manual selection remains available', { timeout: 45_000 }, async context => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   const url = `${fixtureUrl}?paged-routes&hold-route-tail&auto-select-strategy`;
   const page = await browser.newPage();
@@ -226,7 +235,6 @@ test('route group auto-selection waits for the complete route catalog while manu
 
 
 test('route pagination failure stays visible through editing and retries to the complete catalog', { timeout: 45_000 }, async context => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -252,7 +260,6 @@ test('route pagination failure stays visible through editing and retries to the 
 
 
 test('route focus waits for its later page and tenant switches abort pending route and group reads', { timeout: 45_000 }, async context => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   const focused = await browser.newPage();
   let switched: Page | undefined;
@@ -292,7 +299,6 @@ test('route focus waits for its later page and tenant switches abort pending rou
 
 
 test('route first catalog failure clears the section loading state and retries', { timeout: 45_000 }, async context => {
-  const browser = await launch;
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
