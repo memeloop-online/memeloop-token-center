@@ -1,5 +1,5 @@
 name: session-image-e2e
-run-name: "Codex history · sealed #1839 a868de0d28 · 32 streams"
+run-name: "Codex history · sealed #1839 2c87076f10 · 32 streams"
 on:
   workflow_dispatch:
 permissions:
@@ -7,15 +7,15 @@ permissions:
   actions: read
 jobs:
   exact-image-e2e:
-    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/codex-thread-1839-52563830956'
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/codex-thread-1839-52570123370'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      SOURCE: a868de0d282592bb622cf7dcbf440be285ebfcc0
-      MERGE_SHA: 30d99b6e1ded7f207051a1c965c624cf98abb58f
+      SOURCE: 2c87076f10f44e81825d3779c5e974bceb52ba4e
+      MERGE_SHA: 58dce3d30b3223a309066261563082252bf936dd
       PARENT: 9d0c6441e89f623bb1846b0536cc098f08a1c535
-      TREE: f7ab1bf86a6969e3e35e15dac64dccdd7e594872
-      ZIP_SHA256: db9b0297bb7fcba9fd9a976e0a6fc6d8cb74711e2c8927f016cc2a46d4239e5c
+      TREE: e9e8a94aa07c34b6ce74cc34938393265ba5dfde
+      ZIP_SHA256: ed5042b3b6769df84c48c2978e6d3f56a404c631e417407eed28cf3822c8630f
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -31,30 +31,30 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD~6)" = "$SOURCE"
+          test "$(git rev-parse HEAD~1^2)" = "$SOURCE"
           test "$(git rev-parse "$SOURCE^{tree}")" = "$TREE"
           test "$(git diff --name-only "$SOURCE" HEAD)" = "$(printf '%s\n' .github/workflows/session-image-e2e.yml tests/ops/session-image-e2e/mixed.ts)"
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/git/commits/$MERGE_SHA" | jq -e '
             .verification.verified and .sha==env.MERGE_SHA and .tree.sha==env.TREE and
             [.parents[].sha]==[env.PARENT,env.SOURCE]'
-          gh api "$repo/actions/runs/52563830956" | jq -e '
-            .id==52563830956 and .run_attempt==1 and .event=="pull_request" and .path==".github/workflows/ci.yml" and
+          gh api "$repo/actions/runs/52570123370" | jq -e '
+            .id==52570123370 and .run_attempt==1 and .event=="pull_request" and .path==".github/workflows/ci.yml" and
             .repository.id==1332761055 and .head_repository.id==1332761055 and
             .head_sha==env.SOURCE and .head_branch=="perf/archive-copy-batch" and
             any(.pull_requests[]; .number==1839 and .head.sha==env.SOURCE and .base.sha==env.PARENT)'
-          gh api "$repo/actions/jobs/162638025636" | jq -e '
-            .run_id==52563830956 and .run_attempt==1 and .head_sha==env.SOURCE and
+          gh api "$repo/actions/jobs/162659984904" | jq -e '
+            .run_id==52570123370 and .run_attempt==1 and .head_sha==env.SOURCE and
             .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success" and
             any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
-          gh api "$repo/actions/artifacts/18164635249" | jq -e '
-            .id==18164635249 and .expired==false and .name==("memory-binary-"+env.MERGE_SHA) and
-            .workflow_run.id==52563830956 and .workflow_run.head_sha==env.SOURCE and
+          gh api "$repo/actions/artifacts/18167775246" | jq -e '
+            .id==18167775246 and .expired==false and .name==("memory-binary-"+env.MERGE_SHA) and
+            .workflow_run.id==52570123370 and .workflow_run.head_sha==env.SOURCE and
             .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055 and
-            .size_in_bytes==115422944 and .digest==("sha256:"+env.ZIP_SHA256)'
+            .size_in_bytes==115423882 and .digest==("sha256:"+env.ZIP_SHA256)'
           cd "$RUNNER_TEMP"
           curl -fsSL --proto '=https' --max-time 180 -H "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/$repo/actions/artifacts/18164635249/zip" -o sealed.zip
+            "$GITHUB_API_URL/$repo/actions/artifacts/18167775246/zip" -o sealed.zip
           echo "$ZIP_SHA256  sealed.zip" | sha256sum --check -
       - name: Validate every sealed file and the gateway revision
         run: |
