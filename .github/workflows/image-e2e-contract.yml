@@ -217,16 +217,16 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
       DOCKER_BUILD_SUMMARY: 'false'
       # A is the accepted B from the previous comparison.
-      A_SHA: '55b7d4071241862a7ba68440b2a0394a30d3c86b'
-      A_RUN: '52410323287'
-      A_ID: '18098891837'
-      A_DIGEST: 'sha256:6f01aa7672cf4a962905978cc12dd4aa14b02002985de66c1b76958ec64ffeb3'
-      # B: recheck only bounded, already acknowledged keys from the first page.
+      A_SHA: 'd61b639f06f497d557e8a3f049ea53eb98b423cb'
+      A_RUN: '52413761888'
+      A_ID: '18101050350'
+      A_DIGEST: 'sha256:6721745bfe342a3ee50fa1f5137a999b8ae6f9584e7dae48778856213a6f9145'
+      # B: retain an eligible fact via a savepoint on cursor contention.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 'd61b639f06f497d557e8a3f049ea53eb98b423cb'
-      INPUT_RUN: '52413761888'
-      INPUT_ID: '18101050350'
-      INPUT_DIGEST: 'sha256:6721745bfe342a3ee50fa1f5137a999b8ae6f9584e7dae48778856213a6f9145'
+      INPUT_SHA: 'eedb6f687f937b1a0c8bb2b01882cea70f60c515'
+      INPUT_RUN: '52414898706'
+      INPUT_ID: '18099049826'
+      INPUT_DIGEST: 'sha256:005fcc1dbba29797abe3e0f914fb93619a73dc3cc2be9b40e750d18f94067fc7'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
