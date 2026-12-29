@@ -6,7 +6,8 @@ COALESCE(
                   AND (SELECT op.status_code FROM proxy_operational_terminals op
                        WHERE op.request_id = p.request_id AND op.tenant_id = p.tenant_id
                          AND op.key_id = p.key_id AND op.account_id = p.account_id
-                         AND op.reservation_id = p.reservation_id) >= 400
+                         AND op.reservation_id = p.reservation_id AND op.owner_token = p.owner_token
+                         AND op.fence = p.fence AND op.contract_digest = p.contract_digest) >= 400
                  THEN 'failed_unknown' ELSE 'pending' END
      FROM pending_proxy_settlements p
      WHERE p.request_id = i.request_id AND p.tenant_id = $1 AND p.key_id = __member_key__

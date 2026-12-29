@@ -176,24 +176,56 @@ async fn correction_contract(
     let stale_owner = Uuid::now_v7();
     if project_first {
         drain_terminal(&fixture).await;
-        check_usage(0, i64::from(status >= 400)).await;
         if thread.is_some() {
-            let mut tx = fixture.database.pool.begin().await.unwrap();
-            let identity = sqlx::query("SELECT tenant_id, key_id, request_created_at AS created_at, CAST(1 AS BIGINT) AS revision FROM proxy_operational_terminals WHERE request_id=$1")
-                .bind(request_id.to_string()).fetch_one(&mut *tx).await.unwrap();
-            let (_, envelope) =
-                crate::db::history_immutable_outbox::source_native_envelope_in_transaction(
-                    &mut tx,
-                    &request_id.to_string(),
-                    &identity,
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                envelope["read_model"]["failed_unknown"].as_bool(),
-                (status >= 400).then_some(true)
-            );
-            tx.rollback().await.unwrap();
+            let check_unknown = async |expected: bool| {
+                check_usage(0, i64::from(expected)).await;
+                let mut tx = fixture.database.pool.begin().await.unwrap();
+                let identity = sqlx::query("SELECT tenant_id, key_id, request_created_at AS created_at, CAST(1 AS BIGINT) AS revision FROM proxy_operational_terminals WHERE request_id=$1")
+                    .bind(request_id.to_string()).fetch_one(&mut *tx).await.unwrap();
+                let (_, envelope) =
+                    crate::db::history_immutable_outbox::source_native_envelope_in_transaction(
+                        &mut tx,
+                        &request_id.to_string(),
+                        &identity,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    envelope["read_model"]["failed_unknown"].as_bool(),
+                    expected.then_some(true)
+                );
+                tx.rollback().await.unwrap();
+            };
+            if status >= 400 {
+                // Change one authority field at a time, then restore the real
+                // claim before the late financial receipt replaces the zero fact.
+                let owner = fixture.claim.owner_token;
+                let fence = fixture.claim.fence;
+                let digest = fixture.claim.contract_digest.as_str();
+                let other_digest = blake3::hash(b"other contract").to_hex();
+                for (token, generation, contract, expected) in [
+                    (Uuid::now_v7(), fence, digest, false),
+                    (owner, forged.fence, digest, false),
+                    (owner, fence, other_digest.as_str(), false),
+                    (owner, fence, digest, true),
+                ] {
+                    let changed = sqlx::query(
+                        "UPDATE pending_proxy_settlements SET owner_token=$1, fence=$2,
+                         contract_digest=$3 WHERE request_id=$4",
+                    )
+                    .bind(token.to_string())
+                    .bind(generation.to_string())
+                    .bind(contract)
+                    .bind(request_id.to_string())
+                    .execute(&fixture.database.pool)
+                    .await
+                    .unwrap();
+                    assert_eq!(changed.rows_affected(), 1);
+                    check_unknown(expected).await;
+                }
+            } else {
+                check_unknown(false).await;
+            }
         }
         let stats = fixture
             .database
