@@ -2,7 +2,7 @@ use super::{authenticate_downstream, management_tenant, require_service};
 use crate::{
     AppState,
     db::RequestListFilter,
-    db::session_tasks::{SessionIdentity, SessionNameUpdate},
+    db::session_tasks::{SessionIdentity, SessionNameUpdate, ThreadTenant},
     error::AppError,
     filter_ast::{
         TypedFilterAst, TypedFilterCondition, TypedFilterField, TypedFilterOperator,
@@ -98,15 +98,24 @@ async fn tenant(
     external: Option<String>,
     write: bool,
 ) -> Result<Uuid, AppError> {
+    let external = authorized_tenant(state, headers, external, write).await?;
+    state.db.session_task_tenant(&external).await
+}
+
+async fn authorized_tenant(
+    state: &AppState,
+    headers: &HeaderMap,
+    external: Option<String>,
+    write: bool,
+) -> Result<String, AppError> {
     let service = require_service(
         headers,
         state,
         if write { "keys:write" } else { "requests:read" },
     )
     .await?;
-    let external = management_tenant(&service, external)?
-        .ok_or_else(|| AppError::BadRequest("tenant_external_id is required".into()))?;
-    state.db.session_task_tenant(&external).await
+    management_tenant(&service, external)?
+        .ok_or_else(|| AppError::BadRequest("tenant_external_id is required".into()))
 }
 
 pub(super) async fn resolve(
@@ -114,17 +123,20 @@ pub(super) async fn resolve(
     headers: HeaderMap,
     Json(request): Json<ResolveRequest>,
 ) -> Result<Json<Value>, AppError> {
-    let tenant = tenant(&state, &headers, request.tenant_external_id, false).await?;
+    let external = authorized_tenant(&state, &headers, request.tenant_external_id, false).await?;
+    let db = if request.usage_only {
+        state.observation_db.as_ref()
+    } else {
+        &state.db
+    };
     Ok(Json(
-        state
-            .db
-            .resolve_session_threads(
-                tenant,
-                request.key_id,
-                &request.explicit_session_ids,
-                request.usage_only,
-            )
-            .await?,
+        db.resolve_session_threads(
+            ThreadTenant::Managed(external),
+            request.key_id,
+            &request.explicit_session_ids,
+            request.usage_only,
+        )
+        .await?,
     ))
 }
 

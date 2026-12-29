@@ -232,6 +232,8 @@ pub(crate) struct RequestPool {
     diagnostics: Arc<PoolDiagnostics>,
     pub(super) group_reads: Arc<super::queued_reads::GroupReads>,
     pub(super) dispatch_reads: Arc<super::queued_reads::DispatchReads>,
+    // Reserve the other observation slot for ordinary reads.
+    pub(super) thread_usage: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for RequestPool {
@@ -256,6 +258,7 @@ impl From<SqlxPool> for RequestPool {
             diagnostics: PoolDiagnostics::new("unclassified"),
             group_reads: Default::default(),
             dispatch_reads: Default::default(),
+            thread_usage: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
