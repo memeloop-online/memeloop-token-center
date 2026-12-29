@@ -17,6 +17,7 @@ function meter() {
   const samples = new Map(routes.map(route => [route, [] as number[]] as const));
   let active = 0, peak = 0, bytes = 0, reused = 0, count = 0;
   return {
+    completed: () => count,
     begin() { peak = Math.max(peak, ++active); },
     record(route: Route, ms: number, size: number, warm: boolean) {
       samples.get(route)!.push(ms);
@@ -218,5 +219,5 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
     wake.abort(); // Drain already issued GETs under their original 5s deadline.
     return result;
   }
-  return { ready, stop };
+  return { ready, stop, count: () => live?.completed() ?? 0 };
 }
