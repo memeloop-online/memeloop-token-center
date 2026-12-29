@@ -16,7 +16,21 @@ export function sha256(bytes: string | Uint8Array): string { return createHash('
 export function decode(bytes: Uint8Array): string { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
 export function object(bytes: Uint8Array): Value { const value = JSON.parse(decode(bytes)); assert(value && typeof value === 'object' && !Array.isArray(value)); return value; }
 export function segment(value: string): string { return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`); }
-export function evidence(value: Value): void { console.log(JSON.stringify(value)); }
+export async function verifySafely(run: () => Promise<unknown>): Promise<void> {
+  try { await run(); }
+  catch (error) {
+    if (process.env.IMAGE_WAVE !== '64') throw error;
+    // Do not dump assert operands, upstream bodies or SQL rows.
+    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|burst|verify|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
+  }
+}
+export function evidence(value: Value): void {
+  if (process.env.IMAGE_WAVE === '64') {
+    for (const field of ['request_id', 'revision', 'usage', 'sha256', 'stream_sha256']) delete value[field];
+  }
+  console.log(JSON.stringify(value));
+}
 
 // Only small, allowlisted error metadata may leave a synthetic API failure.
 export async function errorFacts(response: Response): Promise<{ code: string; reason: string }> {
@@ -69,7 +83,17 @@ export function bothSidesRetired(record: Value): boolean {
 }
 export const keyPolicy = { requests_per_minute: 60, tokens_per_minute: 100000, max_concurrency: 1, enforcement_mode: 'metered_unlimited', daily_budget: null, weekly_budget: null, lifetime_budget: null };
 
-export async function runImageContract(options: { messages?: (nonce: string) => Value[]; linkedSession?: boolean; captured?: (requestId: string) => void; contract?: 'strict-live-raw' } = {}) {
+type ImageOptions = {
+  messages?: (nonce: string) => Value[];
+  linkedSession?: boolean;
+  beforeStream?: () => Promise<void>;
+  verifyPublished?: boolean;
+  waveSnapshot?: boolean;
+  captured?: (requestId: string) => void;
+  contract?: 'strict-live-raw';
+};
+
+export async function prepareImageFixture(options: ImageOptions = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
@@ -82,9 +106,16 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
+  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
+}
+
+export async function runImageContract(options: ImageOptions = {}) {
+  const fixture = await prepareImageFixture(options);
+  const { nonce, session, key, requestWire } = fixture;
   const fault = client('http://127.0.0.1:19001', '');
   const mode = process.env.E2E_FAULT_MODE ?? 'normal';
   if (mode !== 'normal') await fault.request(`/__test__/${mode}`);
+  await options.beforeStream?.();
   // This is the real authenticated HTTP request, not a fabricated archive row.
   const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session, 'accept-encoding': 'identity' }, body: requestWire, signal: AbortSignal.timeout(60_000) });
   const requestId = response.headers.get('x-mtc-request-id'); const body = Buffer.from(await response.arrayBuffer());
@@ -98,12 +129,79 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
+  return verifyImageReadback(fixture, options, requestId, body);
+}
+
+type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
+
+async function matchingSession(fixture: Fixture, options: ImageOptions, requestId: string) {
+  const { http, key } = fixture;
+  let matched: string[] = [], listing: Value = {}, sessionStatus = 0;
+  for (let attempt = 0; attempt < 90; attempt++) {
+    listing = object((await http.request('/self/v1/sessions?limit=100', 'GET', undefined, key)).raw); matched = [];
+    for (const entry of listing.sessions) {
+      if (options.linkedSession && (entry.unlinked || !entry.cluster_id)) continue;
+      try {
+        const result = await http.request(`/self/v1/sessions/${segment(entry.session_id)}`, 'GET', undefined, key); const item = object(result.raw); sessionStatus = result.status;
+        if (result.status === 200 && item.requests.some((row: Value) => row.request_id === requestId)) matched.push(entry.session_id);
+      } catch (error) { if (!(error instanceof HttpFailure)) throw error; }
+    }
+    if (matched.length === 1 || options.waveSnapshot) break;
+    await delay(2000);
+  }
+  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
+  return { matched, sessionStatus };
+}
+
+function expectedContents(fixture: Fixture, body: Buffer) {
+  const expected = fixture.messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
+  const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
+  expected.push({ role: 'assistant', text: assistant });
+  return expected;
+}
+
+// One observation, not an acceptance shortcut. A missing detail field or
+// unavailable raw object must not suppress the independent semantic read.
+export async function diagnosePublished(fixture: Fixture, requestId: string, body: Buffer) {
+  const { http, key } = fixture;
+  const result = { http: 0, identity: false, archive: false, completed: false, tokens: false,
+    revision: false, request: false, response: false, session: false, exact: false };
+  let revision: string | undefined;
+  try {
+    const detail = await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key);
+    result.http = detail.status;
+    const record = object(detail.raw);
+    result.identity = record.request_id === requestId;
+    result.archive = record.archive_complete === true;
+    result.completed = Boolean(record.completed_at);
+    result.tokens = Boolean(record.usage?.tokens);
+    result.request = record.archive?.request?.complete === true;
+    result.response = record.archive?.response?.complete === true;
+    revision = record.semantic_archive?.manifest_revision;
+    result.revision = typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision);
+  } catch (error) {
+    if (error instanceof HttpFailure) result.http = error.status;
+  }
+  try {
+    const { matched } = await matchingSession(fixture, { waveSnapshot: true }, requestId);
+    result.session = true;
+    await verifyPublishedContents(http, key, matched[0]!, requestId, result.revision ? revision : undefined, expectedContents(fixture, body));
+    result.exact = true;
+  } catch { /* Only allowlisted flags leave the diagnostic. */ }
+  return result;
+}
+
+export async function verifyImageReadback(fixture: Fixture, options: ImageOptions, requestId: string, body: Buffer) {
+  const { http, nonce, issued, key, requestWire, requireRetired } = fixture;
   let record: Value | undefined;
   for (let attempt = 0; attempt < 90; attempt++) {
     try {
       const candidate = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
-      if (candidate.archive_complete && candidate.completed_at && candidate.usage?.tokens && (!requireRetired || bothSidesRetired(candidate))) { record = candidate; break; }
+      if (candidate.archive_complete && candidate.completed_at && candidate.usage?.tokens
+        && (!options.verifyPublished || candidate.semantic_archive?.manifest_revision)
+        && (!requireRetired || bothSidesRetired(candidate))) { record = candidate; break; }
     } catch (error) { if (!(error instanceof HttpFailure)) throw error; }
+    if (options.waveSnapshot) break;
     await delay(2000);
   }
   assert(record, requireRetired ? 'same request did not reach observed dual retirement within the existing polling bound' : 'request terminal, usage and archive did not converge'); assert.equal(record.request_id, requestId);
@@ -121,42 +219,31 @@ export async function runImageContract(options: { messages?: (nonce: string) => 
     assert.equal(result.status, 200); assert(result.raw.length); archives[side] = result.raw;
     evidence({ request_id: requestId, side, status: result.status, bytes: result.raw.length, sha256: sha256(result.raw) });
   }
-  if (requireRetired) assert.deepEqual(retired, ['request', 'response'], 'dedicated retired contract did not exercise both exact 409 responses');
+  if (requireRetired || options.waveSnapshot) assert.deepEqual(retired, ['request', 'response'], 'dedicated retired contract did not exercise both exact 409 responses');
   if (archives.request) assert.deepEqual(archives.request, Buffer.from(requestWire));
   if (archives.response) assert.deepEqual(archives.response, body);
-  let matched: string[] = [], listing: Value = {}, sessionStatus = 0;
-  for (let attempt = 0; attempt < 90; attempt++) {
-    listing = object((await http.request('/self/v1/sessions?limit=100', 'GET', undefined, key)).raw); matched = [];
-    for (const entry of listing.sessions) {
-      if (options.linkedSession && (entry.unlinked || !entry.cluster_id)) continue;
-      try {
-        const result = await http.request(`/self/v1/sessions/${segment(entry.session_id)}`, 'GET', undefined, key); const item = object(result.raw); sessionStatus = result.status;
-        if (result.status === 200 && item.requests.some((row: Value) => row.request_id === requestId)) matched.push(entry.session_id);
-      } catch (error) { if (!(error instanceof HttpFailure)) throw error; }
-    }
-    if (matched.length === 1) break;
-    await delay(2000);
-  }
-  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
-  if (retired.length) {
-    const identity = fixtureIdentity(requestId, issued.key_id);
+  const { matched, sessionStatus } = await matchingSession(fixture, options, requestId);
+  if (retired.length || options.verifyPublished) {
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
-    assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'retired raw lacks authorized semantic authority');
+    assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
     const revision = authority.manifest_revision, leaf = authority.semantic_head?.node_hash;
     assert(typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision));
-    const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
-    const scope = { ...identity, revision, leaf, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
-    const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
-    const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
-    const manifest = boundManifest(publication, scope);
-    for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`), receipt, publication, manifest);
-    const expected = messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
-    const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
-    expected.push({ role: 'assistant', text: assistant });
-    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
-    fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the full user-facing read.
-    evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: true, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
+    // A mixed pair can still carry a cleanup lease. Report actual readability
+    // before testing that separate obligation, without relaxing its proof.
+    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expectedContents(fixture, body));
+    evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
+    if (retired.length) {
+      const identity = fixtureIdentity(requestId, issued.key_id);
+      const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
+      const scope = { ...identity, revision, leaf, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
+      const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
+      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
+      const manifest = boundManifest(publication, scope);
+      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`), receipt, publication, manifest);
+      fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the receipts.
+      evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
+    }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
-  return { http, nonce, key, requestId, sessionId: matched[0]!, archives };
+  return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives };
 }

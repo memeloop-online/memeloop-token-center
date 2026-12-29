@@ -69,10 +69,50 @@ pub(crate) struct PendingProxySettlementRecoveryPage {
     pub(crate) candidates: Vec<PendingProxySettlementRecovery>,
 }
 
+// Exact rechecks and the periodic cursor must use the same authority join.
+macro_rules! recovery_sql {
+    ($filter:literal, $suffix:literal) => {
+        concat!(
+            "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest ",
+            "FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason,state ",
+            "FROM pending_proxy_settlements WHERE ",
+            $filter,
+            ") p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ",
+            $suffix
+        )
+    };
+}
+
+fn recovery_candidate(
+    row: &sqlx::any::AnyRow,
+) -> Result<Option<PendingProxySettlementRecovery>, AppError> {
+    let Some(receipt_id) = row.try_get::<Option<String>, _>("recovery_receipt_id")? else {
+        return Ok(None);
+    };
+    let Ok(receipt_id) = Uuid::parse_str(&receipt_id) else {
+        return Ok(None);
+    };
+    let Ok((claim, _)) = recovery_claim(row) else {
+        return Ok(None);
+    };
+    let Some(operational_digest) =
+        row.try_get::<Option<String>, _>("recovery_operational_digest")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PendingProxySettlementRecovery {
+        claim,
+        receipt_id,
+        operational_digest,
+        unknown_reason: row.try_get("unknown_reason")?,
+    }))
+}
+
 pub(super) struct Receipt<'a> {
     pub claim: &'a PendingProxySettlementClaim,
     pub id: Uuid,
     pub digest: String,
+    legacy_undelivered_digest: Option<&'a str>,
 }
 
 fn conflict() -> AppError {
@@ -788,6 +828,10 @@ impl Database {
         limit: i64,
         scan: &mut PendingProxySettlementRecoveryScan,
     ) -> Result<PendingProxySettlementRecoveryPage, AppError> {
+        #[cfg(test)]
+        if let Ok(result) = crate::db::test_support::SETTLEMENT_READ.try_with(|read| read(None)) {
+            result?;
+        }
         let limit = limit.clamp(1, 1_000);
         let mut connection = self.pool.acquire().await?;
         let now = self.request_owner_now(&mut connection).await?;
@@ -795,9 +839,10 @@ impl Database {
         let upper = *scan.upper.get_or_insert(now);
         let rows = match &scan.after {
             Some((updated_at, request_id)) => {
-                sqlx::query(
-                    "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ORDER BY p.updated_at, p.request_id",
-                )
+                sqlx::query(recovery_sql!(
+                    "state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4",
+                    "ORDER BY p.updated_at, p.request_id"
+                ))
                 .bind(upper)
                 .bind(updated_at)
                 .bind(request_id)
@@ -806,9 +851,10 @@ impl Database {
                 .await?
             }
             None => {
-                sqlx::query(
-                    "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ORDER BY p.updated_at, p.request_id",
-                )
+                sqlx::query(recovery_sql!(
+                    "state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2",
+                    "ORDER BY p.updated_at, p.request_id"
+                ))
                 .bind(upper)
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -823,26 +869,9 @@ impl Database {
             let request_id: String = row.try_get("request_id")?;
             let updated_at: i64 = row.try_get("updated_at")?;
             last = Some((updated_at, request_id));
-            let Some(receipt_id) = row.try_get::<Option<String>, _>("recovery_receipt_id")? else {
-                continue;
-            };
-            let Ok(receipt_id) = Uuid::parse_str(&receipt_id) else {
-                continue;
-            };
-            let Ok((claim, _)) = recovery_claim(&row) else {
-                continue;
-            };
-            let Some(operational_digest) =
-                row.try_get::<Option<String>, _>("recovery_operational_digest")?
-            else {
-                continue;
-            };
-            candidates.push(PendingProxySettlementRecovery {
-                claim,
-                receipt_id,
-                operational_digest,
-                unknown_reason: row.try_get("unknown_reason")?,
-            });
+            if let Some(candidate) = recovery_candidate(&row)? {
+                candidates.push(candidate);
+            }
         }
         if complete {
             scan.after = None;
@@ -856,6 +885,51 @@ impl Database {
         })
     }
 
+    /// The wakeup is not authority. Only return still-pending, unchanged
+    /// requests; a replacement receipt belongs to a future periodic scan.
+    pub(crate) async fn recheck_pending_proxy_settlements(
+        &self,
+        expected: &[&PendingProxySettlementRecovery],
+    ) -> Result<Vec<PendingProxySettlementRecovery>, AppError> {
+        if expected.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if let Ok(result) =
+            crate::db::test_support::SETTLEMENT_READ.try_with(|read| read(Some(expected.len())))
+        {
+            result?;
+        }
+        let binds = (1..=expected.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Bound by primary keys before filtering state, not a walk of the
+        // (state, updated_at, request_id) index in periodic cursor order.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            recovery_sql!("request_id IN ({}) LIMIT {}", "WHERE p.state = 'pending'"),
+            binds,
+            expected.len()
+        )));
+        for candidate in expected {
+            query = query.bind(candidate.claim.request_id.to_string());
+        }
+        let mut confirmed = Vec::new();
+        for row in query.fetch_all(&self.pool).await? {
+            if let Some(current) = recovery_candidate(&row)?
+                && expected.iter().any(|prior| {
+                    current.claim == prior.claim
+                        && current.receipt_id == prior.receipt_id
+                        && current.operational_digest == prior.operational_digest
+                })
+            {
+                confirmed.push(current);
+            }
+        }
+        Ok(confirmed)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn finish_pending_proxy_settlement(
         &self,
         claim: &PendingProxySettlementClaim,
@@ -864,6 +938,32 @@ impl Database {
         input: FinishProxyRequest<'_>,
         upstream_attribution: ProxyRequestUpstreamAttribution,
     ) -> Result<PendingProxySettlementAck, AppError> {
+        self.finish_pending_proxy_settlement_with_legacy_proof(
+            claim,
+            receipt_id,
+            evidence,
+            input,
+            upstream_attribution,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn finish_pending_proxy_settlement_with_legacy_proof(
+        &self,
+        claim: &PendingProxySettlementClaim,
+        receipt_id: Uuid,
+        evidence: PendingProxySettlementEvidence,
+        input: FinishProxyRequest<'_>,
+        upstream_attribution: ProxyRequestUpstreamAttribution,
+        legacy_undelivered_digest: Option<&str>,
+    ) -> Result<PendingProxySettlementAck, AppError> {
+        if legacy_undelivered_digest.is_some()
+            && (evidence != PendingProxySettlementEvidence::ConfirmedNotExecuted
+                || upstream_attribution != ProxyRequestUpstreamAttribution::LastDispatched(None))
+        {
+            return Err(conflict());
+        }
         if input.request_id != claim.request_id
             || input.tenant_id != claim.tenant_id
             || input.reservation.id != claim.reservation_id
@@ -924,6 +1024,7 @@ impl Database {
             claim,
             id: receipt_id,
             digest: digest(&value)?,
+            legacy_undelivered_digest,
         };
         self.finish_proxy_request_with_pending_receipt(input, upstream_attribution, &receipt)
             .await?;
@@ -1008,17 +1109,41 @@ pub(super) async fn guard(
     }
     // Already-applied receipts remain replayable without a live source.
     // For pending receipts reuse the authoritative timestamp of the owner.
-    let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+    let mut sql = if tx.as_mut().backend_name() == "PostgreSQL" {
         let created_at = locked_created_at.ok_or_else(conflict)?;
         format!("{RESERVATION_CONTRACT_SQL} AND q.created_at = {created_at}")
     } else {
         RESERVATION_CONTRACT_SQL.to_owned()
     };
-    let reservation = sqlx::query(sqlx::AssertSqlSafe(sql))
+    // The original v1 writer recorded no dispatch on the operational row
+    // but left the selected route on the request. Recheck that exact receipt
+    // under the owner lock; a scan-time match is not settlement authority.
+    if receipt.legacy_undelivered_digest.is_some() {
+        sql.push_str(
+            " AND q.proxy_owner_token=$4 AND EXISTS (
+                SELECT 1 FROM proxy_operational_terminals o
+                WHERE o.request_id=q.id AND o.request_created_at=q.created_at
+                  AND o.tenant_id=q.tenant_id AND o.key_id=q.key_id
+                  AND o.account_id=r.account_id AND o.reservation_id=r.id
+                  AND o.owner_token=q.proxy_owner_token AND o.fence=$5
+                  AND o.contract_digest=$6 AND o.receipt_id=$7 AND o.operational_digest=$8
+                  AND o.upstream_account_id IS NULL AND o.model_route_id IS NULL)",
+        );
+    }
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .persistent(false)
         .bind(claim.reservation_id.to_string())
         .bind(claim.key_id.to_string())
-        .bind(claim.request_id.to_string())
+        .bind(claim.request_id.to_string());
+    if let Some(expected) = receipt.legacy_undelivered_digest {
+        query = query
+            .bind(claim.owner_token.to_string())
+            .bind(claim.fence.to_string())
+            .bind(&claim.contract_digest)
+            .bind(receipt.id.to_string())
+            .bind(expected);
+    }
+    let reservation = query
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(conflict)?;
@@ -1037,12 +1162,19 @@ pub(super) async fn guard(
         claim.output_token_ceiling,
         &claim.requested_service_tier,
     )?;
-    // Only the same operational receipt can have replaced the selected
-    // candidate. Verify its published triple before checking the original
-    // contract against the live reservation, price and ceilings.
-    if let ProxyRequestUpstreamAttribution::LastDispatched(dispatch) = attribution
+    if receipt.legacy_undelivered_digest.is_some() {
+        // No substitution: every live term, including the still-selected
+        // triple, must match the frozen contract and its digest below.
+        let frozen: Value = serde_json::from_str(&row.try_get::<String, _>("contract_json")?)
+            .map_err(|_| conflict())?;
+        if live != frozen {
+            return Err(conflict());
+        }
+    } else if let ProxyRequestUpstreamAttribution::LastDispatched(dispatch) = attribution
         && row.try_get::<Option<String>, _>("operational_receipt")? == Some(receipt.id.to_string())
     {
+        // Only the same operational receipt can have replaced the selected
+        // candidate. Verify its published triple before restoring contract terms.
         let (account, route, model) = match dispatch {
             Some((account, route, model)) => (Some(account), Some(route), Some(model)),
             None => (None, None, None),

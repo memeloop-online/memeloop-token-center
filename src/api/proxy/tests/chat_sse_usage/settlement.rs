@@ -307,7 +307,7 @@ async fn strict_chat_empty_logprobs_preamble_fails_without_contract_charge() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("\"content\":[]"));
-    let receipt = cancellation::single_unknown_receipt(&fixture).await;
+    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     upstream.verify().await;
 }
@@ -393,7 +393,7 @@ async fn strict_chat_usage_failures_do_not_promote_reservations_to_actual_cost()
             String::from_utf8_lossy(&body).contains("\"content\":\"ok\""),
             "{label} must exercise settlement after a delivered stream chunk",
         );
-        let receipt = cancellation::single_unknown_receipt(&fixture).await;
+        let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
         assert_eq!(receipt["status_code"], 502, "{label}");
         assert!(receipt["error_code"].as_str().is_some(), "{label}");
     }

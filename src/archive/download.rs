@@ -27,15 +27,15 @@ impl ArchiveStore {
         }
         let (store, path) = self.resolve_read(location)?;
         let requested_range = range.clone();
-        let result = store
-            .get_opts(
-                &path,
-                GetOptions {
-                    range: range.map(GetRange::Bounded),
-                    ..GetOptions::default()
-                },
-            )
-            .await?;
+        let options = GetOptions {
+            range: range.map(GetRange::Bounded),
+            ..GetOptions::default()
+        };
+        let result = if super::durable_roots::routed_root(location) {
+            self.find_root(&path, options).await?.1
+        } else {
+            store.get_opts(&path, options).await?
+        };
         let object_size = result.meta.size;
         let returned_range = result.range.clone();
         let expected_bytes =

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createServer } from 'vite';
+import { useFixtureAddress } from './support/isolated-vite-server.js';
+
+const fixtureAddress = useFixtureAddress('e2e/fixtures/generation-list.html', '/e2e/fixtures/generation-list.tsx');
 
 test('generation refresh distinguishes failure, loading and recovered empty data', { timeout: 30_000 }, async context => {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
@@ -11,10 +12,7 @@ test('generation refresh distinguishes failure, loading and recovered empty data
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
     return context.skip('Chromium runtime is required');
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer!.address();
-  assert.ok(address && typeof address !== 'string');
+  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   const runningJob = {
     job_id: '019f0000-0000-7000-8000-0000000000b2',
@@ -95,5 +93,5 @@ test('generation refresh distinguishes failure, loading and recovered empty data
     assert.equal(await row.getByText('Cancelled', { exact: true }).count(), 1, 'a stale read must not overwrite the settled cancellation');
     assert.equal(await row.getByText('Running', { exact: true }).count(), 0, 'the job must not regress to its pre-cancellation status');
     await page.getByText('The job was cancelled and its reservation was refunded.').waitFor();
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

@@ -3,6 +3,60 @@ use super::*;
 
 pub(super) const ACTIVATION_PROOF_SQL: &str = "SELECT phase='legacy' OR (phase='drained' AND EXISTS (SELECT 1 FROM request_history_baseline_runs r WHERE r.owner=request_history_activation.baseline_owner AND r.epoch=request_history_activation.baseline_epoch AND r.status='source_complete')) FROM request_history_activation WHERE id=1";
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct HorizonIdentity {
+    pid: i64,
+    backend_start: Option<String>,
+    virtualxid: String,
+}
+
+// A virtual transaction can hold an old snapshot without an assigned XID.
+// Activity is supplementary: another role can hide backend_start, and a
+// backend can be absent from the activity snapshot. Neither proves drain.
+async fn active_cohort(
+    tx: &mut Transaction<'_, Any>,
+    previous: Option<&str>,
+) -> Result<Vec<HorizonIdentity>, HistoryError> {
+    if let Some(json) = previous {
+        // Reject malformed persisted identities before the SQL join can
+        // silently discard them. Older cohorts have a timestamp string.
+        let old: Vec<HorizonIdentity> = serde_json::from_str(json)?;
+        if old.is_empty() || old.iter().any(|i| i.pid <= 0 || i.virtualxid.is_empty()) {
+            return Err(HistoryError::Mismatch);
+        }
+    }
+    let rows = sqlx::query(
+        "SELECT l.pid::bigint AS pid, l.virtualxid::text AS virtualxid,
+                CASE WHEN $1::text IS NULL THEN a.backend_start::text
+                     ELSE old.backend_start END AS backend_start
+         FROM pg_catalog.pg_locks l
+         LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+         LEFT JOIN jsonb_to_recordset($1::text::jsonb)
+             AS old(pid bigint, virtualxid text, backend_start text)
+           ON old.pid = l.pid AND old.virtualxid = l.virtualxid::text
+         WHERE l.locktype = 'virtualxid' AND l.mode = 'ExclusiveLock' AND l.granted
+           AND l.pid <> pg_backend_pid()
+           AND (a.datid IS NULL OR a.datid =
+                (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))
+           AND ($1::text IS NULL OR (old.pid IS NOT NULL AND
+                (old.backend_start IS NULL OR a.backend_start IS NULL
+                 OR a.backend_start = old.backend_start::timestamptz)))
+         ORDER BY l.pid",
+    )
+    .bind(previous)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(HorizonIdentity {
+                pid: row.try_get("pid")?,
+                backend_start: row.try_get("backend_start")?,
+                virtualxid: row.try_get("virtualxid")?,
+            })
+        })
+        .collect()
+}
+
 impl Database {
     pub(super) async fn history_require_unprepared(
         transaction: &mut Transaction<'_, Any>,
@@ -50,24 +104,12 @@ impl Database {
             return Err(HistoryError::Changed);
         }
         Self::history_require_unprepared(&mut transaction).await?;
-        let cohort: Vec<Value> = if phase == "pending" {
-            let rows=sqlx::query("SELECT a.pid::BIGINT AS pid,a.backend_start::TEXT AS backend_start,l.virtualxid::TEXT AS virtualxid FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.granted AND a.datid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND a.pid<>pg_backend_pid() ORDER BY a.pid")
-                .fetch_all(&mut *transaction).await?;
-            rows.into_iter().map(|row| -> Result<Value,sqlx::Error> {Ok(serde_json::json!({"pid":row.try_get::<i64,_>("pid")?,"backend_start":row.try_get::<String,_>("backend_start")?,"virtualxid":row.try_get::<String,_>("virtualxid")?}))}).collect::<Result<_,_>>()?
-        } else {
-            serde_json::from_str(&row.try_get::<String, _>("transactions_json")?)?
-        };
-        let mut pending = Vec::new();
-        for identity in cohort {
-            let active:bool=sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid=l.pid WHERE l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.granted AND a.pid::BIGINT=$1 AND a.backend_start=$2::timestamptz AND l.virtualxid::TEXT=$3)")
-                .bind(identity["pid"].as_i64().ok_or(HistoryError::Mismatch)?)
-                .bind(identity["backend_start"].as_str().ok_or(HistoryError::Mismatch)?)
-                .bind(identity["virtualxid"].as_str().ok_or(HistoryError::Mismatch)?)
-                .fetch_one(&mut *transaction).await?;
-            if active {
-                pending.push(identity);
-            }
+        let previous: Option<String> = row.try_get("transactions_json")?;
+        match (phase.as_str(), previous.as_deref()) {
+            ("pending", None) | ("observing", Some(_)) => {}
+            _ => return Err(HistoryError::Mismatch),
         }
+        let pending = active_cohort(&mut transaction, previous.as_deref()).await?;
         let ready = pending.is_empty();
         sqlx::query(
             "UPDATE request_history_activation SET phase=$1,transactions_json=$2 WHERE id=1",
@@ -104,6 +146,112 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "existing CI supplies the real PostgreSQL service"]
+    async fn request_history_real_services_acceptance_activation_horizon_limited_visibility() {
+        let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let observer = Database::connect_with_max(fixture.url(), 1).await.unwrap();
+        let other = Database::connect_with_max(&postgres, 1).await.unwrap();
+        let mut foreign = other.pool.begin().await.unwrap();
+        let foreign_pid: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+            .fetch_one(&mut *foreign)
+            .await
+            .unwrap();
+
+        // Cache activity *before* the reader connects. pg_locks is live even
+        // when this transaction's activity snapshot lacks the backend.
+        let mut tx = observer.pool.begin().await.unwrap();
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        let reader = Database::connect_with_max(fixture.url(), 1).await.unwrap();
+        let mut rr = reader.pool.begin().await.unwrap();
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *rr)
+            .await
+            .unwrap();
+        let (pid, xid): (i64, Option<String>) = sqlx::query_as(
+            "SELECT pg_backend_pid()::bigint, pg_current_xact_id_if_assigned()::text",
+        )
+        .fetch_one(&mut *rr)
+        .await
+        .unwrap();
+        assert!(xid.is_none());
+        let visible_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE pid::bigint=$1")
+                .bind(pid)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(visible_rows, 0);
+        let missing = active_cohort(&mut tx, None).await.unwrap();
+        assert!(!missing.iter().any(|i| i.pid == foreign_pid));
+        let identity = missing.iter().find(|i| i.pid == pid).unwrap();
+        assert!(identity.backend_start.is_none());
+        let unknown = serde_json::to_string(&[identity]).unwrap();
+        assert_eq!(
+            active_cohort(&mut tx, Some(&unknown)).await.unwrap().len(),
+            1
+        );
+        tx.rollback().await.unwrap();
+
+        let mut tx = observer.pool.begin().await.unwrap();
+        let mut known = active_cohort(&mut tx, Some(&unknown)).await.unwrap();
+        assert_eq!(known.len(), 1);
+        let visible = active_cohort(&mut tx, None).await.unwrap();
+        let original = visible.iter().find(|i| i.pid == pid).unwrap();
+        assert!(original.backend_start.is_some());
+        let persisted = serde_json::to_string(&[original]).unwrap();
+        // A different start time is positive evidence of PID reuse.
+        known[0].backend_start = Some("2000-01-01T00:00:00Z".into());
+        let reused = serde_json::to_string(&known).unwrap();
+        assert!(
+            active_cohort(&mut tx, Some(&reused))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // No grants: this predefined role cannot see other users' start times.
+        sqlx::query("SET LOCAL ROLE pg_read_all_settings")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let hidden = active_cohort(&mut tx, None).await.unwrap();
+        assert!(
+            hidden
+                .iter()
+                .find(|i| i.pid == pid)
+                .unwrap()
+                .backend_start
+                .is_none()
+        );
+        let retained = active_cohort(&mut tx, Some(&persisted)).await.unwrap();
+        assert_eq!(serde_json::to_string(&retained).unwrap(), persisted);
+        rr.rollback().await.unwrap();
+        // Same backend, new virtual transaction: never append it to the cohort.
+        let mut next = reader.pool.begin().await.unwrap();
+        let next_pid: i64 = sqlx::query_scalar("SELECT pg_backend_pid()::bigint")
+            .fetch_one(&mut *next)
+            .await
+            .unwrap();
+        assert_eq!(next_pid, pid);
+        assert!(
+            active_cohort(&mut tx, Some(&unknown))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        next.rollback().await.unwrap();
+        tx.rollback().await.unwrap();
+        foreign.rollback().await.unwrap();
+        reader.close().await;
+        other.close().await;
+        observer.close().await;
+        fixture.cleanup().await;
+    }
 
     async fn insert_event(tx: &mut Transaction<'_, Any>, event: Uuid) {
         sqlx::query("INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,status_code,input_tokens,output_tokens,cost_micros) VALUES ($1,$2,$3,$4,42,'horizon','openai','fixture',200,0,0,0)")

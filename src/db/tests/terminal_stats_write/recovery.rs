@@ -270,9 +270,11 @@ async fn postgres_terminal_recovery_does_not_block_ready_stats_write() {
         .await
         .unwrap();
     let mut gate = database.begin_write_transaction().await.unwrap();
-    sqlx::query("UPDATE request_records SET completed_at = completed_at WHERE id = $1")
+    let gate_pid: i32 = sqlx::query_scalar(
+        "UPDATE request_records SET completed_at = completed_at WHERE id = $1 RETURNING pg_backend_pid()",
+    )
         .bind(unknown.request_id.to_string())
-        .execute(&mut *gate)
+        .fetch_one(&mut *gate)
         .await
         .unwrap();
     let recovering = tokio::spawn(async move {
@@ -280,7 +282,7 @@ async fn postgres_terminal_recovery_does_not_block_ready_stats_write() {
         recovery.close().await;
         result
     });
-    wait_for_stats_lock(&database, recovery_pid).await;
+    wait_for_stats_lock(&mut gate, recovery_pid, gate_pid).await;
     let owner = Uuid::now_v7();
     let tasks = tokio::time::timeout(
         Duration::from_secs(5),

@@ -399,6 +399,12 @@ impl Database {
         Ok(promoted)
     }
 
+    fn attached_staging_frozen(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.legacy_staging_frozen())
+    }
+
     /// Claims one cleanup candidate. Different PostgreSQL replicas receive
     /// disjoint rows; an expired cleanup token is fenced before it can mutate.
     pub async fn claim_archive_staging_cleanup(
@@ -406,7 +412,7 @@ impl Database {
         owner: ArchiveStagingLeaseOwner,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
         Ok(self
-            .claim_archive_staging_cleanup_batch(owner, 1)
+            .claim_archive_staging_cleanup_batch(owner, 1, self.attached_staging_frozen())
             .await?
             .pop())
     }
@@ -417,6 +423,7 @@ impl Database {
         &self,
         owner: ArchiveStagingLeaseOwner,
         remaining: usize,
+        legacy_frozen: bool,
     ) -> Result<Vec<ArchiveStagingCleanupLease>, AppError> {
         let width = match self.backend {
             DatabaseBackend::Sqlite => 1,
@@ -426,7 +433,7 @@ impl Database {
                 .min(self.pool.options().get_max_connections().saturating_sub(1))
                 .max(1) as usize,
         };
-        self.claim_archive_staging_cleanup_scoped(owner, None, remaining.min(width))
+        self.claim_archive_staging_cleanup_scoped(owner, None, remaining.min(width), legacy_frozen)
             .await
     }
 
@@ -436,8 +443,9 @@ impl Database {
         key: ArchiveStagingKey,
         marker: &str,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        let frozen = self.attached_staging_frozen();
         Ok(self
-            .claim_archive_staging_cleanup_scoped(owner, Some((key, marker)), 1)
+            .claim_archive_staging_cleanup_scoped(owner, Some((key, marker)), 1, frozen)
             .await?
             .pop())
     }
@@ -447,26 +455,19 @@ impl Database {
         owner: ArchiveStagingLeaseOwner,
         exact: Option<(ArchiveStagingKey, &str)>,
         limit: usize,
+        legacy_frozen: bool,
     ) -> Result<Vec<ArchiveStagingCleanupLease>, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = archive_database_now(&mut transaction, self.backend).await?;
-        let query = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, lease_expires_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT $3"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, lease_expires_at, attempt_id LIMIT $3"
-            }
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
+            DatabaseBackend::Sqlite => "",
         };
         let rows = if let Some((key, marker)) = exact {
-            if !marker.starts_with("verified:") {
+            if !marker.starts_with("verified:") || (legacy_frozen && key.backend_identity.is_none())
+            {
                 return Ok(Vec::new());
             }
-            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
-                " FOR UPDATE SKIP LOCKED"
-            } else {
-                ""
-            };
             let statement = format!("SELECT * FROM archive_staging_attempts WHERE attempt_id=$3 AND historical_retirement=$4
                 AND state='cleanup_pending' AND next_cleanup_at <= $1
                 AND (lease_expires_at IS NULL OR lease_expires_at <= $2){lock}");
@@ -484,7 +485,18 @@ impl Database {
             }
             row.into_iter().collect()
         } else {
-            sqlx::query(query)
+            // Exclude bare attempts before locking or limiting the batch. Their
+            // pending receipts must not consume leases or accrue failure backoff.
+            let eligible = if legacy_frozen {
+                " AND backend_identity IS NOT NULL"
+            } else {
+                ""
+            };
+            let query = format!("SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending'
+                AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%')
+                AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2){eligible}
+                ORDER BY next_cleanup_at, lease_expires_at, attempt_id{lock} LIMIT $3");
+            sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(now)
                 .bind(now)
                 .bind(limit as i64)

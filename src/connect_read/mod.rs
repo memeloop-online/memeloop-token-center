@@ -262,6 +262,11 @@ mod tests {
             );
         }
         let evidence = quota_rejection(account.id, 1, QuotaReadTrigger::BackgroundRecovery);
+        // Keep every evidence connection unavailable through all three 401s.
+        let writers = state
+            .routing_persistence_db
+            .hold_group_snapshot_pool_for_tests()
+            .await;
         let mut blocked = state.db.begin_write_transaction().await.unwrap();
         sqlx::query("UPDATE upstream_oauth_rejected_generations SET observed_at=observed_at")
             .execute(&mut *blocked)
@@ -286,6 +291,15 @@ mod tests {
                 Err("authentication_failed")
             );
         }
+        // Only the locked flush should fail fast with SQLITE_BUSY. SQLite's
+        // normal 10s busy handler can outlive the 2s flush and race the retry.
+        for mut writer in writers {
+            sqlx::query("PRAGMA busy_timeout = 0")
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            writer.return_to_pool().await;
+        }
         state.upstream_quota.oauth_rejections.flush(&state).await;
         assert!(
             !state
@@ -295,6 +309,14 @@ mod tests {
                 .unwrap()
         );
         blocked.rollback().await.unwrap();
+        assert!(
+            !state
+                .db
+                .has_rejected_oauth_generation(account.id, 1)
+                .await
+                .unwrap(),
+            "unlocking alone must not publish evidence from an abandoned write"
+        );
         state.upstream_quota.oauth_rejections.flush(&state).await;
         assert_eq!(
             state

@@ -155,9 +155,7 @@ metadata:
   name: {{ $name }}-clients
 spec:
   podSelector:
-    matchLabels:
-      app.kubernetes.io/name: {{ include "memeloop-token-center.name" . }}
-      app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "memeloop-token-center.clientSelector" . | nindent 4 }}
   policyTypes: [Egress]
   egress:
     - to:

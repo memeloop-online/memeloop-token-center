@@ -1,0 +1,132 @@
+{{- $role := "conversation-projector" -}}
+{{- $p := index .Values.roles $role | default dict -}}
+{{- if $p.enabled -}}
+{{- $context := dict "root" . "role" $role -}}
+{{- $name := printf "%s-%s" (include "memeloop-token-center.fullname" . | trunc 40 | trimSuffix "-") $role -}}
+{{- $selector := dict "app.kubernetes.io/name" (include "memeloop-token-center.name" .) "app.kubernetes.io/instance" .Release.Name "app.kubernetes.io/component" $role -}}
+{{- $dns := .Values.networkPolicy.egress.dns -}}
+{{- if not $p.egress }}{{ fail "conversation-projector requires explicit dependency egress" }}{{ end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "memeloop-token-center.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- if $dns.enabled }}
+    - to:
+        - namespaceSelector:
+            {{- toYaml $dns.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml $dns.podSelector | nindent 12 }}
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    {{- end }}
+    {{- range $target := $p.egress }}
+    - to:
+        - podSelector:
+            {{- toYaml $target.podSelector | nindent 12 }}
+          {{- with $target.namespaceSelector }}
+          namespaceSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      ports:
+        - { protocol: TCP, port: {{ $target.port }} }
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "memeloop-token-center.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  strategy: { type: Recreate }
+  replicas: {{ $p.replicaCount }}
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "memeloop-token-center.labels" . | nindent 8 }}
+        app.kubernetes.io/component: {{ $role }}
+    spec:
+      terminationGracePeriodSeconds: {{ $p.terminationGracePeriodSeconds | default .Values.terminationGracePeriodSeconds }}
+      serviceAccountName: {{ include "memeloop-token-center.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: token-center
+          image: {{ include "memeloop-token-center.roleImage" $context | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--role", {{ $role | quote }}]
+          ports:
+            - { name: http, containerPort: 8080 }
+          env:
+            {{- include "memeloop-token-center.env" $context | nindent 12 }}
+            - name: MTC_LISTEN
+              value: "0.0.0.0:8080"
+            - name: MTC_SERVICE_TOKEN
+              value: "bootstrap-disabled-for-this-role"
+            - name: MTC_TERMINAL_PROJECTION_ENABLED
+              value: {{ .Values.config.terminalProjectionEnabled | quote }}
+            - name: MTC_DEFERRED_REQUEST_EVENTS
+              value: {{ .Values.config.deferredRequestEvents | default "off" | quote }}
+            - name: MTC_RUN_MIGRATIONS_ON_START
+              value: "false"
+            - name: TMPDIR
+              value: /tmp
+            - name: MTC_RESPONSES_REQUEST_SPOOL_PATH
+              value: /tmp/spool
+          {{- range $kind, $path := dict "startup" "/healthz" "readiness" "/startupz" "liveness" "/livez" }}
+          {{ $kind }}Probe:
+            httpGet: { path: {{ $path | quote }}, port: http }
+            {{- omit (index $.Values.probes $kind) "path" | toYaml | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          resources:
+            {{- toYaml $p.resources | nindent 12 }}
+          volumeMounts:
+            - { name: work, mountPath: /tmp }
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ $p.tmpSizeLimit | quote }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $p.affinity | default .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

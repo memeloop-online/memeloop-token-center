@@ -34,7 +34,7 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
             .expect(0)
             .mount(&unauthorized)
             .await;
-        let fixture = resilient_route_fixture(
+        let mut fixture = resilient_route_fixture(
             "concurrency403",
             &[
                 (primary.uri(), 0),
@@ -46,9 +46,18 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
         sqlx::query("DELETE FROM routing_grants WHERE key_id=$1 AND model_route_id IN (SELECT id FROM model_routes WHERE upstream_account_id=$2)")
             .bind(fixture.key_id.to_string()).bind(fixture.accounts[2].to_string()).execute(&pool).await.unwrap();
-        let before = fixture
+        // SQLite has one writer. Warm a single independent routing connection
+        // with the existing baseline read so quota and diagnostic jobs don't
+        // race cold connections inside the diagnostic's two-second budget.
+        fixture.state.routing_persistence_db = fixture
             .state
             .db
+            .clone()
+            .with_auxiliary_pool_max_connections(1)
+            .independent_persistence_pool_for("routing-persistence");
+        let before = fixture
+            .state
+            .routing_persistence_db
             .probe_account_context(fixture.accounts[0])
             .await
             .unwrap();

@@ -115,6 +115,7 @@ pub struct ArchiveStore {
     historical_objects: Option<routing::BoundObjectBackend>,
     write_rules: Arc<routing::ArchiveWriteRules>,
     readiness: Arc<tokio::sync::Mutex<ReadinessCache>>,
+    reader_readiness: Arc<tokio::sync::Mutex<ReadinessCache>>,
     readiness_path: object_store::path::Path,
     readiness_deadline: Duration,
     readiness_metrics: Arc<readiness::ReadinessMetrics>,

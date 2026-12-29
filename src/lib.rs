@@ -154,6 +154,8 @@ pub enum InitializationError {
     Database(crate::error::AppError),
     #[error("archive initialization failed")]
     Archive,
+    #[error("legacy root bridge requires an empty, readable Control spool")]
+    ControlSpool,
     #[error("plugin initialization failed")]
     Plugin,
     #[error("HTTP client initialization failed")]
@@ -162,6 +164,26 @@ pub enum InitializationError {
     ProxyMemoryBudget,
     #[error("invalid transport proxy groups")]
     TransportProxyGroups,
+}
+
+async fn pending_recovery_role(
+    role: Option<config::RuntimeRole>,
+    legacy_root_bridge: bool,
+    spool: &std::path::Path,
+) -> Result<Option<config::RuntimeRole>, InitializationError> {
+    if role != Some(config::RuntimeRole::Control) || !legacy_root_bridge {
+        return Ok(role);
+    }
+    // LocalOnly can publish and retire inherited receipts. During the bridge
+    // require a dedicated empty spool across all namespaces; leave any evidence
+    // for its owner and never start that lane.
+    let mut entries = terminal_journal::read_directory(spool)
+        .await
+        .map_err(|_| InitializationError::ControlSpool)?;
+    match entries.next_entry().await {
+        Ok(None) => Ok(None),
+        _ => Err(InitializationError::ControlSpool),
+    }
 }
 
 fn plugin_initialization_error(error: crate::error::AppError) -> InitializationError {
@@ -410,6 +432,12 @@ impl AppState {
         let proxy_lifecycles =
             proxy_lifecycle::ProxyLifecycleCounter::with_renewals(early_db.clone());
         let (early_path, pending_path) = config.terminal_journal_paths();
+        let pending_role = pending_recovery_role(
+            runtime_role.filter(|_| background),
+            archive.legacy_root_bridge(),
+            config.responses_request_spool_path.as_ref(),
+        )
+        .await?;
         let early_requests = early_request::Journal::with_background(
             early_path,
             archive.terminal_scope(),
@@ -420,7 +448,7 @@ impl AppState {
             pending_path,
             db.independent_persistence_pool_for("pending-terminals"),
             archive.clone(),
-            runtime_role.filter(|_| background),
+            pending_role,
         );
         // The projector consumes durable canonical receipts, not application
         // plugins. A separate process owns plugin activation and refresh.
@@ -752,6 +780,45 @@ mod tests {
         build_codex_http_client_with_proxy, build_explicit_proxy_http_client, build_http_client,
         build_pinned_http_client,
     };
+
+    #[tokio::test]
+    async fn legacy_root_bridge_isolates_only_control_and_refuses_inherited_evidence() {
+        use super::{InitializationError, config::RuntimeRole, pending_recovery_role};
+
+        let directory = tempfile::tempdir().unwrap();
+        let spool = directory.path().join("spool");
+        let control = Some(RuntimeRole::Control);
+        assert!(matches!(
+            pending_recovery_role(control, true, &spool).await,
+            Err(InitializationError::ControlSpool)
+        ));
+        std::fs::create_dir(&spool).unwrap();
+        assert_eq!(
+            pending_recovery_role(control, true, &spool).await.unwrap(),
+            None
+        );
+        let inherited = spool.join("pending-terminals-v1").join("previous");
+        std::fs::create_dir_all(&inherited).unwrap();
+        let receipt = inherited.join(format!("{}.json", uuid::Uuid::now_v7()));
+        std::fs::write(&receipt, b"retained").unwrap();
+        assert!(matches!(
+            pending_recovery_role(control, true, &spool).await,
+            Err(InitializationError::ControlSpool)
+        ));
+        assert_eq!(std::fs::read(receipt).unwrap(), b"retained");
+        assert_eq!(
+            pending_recovery_role(control, false, &spool).await.unwrap(),
+            control
+        );
+        for role in [RuntimeRole::All, RuntimeRole::Gateway, RuntimeRole::Worker] {
+            assert_eq!(
+                pending_recovery_role(Some(role), true, &spool)
+                    .await
+                    .unwrap(),
+                Some(role)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn maintenance_initialization_never_starts_customer_recovery_workers() {

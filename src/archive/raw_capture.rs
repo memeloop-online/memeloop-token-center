@@ -5,6 +5,9 @@ use uuid::Uuid;
 use super::{ArchiveStore, CasArchiveObject, path::archive_path};
 use crate::error::AppError;
 
+mod storage;
+pub(super) use storage::is_capture_key;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawResponseAttempt {
@@ -74,6 +77,21 @@ fn retirement_root(tenant: Uuid, request: Uuid, side: &str) -> Result<String, Ap
     ))
 }
 
+pub(super) fn is_retirement_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    matches!(parts.next(), Some("tenants"))
+        && parts.next().is_some()
+        && parts.next() == Some("semantic")
+        && parts.next() == Some("v2")
+        && parts.next() == Some("requests")
+        && parts.next().is_some()
+        && matches!(
+            parts.next(),
+            Some("retired-request.json" | "retired-response.json")
+        )
+        && parts.next().is_none()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum RawPublicationSettlement {
     Published,
@@ -130,8 +148,9 @@ impl ArchiveStore {
             };
             let root_key = root(fence.tenant_id, fence.request_id, side)?;
             let path = archive_path(&root_key)?;
-            let metadata = self.inner.head(&path).await?;
-            let original = self.get_bounded(&root_key, 4096).await?;
+            let (origin, result) = self.find_root(&path, Default::default()).await?;
+            let metadata = result.meta.clone();
+            let original = storage::bounded(result, 4096).await?;
             let marker = Bytes::from(
                 serde_json::to_vec(&serde_json::json!({
                     "format_version":1,"retired":true,"release_generation":fence.release_generation
@@ -151,6 +170,9 @@ impl ArchiveStore {
                     "raw_retirement_conditional_update_unavailable",
                 ));
             }
+            if !origin.writer && self.root_backend_identity()?.is_none() {
+                return Err(AppError::Conflict("raw retirement root changed".into()));
+            }
             self.restore_durable_root(
                 &retirement_root(fence.tenant_id, fence.request_id, side)?,
                 Bytes::from(
@@ -161,16 +183,27 @@ impl ArchiveStore {
             .await?;
             // This comparison is performed by the backend. GET followed by an
             // unconditional DELETE would allow a concurrent relocation to lose.
-            let result = self
-                .inner
+            let target = self.root_writer()?;
+            let mode = if !origin.writer {
+                // The historical backend is read-only. Fence the frozen version
+                // and create a shadow on the active backend, never transfer ETags.
+                let latest = origin.store.head(&path).await?;
+                if latest.e_tag != metadata.e_tag || latest.version != metadata.version {
+                    return Err(AppError::Conflict("raw retirement root changed".into()));
+                }
+                PutMode::Create
+            } else {
+                PutMode::Update(object_store::UpdateVersion {
+                    e_tag: metadata.e_tag,
+                    version: metadata.version,
+                })
+            };
+            let result = target
                 .put_opts(
                     &path,
                     PutPayload::from_bytes(marker.clone()),
                     PutOptions {
-                        mode: PutMode::Update(object_store::UpdateVersion {
-                            e_tag: metadata.e_tag,
-                            version: metadata.version,
-                        }),
+                        mode,
                         ..Default::default()
                     },
                 )
@@ -180,7 +213,7 @@ impl ArchiveStore {
                 Err(error) => {
                     // Lost ACK is success only after exact marker readback.
                     // A conflicting root leaves the durable obligation pending.
-                    if self.get_bounded(&root_key, 4096).await? != marker {
+                    if storage::bounded(target.get(&path).await?, 4096).await? != marker {
                         return Err(error.into());
                     }
                 }
@@ -212,7 +245,7 @@ impl ArchiveStore {
             });
         }
         match self
-            .publish_raw_capture(tenant, request, side, object)
+            .publish_unretired_raw_capture(tenant, request, side, object)
             .await
         {
             Ok(()) => Ok(RawPublicationSettlement::Published),
@@ -249,12 +282,9 @@ impl ArchiveStore {
         side: &str,
     ) -> Result<Option<RawRetirement>, AppError> {
         let key = retirement_root(tenant, request, side)?;
-        match self.inner.head(&archive_path(&key)?).await {
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
-        let bytes = self.get_bounded(&key, 4096).await?;
+        let Some(bytes) = self.raw_optional(&key).await? else {
+            return Ok(None);
+        };
         let fence: RawRetirement = serde_json::from_slice(&bytes)
             .map_err(|_| AppError::storage("raw_retirement_invalid"))?;
         fence.source.validate_tenant(tenant)?;
@@ -344,38 +374,14 @@ impl ArchiveStore {
         };
         let encoded =
             serde_json::to_vec(&capture).map_err(|_| AppError::internal("raw_attempt_encode"))?;
-        match self
-            .inner
-            .put_opts(
-                &archive_path(&key)?,
-                PutPayload::from_bytes(Bytes::from(encoded)),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
+        if let Some(existing) = self.create_raw(&key, encoded.into()).await?
+            && serde_json::from_slice::<RawResponseAttemptCapture>(&existing)
+                .map_err(|_| AppError::storage("raw_attempt_reference_invalid"))?
+                != capture
         {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                if self
-                    .response_subattempt(
-                        tenant,
-                        request,
-                        attempt.outbound_attempt,
-                        attempt.subattempt,
-                    )
-                    .await?
-                    .as_ref()
-                    == Some(&capture)
-                {
-                    Ok(())
-                } else {
-                    Err(AppError::Conflict("raw attempt content conflict".into()))
-                }
-            }
-            Err(error) => Err(error.into()),
+            return Err(AppError::Conflict("raw attempt content conflict".into()));
         }
+        Ok(())
     }
 
     pub async fn response_attempt(
@@ -395,12 +401,9 @@ impl ArchiveStore {
         subattempt: u8,
     ) -> Result<Option<RawResponseAttemptCapture>, AppError> {
         let key = attempt_root(tenant, request, ordinal, subattempt)?;
-        match self.inner.head(&archive_path(&key)?).await {
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
-        let encoded = self.get_bounded(&key, 4096).await?;
+        let Some(encoded) = self.raw_optional(&key).await? else {
+            return Ok(None);
+        };
         let capture: RawResponseAttemptCapture = serde_json::from_slice(&encoded)
             .map_err(|_| AppError::storage("raw_attempt_reference_invalid"))?;
         if capture.format_version != 1
@@ -430,21 +433,7 @@ impl ArchiveStore {
         );
         let encoded = serde_json::to_vec(&attempt)
             .map_err(|_| AppError::internal("raw_attempt_failure_encode"))?;
-        match self
-            .inner
-            .put_opts(
-                &archive_path(&key)?,
-                PutPayload::from_bytes(Bytes::from(encoded)),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        self.restore_raw(&key, encoded.into()).await
     }
 
     pub async fn publish_raw_capture_failure(
@@ -454,23 +443,11 @@ impl ArchiveStore {
         side: &str,
     ) -> Result<(), AppError> {
         let key = format!("{}.failed", root(tenant, request, side)?);
-        match self
-            .inner
-            .put_opts(
-                &archive_path(&key)?,
-                PutPayload::from_bytes(Bytes::from_static(
-                    br#"{"format_version":1,"reason":"capture_failed"}"#,
-                )),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        self.restore_raw(
+            &key,
+            Bytes::from_static(br#"{"format_version":1,"reason":"capture_failed"}"#),
+        )
+        .await
     }
 
     pub async fn raw_capture_failed(
@@ -480,11 +457,7 @@ impl ArchiveStore {
         side: &str,
     ) -> Result<bool, AppError> {
         let key = format!("{}.failed", root(tenant, request, side)?);
-        match self.inner.head(&archive_path(&key)?).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        self.source_object_exists(&key).await
     }
 
     pub async fn publish_raw_capture(
@@ -496,54 +469,46 @@ impl ArchiveStore {
     ) -> Result<(), AppError> {
         self.ensure_raw_not_retired(tenant, request, side, object)
             .await?;
-        if self
-            .verified_published_raw_capture(tenant, request, side, object)
-            .await?
-            .is_some()
-        {
-            return self
-                .ensure_raw_not_retired(tenant, request, side, object)
-                .await;
-        }
-        // Existing roots can be replayed after a backend rotation. New roots
-        // still require a locator on the primary or active write backend.
-        self.resolve(&object.object_locator)?;
-        self.verify_tenant_content(tenant, object).await?;
-        let key = root(tenant, request, side)?;
-        let encoded = serde_json::to_vec(object)
-            .map_err(|_| AppError::internal("raw_capture_reference_encode"))?;
-        match self
-            .inner
-            .put_opts(
-                &archive_path(&key)?,
-                PutPayload::from_bytes(Bytes::from(encoded)),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
+        self.publish_unretired_raw_capture(tenant, request, side, object)
             .await
-        {
-            Ok(_) => {
-                self.ensure_raw_not_retired(tenant, request, side, object)
-                    .await
-            }
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                if self
-                    .verified_published_raw_capture(tenant, request, side, object)
-                    .await?
-                    .is_some()
-                {
-                    self.ensure_raw_not_retired(tenant, request, side, object)
-                        .await
-                } else {
-                    Err(AppError::Conflict(
-                        "raw archive root content conflict".into(),
-                    ))
+    }
+
+    // The caller has already checked the fence. Always recheck after the
+    // create or replay, including when a concurrent retirement won.
+    async fn publish_unretired_raw_capture(
+        &self,
+        tenant: Uuid,
+        request: Uuid,
+        side: &str,
+        object: &CasArchiveObject,
+    ) -> Result<(), AppError> {
+        let key = root(tenant, request, side)?;
+        object.validate_tenant(tenant)?;
+        self.resolve_read(&object.object_locator)?;
+        let verified = match self.resolve(&object.object_locator) {
+            Ok(_) => self.verify_tenant_content(tenant, object).await,
+            Err(error) => Err(error),
+        };
+        // A retry may refer to an already relocated or removed copy. Only
+        // acknowledge the verified, published reference in that case.
+        if let Err(error) = verified {
+            let Some(bytes) = self.raw_optional(&key).await? else {
+                return Err(error);
+            };
+            let existing = decode_reference(tenant, &bytes)?;
+            self.verify_raw_replay(tenant, object, &existing).await?;
+        } else {
+            let encoded = serde_json::to_vec(object)
+                .map_err(|_| AppError::internal("raw_capture_reference_encode"))?;
+            if let Some(bytes) = self.create_raw(&key, encoded.into()).await? {
+                let existing = decode_reference(tenant, &bytes)?;
+                if existing != *object {
+                    self.verify_raw_replay(tenant, object, &existing).await?;
                 }
             }
-            Err(error) => Err(error.into()),
         }
+        self.ensure_raw_not_retired(tenant, request, side, object)
+            .await
     }
 
     // The immutable root owns the logical body; migration may relocate its
@@ -560,6 +525,16 @@ impl ArchiveStore {
         let Some(existing) = self.raw_capture_reference(tenant, request, side).await? else {
             return Ok(None);
         };
+        self.verify_raw_replay(tenant, proposed, &existing).await?;
+        Ok(Some(existing))
+    }
+
+    async fn verify_raw_replay(
+        &self,
+        tenant: Uuid,
+        proposed: &CasArchiveObject,
+        existing: &CasArchiveObject,
+    ) -> Result<(), AppError> {
         if existing.blake3_digest != proposed.blake3_digest
             || existing.size_bytes != proposed.size_bytes
         {
@@ -567,8 +542,7 @@ impl ArchiveStore {
                 "raw archive root content conflict".into(),
             ));
         }
-        self.verify_tenant_content(tenant, &existing).await?;
-        Ok(Some(existing))
+        self.verify_tenant_content(tenant, existing).await
     }
 
     #[cfg(test)]
@@ -587,20 +561,22 @@ impl ArchiveStore {
             return Ok(None);
         }
         let key = root(tenant, request, side)?;
-        match self.inner.head(&archive_path(&key)?).await {
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
-        let encoded = self.get_bounded(&key, 4096).await?;
-        let reference: CasArchiveObject = serde_json::from_slice(&encoded)
-            .map_err(|_| AppError::storage("raw_capture_reference_invalid"))?;
-        reference.validate_tenant(tenant)?;
+        let Some(encoded) = self.raw_optional(&key).await? else {
+            return Ok(None);
+        };
+        // Local cutover cannot fence an older writer retiring on a previous root.
         if self.raw_retirement(tenant, request, side).await?.is_some() {
             return Ok(None);
         }
-        Ok(Some(reference))
+        decode_reference(tenant, &encoded).map(Some)
     }
+}
+
+fn decode_reference(tenant: Uuid, encoded: &[u8]) -> Result<CasArchiveObject, AppError> {
+    let reference: CasArchiveObject = serde_json::from_slice(encoded)
+        .map_err(|_| AppError::storage("raw_capture_reference_invalid"))?;
+    reference.validate_tenant(tenant)?;
+    Ok(reference)
 }
 
 #[cfg(test)]
@@ -646,12 +622,18 @@ pub(super) mod retirement_contracts {
         };
         let path = archive_path(&root(tenant, request, "request").unwrap()).unwrap();
         let frozen = archive.clone();
-        let archive = if cutover {
+        let archive = if cutover && archive.bound_objects.is_some() {
+            let mut writer = archive;
+            writer.set_write_defaults_for_test(Some(true), None);
+            writer
+        } else if cutover {
             super::super::cutover::split_memory(&archive)
         } else {
             archive
         };
-        let original_meta = archive.inner.head(&path).await.unwrap();
+        let (origin, original) = archive.find_root(&path, Default::default()).await.unwrap();
+        let physical = origin.store;
+        let original_meta = original.meta;
         let other = archive
             .put_tenant_content(
                 tenant,
@@ -659,8 +641,7 @@ pub(super) mod retirement_contracts {
             )
             .await
             .unwrap();
-        archive
-            .inner
+        physical
             .put_opts(
                 &path,
                 PutPayload::from_bytes(Bytes::from(serde_json::to_vec(&other).unwrap())),
@@ -676,8 +657,7 @@ pub(super) mod retirement_contracts {
             .unwrap();
         // A stale ETag must really be rejected by the selected backend.
         assert!(
-            archive
-                .inner
+            physical
                 .put_opts(
                     &path,
                     PutPayload::from_bytes(Bytes::from_static(b"stale marker")),
@@ -705,9 +685,8 @@ pub(super) mod retirement_contracts {
                 .unwrap(),
             Some(other)
         );
-        let current = archive.inner.head(&path).await.unwrap();
-        archive
-            .inner
+        let current = physical.head(&path).await.unwrap();
+        physical
             .put_opts(
                 &path,
                 PutPayload::from_bytes(Bytes::from(serde_json::to_vec(&input).unwrap())),
@@ -735,20 +714,21 @@ pub(super) mod retirement_contracts {
             .unwrap()
             .unwrap();
         if cutover {
-            assert_eq!(
-                frozen
-                    .raw_capture_reference(tenant, request, "request")
-                    .await
-                    .unwrap(),
-                Some(input.clone())
-            );
-            assert_eq!(
-                frozen
-                    .raw_capture_reference(tenant, request, "response")
-                    .await
-                    .unwrap(),
-                Some(response.clone())
-            );
+            for (side, expected) in [("request", &input), ("response", &response)] {
+                let fence = archive_path(&retirement_root(tenant, request, side).unwrap()).unwrap();
+                let raw = archive_path(&root(tenant, request, side).unwrap()).unwrap();
+                let writer = archive.root_writer().unwrap();
+                writer.head(&fence).await.unwrap();
+                writer.head(&raw).await.unwrap();
+                assert!(matches!(
+                    frozen.inner.head(&fence).await,
+                    Err(object_store::Error::NotFound { .. })
+                ));
+                assert_eq!(
+                    frozen.inner.get(&raw).await.unwrap().bytes().await.unwrap(),
+                    Bytes::from(serde_json::to_vec(expected).unwrap())
+                );
+            }
         }
         for (side, object) in [("request", input.clone()), ("response", response.clone())] {
             let classified = archive
@@ -883,6 +863,18 @@ pub(super) mod retirement_contracts {
     #[tokio::test]
     async fn complete_coverage_retires_exact_roots_and_rejects_stale_backend_versions() {
         retire_complete_sources_contract(ArchiveStore::memory_for_test(), false).await;
+    }
+
+    #[tokio::test]
+    async fn configured_raw_roots_retire_with_their_own_versions() {
+        retire_complete_sources_contract(ArchiveStore::bound_object_memory_for_test(), false).await;
+    }
+
+    #[tokio::test]
+    async fn writer_before_overlay_shadows_legacy_roots_without_mutating_them() {
+        let mut reader = ArchiveStore::bound_object_memory_for_test();
+        reader.set_write_defaults_for_test(Some(false), None);
+        retire_complete_sources_contract(reader, true).await;
     }
 
     #[tokio::test]

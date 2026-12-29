@@ -16908,7 +16908,7 @@
         ],
         "operationId": "getUpstreamQuotaHistory",
         "summary": "Read completed upstream quota windows",
-        "description": "Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from that same sample. MTC recorded costs use daily usage aggregates and partial-day facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.",
+        "description": "Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from the corresponding observation. MTC recorded costs use hourly usage aggregates and partial-hour facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.",
         "security": [
           {
             "serviceBearer": []
@@ -17015,6 +17015,48 @@
                           },
                           "observed_at": {
                             "type": "integer"
+                          },
+                          "first_observation": {
+                            "description": "First accepted sample in this cycle, not the reset instant. Missing or null means unknown. Weekly balances are from this same sample.",
+                            "type": [
+                              "object",
+                              "null"
+                            ],
+                            "required": [
+                              "observed_at",
+                              "remaining_fraction",
+                              "weekly"
+                            ],
+                            "properties": {
+                              "observed_at": {
+                                "type": "integer"
+                              },
+                              "remaining_fraction": {
+                                "type": "number"
+                              },
+                              "weekly": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "required": [
+                                    "id",
+                                    "reset_at",
+                                    "remaining_fraction"
+                                  ],
+                                  "properties": {
+                                    "id": {
+                                      "type": "string"
+                                    },
+                                    "reset_at": {
+                                      "type": "integer"
+                                    },
+                                    "remaining_fraction": {
+                                      "type": "number"
+                                    }
+                                  }
+                                }
+                              }
+                            }
                           },
                           "remaining_fraction": {
                             "type": [

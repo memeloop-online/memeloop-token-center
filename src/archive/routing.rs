@@ -66,9 +66,23 @@ fn invalid() -> AppError {
 }
 
 impl ArchiveStore {
+    pub(crate) fn legacy_staging_frozen(&self) -> bool {
+        self.legacy_staging.is_some()
+    }
+
     /// Only the typed cleanup path may opt into deleting historical staging.
     /// Raw writes, CAS and generic locator resolution remain active-only.
     pub(super) fn resolve_staging_cleanup(
+        &self,
+        location: &str,
+    ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if location.starts_with("staging/") && self.legacy_staging_frozen() {
+            return Err(AppError::storage("archive_legacy_staging_frozen"));
+        }
+        self.resolve_staging_inspection(location)
+    }
+
+    pub(super) fn resolve_staging_inspection(
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
@@ -120,7 +134,7 @@ impl ArchiveStore {
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
         if location.starts_with("staging/") && self.legacy_staging.is_some() {
-            return self.resolve_staging_cleanup(location);
+            return self.resolve_staging_inspection(location);
         }
         // Historical SQL pointers can still own typed staging after rotation.
         // This read route never authorizes writes or retirement.
@@ -228,6 +242,17 @@ impl ArchiveStore {
         Ok(identity)
     }
 
+    pub(crate) fn legacy_root_bridge(&self) -> bool {
+        self.write_rules.defaults.legacy_root_writes
+    }
+
+    // Old readers understand qualified CAS locators, but look up roots only in inner.
+    pub(super) fn root_backend_identity(&self) -> Result<Option<&str>, AppError> {
+        Ok(self
+            .cas_backend_identity()?
+            .filter(|_| !self.legacy_root_bridge()))
+    }
+
     #[cfg(test)]
     pub(super) fn set_write_defaults_for_test(&mut self, cas: Option<bool>, staging: Option<bool>) {
         let identity = self
@@ -292,6 +317,8 @@ pub(crate) struct ArchiveWriteRules {
 struct ArchivePlacementDefaults {
     cas_backend_identity: Option<String>,
     staging_backend_identity: Option<String>,
+    #[serde(default)]
+    legacy_root_writes: bool,
 }
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -356,8 +383,15 @@ impl ArchiveWriteRules {
             StagingRollout::Reader => identity,
             _ => staging,
         };
-        // Until the separately frozen root cutover, retain the original CAS
-        // policy. Reader mode also keeps all existing scoped staging rules.
+        // Only the reader bridge may pin roots to the unfrozen legacy store.
+        // Staged promotion inherits the attempt's identity, not the CAS default.
+        if rules.defaults.legacy_root_writes
+            && (rules.staging_rollout != StagingRollout::Reader
+                || default_cas.is_none()
+                || default_staging != default_cas)
+        {
+            return Err(AppError::storage("archive_write_rules_invalid"));
+        }
         if default_cas != identity && (default_cas.is_some() || (distinct && !rules.staging_only()))
             || default_staging != target && (default_staging.is_some() || target != identity)
         {

@@ -614,8 +614,10 @@ async fn install_terminal_fault(fixture: &CodexRouteFixture) {
     pool.close().await;
 }
 
+const OPERATIONAL_TIMEOUT: Duration = Duration::from_secs(3);
+
 async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::RequestView {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
         loop {
             let mut rows = fixture
                 .state
@@ -626,7 +628,8 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
             if rows.len() == 1 && rows[0].operational_terminal.is_some() {
                 return rows.remove(0);
             }
-            tokio::task::yield_now().await;
+            // Leave the writer a turn without continuously reloading the full view.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1399,14 +1402,11 @@ async fn unavailable_journal_keeps_output_and_explicit_unacknowledged_financial_
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&delivered).contains("output despite unacknowledged journal"));
-    wait_for_request_settlement(&fixture, 1).await;
-    assert!(
-        fixture
-            .state
-            .pending_terminals
-            .failed_publications_for_test()
-            > 0
-    );
+    // Settlement and the failed publication are independent background writes.
+    // Require both before removing the fault, within the same observation budget.
+    let journal = &fixture.state.pending_terminals;
+    wait_for_settled_rows(&fixture, 1, |_| journal.failed_publications_for_test() > 0).await;
+    assert!(journal.failed_publications_for_test() > 0);
     let record = wait_for_operational(&fixture).await;
     assert_eq!(record.status_code, Some(200));
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -1932,7 +1932,16 @@ async fn runtime_ack_survives_unknown_annotation_failure_before_journal_publicat
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
+    let deadline = tokio::time::Instant::now() + OPERATIONAL_TIMEOUT;
     let record = wait_for_operational(&fixture).await;
+    // The operational row and owner release precede mark_unknown. Fence the
+    // failed attempt before removing its trigger; keep retries out of the DDL.
+    let annotation_gate = tokio::time::timeout_at(
+        deadline,
+        fixture.state.pending_terminals.hold_operational_for_test(),
+    )
+    .await
+    .expect("the operational writer must finish its failed annotation attempt");
     assert_eq!(record.status_code, Some(499));
     assert_eq!(record.error_code.as_deref(), Some("client_cancelled"));
     assert_eq!(
@@ -1961,6 +1970,7 @@ async fn runtime_ack_survives_unknown_annotation_failure_before_journal_publicat
         .execute(&pool)
         .await
         .unwrap();
+    drop(annotation_gate);
     cancellation::assert_unknown_request(&fixture, record.request_id, 0).await;
     let replayed: (String, String, i64) = sqlx::query_as(
         "SELECT receipt_id, operational_digest, completed_at FROM proxy_operational_terminals WHERE request_id = $1",

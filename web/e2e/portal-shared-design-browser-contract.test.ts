@@ -15,7 +15,7 @@ test('Public entry isolates deployment HTML and keeps the requested workspace be
   const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage({ viewport: { width: 360, height: 800 } });
+    const page = await browser.newPage({ viewport: { width: 360, height: 800 }, locale: 'en-US', colorScheme: 'light' });
     // Only this page receives the custom deployment metadata.
     await page.route(url => url.origin === origin && ['/requests', '/portal'].includes(url.pathname), async route => {
       const response = await route.fetch();
@@ -53,6 +53,27 @@ test('Public entry isolates deployment HTML and keeps the requested workspace be
     await page.locator('.self-sign-in').waitFor();
     assert.equal(await workspace.count(), 0);
     assert.equal(page.url(), `${origin}/portal?view=generate`);
+
+    // Deny access before even the inline theme bootstrap runs.
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', {
+        get() { throw new DOMException('Storage blocked', 'SecurityError'); },
+      });
+    });
+    await page.setViewportSize({ width: 1024, height: 800 });
+    await page.reload();
+    await page.locator('.self-sign-in input').fill('fixture-client-token');
+    await page.locator('.self-sign-in button[type="submit"]').click();
+    const label = page.locator('.app-nav-item[aria-current="page"] span').first();
+    await label.waitFor({ state: 'visible' });
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang, document.documentElement.dataset.theme]), ['en', 'light']);
+    await page.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
+    await label.waitFor({ state: 'hidden' });
+    await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
+    await label.waitFor({ state: 'visible' });
+    assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 });
 

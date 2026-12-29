@@ -7,6 +7,7 @@ use memeloop_token_center::{
     db::{
         Database, FAILED_REQUEST_COST_BACKFILL_MAX_BATCH_SIZE, FailedRequestCostBackfillCursor,
         FailedRequestCostBackfillExactManifest, FailedRequestCostBackfillInput,
+        TerminalRecoveryIdentity,
     },
     server::{self, ServerLimits},
     worker::{self, wait_for_server_shutdown},
@@ -208,6 +209,13 @@ enum TerminalStatsWriteCommand {
         /// Only publish deferred events, without applying statistics again.
         #[arg(long)]
         events_only: bool,
+        /// Pin exactly --limit reviewed identities (1-32) in a JSON array ordered
+        /// by (created_at, request_id). The window is a guard, not a selector.
+        #[arg(long, requires_all = ["events_only", "manifest_sha256"], conflicts_with_all = ["after_created_at", "after_request_id"])]
+        manifest: Option<std::path::PathBuf>,
+        /// Lowercase SHA-256 of the exact reviewed manifest bytes.
+        #[arg(long, requires = "manifest")]
+        manifest_sha256: Option<String>,
         #[arg(long)]
         apply: bool,
     },
@@ -224,9 +232,33 @@ enum TerminalStatsWriteCommand {
         reservation_id: uuid::Uuid,
         #[arg(long)]
         created_at: i64,
+        /// Apply the original account receipt and historical statistics only.
+        /// Leave all request events pending for their normal publisher.
+        #[arg(long)]
+        stats_only: bool,
         #[arg(long)]
         apply: bool,
     },
+}
+
+fn read_event_manifest(
+    path: &std::path::Path,
+    digest: &str,
+) -> Result<Vec<TerminalRecoveryIdentity>, &'static str> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(524_289).read_to_end(&mut bytes))
+        .map_err(|_| "terminal_event_manifest_unreadable")?;
+    if bytes.len() > 524_288 {
+        return Err("terminal_event_manifest_too_large");
+    }
+    if format!("{:x}", Sha256::digest(&bytes)) != digest {
+        return Err("terminal_event_manifest_digest_mismatch");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "terminal_event_manifest_invalid")
 }
 
 fn main() -> ExitCode {
@@ -562,9 +594,21 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         }
         Command::ArchiveCache { .. } => unreachable!("handled before database configuration"),
         Command::TerminalStatsWrite { command } => {
-            let apply = match &command {
-                TerminalStatsWriteCommand::RecoverOne { apply, .. }
-                | TerminalStatsWriteCommand::RecoverBatch { apply, .. } => *apply,
+            let (apply, reviewed) = match &command {
+                TerminalStatsWriteCommand::RecoverOne { apply, .. } => (*apply, None),
+                TerminalStatsWriteCommand::RecoverBatch {
+                    apply,
+                    manifest,
+                    manifest_sha256,
+                    ..
+                } => {
+                    let rows = match (manifest, manifest_sha256) {
+                        (None, None) => None,
+                        (Some(path), Some(digest)) => Some(read_event_manifest(path, digest)?),
+                        _ => return Err("terminal_event_manifest_invalid"),
+                    };
+                    (*apply, rows)
+                }
             };
             let mut maintenance_config = config;
             maintenance_config.run_migrations_on_start = false;
@@ -582,22 +626,30 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                     account_id,
                     reservation_id,
                     created_at,
+                    stats_only,
                     ..
-                } => state
-                    .db
-                    .recover_one_terminal_stats_write(
-                        memeloop_token_center::db::TerminalRecoveryIdentity {
-                            request_id,
-                            tenant_id,
-                            key_id,
-                            account_id,
-                            reservation_id,
-                            created_at,
-                        },
-                        apply,
-                    )
-                    .await
-                    .map(|report| serde_json::to_string(&report)),
+                } => {
+                    let identity = TerminalRecoveryIdentity {
+                        request_id,
+                        tenant_id,
+                        key_id,
+                        account_id,
+                        reservation_id,
+                        created_at,
+                    };
+                    if stats_only {
+                        state
+                            .db
+                            .recover_one_terminal_stats_only(identity, apply)
+                            .await
+                    } else {
+                        state
+                            .db
+                            .recover_one_terminal_stats_write(identity, apply)
+                            .await
+                    }
+                    .map(|report| serde_json::to_string(&report))
+                }
                 TerminalStatsWriteCommand::RecoverBatch {
                     from_created_at,
                     to_created_at,
@@ -606,20 +658,21 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                     after_request_id,
                     events_only,
                     ..
-                } => state
-                    .db
-                    .recover_terminal_stats_batch(
-                        memeloop_token_center::db::TerminalRecoveryBatch {
-                            from_created_at,
-                            to_created_at,
-                            limit,
-                            after: after_created_at.zip(after_request_id),
-                            events_only,
-                            apply,
-                        },
-                    )
-                    .await
-                    .map(|report| serde_json::to_string(&report)),
+                } => {
+                    let batch = memeloop_token_center::db::TerminalRecoveryBatch {
+                        from_created_at,
+                        to_created_at,
+                        limit,
+                        after: after_created_at.zip(after_request_id),
+                        events_only,
+                        apply,
+                    };
+                    match reviewed {
+                        Some(ids) => state.db.recover_reviewed_terminal_events(batch, &ids).await,
+                        None => state.db.recover_terminal_stats_batch(batch).await,
+                    }
+                    .map(|report| serde_json::to_string(&report))
+                }
             }
             .map_err(|_| {
                 tracing::error!(
@@ -1238,6 +1291,34 @@ mod lifecycle_tests {
 mod terminal_recovery_cli_tests {
     use super::*;
     #[test]
+    fn reviewed_events_bind_the_exact_file_bytes() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.json");
+        let id = uuid::Uuid::now_v7();
+        let row = TerminalRecoveryIdentity {
+            request_id: id,
+            tenant_id: uuid::Uuid::now_v7(),
+            key_id: uuid::Uuid::now_v7(),
+            account_id: uuid::Uuid::now_v7(),
+            reservation_id: uuid::Uuid::now_v7(),
+            created_at: 1,
+        };
+        let bytes = serde_json::to_vec(&[row]).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(
+            read_event_manifest(&path, &digest).unwrap()[0].request_id,
+            id
+        );
+        std::fs::write(&path, [bytes.as_slice(), b"\n"].concat()).unwrap();
+        assert_eq!(
+            read_event_manifest(&path, &digest).unwrap_err(),
+            "terminal_event_manifest_digest_mismatch"
+        );
+    }
+
+    #[test]
     fn batch_recovery_requires_a_bounded_window_and_defaults_to_inspection() {
         let args = [
             "mtc",
@@ -1262,6 +1343,30 @@ mod terminal_recovery_cli_tests {
         ));
         assert!(Cli::try_parse_from(&args[..7]).is_err());
         assert!(Cli::try_parse_from(args.into_iter().chain(["--after-created-at", "1"])).is_err());
+        let pin = ["--manifest", "batch.json", "--manifest-sha256", "digest"];
+        let pinned = || args.into_iter().chain(pin).chain(["--events-only"]);
+        assert!(Cli::try_parse_from(pinned()).is_ok());
+        assert!(Cli::try_parse_from(pinned().chain(["--apply"])).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(pin)).is_err());
+        for half in pin.chunks_exact(2) {
+            assert!(
+                Cli::try_parse_from(
+                    args.into_iter()
+                        .chain(["--events-only"])
+                        .chain(half.iter().copied())
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from(pinned().chain([
+                "--after-created-at",
+                "1",
+                "--after-request-id",
+                "00000000-0000-0000-0000-000000000001"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1270,7 +1375,7 @@ mod terminal_recovery_cli_tests {
             Cli::try_parse_from(["mtc", "terminal-projection", "recover-one", "--apply"]).is_err()
         );
         let id = "00000000-0000-0000-0000-000000000001";
-        let cli = Cli::try_parse_from([
+        let args = [
             "mtc",
             "terminal-projection",
             "recover-one",
@@ -1286,13 +1391,34 @@ mod terminal_recovery_cli_tests {
             id,
             "--created-at",
             "1",
-        ])
-        .unwrap();
+        ];
         assert!(matches!(
-            cli.command,
+            Cli::try_parse_from(args).unwrap().command,
             Command::TerminalStatsWrite {
-                command: TerminalStatsWriteCommand::RecoverOne { apply: false, .. }
+                command: TerminalStatsWriteCommand::RecoverOne {
+                    stats_only: false,
+                    apply: false,
+                    ..
+                }
             }
         ));
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--stats-only"]))
+                .unwrap()
+                .command,
+            Command::TerminalStatsWrite {
+                command: TerminalStatsWriteCommand::RecoverOne {
+                    stats_only: true,
+                    apply: false,
+                    ..
+                }
+            }
+        ));
+        for field in (3..args.len()).step_by(2) {
+            let mut incomplete = args.to_vec();
+            incomplete.drain(field..field + 2);
+            incomplete.extend(["--stats-only", "--apply"]);
+            assert!(Cli::try_parse_from(incomplete).is_err());
+        }
     }
 }

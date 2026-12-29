@@ -13,6 +13,11 @@ use crate::{archive_staging::ArchiveStagingKey, error::AppError};
 /// apply segment-boundary matching to every object returned by a lexical list.
 #[async_trait::async_trait]
 pub trait ArchiveStagingObjectStore: Send + Sync {
+    /// The cleanup store, not the proof reader, owns the physical freeze.
+    fn legacy_staging_frozen(&self) -> bool {
+        false
+    }
+
     /// Resume only durably released carrier objects. Active receipts are not
     /// permission to delete a body or a shared CAS object.
     async fn reap_released_carrier_objects(
@@ -104,7 +109,7 @@ impl ArchiveStore {
         key: ArchiveStagingKey,
     ) -> Result<bool, AppError> {
         let locator = key.canonical_prefix();
-        let (store, prefix) = self.resolve_staging_cleanup(&locator)?;
+        let (store, prefix) = self.resolve_staging_inspection(&locator)?;
         match store.head(&prefix).await {
             Ok(_) => return Ok(false),
             Err(object_store::Error::NotFound { .. }) => {}
@@ -159,6 +164,10 @@ impl ArchiveStore {
 
 #[async_trait::async_trait]
 impl ArchiveStagingObjectStore for ArchiveStore {
+    fn legacy_staging_frozen(&self) -> bool {
+        ArchiveStore::legacy_staging_frozen(self)
+    }
+
     async fn reap_released_carrier_objects(
         &self,
         database: &crate::db::Database,

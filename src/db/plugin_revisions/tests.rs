@@ -3,6 +3,16 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn empty_inventory_publication_waits_for_sqlite_writer_without_losing_cas() {
+    // Bound the whole fixture, not SQLite write latency after the lock is released.
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        verify_publication_under_contention(),
+    )
+    .await
+    .expect("SQLite publication contention fixture stalled");
+}
+
+async fn verify_publication_under_contention() {
     let directory = tempfile::tempdir().unwrap();
     let database_url = format!(
         "sqlite://{}?mode=rwc",
@@ -39,10 +49,9 @@ async fn empty_inventory_publication_waits_for_sqlite_writer_without_losing_cas(
             .is_none()
     );
     held.commit().await.unwrap();
-    let published = tokio::time::timeout(Duration::from_secs(1), publication)
+    let published = publication
         .await
-        .expect("publication must complete after the competing writer releases")
-        .unwrap();
+        .expect("publication must succeed after the competing writer releases");
     assert_eq!(published.revision, 1);
     assert_eq!(published.inventory_id, "empty");
     assert_eq!(

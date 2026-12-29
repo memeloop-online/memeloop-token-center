@@ -18,7 +18,8 @@ jobs:
   archive-contract:
     runs-on: >-
       ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
-          github.triggering_actor == github.actor && github.ref == 'refs/heads/master' &&
+          github.triggering_actor == github.actor &&
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
           'k3s-staging-runner' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
@@ -26,4 +27,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Enable internal Rust compiler cache
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/archive-contract
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true

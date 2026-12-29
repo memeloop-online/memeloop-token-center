@@ -1,4 +1,5 @@
-@postgres @storage-recovery
+# Keep independent full PostgreSQL migrations out of another fault window.
+@postgres @storage-recovery @serial
 Feature: Original bodies remain available through recovery
   Scenario: Temporary object publication failure preserves the delivered response and original bodies
     Given a recovery service backed by PostgreSQL and real object storage

@@ -2,8 +2,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-const binary = process.env.E2E_BINARY!;
-const run = (...args: string[]) => execFileSync(binary, ['request-history', ...args], {stdio:'inherit'});
+const image = process.env.E2E_HISTORY_IMAGE === '1';
+if (image) assert.equal(process.env.GITHUB_ACTIONS, 'true');
+const run = (...args: string[]) => {
+  const command = ['request-history', ...args];
+  if (image) {
+    return execFileSync('docker', ['exec', 'image-e2e-service', '/usr/local/bin/memeloop-token-center', ...command], {stdio:'inherit'});
+  }
+  return execFileSync(process.env.E2E_BINARY!, command, {stdio:'inherit'});
+};
 const sql = (query: string) => execFileSync('psql', ['-h','127.0.0.1','-U','token_center','-d','token_center_test','-Atc',query], {encoding:'utf8',env:{...process.env,PGPASSWORD:process.env.E2E_PG_PASSWORD}}).trim();
 assert.equal(sql('SELECT count(*) FROM request_records'), '0', 'installer is restricted to an empty fixture');
 run('start');

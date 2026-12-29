@@ -6,6 +6,19 @@ on:
         description: Exact candidate image digest
         required: false
         default: ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a
+      burst:
+        description: Exercise simultaneous independent streams and verify their background work
+        type: boolean
+        default: false
+      burst_size:
+        description: '16: all contents; 64: simultaneous streams, all SQL records and eight content samples'
+        type: choice
+        options: ['16', '64']
+        default: '16'
+      pg_stat_statements:
+        description: Report planning and execution costs for the 64-stream run
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/image-e2e-contract.yml
@@ -19,6 +32,9 @@ jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
+      IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -29,7 +45,7 @@ jobs:
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum
+          sudo apt-get install --no-install-recommends -y b3sum postgresql-client
           b3sum --version
       - name: Generate isolated credentials
         run: |
@@ -47,7 +63,11 @@ jobs:
           echo "E2E_S3_PASSWORD=$s3pass" >> "$GITHUB_ENV"
       - name: Start isolated PostgreSQL
         run: |
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine
+          pg_args=()
+          if [[ "$IMAGE_PGSS" == true ]]; then
+            pg_args=(-c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=top -c pg_stat_statements.track_utility=off -c pg_stat_statements.track_planning=on)
+          fi
+          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine "${pg_args[@]}"
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
       - name: Start isolated synthetic mock
@@ -63,12 +83,25 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
+      - name: Start the isolated history database
+        if: inputs.burst
+        run: |
+          docker run -d --name image-e2e-history -p 127.0.0.1:8123:8123 \
+            -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
+          for n in $(seq 1 60); do curl -fsS http://127.0.0.1:8123/ping && exit 0; sleep 1; done
+          exit 1
       - name: Start exact candidate
         env:
+          HISTORY: ${{ inputs.burst }}
           IMAGE: ${{ inputs.image || 'ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a' }}
         run: |
           [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
+          history_args=()
+          if [[ "$HISTORY" == true ]]; then
+            history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
+          fi
           docker run -d --name image-e2e-service --network host \
+            "${history_args[@]}" \
             -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
             -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
@@ -79,20 +112,43 @@ jobs:
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
           docker logs --tail 40 image-e2e-service
           exit 1
+      - name: Activate the verified empty history reader and start incremental delivery
+        if: inputs.burst
+        env:
+          E2E_HISTORY_IMAGE: '1'
+        run: |
+          node tests/ops/projector-delivery-reader/install.ts
+          docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16 >"$RUNNER_TEMP/history-delivery.log" 2>&1 &
+          echo "DELIVERY_PID=$!" >> "$GITHUB_ENV"
+      - name: Measure concurrent delivery and verify usage, events and published conversations
+        id: burst
+        if: inputs.burst
+        run: node tests/ops/image-e2e/burst.ts
+      # Keep the failure on the step that detected it. Still collect the
+      # independent single-stream checks after a failed concurrency probe.
       - name: Verify stream, request, usage, session and both archives
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify slow object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: slow
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify unavailable object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify durable retirement through exact receipts and formal session contents
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_REQUIRE_RETIRED: both
         run: node tests/ops/image-e2e/verify.ts
+      - name: Check history process and report batch counts without source contents
+        if: ${{ !cancelled() && inputs.burst }}
+        run: |
+          kill -0 "$DELIVERY_PID"
+          grep -Eo '(attempted|acked)=[0-9]+|batch deadline exceeded|delivery deferred' "$RUNNER_TEMP/history-delivery.log" | sort | uniq -c || true
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'

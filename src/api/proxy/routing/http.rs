@@ -1975,16 +1975,23 @@ mod tests {
                 .clone()
                 .with_auxiliary_pool_max_connections(1)
                 .independent_persistence_pool_for("routing-persistence");
-            Some(
-                state
-                    .routing_persistence_db
-                    .acquire_readiness_connection(
-                        &crate::db::DatabaseReadinessProgress::new(),
-                        crate::db::DatabaseReadinessStage::Ping,
-                    )
-                    .await
-                    .unwrap(),
-            )
+            let mut writer = state
+                .routing_persistence_db
+                .acquire_readiness_connection(
+                    &crate::db::DatabaseReadinessProgress::new(),
+                    crate::db::DatabaseReadinessStage::Ping,
+                )
+                .await
+                .unwrap();
+            // This case measures ownership across the delayed handoff, not
+            // host fsync latency. Keep the real file, WAL, separate reader,
+            // one writer and production write deadline. Scope the setting
+            // to this test's held connection; the cold case stays unchanged.
+            sqlx::query("PRAGMA synchronous = NORMAL")
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            Some(writer)
         } else {
             None
         };

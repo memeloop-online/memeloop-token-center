@@ -119,7 +119,7 @@ async fn assert_event_enrichment(database: &Database, check_locks: bool) {
         .fetch_one(&database.pool)
         .await
         .unwrap();
-        let draft = crate::db::history_immutable_outbox::EventDraft::from_row(&row).unwrap();
+        let mut draft = crate::db::history_immutable_outbox::EventDraft::from_row(&row).unwrap();
         let mut tx = database.pool.begin().await.unwrap();
         if check_locks {
             sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
@@ -127,10 +127,11 @@ async fn assert_event_enrichment(database: &Database, check_locks: bool) {
                 .await
                 .unwrap();
         }
-        let captured = Database::history_draft_event_in_transaction(&mut tx, &draft)
+        let (captured, source) = Database::history_draft_event_in_transaction(&mut tx, &draft)
             .await
-            .unwrap()
             .unwrap();
+        assert_eq!(source, "native");
+        let captured = captured.unwrap();
         if event_tenant == &tenant {
             assert_eq!(captured.created_at, Some(now));
             assert_eq!(captured.first_output_ms, Some(5));
@@ -139,6 +140,22 @@ async fn assert_event_enrichment(database: &Database, check_locks: bool) {
             assert_eq!(captured.created_at, None);
             assert!(captured.first_output_ms.is_none());
             assert!(captured.egress.is_none());
+        }
+        if event_tenant == &tenant {
+            // Compare the projected fast path with the canonical full parent
+            // read, including identity, conversation, billing and egress.
+            draft.event_kind = "projected".into();
+            draft.input_tokens = 999;
+            let (projected, source) = Database::history_draft_event_in_transaction(&mut tx, &draft)
+                .await
+                .unwrap();
+            let mut expected = captured;
+            expected.event_kind = draft.event_kind;
+            assert_eq!(source, "native");
+            assert_eq!(
+                serde_json::to_value(projected.unwrap()).unwrap(),
+                serde_json::to_value(expected).unwrap()
+            );
         }
         if check_locks {
             let locks: i64 = sqlx::query_scalar(
