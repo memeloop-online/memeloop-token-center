@@ -1,5 +1,5 @@
 name: session-image-e2e
-run-name: "Isolated mixed Codex threads · #1839 · 52541417126"
+run-name: "Isolated Codex dialogue readiness · baseline · 52541417126"
 on:
   workflow_dispatch:
 permissions:
@@ -7,7 +7,7 @@ permissions:
   actions: read
 jobs:
   exact-image-e2e:
-    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/codex-thread-1839-52541417126'
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/codex-thread-readiness-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD~2)" = "$SOURCE"
+          test "$(git rev-parse HEAD~3)" = "$SOURCE"
           test "$(git rev-parse "$SOURCE^{tree}")" = "$TREE"
           test "$(git diff --name-only "$SOURCE" HEAD)" = "$(printf '%s\n' .github/workflows/session-image-e2e.yml tests/ops/session-image-e2e/mixed.ts)"
           repo="repos/$GITHUB_REPOSITORY"
@@ -119,7 +119,7 @@ jobs:
           set -euo pipefail
           rc=0
           node tests/ops/session-image-e2e/mixed.ts >"$RUNNER_TEMP/mixed.jsonl" 2>"$RUNNER_TEMP/failure" || rc=$?
-          jq -c 'select(.phase=="mixed_wave" or .phase=="mixed_session" or .phase=="mixed_failure" or .phase=="mixed_summary")' "$RUNNER_TEMP/mixed.jsonl"
+          jq -c 'select(.phase=="mixed_wave" or .phase=="mixed_session" or .phase=="mixed_failure" or .phase=="mixed_summary" or .phase=="mixed_conflict")' "$RUNNER_TEMP/mixed.jsonl"
           if (( rc )); then
             grep -Eo '(mixed|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true
             exit "$rc"
