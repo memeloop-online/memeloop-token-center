@@ -365,7 +365,16 @@ async fn history_scan_uses_lookahead_without_an_empty_tail_request() {
     };
 
     let row = |revision| {
-        let snapshot = batchable_snapshot(revision, 0);
+        let mut snapshot = batchable_snapshot(revision, 0);
+        snapshot.statistics = Some(HistoryStatistics {
+            status: "success".into(),
+            input_tokens: revision,
+            output_tokens: 1,
+            cache_known_read_tokens: None,
+            cache_known_input_tokens: None,
+            cost_micros: Some(revision),
+            currency: Some("USD".into()),
+        });
         json!({
             "snapshot": serde_json::to_string(&snapshot).unwrap(),
             "snapshot_hash": canonical_hash(&snapshot).unwrap(),
@@ -375,6 +384,8 @@ async fn history_scan_uses_lookahead_without_an_empty_tail_request() {
     let pages = [
         [row(3), row(2), row(1)].join("\n"),
         row(1),
+        [row(2), row(1)].join("\n"),
+        [row(4), row(3), row(2)].join("\n"),
         [row(2), row(1)].join("\n"),
     ];
     let calls = Arc::new(AtomicUsize::new(0));
@@ -400,21 +411,21 @@ async fn history_scan_uses_lookahead_without_an_empty_tail_request() {
         String::new(),
     )
     .unwrap();
+    let query = HistoryQuery {
+        scope: HistoryScope::Key {
+            tenant_id: Uuid::from_u128(1),
+            key_id: Uuid::from_u128(2),
+        },
+        from_created_at: None,
+        to_created_at: None,
+        cursor: None,
+        limit: 2,
+        predicates: vec![],
+    };
     for (statistics, expected, requests) in [(false, vec![3, 2, 1], 2), (true, vec![2, 1], 3)] {
-        let query = HistoryQuery {
-            scope: HistoryScope::Key {
-                tenant_id: Uuid::from_u128(1),
-                key_id: Uuid::from_u128(2),
-            },
-            from_created_at: None,
-            to_created_at: None,
-            cursor: None,
-            limit: 2,
-            predicates: vec![],
-        };
         let mut seen = Vec::new();
         client
-            .scan_mode(query, statistics, |snapshot| {
+            .scan_mode(query.clone(), statistics, |snapshot| {
                 seen.push(snapshot.revision);
                 Ok(())
             })
@@ -423,6 +434,12 @@ async fn history_scan_uses_lookahead_without_an_empty_tail_request() {
         assert_eq!(seen, expected);
         assert_eq!(calls.load(Ordering::SeqCst), requests);
     }
+    // The lookahead row (2) reappears on the last, exactly full page.
+    let stats = client.statistics(&query).await.unwrap().summary;
+    assert_eq!(stats.total_requests, 4);
+    assert_eq!((stats.input_tokens, stats.output_tokens), (10, 4));
+    assert_eq!(stats.total_cost.as_deref(), Some("0.00001"));
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
     server.abort();
 }
 
