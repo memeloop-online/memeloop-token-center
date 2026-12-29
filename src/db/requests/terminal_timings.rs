@@ -75,6 +75,13 @@ pub(crate) struct TerminalStatsWriteBatchTimings {
     pub stage_failures: [u64; 10],
 }
 impl TerminalStatsWriteBatchTimings {
+    pub(super) fn observe_account_wave(&mut self, started: Instant) {
+        let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let i = StatsWriteStage::AccountReceipt as usize;
+        self.stage_sum_us[i] = self.stage_sum_us[i].saturating_add(us);
+        self.stage_max_us[i] = self.stage_max_us[i].max(us);
+    }
+
     pub fn observe(&mut self, outcome: Option<bool>, timings: &TerminalStatsWriteTimings) {
         self.attempted += 1;
         match outcome {
