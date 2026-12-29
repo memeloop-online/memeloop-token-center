@@ -409,6 +409,11 @@ async fn compatible_http_402_preserves_unclassified_details_without_inventing_pl
             .await
             .unwrap();
         assert_eq!(records[0].error_code.as_deref(), Some("http_402"));
+        assert_eq!(
+            records[0].terminal_cause_code.as_deref(),
+            Some("upstream_http_status"),
+            "{label}"
+        );
         assert_eq!(records[0].billing.cost, None);
         assert!(records[0].usage.tokens.is_none());
         let refs = fixture
@@ -504,6 +509,11 @@ async fn compatible_http_rejection_keeps_status_when_the_supplier_body_is_trunca
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].error_code.as_deref(), Some("http_402"));
+    // This peer closes only after the 402 has been relayed, not during inspection.
+    assert_eq!(
+        records[0].terminal_cause_code.as_deref(),
+        Some("upstream_http_status")
+    );
     assert!(records[0].usage.tokens.is_none());
     assert_eq!(records[0].billing.cost, None);
     let refs = fixture
