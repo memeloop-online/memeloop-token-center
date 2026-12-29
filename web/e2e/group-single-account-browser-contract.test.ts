@@ -25,6 +25,7 @@ async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise
   const writes: Array<{ method: string; path: string; body: unknown }> = [];
   const queries: string[] = [];
   const rows: object[] = [source];
+  const targetMembers: string[] = [];
   const accounts = ['first', 'second'].map((id, index) => ({
     id, tenant_external_id: 'alpha', name: `Account ${id}`, driver: 'example', created_at: 2 - index, updated_at: 2,
     status: oneActive && index === 0 ? 'disabled' : 'active',
@@ -38,7 +39,9 @@ async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise
       writes.push({ method, path, body });
       if (method !== 'POST' || path !== '/internal/v1/model-routes') return route.abort();
       const created = { ...body, id: 'new-route', enabled: true, created_at: 2, updated_at: 2, grant_revision: 1 };
-      rows.push(created);
+      // controlListPages validates descending (created_at, id) even on a short first page.
+      rows.unshift(created);
+      if (body.route_group_ids?.includes('target')) targetMembers.push(created.id);
       return route.fulfill({ status: 201, json: created });
     }
     if (path === '/internal/v1/upstream-models') {
@@ -54,7 +57,7 @@ async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise
       '/internal/v1/upstreams': accounts,
       '/internal/v1/provider-types': [{ id: 'example', display_name: 'Example', protocols: ['openai', 'anthropic'] }],
       '/internal/v1/model-routes': rows,
-      '/internal/v1/route-groups': [group('original', ['shared']), group('target', rows.length === 1 ? [] : ['new-route'])],
+      '/internal/v1/route-groups': [group('original', ['shared']), group('target', targetMembers)],
       '/internal/v1/provider-groups': [group('pool', ['second']), group('omit', [])],
       '/internal/v1/plugins/group-routing-strategies': [],
       '/internal/v1/keys': [],
@@ -74,12 +77,16 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
   const { browser, origin } = readyFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
+  page.setDefaultTimeout(5_000);
+  page.setDefaultNavigationTimeout(10_000);
+  let step = 'load the group editor';
   let releaseCatalog!: () => void;
   const catalogReady = new Promise<void>(resolve => { releaseCatalog = resolve; });
   try {
     const { writes, queries } = await mockCatalog(page, false, catalogReady);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${origin}/e2e/fixtures/group-single-account.html`);
+    step = 'select the target group and shared account';
     const groupPanel = page.locator('[data-group-kind="route"]');
     await groupPanel.getByRole('listitem').filter({ hasText: 'target' }).click();
     const select = groupPanel.getByRole('combobox', { name: 'Shared model and upstream account' });
@@ -90,7 +97,13 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
     assert.match(label, /shared-name.*first-model.*anthropic/);
     await select.selectOption({ label });
     assert.deepEqual(writes, []);
-    await add.click();
+    step = 'open the draft and request the selected account catalog';
+    const [catalog] = await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === '/internal/v1/upstream-models'),
+      add.click(),
+    ]);
+    assert.equal(new URL(catalog.url()).searchParams.get('account_ids'), 'first');
+    step = 'check the prefill and pending catalog gate';
     const form = page.getByRole('region', { name: 'Create relay model' });
     await form.getByRole('note').filter({ hasText: 'shared-name' }).waitFor();
     const name = form.getByRole('textbox', { name: /Client request name/ });
@@ -101,10 +114,19 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
     const save = form.getByRole('button', { name: 'Create relay model', exact: true });
     assert.equal(await save.isDisabled(), true, 'the shared model cannot confer custom model consent');
     assert.deepEqual(writes, []);
+    step = 'verify the catalog and submit the new relay model';
     releaseCatalog();
-    await save.click();
+    const [created] = await Promise.all([
+      page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/internal/v1/model-routes'),
+      save.click(),
+    ]);
+    assert.equal(created.status(), 201);
+    step = 'refresh the model list after creation';
     await page.getByText('Relay model created', { exact: true }).waitFor();
+    await page.locator('[data-route-id="new-route"]').getByText('direct-name', { exact: true }).waitFor();
+    step = 'resolve the new member in the target group';
     await groupPanel.getByRole('button', { name: 'Remove direct-name', exact: true }).waitFor();
+    step = 'check the only catalog query and write payload';
     assert.deepEqual(queries, ['first']);
     assert.deepEqual(writes, [{ method: 'POST', path: '/internal/v1/model-routes', body: {
       tenant_external_id: 'alpha', public_model: 'direct-name', upstream_model: 'first-model', protocol: 'anthropic',
@@ -113,6 +135,9 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
       included_provider_group_ids: [], excluded_provider_group_ids: [],
       custom_model_confirmed: false, custom_model_confirmed_accounts: [],
     } }]);
+  } catch (error) {
+    context.diagnostic(`Shared account creation failed at: ${step}`);
+    throw error;
   } finally { releaseCatalog(); await page.close(); }
 });
 

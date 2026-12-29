@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use axum::http::{Request, StatusCode};
 use tokio::time::{Duration, sleep, timeout};
 
@@ -57,7 +59,12 @@ async fn postgres_summary_reads_share_admission_and_cancel_on_reset_or_deadline(
         (MODELS, "request_stats_facts"),
     ] {
         for reset in [true, false] {
-            let held = [pool.acquire().await.unwrap(), pool.acquire().await.unwrap()];
+            let mut selected = pool.acquire().await.unwrap();
+            let spare = pool.acquire().await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *selected)
+                .await
+                .unwrap();
             let (response, mut stream) = client.send_request(request(path), true).unwrap();
             timeout(WAIT, async {
                 while pool.diagnostics().snapshot().0 != 1 {
@@ -69,21 +76,48 @@ async fn postgres_summary_reads_share_admission_and_cancel_on_reset_or_deadline(
             if !reset {
                 advance(8000).await;
             }
-            for connection in held {
-                connection.finish();
-            }
-            let pid: i32 = timeout(WAIT, async {
+            // Release exactly one known observation backend. Neither another
+            // session waiting for the same relation nor a preflight query
+            // proves that this request has entered its streaming aggregate.
+            selected.finish();
+            let mut foreign = false;
+            timeout(WAIT, async {
                 loop {
-                    if let Some(pid) = sqlx::query_scalar(
+                    let waiters = sqlx::query_scalar::<_, i32>(
                         "SELECT pid FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
-                         AND relation=$1::text::regclass AND NOT granted",
-                    ).bind(table).fetch_optional(&mut *blocker).await.unwrap() {
-                        break pid;
+                         AND relation=$1::text::regclass AND NOT granted
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                    ).bind(table).fetch_all(&mut *blocker).await.unwrap();
+                    foreign |= waiters.iter().any(|&other| other != pid);
+                    if waiters.contains(&pid) {
+                        break;
                     }
                     sleep(Duration::from_millis(10)).await;
                 }
-            }).await.expect("the actual aggregate must reach PostgreSQL");
-            assert_eq!(pool.long_read.available_permits(), 0);
+            }).await.unwrap_or_else(|_| panic!("missing observer lock: {table} reset={reset} pid={pid} foreign={foreign}"));
+            sqlx::query("SELECT pg_stat_clear_snapshot()")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
+            let phase: String = sqlx::query_scalar(
+                "SELECT CASE WHEN position('request_history_state' IN query) > 0 THEN 'mode'
+                             WHEN position('AS recorded_attempts' IN query) > 0 THEN 'egress'
+                             WHEN position('WITH native_window' IN query) > 0 THEN 'models'
+                             ELSE 'other' END FROM pg_stat_activity WHERE pid=$1",
+            )
+            .bind(pid)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+            let streams = pool.diagnostics().direct_stream.load(Ordering::Relaxed);
+            let permits = pool.long_read.available_permits();
+            eprintln!(
+                "summary lock table={table} reset={reset} pid={pid} phase={phase} foreign={foreign} streams={streams} permits={permits}"
+            );
+            assert_eq!(phase, if path == EGRESS { "egress" } else { "models" });
+            assert_eq!(streams, 1);
+            assert_eq!(permits, 0);
+            spare.finish();
             timeout(WAIT, sqlx::query("SELECT 1").execute(pool))
                 .await
                 .unwrap()
