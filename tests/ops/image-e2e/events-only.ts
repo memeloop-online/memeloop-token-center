@@ -58,15 +58,13 @@ function onceUpstream(streams: Stream[]) {
 
 // Freeze the reviewed bytes once. The distroless service has no shell; copy a
 // read-only file owned by its nonroot UID without putting identities in argv.
-function pinEvents(rows: Row[]) {
-  assert.equal(rows.length, 4);
-  const manifest = JSON.stringify(rows.map(r => {
-    assert([r.id, r.tenant, r.key, r.account, r.reservation].every(v => typeof v === 'string' && uuid.test(v)));
-    return { request_id: r.id, tenant_id: r.tenant, key_id: r.key, account_id: r.account,
-      reservation_id: r.reservation, created_at: r.at };
-  }));
+function pinEvent(r: Row, mismatch = false) {
+  assert([r.id, r.tenant, r.key, r.account, r.reservation].every(v => typeof v === 'string' && uuid.test(v)));
+  assert.notEqual(r.account, r.reservation);
+  const manifest = JSON.stringify([{ request_id: r.id, tenant_id: r.tenant, key_id: r.key, account_id: r.account,
+    reservation_id: mismatch ? r.account : r.reservation, created_at: r.at }]);
   const dir = mkdtempSync(join(tmpdir(), 'image-events-'));
-  const name = 'reviewed-events.json';
+  const name = mismatch ? 'wrong-reservation.json' : 'reviewed-events.json';
   const file = join(dir, name);
   try {
     writeFileSync(file, manifest, { flag: 'wx', mode: 0o400 });
@@ -84,12 +82,12 @@ function pinEvents(rows: Row[]) {
 
 function pilot(streams: Stream[], times: Row[]) {
   const ids = times.map(r => r.id);
-  assert.equal(new Set(ids).size, 4);
+  assert.equal(ids.length, 1);
   assert(times.every(r => Number.isSafeInteger(r.at)));
-  const lo = times[0]!.at, hi = times[3]!.at + 1;
+  const lo = times[0]!.at, hi = lo + 1;
   const scope = `created_at >= ${lo} AND created_at < ${hi}`;
   const window = () => assert.deepEqual(query(`SELECT json_build_object('id',id,'at',created_at)
-    FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 5`), times);
+    FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 2`), times);
   const snapshot = () => {
     const rows = query(`SELECT json_build_object(
       'id',r.id,'at',r.created_at,'key',r.key_id,'reservation',u.id,'tenant',r.tenant_id,'account',u.account_id,
@@ -97,10 +95,11 @@ function pilot(streams: Stream[], times: Row[]) {
         AND r.cost_micros>0 AND r.usage_basis='provider_reported' AND r.completed_at IS NOT NULL
         AND r.status_code=200 AND o.status_code=200 AND t.status_code=200 AND t.cost_micros=r.cost_micros,
       'cost',r.cost_micros,'receipt',md5(to_jsonb(u)::text),
-      'ledger',(SELECT json_agg(md5(to_jsonb(l)::text) ORDER BY l.id) FROM ledger_entries l WHERE l.source=u.id),
-      'charged',(SELECT count(*)=1 AND bool_and(l.account_id=u.account_id AND l.key_id=r.key_id
+      -- One disposable tenant: also catch an extra debit with a different source.
+      'ledger',(SELECT json_agg(md5(to_jsonb(l)::text) ORDER BY l.id) FROM ledger_entries l),
+      'charged',(SELECT count(*)=1 AND bool_and(l.source=u.id AND l.account_id=u.account_id AND l.key_id=r.key_id
           AND l.amount_micros=-r.cost_micros AND l.idempotency_key='metered-usage:'||u.id)
-        FROM ledger_entries l WHERE l.source=u.id AND l.kind='usage'),
+        FROM ledger_entries l WHERE l.kind='usage'),
       'lifetime',(SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=u.account_id),
       'ack',t.account_projected_at,'stats',t.statistics_outcome,'projected',t.projected_at,
       'attempts',t.attempts,'free',t.lease_owner IS NULL AND t.lease_expires_at IS NULL,
@@ -124,7 +123,6 @@ function pilot(streams: Stream[], times: Row[]) {
         AND f.key_id=r.key_id AND f.created_at=r.created_at
       WHERE r.created_at IN (${times.map(r => r.at).join(',')}) AND r.id IN (${list(ids)}) ORDER BY r.created_at,r.id`);
     assert.deepEqual(rows.map(({ id, at }) => ({ id, at })), times);
-    assert.equal(new Set(rows.map(r => r.reservation)).size, 4);
     for (const r of rows) {
       assert(streams.some(s => s.requestId === r.id && s.fixture.issued.key_id === r.key));
       assert(r.settled && r.charged && r.free);
@@ -132,37 +130,37 @@ function pilot(streams: Stream[], times: Row[]) {
     return rows;
   };
 
-  function command(apply: boolean, pin?: ReturnType<typeof pinEvents>) {
+  function command(apply: boolean, pin?: ReturnType<typeof pinEvent>) {
     window();
     const args = [...service, 'terminal-projection', 'recover-batch',
-      '--from-created-at', String(lo), '--to-created-at', String(hi), '--limit', '4'];
+      '--from-created-at', String(lo), '--to-created-at', String(hi), '--limit', '1'];
     if (pin) args.push('--events-only', '--manifest', pin.path, '--manifest-sha256', pin.digest);
     if (apply) args.push('--apply');
     return args;
   }
 
-  function recover(phase: string, apply: boolean, count: number, pending: number, pin?: ReturnType<typeof pinEvents>) {
+  function recover(phase: string, apply: boolean, count: number, pending: number, pin?: ReturnType<typeof pinEvent>) {
     const reports = docker(command(apply, pin), 60_000).split('\n').filter(line => line.startsWith('{') && line.includes('"examined"'));
     assert.equal(reports.length, 1);
     const report = JSON.parse(reports[0]!);
     const { examined, eligible, applied, events_pending, busy, conflicts, next } = report;
     // An exact replay still examines every reviewed identity, including already_done.
     assert.deepEqual([examined, eligible, applied, events_pending, busy, conflicts, next],
-      [4, count, apply ? count : 0, pending, 0, 0, [hi - 1, ids[3]]]);
+      [1, count, apply ? count : 0, pending, 0, 0, [lo, ids[0]]]);
     evidence({ phase, pinned: !!pin, examined, eligible, applied, events_pending, busy, conflicts });
     return applied;
   }
 
   const raw = snapshot();
-  assert.equal(new Set(raw.map(r => r.account)).size, 4);
   for (const r of raw) {
     assert(r.ack === null && r.stats === null && r.fact === null && r.projected === null && r.body === null);
     assert(r.pending === Number(r.envelope) && (r.envelope || r.tail));
     assert(!r.events.some(([kind]: string[]) => kind === 'finished' || kind === 'projected'));
   }
-  recover('stats_preview', false, 4, 0);
+  // Fixture setup only: the empty disposable database has exactly one new request.
+  recover('stats_preview', false, 1, 0);
   assert.deepEqual(snapshot(), raw);
-  recover('stats_apply', true, 4, 4);
+  recover('stats_apply', true, 1, 1);
   const before = snapshot();
   for (const [i, r] of before.entries()) {
     const original = raw[i]!;
@@ -172,23 +170,30 @@ function pilot(streams: Stream[], times: Row[]) {
       assert.deepEqual(r[field], original[field]);
     }
   }
-  evidence({ phase: 'events_only_window', usage: before.filter(r => r.fact && r.ack).length,
+  evidence({ phase: 'events_only_window', usage_recorded: before.filter(r => r.fact && r.ack).length,
     finished_pending: before.filter(r => r.envelope || r.tail).length,
     terminal: before.filter(r => r.projected).length, body: before.filter(r => r.body).length });
-  const pin = pinEvents(before);
-  recover('events_preview', false, 4, 4, pin);
+  const pin = pinEvent(before[0]!);
+  recover('events_preview', false, 1, 1, pin);
   assert.deepEqual(snapshot(), before);
   const digest = (pin.digest.startsWith('0') ? '1' : '0') + pin.digest.slice(1);
-  const rejected = spawnSync('docker', ['exec', ...command(true, { ...pin, digest })],
-    { encoding: 'utf8', timeout: 60_000 });
-  assert.deepEqual(snapshot(), before);
-  assert.equal(rejected.status, 1);
-  const logs = [rejected.stdout, rejected.stderr].flatMap(text => text.split('\n').filter(line => line.startsWith('{')))
-    .map(line => JSON.parse(line));
-  assert(!logs.some(row => 'examined' in row));
-  assert(logs.some(row => row.level === 'ERROR' && row.fields?.error_code === 'terminal_event_manifest_digest_mismatch'));
-  evidence({ phase: 'events_digest_rejected', unchanged: true });
-  recover('events_apply', true, 4, 0, pin);
+  // The second negative control has a valid digest, but a different reservation.
+  // Neither failure may fall back to the eligible row in the same millisecond.
+  for (const [phase, invalid, code] of [
+    ['events_digest_rejected', { ...pin, digest }, 'terminal_event_manifest_digest_mismatch'],
+    ['events_identity_rejected', pinEvent(before[0]!, true), 'terminal_recovery_failed'],
+  ] as const) {
+    const rejected = spawnSync('docker', ['exec', ...command(true, invalid)],
+      { encoding: 'utf8', timeout: 60_000 });
+    assert.deepEqual(snapshot(), before);
+    assert.equal(rejected.status, 1);
+    const logs = [rejected.stdout, rejected.stderr].flatMap(text => text.split('\n').filter(line => line.startsWith('{')))
+      .map(line => JSON.parse(line));
+    assert(!logs.some(row => 'examined' in row));
+    assert(logs.some(row => row.level === 'ERROR' && row.fields?.error_code === code));
+    evidence({ phase, unchanged: true });
+  }
+  recover('events_apply', true, 1, 0, pin);
   const after = snapshot();
   for (const [i, r] of after.entries()) {
     const b = before[i]!;
@@ -248,32 +253,29 @@ export async function runEventsOnly(waveSql: (ids: string[], window: {lo: number
   assert.equal(process.env.GITHUB_ACTIONS, 'true');
   assert.equal(process.env.IMAGE_EVENTS_ONLY, 'true');
   assert.equal(process.env.IMAGE_WAVE, 'events-only');
-  const streams: Stream[] = [];
-  let proof: ReturnType<typeof pilot>;
-  try {
-    await start('control', 18081);
-    for (let i = 0; i < 4; i++) streams.push(await sendImageStream());
-    onceUpstream(streams);
-    const keys = list(streams.map(s => s.requestId));
-    let times: Row[] = [];
-    await until(60, () => {
-      times = query(`SELECT json_build_object('id',t.request_id,'at',t.created_at)
-        FROM terminal_projection_outbox t JOIN conversation_projection_outbox c USING (request_id,tenant_id,key_id)
-        WHERE t.request_id IN (${keys}) AND t.completed_at IS NOT NULL ORDER BY t.created_at,t.request_id`);
-      return times.length === 4;
-    });
-    proof = pilot(streams, times);
-  } finally {
-    // Restore the sole consumer even on a failed CLI receipt. Never retry the CLI or the POSTs.
-    await start('worker', 18083);
-  }
+  assert.deepEqual(query(`SELECT json_build_object('schema', (SELECT max(version) FROM schema_migrations),
+    'empty', NOT EXISTS (SELECT 1 FROM request_records))`), [{ schema: 178, empty: true }]);
+  await start('control', 18081);
+  const streams = [await sendImageStream()];
+  onceUpstream(streams);
+  const keys = list(streams.map(s => s.requestId));
+  let times: Row[] = [];
+  await until(60, () => {
+    times = query(`SELECT json_build_object('id',t.request_id,'at',t.created_at)
+      FROM terminal_projection_outbox t JOIN conversation_projection_outbox c USING (request_id,tenant_id,key_id)
+      WHERE t.request_id IN (${keys}) AND t.completed_at IS NOT NULL`);
+    return times.length === 1;
+  });
+  const proof = pilot(streams, times);
+  // No pre-existing consumer in this disposable fixture. Do not let a Worker
+  // mask a failed or ambiguous maintenance result.
+  await start('worker', 18083);
 
   const complete = [];
   for (const { fixture, requestId, body } of streams) {
     const { keyId } = await verifyImageReadback(fixture, { verifyPublished: true }, requestId, body);
     complete.push({ requestId, keyId });
   }
-  onceUpstream(streams);
   // While the Worker publishes session contents the native history head can advance.
   // Check the final PG receipts and their exact ClickHouse revisions after content readback.
   await until(180, async () => {
@@ -291,6 +293,7 @@ export async function runEventsOnly(waveSql: (ids: string[], window: {lo: number
     assert.deepEqual(r, { ...before, body: r.body, outcome: r.outcome, session: r.session, events: r.events });
   }
   assert(await history(final));
+  onceUpstream(streams);
   const published = proof.after.flatMap(r => r.events);
   evidence({ phase: 'events_only_accepted', scope: 'events-only',
     finished: published.filter(e => e[0] === 'finished').length,
