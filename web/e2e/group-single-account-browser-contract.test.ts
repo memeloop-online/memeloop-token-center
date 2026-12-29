@@ -74,9 +74,10 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
   const { browser, origin } = readyFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
-  const catalog = Promise.withResolvers<void>();
+  let releaseCatalog!: () => void;
+  const catalogReady = new Promise<void>(resolve => { releaseCatalog = resolve; });
   try {
-    const { writes, queries } = await mockCatalog(page, false, catalog.promise);
+    const { writes, queries } = await mockCatalog(page, false, catalogReady);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${origin}/e2e/fixtures/group-single-account.html`);
     const groupPanel = page.locator('[data-group-kind="route"]');
@@ -100,7 +101,7 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
     const save = form.getByRole('button', { name: 'Create relay model', exact: true });
     assert.equal(await save.isDisabled(), true, 'the shared model cannot confer custom model consent');
     assert.deepEqual(writes, []);
-    catalog.resolve();
+    releaseCatalog();
     await save.click();
     await page.getByText('Relay model created', { exact: true }).waitFor();
     await groupPanel.getByRole('button', { name: 'Remove direct-name', exact: true }).waitFor();
@@ -112,7 +113,7 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
       included_provider_group_ids: [], excluded_provider_group_ids: [],
       custom_model_confirmed: false, custom_model_confirmed_accounts: [],
     } }]);
-  } finally { catalog.resolve(); await page.close(); }
+  } finally { releaseCatalog(); await page.close(); }
 });
 
 test('a sole active source needs no picker and cancelling replacement keeps the closed draft', { timeout: 30_000 }, async context => {
