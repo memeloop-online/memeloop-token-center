@@ -15,10 +15,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+  actions: read
 jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      MERGE_SHA: 2b1cc828cffddc5ad67c66366a5bf865a6e0cda8
+      SOURCE: aa4e70bffe34ea6f8afb87182ae3e1f34626dd36
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,6 +30,38 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
+      - name: Bind the signed producer merge, run and exact artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF_NAME" == experiment/codex-thread-readback-1229 ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/git/commits/$MERGE_SHA" | jq -e '.verification.verified and .tree.sha=="3438e485b3e6e744cca4958c9e72bee6ebd9fc34" and .parents[1].sha==env.SOURCE'
+          gh api "$repo/actions/jobs/162453972484" | jq -e '.run_id==52510127578 and .conclusion=="success" and .head_sha==env.SOURCE and .name=="memory-binary"'
+          gh api "$repo/actions/artifacts/18140139238" | jq -e '.expired==false and .name==("memory-binary-"+env.MERGE_SHA) and .workflow_run.id==52510127578 and .workflow_run.head_sha==env.SOURCE and .digest=="sha256:80468e11533f448cbdc9d62894f76abb9990eb99a35568ceafa9cba62e8250e4"'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: '18140139238'
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: '52510127578'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/sealed
+      - name: Verify all service files and the memory binary
+        run: |
+          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/sealed" "$MERGE_SHA"
+          jq -e --slurpfile release "$RUNNER_TEMP/sealed/release-service-input.json" '.schema_version==1 and .revision==env.MERGE_SHA and .name=="memeloop-token-center" and .sha256==$release[0].files["memeloop-token-center"]' "$RUNNER_TEMP/sealed/memory-binary.json"
+      - uses: ./.github/actions/setup-hosted-buildx
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mtc-threads:local
+          build-contexts: |
+            release-input=${{ runner.temp }}/sealed
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
@@ -65,9 +101,9 @@ jobs:
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
       - name: Start exact candidate
         env:
-          IMAGE: ${{ inputs.image || 'ghcr.io/memeloop-online/memeloop-token-center@sha256:b4184f7f12601fc09a769d0be266b7b1a5d111713c8f2f565e340d637210991a' }}
+          IMAGE: mtc-threads:local
         run: |
-          [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
+          [[ "$IMAGE" == mtc-threads:local ]]
           docker run -d --name image-e2e-service --network host \
             -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
@@ -82,7 +118,6 @@ jobs:
       - name: Verify semantic pages, media and tenant isolation
         run: node tests/ops/session-image-e2e/verify.ts
       - name: Reconcile Codex thread totals, paginated history and both conversations on the candidate
-        if: github.event_name == 'workflow_dispatch' && inputs.image != 'ghcr.io/memeloop-online/memeloop-token-center@sha256:b4184f7f12601fc09a769d0be266b7b1a5d111713c8f2f565e340d637210991a'
         run: node tests/ops/session-image-e2e/thread.ts
       - name: Safe archive diagnostics
         if: failure()
