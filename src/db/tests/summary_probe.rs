@@ -81,8 +81,6 @@ pub(super) async fn verify(
             .is_empty()
     );
     eprintln!("SUMMARY_DIRECTORY full=5202 exact=2 foreign=0");
-    Box::pin(check_route(state, tenant, &pairs)).await;
-
     let request_id = Uuid::now_v7();
     state
         .db
@@ -171,6 +169,7 @@ pub(super) async fn verify(
     assert_eq!(single.len(), 1);
     assert_eq!(single[0].active_requests, 1);
     assert_eq!(single[0].session_id, ids[100]);
+    Box::pin(check_route(state, tenant, &pairs)).await;
     eprintln!("SUMMARY_PROBE_PASS multi=2 single=1");
 }
 
@@ -217,6 +216,9 @@ fn sample_rows(
 }
 
 async fn check_route(state: &AppState, tenant: &str, pairs: &[(Uuid, String)]) {
+    // A tenant-scoped service authenticates only for an existing active tenant.
+    crate::db::requests::conversations::prefix_storage::tests::key(&state.db, "different-tenant")
+        .await;
     let body = json!({"tenant_external_id":tenant,"identities":pairs.iter().map(|(key,id)|
         json!({"key_id":key,"session_id":id})).collect::<Vec<_>>()});
     for (scope, owner, status) in [
@@ -246,7 +248,12 @@ async fn check_route(state: &AppState, tenant: &str, pairs: &[(Uuid, String)]) {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), status);
+        assert_eq!(
+            resp.status(),
+            status,
+            "scope={scope} same_tenant={}",
+            owner == tenant
+        );
         let data: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap();
         if status == StatusCode::OK {
