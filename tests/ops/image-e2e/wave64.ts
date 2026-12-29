@@ -223,10 +223,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     };
     const sampling = observe().catch(() => false);
     const attempts = await Promise.allSettled(agents.map((agent, i) =>
-      exchange(agent, fixtures[i], id => {
-        received.set(i, id);
-        if (received.size === 1 && live) credentials?.submit('first_response', live.overlap);
-      })));
+      exchange(agent, fixtures[i], id => received.set(i, id))));
     const delivered = reads?.count() ?? 0;
     measuring = false;
     const containers = snapshot();
@@ -280,6 +277,13 @@ export async function run64(waveSql: (ids: string[]) => string,
         AND t.projected_at IS NOT NULL
         AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
     const background: Row[] = [];
+    // Reuse the read-only observer inside the existing sampling interval.
+    // A response header alone is not evidence that accounting has started.
+    let submitted = false;
+    assert(ids.every(id => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)));
+    const settlements = `SELECT json_build_object('n',count(*))
+      FROM request_records r JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
+      WHERE r.id IN ('${ids.join("','")}') AND u.status='settled' AND u.settled_at IS NOT NULL;`;
     for (let attempt = 0; attempt < 90; attempt++) {
       const load = await pressure.sample();
       assert(load);
@@ -288,8 +292,21 @@ export async function run64(waveSql: (ids: string[]) => string,
       const rows = await pg.query(probe);
       for (const row of rows) if (seen.get(row.id)?.revision !== row.revision)
         seen.set(row.id, { revision: row.revision, ms: now() - start });
+      const next = now() + 2000;
+      while (credentials && live && !submitted) {
+        const [sample] = await pg.query(settlements);
+        assert(sample && Number.isInteger(sample.n) && sample.n >= 0 && sample.n <= width);
+        if (sample.n > 0) {
+          evidence({ phase: 'wave_credential_trigger', settled: sample.n, pending: width - sample.n });
+          credentials.submit('first_settlement', live.overlap);
+          submitted = true;
+          break;
+        }
+        if (attempt >= 4 || rows.length === width || now() + 100 >= next) break;
+        await delay(100);
+      }
       if (rows.length === width) break;
-      await delay(2000);
+      await delay(Math.max(0, next - now()));
     }
     const atProjection = reads?.count() ?? 0;
     const readResult = reads?.stop();

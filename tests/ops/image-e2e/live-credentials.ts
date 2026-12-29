@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { evidence, HttpFailure, keyPolicy, object, prepareImageRoute, segment } from './image-contract.ts';
 import type { startLiveReads } from './live-reads.ts';
 
-type Trigger = 'first_stats' | 'first_response';
+type Trigger = 'first_stats' | 'first_settlement';
 type Overlap = ReturnType<typeof startLiveReads>['overlap'];
 
 export async function prepareLiveCredentials() {
@@ -86,9 +86,9 @@ export async function prepareLiveCredentials() {
     await stop();
     assert(settledAt.every(Number.isSafeInteger));
     for (const { start, end, ...sample } of samples) {
-      // Same-host wall-clock marks, not commit times. Zero overlap is observable.
+      // Same-host wall-clock marks, not commit times. Exclude clock-tick ties.
       evidence({ phase: 'wave_credential', ...sample, unique: true, limits: true, authorized: true,
-        settlement_marks_during_create: settledAt.filter(t => t >= start && t <= end).length });
+        settlement_marks_during_create: settledAt.filter(t => t > start && t < end).length });
     }
     assert(!failed && samples.length === 2 && keys.size === 2 && accounts.size === 2, 'incomplete live credential coverage');
   }
