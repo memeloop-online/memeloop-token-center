@@ -13,7 +13,7 @@ on:
         description: Bounded browser contract set
         required: true
         type: choice
-        options: [viewer, account, network]
+        options: [viewer, account, network, request-groups]
 permissions:
   contents: read
 jobs:
@@ -43,9 +43,27 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run typecheck
       - run: npm run build
+        if: inputs.contract != 'request-groups'
       - name: Install Chromium for bounded browser contracts
         if: github.event_name == 'workflow_dispatch'
         run: npx playwright install --with-deps chromium
+      - name: Exercise request history, per-account groups and on-demand usage
+        if: inputs.contract == 'request-groups'
+        shell: bash
+        env:
+          MTC_REQUIRE_BROWSER: '1'
+          REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          node --import tsx --test --test-reporter=tap --test-concurrency=2 \
+            e2e/shared-route-accounts-contract.test.ts \
+            e2e/group-single-account-browser-contract.test.ts \
+            e2e/request-navigation-browser-contract.test.ts \
+            e2e/self-request-refresh-browser-contract.test.ts \
+            e2e/request-egress-browser-contract.test.ts | tee "$RUNNER_TEMP/selected.tap"
+          grep -Fx '# skipped 0' "$RUNNER_TEMP/selected.tap"
+          grep -Fx '# cancelled 0' "$RUNNER_TEMP/selected.tap"
       - name: Verify semantic viewer pages, identity, export and existing session surfaces
         if: inputs.contract == 'viewer'
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 e2e/semantic-view-reader-contract.test.ts e2e/semantic-session-browser-contract.test.ts e2e/session-loading-browser-contract.test.ts e2e/operator-overview-drilldown-browser-contract.test.ts
