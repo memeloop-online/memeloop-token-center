@@ -1,5 +1,6 @@
 use super::*;
-use futures_util::TryStreamExt;
+use futures_util::{FutureExt, TryStreamExt};
+use std::time::Duration;
 
 fn envelope(
     identity: &crate::request_history::HistoryIdentity,
@@ -208,11 +209,34 @@ async fn request_history_real_services_acceptance_postgres_immutable_capture_com
     let mut url = url::Url::parse(&postgres).unwrap();
     url.query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={schema}"));
-    let db = Database::connect(url.as_str()).await.unwrap();
-    command_only_contract(&db).await;
-    native_capture_keeps_owner_and_ack(&db).await;
-    // Concurrent retries share the existing compact identity lock and never
-    // emit a large DataRow while the first transaction holds its revision.
+    let connection = Database::connect(url.as_str()).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let db = connection.as_ref().unwrap();
+        command_only_contract(db).await;
+        native_capture_keeps_owner_and_ack(db).await;
+        tokio::time::timeout(Duration::from_secs(10), concurrent_retry_contract(db))
+            .await
+            .expect("retry must block on the first writer and finish after commit");
+    })
+    .catch_unwind()
+    .await;
+    // Both transactions are scoped to the contract. Even on timeout or panic
+    // they drop before we drain the pool and remove the isolated schema.
+    if let Ok(db) = connection {
+        db.close().await;
+    }
+    let dropped = sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await;
+    admin.close().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    dropped.unwrap();
+}
+
+async fn concurrent_retry_contract(db: &Database) {
+    // Only the first writer blocking this exact retry is a valid barrier.
     let identity = crate::request_history::HistoryIdentity {
         source: "event".into(),
         request_id: Uuid::now_v7(),
@@ -231,26 +255,39 @@ async fn request_history_real_services_acceptance_postgres_immutable_capture_com
     .fetch_one(&mut *first)
     .await
     .unwrap();
-    let retry_db = db.clone();
-    let retry_id = identity.clone();
-    let retry_value = value.clone();
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let retry = tokio::spawn(async move {
-        let mut tx = retry_db.pool.begin().await.unwrap();
-        started_tx.send(()).unwrap();
-        insert_envelope_in_transaction(&mut tx, &retry_id, 999, &retry_value)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-    });
-    started_rx.await.unwrap();
-    tokio::task::yield_now().await;
-    assert!(!retry.is_finished());
-    first.commit().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), retry)
+    let mut second = db.pool.begin().await.unwrap();
+    let waiter: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *second)
         .await
-        .unwrap()
         .unwrap();
+    {
+        let retry = insert_envelope_in_transaction(&mut second, &identity, 999, &value);
+        tokio::pin!(retry);
+        tokio::select! {
+            result = &mut retry => {
+                result.unwrap();
+                panic!("retry completed before the first writer committed");
+            }
+            () = async {
+                loop {
+                    let blocked: bool = sqlx::query_scalar(
+                        "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                    )
+                    .bind(waiter)
+                    .fetch_one(&mut *first)
+                    .await
+                    .unwrap();
+                    if blocked {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {}
+        }
+        first.commit().await.unwrap();
+        retry.await.unwrap();
+    }
+    second.commit().await.unwrap();
     let stored: String = sqlx::query_scalar(
         "SELECT snapshot FROM request_history_immutable_outbox WHERE revision=999",
     )
@@ -265,10 +302,4 @@ async fn request_history_real_services_acceptance_postgres_immutable_capture_com
     .await
     .unwrap();
     assert_eq!(tuple_before, tuple_after);
-    db.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
 }
