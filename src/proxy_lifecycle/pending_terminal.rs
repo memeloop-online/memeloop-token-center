@@ -1638,6 +1638,22 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) async fn warm_terminal_connections_for_test(&self) {
+        // SQLx can use different connections for the operational ACK and the
+        // unknown-usage annotation. Load the schema on each without writing.
+        for mut writer in self.database.hold_group_snapshot_pool_for_tests().await {
+            sqlx::query(
+                "SELECT EXISTS(SELECT 1 FROM proxy_operational_terminals), \
+                        EXISTS(SELECT 1 FROM pending_proxy_settlements)",
+            )
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+            writer.return_to_pool().await;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_writer_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.writer_gate.clone().acquire_owned().await.unwrap()
     }
