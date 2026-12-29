@@ -12,13 +12,25 @@ type Route = typeof routes[number];
 const width = 4;
 const now = () => performance.now();
 
-function meter() {
+function meter(onFirstStats?: () => void) {
   const started = now();
   const samples = new Map(routes.map(route => [route, [] as number[]] as const));
   let active = 0, peak = 0, bytes = 0, reused = 0, count = 0;
+  let stats = 0, sessions = 0;
   return {
     completed: () => count,
-    begin() { peak = Math.max(peak, ++active); },
+    begin(route: Route) {
+      peak = Math.max(peak, ++active);
+      if (route === 'stats' && ++stats === 1) onFirstStats?.();
+      if (route === 'sessions' || route === 'session') sessions++;
+    },
+    // Started by the end minus already finished at the start includes slow
+    // reads spanning the entire interval. The live gate rejects failed reads.
+    overlap() {
+      const priorStats = samples.get('stats')!.length;
+      const priorSessions = samples.get('sessions')!.length + samples.get('session')!.length;
+      return () => ({ stats_reads: stats - priorStats, session_reads: sessions - priorSessions });
+    },
     record(route: Route, ms: number, size: number, warm: boolean) {
       samples.get(route)!.push(ms);
       active--; count++; bytes += size; reused += Number(warm);
@@ -160,6 +172,7 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
   const agent = new Agent({ keepAlive: true, maxSockets: width });
   const cancel = new AbortController(), wake = new AbortController();
   const start = Promise.withResolvers<void>();
+  let onFirstStats: (() => void) | undefined;
   const preflight = meter();
   let live: ReturnType<typeof meter> | undefined;
   let failure: Error | undefined, stopping = false;
@@ -176,7 +189,7 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
     const model = `image-e2e-${u.nonce}-model`;
     async function check(route: Route, path: string, valid: (r: Row) => boolean) {
       if (stopping || failure) return;
-      metrics.begin();
+      metrics.begin(route);
       const start = now(), timeout = AbortSignal.timeout(5000);
       let reason: 'transport' | 'decode' | 'status' | 'business' | 'timeout' = 'transport';
       let status: number | undefined;
@@ -257,7 +270,7 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
     // independently bounded, including during preflight and shutdown.
     await start.promise;
     if (stopping || failure) return;
-    live = meter();
+    live = meter(onFirstStats);
     while (!stopping && !failure) {
       for (let i = 0; i < lanes.length && !stopping && !failure; i += width) {
         const start = now();
@@ -283,5 +296,6 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
     wake.abort(); // Drain already issued GETs under their original 5s deadline.
     return result;
   }
-  return { ready, begin: () => start.resolve(), stop, count: () => live?.completed() ?? 0 };
+  return { ready, begin(callback?: () => void) { onFirstStats = callback; start.resolve(); },
+    stop, count: () => live?.completed() ?? 0, overlap: () => live!.overlap() };
 }

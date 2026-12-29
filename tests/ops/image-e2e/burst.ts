@@ -78,7 +78,7 @@ function waveSql(ids: string[]) {
   return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
-      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
+      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'settled_at',u.settled_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
       'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
       'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
       'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',

@@ -53,8 +53,12 @@ export async function errorFacts(response: Response): Promise<{ code: string; re
 }
 
 export function client(base: string, serviceToken: string) {
-  const request = async (path: string, method = 'GET', data?: Value, token = serviceToken, timeout = 40_000) => {
-    const response = await fetch(base + path, { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json', 'accept-encoding': 'identity' }, body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(timeout) });
+  const request = async (path: string, method = 'GET', data?: Value, token = serviceToken, timeout = 40_000, idempotencyKey?: string) => {
+    const response = await fetch(base + path, { method, redirect: idempotencyKey ? 'error' : 'follow', headers: {
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+      'content-type': 'application/json', 'accept-encoding': 'identity',
+    }, body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(timeout) });
     if (!response.ok) throw new HttpFailure(response.status, await errorFacts(response));
     return { status: response.status, headers: response.headers, raw: Buffer.from(await response.arrayBuffer()) };
   };
@@ -93,14 +97,20 @@ type ImageOptions = {
   contract?: 'strict-live-raw';
 };
 
+export async function prepareImageRoute() {
+  const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
+  const http = client('http://127.0.0.1:18080', service);
+  const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`;
+  const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
+  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+  return { http, nonce, tenant, model, route };
+}
+
 export async function prepareImageFixture(options: ImageOptions = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
-  const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
-  const http = client('http://127.0.0.1:18080', service);
-  const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
-  const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
-  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+  const { http, nonce, tenant, model, route } = await prepareImageRoute();
+  const session = `${tenant}-session`;
   await http.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
   const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
   const key = issued.key as string;
