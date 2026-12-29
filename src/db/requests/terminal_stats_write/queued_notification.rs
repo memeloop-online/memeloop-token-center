@@ -11,6 +11,7 @@ impl Database {
         owner: &str,
         task: &AnyRow,
         event: PreparedEventCapture,
+        exact_events: Option<super::super::TerminalRecoveryIdentity>,
     ) -> Result<bool, AppError> {
         let (draft, captures) = event.publication_inputs();
         let revision: String = task.try_get("receipt_version")?;
@@ -31,6 +32,10 @@ impl Database {
         if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(&mut tx).await? {
             tx.rollback().await?;
             return Ok(false);
+        }
+        if let Some(identity) = exact_events {
+            self.verify_locked_terminal_events(&mut tx, identity, Some(owner))
+                .await?;
         }
         // The previous ACK rolled back. Only the very same leased outbox
         // tuple and matching success fact can authorize this attempt. Never

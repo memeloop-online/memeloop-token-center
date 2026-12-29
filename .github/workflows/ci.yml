@@ -37,6 +37,21 @@ env:
     !/vendor/oci-client/tests/fixtures/blob.tar.gz
     !/docs/screenshots/
     !/docs/public/images/
+  # Early checks get the same digest file separately, without waiting for Docker.
+  # Never ask the internal store to supply its own expected digest.
+  TRY_INTERNAL_SOURCE: |
+    set -euo pipefail
+    sha="${SOURCE_SHA256:-}"
+    if [[ -z "$sha" ]]; then
+      digest="$RUNNER_TEMP/ci-source-digest/source.sha256"
+      [[ -f "$digest" && ! -L "$digest" ]]
+      sha=$(<"$digest")
+    fi
+    [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+    echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+    cd "$(mktemp -d "$RUNNER_TEMP/internal-source.XXXXXXXX")"
+    timeout 45s bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$sha"
+    SOURCE_SHA256="$sha" INTERNAL_PACK="$PWD/source.pack" bash -c "$RESTORE_CI_SOURCE"
   # Only publish a verified checkout into an empty workspace, on the same filesystem.
   # The staging repo has no remote, hooks, saved credentials or history beyond HEAD's parents.
   RESTORE_CI_SOURCE: |
@@ -44,6 +59,17 @@ env:
     shopt -s nullglob dotglob
     entries=("$GITHUB_WORKSPACE"/*)
     test "${#entries[@]}" -eq 0
+    pack="${INTERNAL_PACK:-$RUNNER_TEMP/ci-source/source.pack}"
+    [[ -f "$pack" && ! -L "$pack" ]]
+    if [[ -z "${INTERNAL_PACK:-}" ]]; then
+      digest="$RUNNER_TEMP/ci-source/source.sha256"
+      [[ -f "$digest" && ! -L "$digest" ]]
+      bundled=$(<"$digest")
+      [[ -z "${SOURCE_SHA256:-}" || "$SOURCE_SHA256" == "$bundled" ]]
+      SOURCE_SHA256="$bundled"
+    fi
+    [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+    printf '%s  %s\n' "$SOURCE_SHA256" "$pack" | sha256sum --check --strict
     stage=$(mktemp -d "$RUNNER_TEMP/ci-source.XXXXXXXX")
     test "$(stat -c %d "$stage")" = "$(stat -c %d "$GITHUB_WORKSPACE")"
     cd "$stage"
@@ -54,7 +80,7 @@ env:
         printf '%s\n' "$objects" > .git/objects/info/alternates
       fi
     fi
-    git index-pack --stdin --fsck-objects < "$RUNNER_TEMP/ci-source/source.pack"
+    git index-pack --stdin --fsck-objects < "$pack"
     # Derive the depth-two boundary from the expected commit, never artifact metadata.
     git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow
     mapfile -t parents < .git/shallow
@@ -64,6 +90,10 @@ env:
     test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
     git rev-parse 'HEAD^@' | cmp - .git/shallow
     git fsck --connectivity-only --no-dangling
+    if [[ -z "${INTERNAL_PACK:-}" ]]; then
+      (cd "$RUNNER_TEMP/ci-source" && timeout 20s bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256") ||
+        echo "::warning::Skipping optional internal source cache fill"
+    fi
     mv -T "$stage" "$GITHUB_WORKSPACE"
   PREPARE_LIGHTWEIGHT_WORKSPACE: |
     set -euo pipefail
@@ -184,8 +214,22 @@ jobs:
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
-      - id: source-download
+      - id: source-digest
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ci-pack-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source-digest
+      - id: source-internal
+        if: steps.source-digest.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -193,12 +237,14 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -207,6 +253,9 @@ jobs:
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/archive-contract
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
 
   web-e2e:
     needs: [changes, memory-binary]
@@ -217,8 +266,16 @@ jobs:
       run:
         working-directory: web
     steps:
-      - id: source-download
+      - id: source-internal
+        env:
+          SOURCE_SHA256: ${{ needs.memory-binary.outputs.source_sha256 }}
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -226,13 +283,15 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         working-directory: .
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -280,8 +339,22 @@ jobs:
       run:
         working-directory: web
     steps:
-      - id: source-download
+      - id: source-digest
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ci-pack-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source-digest
+      - id: source-internal
+        if: steps.source-digest.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -289,13 +362,15 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         working-directory: .
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -508,8 +583,16 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - id: source-download
+      - id: source-internal
+        env:
+          SOURCE_SHA256: ${{ needs.memory-binary.outputs.source_sha256 }}
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -517,12 +600,14 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -671,6 +756,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
+
   rust-suite:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -698,8 +787,22 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - id: source-download
+      - id: source-digest
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ci-pack-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source-digest
+      - id: source-internal
+        if: steps.source-digest.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -707,12 +810,14 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -856,7 +961,36 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      # The long suite often starts well before the three gateway consumers.
+      # Do not wait for the producer, or add a job/dependency to any consumer.
+      - id: gateway-proof
+        if: runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: gateway-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-warm
+      - id: gateway-probe
+        if: steps.gateway-proof.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/gateway-warm
+        run: |
+          read -r revision packed binary < gateway.proof
+          [[ "$revision" == "$GITHUB_SHA" && "$packed" =~ ^[0-9a-f]{64}$ && "$binary" =~ ^[0-9a-f]{64}$ ]]
+          if timeout 10s bash /opt/github-ci-hooks/ci-storage.sh get gateway.xz gateway.xz "$packed" 2>probe.err; then
+            exit 0
+          else
+            # Only a missing object, not a timeout or unavailable hook.
+            [[ $? == 22 ]] && grep -Fxq 'curl: (22) The requested URL returned error: 404' probe.err || exit 0
+          fi
+          echo "packed=$packed" >> "$GITHUB_OUTPUT"
+          echo "binary=$binary" >> "$GITHUB_OUTPUT"
+          echo "cold=true" >> "$GITHUB_OUTPUT"
       - name: Run ${{ matrix.name }} of the locked test suite
+        id: locked-tests
+        env:
+          WARM_GATEWAY: ${{ steps.gateway-probe.outputs.cold }}
         run: |
           set -euo pipefail
           # Keep file-backed SQLite fixtures and their WALs on the runner's
@@ -886,8 +1020,57 @@ jobs:
             # lifecycle cases run in nextest; export-lock runs in rust.
             cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
               postgres_fair_terminal_claims postgres_event_partition_locks_
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
+            run_suite() {
+              cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
+            }
+            if [[ "$WARM_GATEWAY" != true ]]; then
+              run_suite
+            else
+              suite=$(mktemp -d "$RUNNER_TEMP/nextest-run.XXXXXXXX")
+              (
+                status=0
+                run_suite || status=$?
+                echo "$status" > "$suite/status.tmp"
+                mv "$suite/status.tmp" "$suite/status"
+              ) </dev/null >"$suite/log" 2>&1 &
+              echo "pid=$!" >> "$GITHUB_OUTPUT"
+              echo "dir=$suite" >> "$GITHUB_OUTPUT"
+            fi
           fi
+      - id: gateway-prefetch
+        if: steps.gateway-probe.outputs.cold == 'true'
+        continue-on-error: true
+        timeout-minutes: 16
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: http-gateway-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway-warm
+      - name: Seed only the verified same-run gateway
+        if: steps.gateway-prefetch.outcome == 'success'
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/gateway-warm
+        env:
+          PACKED: ${{ steps.gateway-probe.outputs.packed }}
+          BINARY: ${{ steps.gateway-probe.outputs.binary }}
+        run: |
+          set -euo pipefail
+          printf '%s  memeloop-token-center.xz\n' "$PACKED" | sha256sum --check --strict
+          xz -dc memeloop-token-center.xz | sha256sum | grep -Fxq "$BINARY  -"
+          timeout 45s bash /opt/github-ci-hooks/ci-storage.sh put gateway.xz memeloop-token-center.xz "$PACKED"
+      - name: Require the original nextest result regardless of prefetch outcome
+        if: "!cancelled() && steps.gateway-probe.outputs.cold == 'true'"
+        env:
+          SUITE_DIR: ${{ steps.locked-tests.outputs.dir }}
+          SUITE_PID: ${{ steps.locked-tests.outputs.pid }}
+        run: |
+          [[ "$SUITE_DIR" == "$RUNNER_TEMP"/nextest-run.* && "$SUITE_PID" =~ ^[1-9][0-9]*$ ]]
+          while [[ ! -f "$SUITE_DIR/status" ]] && kill -0 "$SUITE_PID" 2>/dev/null; do sleep 1; done
+          cat "$SUITE_DIR/log"
+          test -s "$SUITE_DIR/status"
+          exit "$(<"$SUITE_DIR/status")"
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
 
   migration-smoke:
     needs: [changes, memory-binary]
@@ -910,8 +1093,16 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
-      - id: source-download
+      - id: source-internal
+        env:
+          SOURCE_SHA256: ${{ needs.memory-binary.outputs.source_sha256 }}
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -919,12 +1110,14 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -1141,6 +1334,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' && needs.memory-binary.outputs.memory != 'true' }}
+        continue-on-error: true
+
   api-contract:
     needs: changes
     # Run even on scope detection failure, falling back to the hosted pool.
@@ -1152,8 +1349,22 @@ jobs:
         id: scratch
         if: ${{ !cancelled() }}
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
-      - id: source-download
+      - id: source-digest
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ci-pack-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source-digest
+      - id: source-internal
+        if: steps.source-digest.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.TRY_INTERNAL_SOURCE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -1161,12 +1372,14 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
+        env:
+          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-restore.outcome != 'success'
+        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -1224,6 +1437,7 @@ jobs:
     # Run the same fail-closed scope detector here so runner queueing overlaps changes.
     outputs:
       memory: ${{ steps.memory-scope.outputs.memory }}
+      source_sha256: ${{ steps.source-upload.outcome == 'success' && steps.source-pack.outputs.sha256 || '' }}
       fixture_sha256: ${{ steps.fixture-upload.outcome == 'success' && steps.fixture-pack.outputs.sha256 || '' }}
       gateway_sha256: ${{ steps.gateway.outputs.sha256 }}
       gateway_xz_sha256: ${{ steps.gateway-xz.outputs.sha256 }}
@@ -1257,16 +1471,32 @@ jobs:
             git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
               awk '$1 == "160000" { exit 1 } { print $2 }'
           done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+          sha256sum < "$RUNNER_TEMP/source.pack" | cut -d ' ' -f1 > "$RUNNER_TEMP/source.sha256"
+          echo "sha256=$(<"$RUNNER_TEMP/source.sha256")" >> "$GITHUB_OUTPUT"
       - name: Share the same-run Git snapshot with isolated checks
+        id: source-upload
         if: steps.source-pack.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: ci-source-${{ github.sha }}
-          path: ${{ runner.temp }}/source.pack
+          path: |
+            ${{ runner.temp }}/source.pack
+            ${{ runner.temp }}/source.sha256
           overwrite: true
           compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Share the source digest with checks that start before the build finishes
+        if: steps.source-upload.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: ci-pack-digest-${{ github.sha }}
+          path: ${{ runner.temp }}/source.sha256
+          overwrite: true
           if-no-files-found: error
           retention-days: 1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -1392,11 +1622,15 @@ jobs:
       - name: Compress the gateway for artifact transport
         id: gateway-xz
         if: steps.release-input.outcome == 'success'
+        env:
+          BINARY_SHA256: ${{ steps.gateway.outputs.sha256 }}
         run: |
           mkdir -p "$RUNNER_TEMP/http-gateway"
           xz -6 -c "$RUNNER_TEMP/memory-binary/memeloop-token-center" \
             > "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"
-          echo "sha256=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          packed=$(sha256sum < "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" | cut -d ' ' -f1)
+          echo "sha256=$packed" >> "$GITHUB_OUTPUT"
+          printf '%s %s %s\n' "$GITHUB_SHA" "$packed" "$BINARY_SHA256" > "$RUNNER_TEMP/gateway.proof"
       - name: Export the compressed gateway for the signed HTTP test
         if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
@@ -1406,6 +1640,17 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - name: Share gateway digests with the already-running suite
+        if: steps.release-input.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: gateway-proof-${{ github.sha }}
+          path: ${{ runner.temp }}/gateway.proof
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
       - name: Upload the exact-revision memory acceptance binary
         if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4

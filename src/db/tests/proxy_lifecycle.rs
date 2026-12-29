@@ -2267,6 +2267,8 @@ async fn lifecycle_deadline_converges_pending_proxy_request_idempotently() {
 
 #[tokio::test]
 async fn concurrent_proxy_starts_serialize_in_sqlite() {
+    use std::sync::atomic::Ordering;
+
     let directory = tempfile::tempdir().unwrap();
     let database_url = format!(
         "sqlite://{}?mode=rwc",
@@ -2303,6 +2305,17 @@ async fn concurrent_proxy_starts_serialize_in_sqlite() {
         .upsert_model_price("start-race-model", "USD", Decimal::ONE, Decimal::ONE)
         .await
         .unwrap();
+    // Open every real pool connection before starting the lock race. Holding
+    // all checkouts at once prevents warming the same connection eight times.
+    let width = database.pool.options().get_max_connections() as usize;
+    let connections =
+        futures_util::future::try_join_all((0..width).map(|_| database.pool.acquire()))
+            .await
+            .unwrap();
+    for mut connection in connections {
+        connection.return_to_pool().await;
+    }
+    let writer = database.begin_write_transaction().await.unwrap();
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(16));
     let mut tasks = Vec::new();
     for _ in 0..16 {
@@ -2329,9 +2342,28 @@ async fn concurrent_proxy_starts_serialize_in_sqlite() {
                 .await
         }));
     }
+    // One slot holds the writer. Observe seven concurrent BEGINs and nine
+    // queued checkouts, then release before awaiting any admission.
+    let pool = database.pool.diagnostics();
+    let contended = tokio::time::timeout(database.pool.options().get_acquire_timeout(), async {
+        while tasks.iter().all(|task| !task.is_finished()) {
+            let beginning = pool.begin_inflight.load(Ordering::Relaxed);
+            if beginning == width - 1 && beginning + pool.snapshot().0 == tasks.len() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        false
+    })
+    .await;
+    writer.commit().await.unwrap();
     for result in futures_util::future::join_all(tasks).await {
         result.unwrap().unwrap();
     }
+    assert!(
+        contended.expect("SQLite contenders did not reach BEGIN within the pool budget"),
+        "an admission completed before the competing writer released"
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_reservations")
             .fetch_one(&database.pool)

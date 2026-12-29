@@ -4,6 +4,26 @@ use rust_decimal::Decimal;
 const OLD_NAMESPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const CURRENT_NAMESPACE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+impl Journal {
+    async fn recover_pending_proxy_settlements_page(
+        &self,
+        database: &Database,
+        limit: i64,
+        scan: &mut crate::db::PendingProxySettlementRecoveryScan,
+    ) -> Result<PendingProxySettlementRecoveryReport, crate::error::AppError> {
+        let mut report = PendingProxySettlementRecoveryReport::default();
+        self.recover_periodic_page(
+            database,
+            limit,
+            scan,
+            &mut RecoveryWaiters::new(),
+            &mut report,
+        )
+        .await?;
+        Ok(report)
+    }
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     database: Database,
@@ -18,6 +38,14 @@ impl Fixture {
     }
 
     async fn with_limits(main: u32, auxiliary: u32) -> Self {
+        Self::with_selection(main, auxiliary, None).await
+    }
+
+    async fn with_selection(
+        main: u32,
+        auxiliary: u32,
+        selected: Option<(Uuid, Uuid, &str)>,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::connect_with_max_and_auxiliary(
             &format!(
@@ -30,11 +58,20 @@ impl Fixture {
         .await
         .unwrap();
         database.migrate().await.unwrap();
+        Self::admit(directory, database, "pending-recovery", selected).await
+    }
+
+    async fn admit(
+        directory: tempfile::TempDir,
+        database: Database,
+        tenant: &str,
+        selected: Option<(Uuid, Uuid, &str)>,
+    ) -> Self {
         let pepper = b"pending recovery regression pepper";
         let issued = database
             .create_key(
                 crate::db::CreateKeyInput {
-                    tenant_external_id: "pending-recovery".into(),
+                    tenant_external_id: tenant.into(),
                     principal_external_id: "member".into(),
                     alias: "pending-recovery".into(),
                     currency: "USD".into(),
@@ -78,6 +115,20 @@ impl Fixture {
             token: Uuid::now_v7(),
         };
         assert!(database.acquire_proxy_request_owner(&owner).await.unwrap());
+        if let Some((account, route, model)) = selected {
+            let mut tx = database.begin_write_transaction().await.unwrap();
+            sqlx::query(
+                "UPDATE request_records SET upstream_account_id=$1, model_route_id=$2, upstream_model=$3 WHERE id=$4",
+            )
+            .bind(account.to_string())
+            .bind(route.to_string())
+            .bind(model)
+            .bind(request_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
         let claim = database
             .claim_pending_proxy_settlement(&owner, 10, 20, None)
             .await
@@ -160,14 +211,20 @@ impl Fixture {
         location_receipt_id: Uuid,
         snapshot: &Snapshot,
     ) {
+        self.store_wire(
+            namespace,
+            location_receipt_id,
+            serde_json::to_vec(snapshot).unwrap(),
+        )
+        .await;
+    }
+
+    async fn store_wire(&self, namespace: &str, location_receipt_id: Uuid, wire: Vec<u8>) {
         let location = format!(
             "terminal-receipts/v1/{namespace}/{}.json",
             location_receipt_id
         );
-        self.archive
-            .put(&location, serde_json::to_vec(snapshot).unwrap().into())
-            .await
-            .unwrap();
+        self.archive.put(&location, wire.into()).await.unwrap();
     }
 
     fn journal(&self) -> Arc<Journal> {
@@ -456,6 +513,565 @@ fn provider_usage() -> TokenUsage {
         output_tokens: 7,
         ..TokenUsage::default()
     }
+}
+
+fn legacy_v1(snapshot: &Snapshot, keep_selected: bool) -> serde_json::Value {
+    let mut wire = serde_json::to_value(snapshot).unwrap();
+    wire.as_object_mut().unwrap().remove("attribution");
+    wire["keep_selected"] = keep_selected.into();
+    wire["last_dispatched"] = serde_json::Value::Null;
+    wire
+}
+
+fn legacy_empty_dispatch_digest(snapshot: &Snapshot, keep_selected: bool) -> String {
+    let attribution = if keep_selected {
+        serde_json::json!({"kind": "keep_selected"})
+    } else {
+        serde_json::json!({"kind": "last_dispatched", "ids": null})
+    };
+    let previous = serde_json::to_vec(&serde_json::json!({
+        "version": 1, "claim": snapshot.claim, "receipt_id": snapshot.receipt_id,
+        "terminal": snapshot.operational_terminal, "attribution": attribution,
+    }))
+    .unwrap();
+    blake3::hash(&previous).to_hex().to_string()
+}
+
+async fn legacy_undelivered_fixture() -> (Fixture, Snapshot) {
+    let selected = (Uuid::now_v7(), Uuid::now_v7(), "selected-model");
+    let fixture = Fixture::with_selection(8, 2, Some(selected)).await;
+    let mut snapshot = fixture.snapshot(
+        503,
+        Some("upstream_unavailable"),
+        None,
+        crate::model::RequestUsageBasis::NotObserved,
+        TokenUsage::default(),
+        true,
+    );
+    snapshot.attribution = ProxyRequestUpstreamAttribution::LastDispatched(None);
+    let terminal = snapshot.operational_terminal.as_ref().unwrap();
+    // The old writer stored NULL dispatched IDs without clearing the
+    // request's frozen selection. The current registration API clears it.
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    let inserted = sqlx::query(
+        "INSERT INTO proxy_operational_terminals (
+            request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,
+            fence,contract_digest,receipt_id,operational_digest,status_code,error_code,stage,
+            completed_at,duration_ms,response_object,recorded_at,upstream_account_id,model_route_id)
+         SELECT p.request_id,q.created_at,p.tenant_id,p.key_id,p.account_id,p.reservation_id,
+            p.owner_token,p.fence,p.contract_digest,$1,$2,$3,$4,$5,$6,$7,$8,$6,NULL,NULL
+         FROM pending_proxy_settlements p JOIN request_records q ON q.id=p.request_id
+         WHERE p.request_id=$9 AND q.upstream_account_id=$10 AND q.model_route_id=$11 AND q.upstream_model=$12",
+    )
+    .bind(snapshot.receipt_id.to_string())
+    .bind(legacy_empty_dispatch_digest(&snapshot, false))
+    .bind(terminal.status_code)
+    .bind(&terminal.error_code)
+    .bind(&terminal.stage)
+    .bind(terminal.completed_at)
+    .bind(terminal.duration_ms)
+    .bind(&terminal.response_object)
+    .bind(snapshot.request_id.to_string())
+    .bind(selected.0.to_string())
+    .bind(selected.1.to_string())
+    .bind(selected.2)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    (fixture, snapshot)
+}
+
+#[tokio::test]
+async fn only_legacy_undelivered_can_clear_the_frozen_selection_and_settle_zero_once() {
+    let (fixture, snapshot) = legacy_undelivered_fixture().await;
+    let mut unknown = legacy_v1(&snapshot, false);
+    unknown["transport_not_delivered"] = false.into();
+    fixture
+        .store_wire(
+            CURRENT_NAMESPACE,
+            snapshot.receipt_id,
+            serde_json::to_vec(&unknown).unwrap(),
+        )
+        .await;
+    let (waiting, _) = fixture.recover_page().await;
+    assert_eq!((waiting.awaiting_evidence, waiting.settled), (1, 0));
+
+    // A current receipt with identical digest cannot opt into the old guard.
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let (blocked, _) = fixture.recover_page().await;
+    assert_eq!((blocked.deferred, blocked.settled), (1, 0));
+    let pending = fixture.financial().await;
+    assert_eq!(pending.0, "pending");
+    assert_eq!((pending.3, pending.4), (None, 0));
+
+    let legacy = serde_json::to_vec(&legacy_v1(&snapshot, false)).unwrap();
+    fixture
+        .store_wire(CURRENT_NAMESPACE, snapshot.receipt_id, legacy)
+        .await;
+    let (recovered, _) = fixture.recover_page().await;
+    assert_eq!((recovered.scanned, recovered.settled), (1, 1));
+    assert_eq!(fixture.recover_page().await.0.settled, 0);
+    let applied = fixture.financial().await;
+    assert_eq!(applied.0, "applied");
+    assert_eq!(applied.2, "settled");
+    assert_eq!((applied.3, applied.4, applied.5), (Some(0), 1, 1));
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    let cleared: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_records WHERE id=$1 AND completed_at IS NOT NULL
+         AND upstream_account_id IS NULL AND model_route_id IS NULL AND upstream_model IS NULL",
+    )
+    .bind(snapshot.request_id.to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(cleared, 1);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_undelivered_rechecks_frozen_terms_identity_and_digest_after_scan() {
+    let (fixture, snapshot) = legacy_undelivered_fixture().await;
+    let candidate = fixture
+        .database
+        .pending_proxy_settlement_operational_recovery_page(100, &mut Default::default())
+        .await
+        .unwrap()
+        .candidates
+        .pop()
+        .unwrap();
+    let wire = serde_json::to_vec(&legacy_v1(&snapshot, false)).unwrap();
+    let verified = recovery_snapshot(&wire, &candidate).unwrap();
+    assert_eq!(
+        verified.legacy_undelivered_digest,
+        Some(candidate.operational_digest.clone())
+    );
+    let current = serde_json::to_vec(&snapshot).unwrap();
+    let RecoveryReceipt::Ready(mixed) = verified_recovery_snapshot(
+        vec![wire.into(), current.into()],
+        &candidate,
+        true,
+        &mut Vec::new(),
+    ) else {
+        panic!("equivalent dispatch receipts should normalize together");
+    };
+    assert!(mixed.legacy_undelivered_digest.is_none());
+    let request_id = snapshot.request_id.to_string();
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    let contract: String = sqlx::query_scalar(
+        "SELECT contract_json FROM pending_proxy_settlements WHERE request_id=$1",
+    )
+    .bind(&request_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let update = async |sql: &'static str, value: &str| {
+        let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+        let updated = sqlx::query(sql)
+            .bind(value)
+            .bind(&request_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+        tx.commit().await.unwrap();
+    };
+    let settle = async || {
+        fixture
+            .database
+            .finish_pending_proxy_settlement_with_legacy_proof(
+                &candidate.claim,
+                verified.receipt_id,
+                crate::db::PendingProxySettlementEvidence::ConfirmedNotExecuted,
+                verified.terminal().unwrap(),
+                verified.attribution.clone(),
+                verified.legacy_undelivered_digest.as_deref(),
+            )
+            .await
+    };
+    for (sql, original) in [
+        (
+            "UPDATE request_records SET upstream_model=$1 WHERE id=$2",
+            "selected-model".to_owned(),
+        ),
+        (
+            "UPDATE pending_proxy_settlements SET contract_json=$1 WHERE request_id=$2",
+            contract,
+        ),
+        (
+            "UPDATE proxy_operational_terminals SET owner_token=$1 WHERE request_id=$2",
+            candidate.claim.owner_token.to_string(),
+        ),
+        (
+            "UPDATE proxy_operational_terminals SET operational_digest=$1 WHERE request_id=$2",
+            candidate.operational_digest,
+        ),
+    ] {
+        update(sql, "{}").await;
+        assert!(
+            matches!(settle().await, Err(crate::error::AppError::Conflict(_))),
+            "{sql}"
+        );
+        let pending = fixture.financial().await;
+        assert_eq!(pending.0, "pending");
+        assert_eq!((pending.3, pending.4), (None, 0));
+        assert!(fixture.completed_at().await.is_none());
+        update(sql, &original).await;
+    }
+    let ack = settle().await.unwrap();
+    assert_eq!(ack.cost_micros, 0);
+    assert_eq!(settle().await.unwrap(), ack);
+    let applied = fixture.financial().await;
+    assert_eq!((applied.3, applied.4, applied.5), (Some(0), 1, 1));
+}
+
+#[tokio::test]
+async fn legacy_v1_empty_dispatch_preserves_both_digests_and_unknown_usage() {
+    for keep_selected in [true, false] {
+        let fixture = Fixture::new().await;
+        let mut snapshot = fixture.snapshot(
+            502,
+            Some("upstream_unavailable"),
+            None,
+            crate::model::RequestUsageBasis::NotObserved,
+            TokenUsage::default(),
+            false,
+        );
+        if !keep_selected {
+            snapshot.attribution = ProxyRequestUpstreamAttribution::LastDispatched(None);
+        }
+        // Recreate the digest input used by the original v1 writer.
+        assert_eq!(
+            fixture.record_operational(&snapshot).await,
+            legacy_empty_dispatch_digest(&snapshot, keep_selected)
+        );
+        let wire = serde_json::to_vec(&legacy_v1(&snapshot, keep_selected)).unwrap();
+        assert!(serde_json::from_slice::<Snapshot>(&wire).is_err());
+        fixture
+            .store_wire(OLD_NAMESPACE, snapshot.receipt_id, wire)
+            .await;
+        for _ in 0..2 {
+            let (page, _) = fixture.recover_page().await;
+            assert_eq!(
+                (
+                    page.awaiting_evidence,
+                    page.incompatible_receipt,
+                    page.settled
+                ),
+                (1, 0, 0)
+            );
+            let financial = fixture.financial().await;
+            assert_eq!(financial.0, "pending");
+            assert_eq!(financial.2, "reserved");
+            assert_eq!((financial.3, financial.4), (None, 0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovery_waiters_exclude_io_errors_and_leave_overflow_to_periodic_recovery() {
+    let (fixture, _) = legacy_undelivered_fixture().await;
+    let mut candidate = fixture
+        .database
+        .pending_proxy_settlement_operational_recovery_page(1, &mut Default::default())
+        .await
+        .unwrap()
+        .candidates
+        .pop()
+        .unwrap();
+    let mut waiting = RecoveryWaiters::new();
+    let mut report = PendingProxySettlementRecoveryReport::default();
+    let pending = crate::error::AppError::storage("terminal_receipt_discovery_pending");
+    let io = crate::error::AppError::storage("terminal_receipt_read_failed");
+    report.defer_source::<1>(&mut waiting, candidate.clone(), &io);
+    assert!(waiting.is_empty());
+    let key = (candidate.receipt_id, candidate.claim.request_id);
+    candidate.unknown_reason = Some("not authority".into());
+    report.defer_source::<1>(&mut waiting, candidate.clone(), &pending);
+    candidate.claim.request_id = Uuid::now_v7();
+    report.defer_source::<1>(&mut waiting, candidate, &pending);
+    assert_eq!(
+        (waiting.len(), report.deferred, report.discovery_overflow),
+        (1, 3, 1)
+    );
+    assert!(waiting[&key].unknown_reason.is_none());
+}
+
+#[tokio::test]
+async fn exact_rechecks_retain_failed_batches_and_reject_replaced_authority() {
+    let (fixture, _) = legacy_undelivered_fixture().await;
+    let original = fixture
+        .database
+        .pending_proxy_settlement_operational_recovery_page(1, &mut Default::default())
+        .await
+        .unwrap()
+        .candidates
+        .pop()
+        .unwrap();
+    let mut queue = RecoveryQueue::default();
+    // Two batches with one live request at the tail. A failed first query
+    // must neither pop the tail nor block it behind a retry.
+    for n in 1..2 * RECOVERY_BATCH_SIZE {
+        let mut expired = original.clone();
+        expired.receipt_id = Uuid::from_u128(n as u128);
+        expired.claim.request_id = Uuid::from_u128(n as u128);
+        queue
+            .waiting
+            .insert((expired.receipt_id, expired.claim.request_id), expired);
+    }
+    let key = (original.receipt_id, original.claim.request_id);
+    queue.waiting.insert(key, original.clone());
+    queue.schedule_inventory();
+    let mut report = PendingProxySettlementRecoveryReport::default();
+    let fail = Arc::new(|size: Option<usize>| {
+        assert_eq!(size, Some(RECOVERY_BATCH_SIZE));
+        Err(crate::error::AppError::internal("test_exact_read_failed"))
+    });
+    assert!(
+        crate::db::test_support::SETTLEMENT_READ
+            .scope(fail, queue.recheck_batch(&fixture.database, &mut report))
+            .await
+            .is_err()
+    );
+    queue.schedule_inventory();
+    assert_eq!(queue.waiting.len(), 2 * RECOVERY_BATCH_SIZE);
+    assert_eq!(queue.ready.len(), 2 * RECOVERY_BATCH_SIZE);
+    let live = queue
+        .recheck_batch(&fixture.database, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].claim, original.claim);
+    assert_eq!(report.scanned, RECOVERY_BATCH_SIZE as u64);
+    assert!(
+        queue
+            .recheck_batch(&fixture.database, &mut report)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(report.scanned, RECOVERY_BATCH_SIZE as u64);
+    assert!(queue.waiting.is_empty() && queue.ready.is_empty() && queue.queued.is_empty());
+
+    let mut replaced = [original.clone(), original.clone(), original];
+    replaced[0].claim.fence = Uuid::now_v7();
+    replaced[1].receipt_id = Uuid::now_v7();
+    replaced[2].operational_digest.push('0');
+    assert!(
+        fixture
+            .database
+            .recheck_pending_proxy_settlements(&[&replaced[0], &replaced[1], &replaced[2]])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_rescanning() {
+    async fn wait(journal: &Journal, ready: impl Fn(&ReceiptDiscovery) -> bool) {
+        while !ready(&journal.receipt_discovery.lock().unwrap()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let fixture = Fixture::new().await;
+    let second = Fixture::admit(
+        tempfile::tempdir().unwrap(),
+        fixture.database.clone(),
+        "pending-recovery-b",
+        None,
+    )
+    .await;
+    let store = async |request: &Fixture| {
+        let snapshot = request.snapshot(
+            200,
+            None,
+            None,
+            crate::model::RequestUsageBasis::ProviderReported,
+            provider_usage(),
+            false,
+        );
+        assert_eq!(
+            request.record_operational(&snapshot).await,
+            legacy_empty_dispatch_digest(&snapshot, true)
+        );
+        fixture
+            .store_wire(
+                CURRENT_NAMESPACE,
+                snapshot.receipt_id,
+                serde_json::to_vec(&legacy_v1(&snapshot, true)).unwrap(),
+            )
+            .await;
+        snapshot.receipt_id
+    };
+    let ids = [store(&fixture).await, store(&second).await];
+    // Both requests precede more than two pages of unrelated pending rows
+    // without operational evidence. Fail page two with the cursor past B.
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    let tail = sqlx::query(
+        "WITH RECURSIVE tail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM tail WHERE n<205)
+         INSERT INTO pending_proxy_settlements
+         (request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state,created_at,updated_at)
+         SELECT 'tail-'||n,tenant_id,key_id,account_id,'tail-'||n,owner_token,fence,contract_digest,contract_json,state,created_at,
+                (SELECT MAX(updated_at) FROM pending_proxy_settlements)
+         FROM pending_proxy_settlements CROSS JOIN tail WHERE request_id=$1",
+    )
+    .bind(fixture.claim.request_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(tail.rows_affected(), 205);
+    tx.commit().await.unwrap();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let trace = reads.clone();
+    let on_read = Arc::new(move |batch: Option<usize>| {
+        let mut trace = trace.lock().unwrap();
+        trace.push(batch);
+        if trace.len() == 2 && batch.is_none() {
+            return Err(crate::error::AppError::internal("test_cursor_read_failed"));
+        }
+        Ok(())
+    });
+    let journal = fixture.journal();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let inventory = journal.complete_namespaces().unwrap();
+    for id in ids {
+        let sources = journal
+            .verified_archive_sources(&fixture.archive, id, &inventory, ReceiptPath::Orphan)
+            .await
+            .unwrap();
+        assert!(serde_json::from_slice::<Snapshot>(&sources[0].1).is_err());
+    }
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let recovery =
+        journal.run_settlement_recovery(&fixture.database, Duration::from_secs(300), shutdown);
+    let discovery = async {
+        wait(&journal, |d| {
+            ids.iter()
+                .all(|id| d.probes.get(id) == Some(&Probe::DatabaseWaiting))
+        })
+        .await;
+        for (id, request) in ids.into_iter().zip([&fixture, &second]) {
+            journal.defer_probe_to_database(id, inventory.generation);
+            // B hands off only after A's exact probe, in the same generation.
+            wait(&journal, |d| {
+                d.pending
+                    .get(&id)
+                    .is_some_and(|entry| entry.path == ReceiptPath::Database && entry.seen)
+            })
+            .await;
+            let pending = request.financial().await;
+            assert_eq!((pending.1, pending.3, pending.4), (None, None, 0));
+        }
+        assert_eq!(
+            journal.complete_namespaces().unwrap().generation,
+            inventory.generation
+        );
+        // Identical names, new complete generation. Stop only after the
+        // second probe consumes the observation; the in-flight page must finish.
+        assert!(!journal.refresh_namespaces(&fixture.archive).await);
+        wait(&journal, |d| d.pending.is_empty()).await;
+        stop.send(true).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            crate::db::test_support::SETTLEMENT_READ.scope(on_read, recovery),
+            discovery
+        );
+    })
+    .await
+    .expect("a fresh discovery must wake pending DB recovery");
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [None, None, Some(1), Some(1), Some(2)]
+    );
+    let applied = [fixture.financial().await, second.financial().await];
+    for row in &applied {
+        assert_eq!(row.0, "applied");
+        assert_eq!((row.3, row.4, row.5), (Some(12), 1, 1));
+    }
+    assert_eq!(fixture.recover_page().await.0.settled, 0);
+    assert_eq!(
+        [fixture.financial().await, second.financial().await],
+        applied
+    );
+}
+
+#[tokio::test]
+async fn legacy_v1_pinned_copy_requires_unambiguous_attribution_and_exact_evidence() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let legacy = legacy_v1(&snapshot, true);
+    let mut pair = legacy_v1(&snapshot, false);
+    pair["last_dispatched"] = serde_json::json!([Uuid::now_v7(), Uuid::now_v7()]);
+    let mut mixed = legacy.clone();
+    mixed["attribution"] = serde_json::json!({"kind": "keep_selected"});
+    let mut wrong_claim = legacy.clone();
+    wrong_claim["claim"]["fence"] = serde_json::json!(Uuid::now_v7());
+    let mut wrong_status = legacy.clone();
+    wrong_status["status_code"] = 201.into();
+    let mut wrong_ceiling = legacy.clone();
+    wrong_ceiling["input_token_ceiling"] = 11.into();
+    for (wire, reason) in [
+        (pair, ReceiptMismatch::LegacyDispatchWithoutModel),
+        (mixed, ReceiptMismatch::Decode),
+        (wrong_claim, ReceiptMismatch::Claim),
+        (wrong_status, ReceiptMismatch::OperationalFields),
+        (wrong_ceiling, ReceiptMismatch::InvalidTerminal),
+        (
+            legacy_v1(&snapshot, false),
+            ReceiptMismatch::OperationalDigest,
+        ),
+    ] {
+        fixture
+            .store_wire(
+                OLD_NAMESPACE,
+                snapshot.receipt_id,
+                serde_json::to_vec(&wire).unwrap(),
+            )
+            .await;
+        let (page, _) = fixture.recover_page().await;
+        assert_eq!((page.incompatible_receipt, page.settled), (1, 0));
+        assert_eq!(page.incompatible_by_reason[&reason], 1);
+        let financial = fixture.financial().await;
+        assert_eq!(financial.0, "pending");
+        assert_eq!((financial.3, financial.4), (None, 0));
+    }
+
+    let wire = serde_json::to_string(&legacy).unwrap();
+    let mut incomplete = legacy;
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("last_dispatched");
+    assert_eq!(
+        legacy_recovery_snapshot(&serde_json::to_vec(&incomplete).unwrap()).err(),
+        Some(ReceiptMismatch::Decode)
+    );
+    let duplicate = wire.replacen('{', r#"{"keep_selected":false,"#, 1);
+    assert_eq!(
+        legacy_recovery_snapshot(duplicate.as_bytes()).err(),
+        Some(ReceiptMismatch::Decode)
+    );
+    fixture
+        .store_wire(OLD_NAMESPACE, snapshot.receipt_id, wire.into_bytes())
+        .await;
+    assert_eq!(fixture.recover_page().await.0.settled, 1);
+    assert_eq!(fixture.recover_page().await.0.settled, 0);
+    let financial = fixture.financial().await;
+    assert_eq!((financial.3, financial.4), (Some(12), 1));
 }
 
 #[tokio::test]
@@ -796,8 +1412,11 @@ async fn cold_discovery_defers_replay_but_not_new_publications_or_db_pages() {
             () = async {
                 assert!(journal.current_archive_snapshot(&fixture.archive, snapshot.receipt_id, None).await.is_err());
                 assert!(!journal.recover_local(&fixture.database).await);
-                let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
+                let mut waiting = RecoveryWaiters::new();
+                let mut page = PendingProxySettlementRecoveryReport::default();
+                journal.recover_periodic_page(&fixture.database, 100, &mut scan, &mut waiting, &mut page).await.unwrap();
                 assert_eq!((page.scanned, page.deferred, page.missing_receipt), (1, 1, 0));
+                assert!(waiting.contains_key(&(snapshot.receipt_id, fixture.claim.request_id)));
                 assert!(journal.publish_receipt(&live, None).await.is_some());
             } => {},
             _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("foreground work waited for LIST"),
@@ -1230,6 +1849,10 @@ async fn conflicting_exact_copies_cannot_race_the_orphan_scan_or_local_cache() {
     assert!(!journal.recover_local(&fixture.database).await);
     let (page, _) = fixture.recover_page().await;
     assert_eq!(page.incompatible_receipt, 1);
+    assert_eq!(
+        page.incompatible_by_reason[&ReceiptMismatch::ConflictingCopies],
+        1
+    );
     let financial = fixture.financial().await;
     assert_eq!((financial.0.as_str(), financial.4), ("pending", 0));
 }
@@ -1468,6 +2091,10 @@ async fn missing_or_conflicting_receipt_never_settles() {
     transaction.commit().await.unwrap();
     let (digest, _) = fixture.recover_page().await;
     assert_eq!((digest.scanned, digest.incompatible_receipt), (1, 1));
+    assert_eq!(
+        digest.incompatible_by_reason[&ReceiptMismatch::OperationalDigest],
+        1
+    );
     assert_eq!(fixture.financial().await.0, "pending");
     let mut transaction = fixture.database.begin_write_transaction().await.unwrap();
     sqlx::query(
@@ -1485,6 +2112,7 @@ async fn missing_or_conflicting_receipt_never_settles() {
     fixture.store_receipt(OLD_NAMESPACE, &wrong_fence).await;
     let (fence, _) = fixture.recover_page().await;
     assert_eq!((fence.scanned, fence.incompatible_receipt), (1, 1));
+    assert_eq!(fence.incompatible_by_reason[&ReceiptMismatch::Claim], 1);
     assert_eq!(fixture.financial().await.0, "pending");
 
     let mut wrong_receipt = snapshot.clone();
@@ -1494,6 +2122,10 @@ async fn missing_or_conflicting_receipt_never_settles() {
         .await;
     let (identity, _) = fixture.recover_page().await;
     assert_eq!((identity.scanned, identity.incompatible_receipt), (1, 1));
+    assert_eq!(
+        identity.incompatible_by_reason[&ReceiptMismatch::Identity],
+        1
+    );
     assert_eq!(fixture.financial().await.0, "pending");
 
     fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;

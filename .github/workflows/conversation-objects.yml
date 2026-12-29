@@ -32,3 +32,6 @@ jobs:
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/archive-contract
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true

@@ -29,26 +29,38 @@ export function compileTests() {
   test(['--no-run', '--lib', '--test', 'proxy_atomic_postgres']);
 }
 
+async function serializedArchiveTests() {
+  // Both recovery tests already run in this group. Require each named pass
+  // here rather than accepting two arbitrary passes from a second Cargo run.
+  const group = 'db::requests::conversations::archive_readiness_tests';
+  const recovery = 'semantic_coverage_recovers_committed_archive_and_failed_put';
+  const expected = ['postgres', 'sqlite'].map(db => `test ${group}::${db}_${recovery} ... ok`);
+  const args = ['test', '--locked', '--lib', '--', '--test-threads=1', '--color=never', '--format=pretty',
+    'db::request_pool::tests', 'archive::session_body_archive', group];
+  console.log('cargo', ...args);
+  const suite = spawn('cargo', args,
+    { stdio: ['ignore', 'pipe', 'inherit'] });
+  const closed = once(suite, 'close');
+  const passed: string[] = [];
+  let clean = false;
+  for await (const line of createInterface({ input: suite.stdout })) {
+    console.log(line);
+    clean ||= /^test result: ok\. \d+ passed; 0 failed;/.test(line);
+    if (line.startsWith('test ') && line.includes(recovery)) passed.push(line);
+  }
+  assert.equal((await closed)[0], 0);
+  assert(clean, 'Expected a successful serialized archive suite');
+  assert.deepEqual(passed.sort(), expected, 'Expected one PostgreSQL and one SQLite recovery pass');
+}
+
 export async function beforeRestart() {
   bucket('PUT');
   bucket('PUT', canonical);
-  test(['--lib', '--', '--test-threads=1', 'db::request_pool::tests',
-    'archive::session_body_archive', 'db::requests::conversations::archive_readiness_tests']);
+  await serializedArchiveTests();
   ignored('actual_put_is_not_cancelled_when_ram_wakes_and_lost_ack_keeps_source');
   ignored('credited_spill_observation_distinguishes_workspace_pressure_from_put_ack');
   ignored('real_s3_small_spill_uses_one_put_and_large_boundary_keeps_multipart');
   ignored('real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends');
-  const recovery = spawn('cargo', ['test', '--locked', '--lib',
-    'semantic_coverage_recovers_committed_archive_and_failed_put', '--', '--test-threads=1'],
-    { stdio: ['ignore', 'pipe', 'inherit'] });
-  const closed = once(recovery, 'close');
-  let bothDatabases = false;
-  for await (const line of createInterface({ input: recovery.stdout })) {
-    console.log(line);
-    bothDatabases ||= /\b2 passed; 0 failed/.test(line);
-  }
-  assert.equal((await closed)[0], 0);
-  assert(bothDatabases, 'Expected SQLite and PostgreSQL recovery tests');
   test(['--test', 'proxy_atomic_postgres', 'postgres_proxy_conversation_content_wait_does_not_hold_session_lock']);
   ignored('training_cas_real_s3_configuration_and_reader');
   ignored('rustfs_archive_writes_canonical_cas_and_preserves_old_sources', { MTC_RUSTFS_TEST_CANONICAL_BUCKET: canonical });

@@ -16,10 +16,18 @@ threads-required = 4
 filter = 'test(=db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker)'
 threads-required = 4
 
+# Keep unrelated SQLite migrations out of the reaper's one-second startup
+# window. The real cleanup claim and reference proof precede the blocked delete.
+[[profile.default.overrides]]
+filter = 'binary(=archive_reaper) and test(=shutdown_cancels_a_blocked_store_pass_without_finalizing_its_lease)'
+threads-required = 4
+
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.
 # The 750ms headers-to-FIN check includes SQLite authentication on real TCP.
+# Pending delivery keeps its 2s response and 3s annotation checks against
+# real SQLite files, including the concurrent writers inside each fixture.
 # This must precede the broader memory_admission override (first match).
 [[profile.default.overrides]]
 filter = '''
@@ -33,8 +41,12 @@ or test(=api::operator_inference::tests::control_responses_preserves_image_gener
 or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
+or test(=api::proxy::tests::pending_delivery::runtime_ack_survives_unknown_annotation_failure_before_journal_publication)
 or test(=api::proxy::tests::pending_delivery::second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack)
+or test(=api::proxy::tests::pending_delivery::streaming_delivery_queues_operational_observation_without_waiting_for_its_writer)
+or test(=api::proxy::tests::pending_delivery::unavailable_journal_keeps_output_and_explicit_unacknowledged_financial_responsibility)
 or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_preserve_prepaid_finance_and_recovery)
+or test(=db::tests::proxy_lifecycle::concurrent_proxy_starts_serialize_in_sqlite)
 '''
 threads-required = 4
 

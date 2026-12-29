@@ -11,7 +11,6 @@ use uuid::Uuid;
 use crate::{
     AppState, api, archive_reaper::ArchiveReaper, archive_staging::ArchiveStagingLeaseOwner,
     error::AppError, generation, metrics::BackgroundWriteKind,
-    proxy_lifecycle::pending_terminal::PendingProxySettlementRecoveryReport,
 };
 
 #[cfg(test)]
@@ -688,59 +687,15 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             }
         }
     );
-    let pending_settlement_recovery_scan =
-        Mutex::new(crate::db::PendingProxySettlementRecoveryScan::default());
-    periodic!(
-        "pending_proxy_settlement_recovery",
-        reaper_period,
-        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            let mut scan = pending_settlement_recovery_scan
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            let mut report = PendingProxySettlementRecoveryReport::default();
-            while !*shutdown.borrow() {
-                match state
-                    .pending_terminals
-                    .recover_pending_proxy_settlements_page(&state.db, 100, &mut scan)
-                    .await
-                {
-                    Ok(page) => {
-                        report.scanned += page.scanned;
-                        report.settled += page.settled;
-                        report.awaiting_evidence += page.awaiting_evidence;
-                        report.missing_receipt += page.missing_receipt;
-                        report.incompatible_receipt += page.incompatible_receipt;
-                        report.deferred += page.deferred;
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            error_category = error.diagnostic_category(),
-                            "worker failed to recover pending proxy settlements from durable operational terminals"
-                        );
-                        break;
-                    }
-                }
-                if !scan.has_more() {
-                    break;
-                }
-            }
-            *pending_settlement_recovery_scan
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = scan;
-            if report.scanned > 0 {
-                tracing::info!(
-                    scanned = report.scanned,
-                    settled = report.settled,
-                    awaiting_evidence = report.awaiting_evidence,
-                    missing_receipt = report.missing_receipt,
-                    incompatible_receipt = report.incompatible_receipt,
-                    deferred = report.deferred,
-                    "worker inspected pending proxy settlements from durable operational terminals"
-                );
-            }
-        }
-    );
+    let journal = state.pending_terminals.clone();
+    let settlement_db = state.db.clone();
+    let settlement_stop = role_shutdown.clone();
+    roles.spawn(async move {
+        journal
+            .run_settlement_recovery(&settlement_db, reaper_period, settlement_stop)
+            .await;
+        "pending_proxy_settlement_recovery"
+    });
     periodic!(
         "metered_usage_write",
         WRITE_INTERVAL,
@@ -1645,14 +1600,14 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
 
 enum ArchiveRefill {
     Available,
-    One,
+    Committed(i64),
 }
 
 impl ArchiveRefill {
-    fn limit(self, available: i64) -> i64 {
+    fn limit(&self, available: i64) -> i64 {
         match self {
             Self::Available => available,
-            Self::One => available.min(1),
+            Self::Committed(count) => available.min(*count),
         }
     }
 }
@@ -1681,16 +1636,25 @@ async fn next_archive_refill(
                 Some(result) = running.join_next(), if !running.is_empty() => result,
             }
         };
-        if let Err(error) = &result {
-            tracing::error!(%error, "conversation archive task stopped");
+        // A claim can take long enough for several writers to finish. Collect
+        // only results already available now, before starting another claim.
+        // Never wait for a slow sibling or add a batching delay.
+        let mut committed = 0;
+        for outcome in std::iter::once(result).chain(std::iter::from_fn(|| running.try_join_next()))
+        {
+            match outcome {
+                Ok(Ok(true)) => committed += 1,
+                Ok(Ok(false) | Err(_)) => {}
+                Err(error) => tracing::error!(%error, "conversation archive task stopped"),
+            }
         }
         if archive_ready.is_some() {
             return Some(ArchiveRefill::Available);
         }
-        // Only a committed body earns its own replacement. A skipped, deferred
-        // or failed sibling must not create extra claims before the next tick.
-        if matches!(result, Ok(Ok(true))) {
-            return Some(ArchiveRefill::One);
+        // In the dedicated role, skipped, deferred and failed siblings do
+        // not earn replacements before the next tick.
+        if committed > 0 {
+            return Some(ArchiveRefill::Committed(committed));
         }
     }
 }
@@ -1991,21 +1955,30 @@ async fn archive_session_body_with_result(
     }
     #[cfg(test)]
     crate::db::Database::wait_raw_archive_gate_for_test(request_id).await;
-    // A gateway can change the locator or staging hold between verification
-    // and binding. A rejected bind is not proof that we lost the archive lease.
-    // Yield our own unfinished claim with the normal backoff; the owner fence
-    // leaves a replacement worker's lease and completed rows untouched.
-    let bind_capture = async |side: &str, object: &crate::archive::CasArchiveObject| {
-        let bound = db
-            .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
-            .await?;
-        if !bound {
-            tracing::warn!(%request_id, side, stage = "raw_binding_defer", "conversation archive binding deferred");
-            db.defer_session_body_archive(lease_owner, request_id)
+    // A skipped, still-eligible row is contention, not a failed original.
+    // Both deferrals yield only our own unfinished claim.
+    let bind_capture =
+        async |side: &str, object: &crate::archive::CasArchiveObject, prior: Option<&str>| {
+            let binding = db
+                .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
                 .await?;
-        }
-        Ok::<_, AppError>(bound)
-    };
+            if !binding.is_bound() {
+                let already_bound = binding.busy_locator_match();
+                tracing::warn!(
+                    %request_id, side, stage = "raw_binding_defer", busy = already_bound.is_some(),
+                    matched_before = prior == Some(object.object_locator.as_str()), already_bound,
+                    "conversation archive binding deferred"
+                );
+                if already_bound.is_some() {
+                    db.defer_busy_session_body_archive(lease_owner, request_id)
+                        .await?;
+                } else {
+                    db.defer_session_body_archive(lease_owner, request_id)
+                        .await?;
+                }
+            }
+            Ok::<_, AppError>(binding.is_bound())
+        };
     tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation archive stage");
     #[cfg(test)]
     crate::db::Database::semantic_coverage_test_boundary("raw_response_reference").map_err(
@@ -2027,7 +2000,9 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none() && !bind_capture("response", &response).await? {
+        if exact.is_none()
+            && !bind_capture("response", &response, locators.response.as_deref()).await?
+        {
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -2056,7 +2031,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none() && !bind_capture("request", &request).await? {
+        if exact.is_none() && !bind_capture("request", &request, Some(&locators.request)).await? {
             return Ok(false);
         }
         locators.request = request.object_locator;
@@ -2208,11 +2183,14 @@ async fn archive_session_body_with_result(
         .await?;
     }
     if exact.is_none() {
-        for side in ["request", "response"] {
+        for (side, prior) in [
+            ("request", Some(locators.request.as_str())),
+            ("response", locators.response.as_deref()),
+        ] {
             if let Some(object) = archive
                 .raw_capture_reference(tenant_id, request_id, side)
                 .await?
-                && !bind_capture(side, &object).await?
+                && !bind_capture(side, &object, prior).await?
             {
                 return Ok(false);
             }
@@ -2375,6 +2353,41 @@ mod tests {
                 .is_none()
         );
         assert_eq!(running.len(), 2, "shutdown wins over completion and tick");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn archive_refill_coalesces_ready_results_but_respects_backoff_and_capacity() {
+        for dedicated in [true, false] {
+            let (_stop, mut shutdown) = watch::channel(false);
+            let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+            ticks.tick().await;
+            let start = tokio::time::Instant::now();
+            let ready = tokio::sync::Notify::new();
+            let mut running = JoinSet::new();
+            running.spawn(std::future::pending());
+            let finished = [
+                running.spawn(async { Ok(true) }),
+                running.spawn(async { Ok(false) }),
+                running.spawn(async { Err(AppError::internal("archive fixture")) }),
+                running.spawn(async { Ok(true) }),
+            ];
+            while !finished.iter().all(|task| task.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+            let refill = next_archive_refill(
+                &mut running,
+                &mut ticks,
+                (!dedicated).then_some(&ready),
+                &mut shutdown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(running.len(), 1, "only the unfinished sibling remains");
+            assert_eq!(refill.limit(4), if dedicated { 2 } else { 4 });
+            assert_eq!(refill.limit(1), 1);
+            assert_eq!(refill.limit(0), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]
