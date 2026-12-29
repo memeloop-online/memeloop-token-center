@@ -66,6 +66,9 @@ impl TaskRequest {
 pub(super) struct ResolveRequest {
     tenant_external_id: Option<String>,
     explicit_session_ids: Vec<String>,
+    key_id: Option<Uuid>,
+    #[serde(default)]
+    usage_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -109,7 +112,12 @@ pub(super) async fn resolve(
     Ok(Json(
         state
             .db
-            .resolve_session_threads(tenant, None, &request.explicit_session_ids)
+            .resolve_session_threads(
+                tenant,
+                request.key_id,
+                &request.explicit_session_ids,
+                request.usage_only,
+            )
             .await?,
     ))
 }
