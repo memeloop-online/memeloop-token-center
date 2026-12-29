@@ -43,10 +43,24 @@ jobs:
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
             jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD
-              and .event == "pull_request" and .run_attempt == 1 and .conclusion == "success"
+              and .event == "pull_request" and .run_attempt == 2 and .status == "completed" and .conclusion == "success"
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
               and .head_branch == "perf/archive-copy-batch" and .head_repository.id == 1332761055
               and any(.pull_requests[]; .number == 1839 and .base.sha == env.INPUT_BASE and .head.sha == env.INPUT_HEAD)'
+          # GitHub assigns new job IDs to carried successes. Require their execution
+          # receipts to be identical; only the failed suite may actually run again.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/jobs?filter=all&per_page=100" |
+            jq -e '
+              def carried($n): [.jobs[] | select(.run_attempt==$n and .conclusion!="skipped"
+                and .name!="rust-suite (suite)") | {name,conclusion,started_at,completed_at,runner_id,steps}] | sort_by(.name);
+              carried(1) as $first |
+              .total_count==(.jobs|length) and all(.jobs[]; .run_id==(env.INPUT_RUN|tonumber)
+                and .head_sha==env.INPUT_HEAD and .status=="completed" and (.run_attempt==1 or .run_attempt==2))
+              and ($first|length)==13 and all($first[]; .conclusion=="success") and $first==carried(2)
+              and ([.jobs[]|select(.name=="rust-suite (suite)")|[.run_attempt,.id,.conclusion]]|sort)
+                == [[1,162660220223,"failure"],[2,162687625121,"success"]]
+              and any(.jobs[]; .id==162687625121 and
+                any(.steps[]; .name=="Run suite of the locked test suite" and .conclusion=="success"))'
           gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162659984904" |
             jq -e '.run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_HEAD
               and .name == "memory-binary" and .labels == ["ubuntu-latest"] and .conclusion == "success"
