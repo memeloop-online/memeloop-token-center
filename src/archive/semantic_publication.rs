@@ -482,6 +482,180 @@ mod exact_read_tests {
     }
 
     #[tokio::test]
+    async fn raw_reference_rechecks_all_retirement_roots_after_full_cutover() {
+        let active = Arc::new(ObservedStore::default());
+        let historical = Arc::new(ObservedStore::default());
+        let legacy = Arc::new(ObservedStore::default());
+        let mut old = ArchiveStore::memory_for_test();
+        old.inner = legacy.clone();
+        let mut durable = ArchiveStore::bound_object_memory_for_test();
+        durable.bound_objects.as_mut().unwrap().store = active.clone();
+        durable.historical_objects = Some(super::super::routing::BoundObjectBackend {
+            store: historical.clone(),
+            identity: "b".repeat(64),
+        });
+        let archive = super::super::cutover::split_for_test(&old, durable);
+        let tenant = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let object = archive
+            .put_tenant_content(
+                tenant,
+                Bytes::from_static(br#"{"messages":[{"role":"user","content":"request"}]}"#),
+            )
+            .await
+            .unwrap();
+        archive
+            .publish_raw_capture(tenant, request, "request", &object)
+            .await
+            .unwrap();
+        let fence = format!("tenants/{tenant}/semantic/v2/requests/{request}/retired-request.json");
+        let qualified = format!("archive-primary/v1/{fence}");
+        let reference =
+            format!("archive-primary/v1/tenants/{tenant}/raw/v1/{request}/request.json");
+        let read = || archive.raw_capture_reference(tenant, request, "request");
+        for _ in 0..2 {
+            for store in [&active, &historical, &legacy] {
+                store.gets.lock().unwrap().clear();
+                store.heads.store(0, Ordering::SeqCst);
+            }
+            assert_eq!(read().await.unwrap().as_ref(), Some(&object));
+            assert_eq!(
+                *active.gets.lock().unwrap(),
+                [qualified.as_str(), reference.as_str(), qualified.as_str()]
+            );
+            assert_eq!(*historical.gets.lock().unwrap(), [qualified.as_str(); 2]);
+            assert_eq!(*legacy.gets.lock().unwrap(), [fence.as_str(); 2]);
+            for store in [&active, &historical, &legacy] {
+                assert_eq!(store.heads.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        // Publish real coverage, then model a reader that missed the fence
+        // and still saw the live reference before the retirement marker.
+        let response = r#"inline-json:{"choices":[{
+            "message":{"role":"assistant","content":"answer"},"finish_reason":"stop"
+        }]}"#;
+        let prepared = archive
+            .prepare_session_body_streamed(
+                tenant,
+                request,
+                crate::conversation::ConversationHints::default(),
+                object.object_locator.clone(),
+                Some(response.into()),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(prepared.coverage_complete);
+        let proof = SemanticBindingProof {
+            tenant_id: tenant,
+            request_id: request,
+            node_hash: prepared.nodes.last().unwrap().node_hash.clone(),
+            projected_at: 1,
+        };
+        archive
+            .retire_covered_raw_roots(&prepared.publication, &proof)
+            .await
+            .unwrap();
+        active
+            .put(
+                &Path::from(reference.as_str()),
+                Bytes::from(serde_json::to_vec(&object).unwrap()).into(),
+            )
+            .await
+            .unwrap();
+        let coverage = format!(
+            "archive-primary/v1/tenants/{tenant}/semantic/v2/requests/{request}/{}-coverage.json",
+            prepared.publication.revision
+        );
+        // A visible retirement must short-circuit even the raw locator GET.
+        active.gets.lock().unwrap().clear();
+        assert_eq!(read().await.unwrap(), None);
+        assert_eq!(
+            *active.gets.lock().unwrap(),
+            [qualified.as_str(), coverage.as_str()]
+        );
+
+        // Hide the real fence on the first lookup only, on each possible root.
+        let marker = Path::from(qualified.as_str());
+        let bytes = active.get(&marker).await.unwrap().bytes().await.unwrap();
+        for (store, path) in [
+            (&active, marker.clone()),
+            (&historical, marker),
+            (&legacy, Path::from(fence)),
+        ] {
+            store.put(&path, bytes.clone().into()).await.unwrap();
+            active.gets.lock().unwrap().clear();
+            store.miss_once.store(true, Ordering::SeqCst);
+            assert_eq!(read().await.unwrap(), None);
+            assert_eq!(
+                *active.gets.lock().unwrap(),
+                [
+                    qualified.as_str(),
+                    reference.as_str(),
+                    qualified.as_str(),
+                    coverage.as_str()
+                ]
+            );
+
+            // A malformed late fence must not expose the old body or authorize retirement.
+            store
+                .put(&path, Bytes::from_static(b"{}").into())
+                .await
+                .unwrap();
+            store.miss_once.store(true, Ordering::SeqCst);
+            assert_eq!(
+                read().await.unwrap_err().diagnostic_category(),
+                "raw_retirement_invalid"
+            );
+            store.delete(&path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_reference_keeps_legacy_fallback_and_rechecks_unfrozen_roots() {
+        let legacy = Arc::new(ObservedStore::default());
+        let mut old = ArchiveStore::memory_for_test();
+        old.inner = legacy.clone();
+        let tenant = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let object = old
+            .put_tenant_content(tenant, Bytes::from_static(b"response"))
+            .await
+            .unwrap();
+        old.publish_raw_capture(tenant, request, "response", &object)
+            .await
+            .unwrap();
+        let mut rolling = ArchiveStore::bound_object_memory_for_test();
+        rolling.inner = legacy.clone();
+        let split = super::super::cutover::split_memory(&old);
+        assert_eq!(
+            split
+                .raw_capture_reference(tenant, request, "response")
+                .await
+                .unwrap(),
+            Some(object)
+        );
+        let fence =
+            format!("tenants/{tenant}/semantic/v2/requests/{request}/retired-response.json");
+        legacy
+            .put(&Path::from(fence), Bytes::from_static(b"{}").into())
+            .await
+            .unwrap();
+        // Rolling deployments can still publish to the bare root. The split
+        // reader must also rediscover the fence on an independent lookup.
+        legacy.miss_once.store(true, Ordering::SeqCst);
+        for reader in [&rolling, &split] {
+            let error = reader
+                .raw_capture_reference(tenant, request, "response")
+                .await
+                .unwrap_err();
+            assert_eq!(error.diagnostic_category(), "raw_retirement_invalid");
+        }
+    }
+
+    #[tokio::test]
     async fn bounded_read_uses_one_get_and_preserves_missing_objects_as_errors() {
         let store = Arc::new(ObservedStore::default());
         let mut archive = super::super::tests::memory_store();
