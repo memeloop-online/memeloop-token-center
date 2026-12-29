@@ -269,6 +269,35 @@ async fn list_contract(database_url: String) {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["requests"].as_array().unwrap().len(), 2);
     assert!(page["next_cursor"].is_object());
+    let (status, first) = response_json(
+        &state,
+        "/internal/v1/requests/query",
+        &service.token,
+        Some(
+            json!({"tenant_external_id":tenant, "limit":100, "paged":true,
+            "ast":{"logical_operator":"and","conditions":[]}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = first["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(first["next_cursor"].is_null());
+    assert!(
+        rows.iter()
+            .all(|row| row["credential_identity"]["tenant_external_id"] == tenant)
+    );
+    assert_eq!(page["requests"].as_array().unwrap(), &rows[..2]);
+    for limit in [-1, 0, i64::MAX] {
+        let (status, _) = response_json(
+            &state,
+            "/internal/v1/requests/query",
+            &service.token,
+            Some(json!({"limit":limit, "paged":true, "ast":{"logical_operator":"and","conditions":[]}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 
     let mut malformed = attempt(requests[1], 1000, true);
     malformed.selected = egress::SelectedEgress::capture(None).unwrap();
