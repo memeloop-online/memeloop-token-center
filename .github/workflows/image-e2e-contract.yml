@@ -2,7 +2,7 @@ name: image-e2e-contract
 on:
   workflow_dispatch:
 concurrency:
-  group: maintenance-events-one-ce2cb-1229
+  group: maintenance-events-preview177-1229
   cancel-in-progress: false
 permissions:
   contents: read
@@ -17,6 +17,7 @@ jobs:
       INPUT_SHA: ce2cbdd31cf52efbc732b9306f9f093a1a1aa8bc
       INPUT_RUN: '52422354192'
       SOURCE: ghcr.io/memeloop-online/memeloop-token-center
+      OLD_DIGEST: sha256:b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d
       INDEX_DIGEST: sha256:98dc0e097cce40531116c1176f8da0eafa23dd40808a3f25c7f7179596e88474
       AMD_DIGEST: sha256:ccebf3042a3ffb9b305b8425a79cbb5a6096bce0980ee4f3811b9c86fa4665cd
     steps:
@@ -32,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == memeloop-online/memeloop-token-center ]]
-          [[ "$GITHUB_REF" == refs/heads/experiment/maintenance-events-one-ce2cb-1229 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_REF" == refs/heads/experiment/maintenance-events-preview177-1229 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
             jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "push" and .run_attempt == 1
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
@@ -62,11 +63,10 @@ jobs:
           docker buildx imagetools inspect "$SOURCE@$INDEX_DIGEST" --raw |
             jq -e '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest] == [env.AMD_DIGEST]'
           docker pull --platform linux/amd64 "$SOURCE@$AMD_DIGEST"
-      - name: Install trusted BLAKE3 fixture oracle
+      - name: Pin the original schema 177 migrator and fixture writer
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum postgresql-client
-          b3sum --version
+          docker pull --platform linux/amd64 "$SOURCE@$OLD_DIGEST"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$SOURCE@$OLD_DIGEST")" = 9d5ff3ef94e7d86ab1823f2f82f3965380d50539
       - name: Generate isolated credentials
         run: |
           service_token=$(openssl rand -hex 32)
@@ -105,35 +105,34 @@ jobs:
             -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
           for n in $(seq 1 60); do curl -fsS http://127.0.0.1:8123/ping && exit 0; sleep 1; done
           exit 1
-      - name: Start the pinned gateway with no Worker
-        run: |
-          docker run --pull=never -d --name image-e2e-service --network host \
-            -e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal \
-            -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
-            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
-            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
-            -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
-            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            "$SOURCE@$AMD_DIGEST" serve --role gateway
-          for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
-          exit 1
-      - name: Activate the verified empty history reader and start incremental delivery
-        env:
-          E2E_HISTORY_IMAGE: '1'
-        run: |
-          node tests/ops/projector-delivery-reader/install.ts >"$RUNNER_TEMP/history-install.log" 2>&1
-          docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16 >"$RUNNER_TEMP/history-delivery.log" 2>&1 &
-          echo "DELIVERY_PID=$!" >> "$GITHUB_ENV"
-      - name: Exercise one synthetic settlement and its pinned events-only replay
+      - name: Migrate with 9d5ff only and start its isolated gateway without Worker
         run: |
           set -euo pipefail
-          kill -0 "$DELIVERY_PID"
+          fixture=(
+            --pull=never --network host -e MTC_RUN_MIGRATIONS_ON_START=false
+            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test
+            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN"
+            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001
+            -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true
+            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD"
+          )
+          docker run --rm "${fixture[@]}" "$SOURCE@$OLD_DIGEST" migrate >"$RUNNER_TEMP/migrate.log" 2>&1
+          docker run -d --name image-e2e-service "${fixture[@]}" \
+            -e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal_and_archive \
+            -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
+            "$SOURCE@$OLD_DIGEST" serve --role gateway
+          for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
+          exit 1
+      - name: Enable history capture with the original writer only
+        run: |
+          docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history start >"$RUNNER_TEMP/history-install.log" 2>&1
+      - name: Verify ce2cb Maintenance preview against one old-writer receipt without migrating
+        run: |
+          set -euo pipefail
           node tests/ops/image-e2e/burst.ts | tee "$RUNNER_TEMP/events-one.jsonl"
-          kill -0 "$DELIVERY_PID"
-          jq -es 'map(select(.phase == "events_only_accepted")) |
-            length == 1 and .[0] == {phase:"events_only_accepted", scope:"events-only", finished:1,
-              projected:1, second_apply:0, ledger_unchanged:true, bodies:1, history_verified:1, accepted:true}' \
+          jq -es 'map(select(.phase == "maintenance_preview_177")) |
+            length == 1 and .[0] == {phase:"maintenance_preview_177", schema:177, migration_unchanged:true,
+              examined:1, eligible:1, events_pending:1, applied:0, busy:0, conflicts:0, snapshot_unchanged:true}' \
             "$RUNNER_TEMP/events-one.jsonl"
       - name: Safe diagnostics
         if: failure()

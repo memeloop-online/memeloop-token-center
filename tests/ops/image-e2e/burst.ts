@@ -10,7 +10,7 @@ const size = process.env.IMAGE_WAVE || '16';
 assert(['16', '64', 'events-only'].includes(size));
 if (size === 'events-only') {
   const { runEventsOnly } = await import('./events-only.ts');
-  try { await runEventsOnly(waveSql, assertWave); }
+  try { await runEventsOnly(); }
   catch (error) {
     const frame = error instanceof Error ? error.stack?.match(/(?:events-only|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
     throw new Error(`events-only acceptance failed at ${frame ?? 'unknown stage'}`);
