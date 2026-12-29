@@ -32,7 +32,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     return () => { batch.current?.controller.abort(); batch.current = undefined; for (const request of requests.current.values()) request.controller.abort(); requests.current.clear(); };
   }, [scope]);
 
-  function read(account: QuotaReadAccount, trigger: UpstreamQuotaReadTrigger, fresh = true): Promise<void> {
+  function read(account: QuotaReadAccount, trigger: UpstreamQuotaReadTrigger, { fresh = true, retainPrevious = true } = {}): Promise<void> {
     const accountTenant = account.tenant_external_id ?? tenant;
     const generation = account.credential_generation;
     const ownsIdentity = () => current.current.scope === scope && current.current.accounts.some(value => value.id === account.id && value.credential_generation === generation && (value.tenant_external_id ?? tenant) === accountTenant);
@@ -60,7 +60,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
             ...previous,
             [account.id]: {
               generation,
-              snapshot: quotaEffectiveSnapshot(previousEntry?.snapshot, snapshot),
+              snapshot: retainPrevious ? quotaEffectiveSnapshot(previousEntry?.snapshot, snapshot) : snapshot,
               diagnostic,
               busy: false,
               refreshFailed: refreshFailed(snapshot, diagnostic),
@@ -74,7 +74,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
         const diagnostic = diagnosticForApiFailure(reason);
         setEntries(previous => {
           if (!ownsIdentity() || !isEligible()) return previous;
-          const snapshot = previous[account.id]?.generation === generation ? previous[account.id].snapshot : undefined;
+          const snapshot = retainPrevious && previous[account.id]?.generation === generation ? previous[account.id].snapshot : undefined;
           return { ...previous, [account.id]: { generation, snapshot: snapshot ? { ...snapshot, stale: true, freshness: 'stale' } : undefined, diagnostic, busy: false, refreshFailed: true, error } };
         });
       } finally {
@@ -109,7 +109,7 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     let done = 0;
     try {
       await Promise.allSettled(selected.map(async account => {
-        await read(account, 'bulk', fresh);
+        await read(account, 'bulk', { fresh });
         if (!owns()) return;
         done += 1;
         setProgress({ done, total: selected.length, busy: done < selected.length });
@@ -125,7 +125,9 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
   return {
     entries: visibleEntries,
     read: (account: QuotaReadAccount) => read(account, 'manual'),
-    readSnapshot: (account: QuotaReadAccount) => read(account, 'manual', false),
+    // The group editor needs this response's routing evidence, never a
+    // retained snapshot from a previous successful supplier read.
+    readSnapshot: (account: QuotaReadAccount) => read(account, 'manual', { fresh: false, retainPrevious: false }),
     readAll, progress: entryScope === scope ? progress : undefined,
   };
 }

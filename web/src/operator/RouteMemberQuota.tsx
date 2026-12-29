@@ -40,7 +40,7 @@ export function RouteMemberQuota({ token, tenant, routes, accounts, members }: {
       <Select aria-label={t('groups.route.quotaMember')} value={choice.id} onChange={event => setId(event.target.value)}>
         {choices.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
       </Select>}
-    <MemberRead key={`${account.id}:${account.credential_generation}:${account.updated_at}`} token={token} tenant={tenant} member={choice} />
+    <MemberRead key={`${choice.id}:${choice.model}:${account.id}:${account.credential_generation}:${account.updated_at}`} token={token} tenant={tenant} member={choice} />
   </div>;
 }
 
@@ -54,14 +54,14 @@ function MemberRead({ token, tenant, member }: { token: string; tenant: string; 
       {t(entry?.busy ? 'common.loading' : 'quota.view')}
     </Button>
     {entry && !entry.busy && <small role="status" className="field-hint">
-      {entry.refreshFailed || !entry.snapshot || entry.snapshot.provider !== account.driver
+      {entry.error || !entry.snapshot || entry.snapshot.provider !== account.driver || entry.snapshot.error_code === 'quota_not_authorized'
         ? t(entry.error ?? 'quota.readFailed')
-        : <MemberEvidence snapshot={entry.snapshot} member={member} />}
+        : <MemberEvidence snapshot={entry.snapshot} member={member} failed={entry.refreshFailed} />}
     </small>}
   </>;
 }
 
-function MemberEvidence({ snapshot, member }: { snapshot: UpstreamQuotaSnapshot; member: Member }) {
+function MemberEvidence({ snapshot, member, failed }: { snapshot: UpstreamQuotaSnapshot; member: Member; failed: boolean }) {
   const { t, locale } = useI18n();
   const label = useQuotaWindowLabel();
   const now = useQuotaClock();
@@ -76,20 +76,24 @@ function MemberEvidence({ snapshot, member }: { snapshot: UpstreamQuotaSnapshot;
         : `${primary} / ${t('groups.route.local', { time: local.format(at) })}`;
     };
   }, [locale, t]);
-  if (snapshot.status !== 'ready' || snapshot.freshness !== 'fresh' || !Number.isSafeInteger(snapshot.observed_at)
-    || !Number.isSafeInteger(snapshot.stale_after) || quotaObservationState(snapshot, now) !== 'current')
-    return <>{t('groups.route.quotaUnknown')}</>;
+  // The gateway queries scheduling decisions after reading the supplier
+  // snapshot. Its timed exclusion has its own scope and expiry.
+  const current = snapshot.status === 'ready' && snapshot.freshness === 'fresh' && Number.isSafeInteger(snapshot.observed_at)
+    && Number.isSafeInteger(snapshot.stale_after) && quotaObservationState(snapshot, now, failed) === 'current';
   const decision = snapshot.routing_availability?.find(item => item.upstream_model === model
-    && item.credential_generation === account.credential_generation && item.transport_revision === account.updated_at);
+    && item.credential_generation === account.credential_generation && Number.isSafeInteger(account.updated_at)
+    && item.transport_revision === account.updated_at);
   const hint = decision?.next_check_hint;
   const restriction = decision?.state === 'exhausted_until' && decision.reason === 'supplier_timed_restriction'
-    && decision.dispatch_eligible === false && hint && hint > now && Number.isFinite(new Date(hint).getTime())
+    && decision.dispatch_eligible === false && typeof hint === 'number' && Number.isSafeInteger(hint)
+    && hint > now && Number.isFinite(new Date(hint).getTime())
     ? t('groups.route.checkLater', { time: time(hint) })
-    : decision?.state === 'recoverable' && decision.reason === 'supplier_reset_unknown' && decision.dispatch_eligible
+    : current && decision?.state === 'recoverable' && decision.reason === 'supplier_reset_unknown' && decision.dispatch_eligible
       ? t('groups.route.resetUnknown') : null;
-  const scopes = memberQuotaScopes(snapshot, now);
+  const scopes = current ? memberQuotaScopes(snapshot, now) : [];
   return <>
-    {restriction || (!scopes.length && t('groups.route.quotaUnknown'))}
+    {restriction}
+    {failed ? <span>{t('quota.readFailed')}</span> : !restriction && !scopes.length && t('groups.route.quotaUnknown')}
     {scopes.map(({ windows, restriction: reason }) => <span key={windows[0].window.id}>
       {reason && `${t(reason)} · `}{windows.map(({ window, usedPercent, hasBalance }) => {
         const usage = usedPercent !== null ? t('quota.usedPercentValue', { percent: formatPercent(usedPercent / 100, locale) })
