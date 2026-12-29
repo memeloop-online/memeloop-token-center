@@ -163,6 +163,7 @@ fn classify_probe_error(error: &AppError) -> ProbeDisposition {
         }
         AppError::Forbidden
         | AppError::NoAuthorizedUpstreamCandidate
+        | AppError::SupplierCooldown { .. }
         | AppError::Unauthorized
         | AppError::BadRequest(_)
         | AppError::QuotaExceeded

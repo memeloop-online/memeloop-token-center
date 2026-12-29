@@ -15,14 +15,18 @@ const group = (id: string, member_ids: string[]) => ({
   id, name: id, member_ids, member_count: member_ids.length, tenant_external_id: 'alpha', created_at: 1, updated_at: 1 + member_ids.length,
 });
 
-async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise<void>) {
+async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise<void>, withSingle = false) {
   const writes: Array<{ method: string; path: string; body: unknown }> = [];
   const queries: string[] = [];
   const rows: object[] = [source];
+  if (withSingle) rows.unshift({
+    ...source, id: 'single', public_model: 'single-name', created_at: 2,
+    candidate_upstream_account_ids: ['first'], included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [],
+  });
   const targetMembers: string[] = [];
   const accounts = ['first', 'second'].map((id, index) => ({
     id, tenant_external_id: 'alpha', name: `Account ${id}`, driver: 'example', created_at: 2 - index, updated_at: 2,
-    status: oneActive && index === 0 ? 'disabled' : 'active',
+    status: oneActive && index === 0 ? 'disabled' : 'active', credential_generation: 3,
   }));
   await page.route('**/internal/v1/**', async route => {
     const request = route.request();
@@ -31,6 +35,8 @@ async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise
     if (method !== 'GET') {
       const body = request.postDataJSON();
       writes.push({ method, path, body });
+      if (withSingle && method === 'PUT' && path === '/internal/v1/route-groups/original/members')
+        return route.fulfill({ json: group('original', body.member_ids) });
       if (method !== 'POST' || path !== '/internal/v1/model-routes') return route.abort();
       const created = { ...body, id: 'new-route', enabled: true, created_at: 2, updated_at: 2, grant_revision: 1 };
       // controlListPages validates descending (created_at, id) even on a short first page.
@@ -49,7 +55,7 @@ async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise
     }
     const responses: Record<string, unknown> = {
       '/internal/v1/upstreams': accounts,
-      '/internal/v1/provider-types': [{ id: 'example', display_name: 'Example', protocols: ['openai', 'anthropic'] }],
+      '/internal/v1/provider-types': [{ id: 'example', display_name: 'Example', protocols: ['openai', 'anthropic'], quota_capabilities: { read: true } }],
       '/internal/v1/model-routes': rows,
       '/internal/v1/route-groups': [group('original', ['shared']), group('target', targetMembers)],
       '/internal/v1/provider-groups': [group('pool', ['second']), group('omit', [])],
@@ -159,5 +165,75 @@ export async function cancelSoleAccountReplacement(context: TestContext, { brows
     await journey.getByRole('button', { name: '创建中转模型', exact: true }).click();
     assert.equal(await name.inputValue(), 'pending-name');
     assert.deepEqual(writes, []);
+  } finally { await page.close(); }
+}
+
+export async function inspectMemberQuota(context: TestContext, { browser, fixtureUrl }: RouteFixture) {
+  if (!browser) return context.skip('Chromium runtime required');
+  const page = await browser.newPage({ timezoneId: 'UTC' });
+  page.setDefaultTimeout(5_000);
+  page.setDefaultNavigationTimeout(10_000);
+  try {
+    const { writes } = await mockCatalog(page, false, Promise.resolve(), true);
+    const reads: string[] = [];
+    const reset = Date.UTC(new Date().getUTCFullYear() + 1, 0, 1, 18);
+    const timed = {
+      upstream_model: 'first-model', credential_generation: 3, transport_revision: 2, state: 'exhausted_until',
+      dispatch_eligible: false, reason: 'supplier_timed_restriction', next_check_hint: reset + 3_600_000,
+    };
+    await page.route('**/internal/v1/upstreams/**', route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      reads.push(`${request.method()} ${url.pathname}${url.search}`);
+      if (reads.length === 4) return route.fulfill({ status: 403, json: { error: { code: 'forbidden' } } });
+      return route.fulfill({ json: {
+        contract_version: 'upstream_quota_v1', upstream_account_id: 'first', tenant_external_id: 'alpha', provider: 'example',
+        status: 'ready', freshness: 'fresh', stale: false, observed_at: Date.now(), stale_after: Date.now() + 60_000,
+        routing_availability: [
+          { ...timed, upstream_model: 'default-model' }, { ...timed, credential_generation: 2 },
+          { ...timed, transport_revision: 1 }, ...(reads.length === 1 ? [timed] : []),
+        ],
+        windows: [{ id: 'daily', label: 'Daily', period_seconds: 86_400, reset_is_estimated: false,
+          limit_reached: reads.length === 1, limit: 80, remaining: reads.length === 1 ? 0 : 50,
+          reset_at: reads.length === 3 ? Date.now() - 1_000 : reset }],
+      } });
+    });
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'zh-CN'));
+    await page.goto(fixtureUrl);
+    const panel = page.locator('[data-group-kind="route"]');
+    const view = panel.getByRole('button', { name: '查看额度', exact: true });
+    const save = panel.getByRole('button', { name: '保存成员', exact: true });
+    await panel.getByText(/共享候选 · 2 个账号/).waitFor();
+    assert.equal(await view.count(), 0);
+    await panel.getByRole('combobox', { name: '中转模型成员' }).click();
+    await panel.getByRole('option', { name: /single-name/ }).click();
+    await page.keyboard.press('Escape');
+    await view.waitFor();
+    assert.deepEqual(reads, []);
+    await view.click();
+    const status = panel.locator('.route-member-quota [role="status"]');
+    await status.filter({ hasText: '已达额度上限' }).waitFor();
+    const evidence = await status.innerText();
+    assert.match(evidence, /已用 100%/);
+    assert.match(evidence, /建议复查：北京时间 .* 0?3:00:00.*本地时间 .* 19:00:00/);
+    assert.match(evidence, /重置于 北京时间 .* 0?2:00:00.*本地时间 .* 18:00:00/);
+    assert.equal(await save.isEnabled(), true);
+    await view.click();
+    await status.filter({ hasText: '已用 37.5%' }).waitFor();
+    const partial = await status.innerText();
+    assert.match(partial, /重置于 北京时间 .* 0?2:00:00.*本地时间 .* 18:00:00/);
+    assert.doesNotMatch(partial, /已达额度上限|尚不能确认|受限|可调用/);
+    await view.click();
+    await status.filter({ hasText: '尚不能确认当前额度限制。' }).waitFor();
+    assert.equal(await status.innerText(), '尚不能确认当前额度限制。');
+    await view.click();
+    await status.filter({ hasText: '无权读取' }).waitFor();
+    assert.deepEqual(reads, Array(4).fill('GET /internal/v1/upstreams/first/quota?tenant_external_id=alpha&trigger=manual'));
+    assert.deepEqual(writes, []);
+    await save.click();
+    await panel.getByText('组成员已保存', { exact: true }).waitFor();
+    assert.deepEqual(writes, [{ method: 'PUT', path: '/internal/v1/route-groups/original/members', body: {
+      tenant_external_id: 'alpha', member_ids: ['shared', 'single'], expected_updated_at: 2,
+    } }]);
   } finally { await page.close(); }
 }

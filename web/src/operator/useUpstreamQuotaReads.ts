@@ -122,5 +122,10 @@ export function useUpstreamQuotaReads(token: string, tenant: string, accounts: Q
     }
   }
   const visibleEntries: Record<string, QuotaReadState> = entryScope === scope ? entries : {};
-  return { entries: visibleEntries, read: (account: QuotaReadAccount) => read(account, 'manual'), readAll, progress: entryScope === scope ? progress : undefined };
+  return {
+    entries: visibleEntries,
+    read: (account: QuotaReadAccount) => read(account, 'manual'),
+    readSnapshot: (account: QuotaReadAccount) => read(account, 'manual', false),
+    readAll, progress: entryScope === scope ? progress : undefined,
+  };
 }

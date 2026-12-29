@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import type { Page } from 'playwright';
-import { cancelSoleAccountReplacement, createFromSharedCandidate } from './group-single-account.cases.js';
+import { cancelSoleAccountReplacement, createFromSharedCandidate, inspectMemberQuota } from './group-single-account.cases.js';
 import { useBrowserFixture } from './support/fixture-origin.js';
 
 const fixture = useBrowserFixture('route-loading');
@@ -311,3 +311,6 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
 
 test('a sole active source needs no picker and cancelling replacement keeps the closed draft', { timeout: 30_000 },
   context => cancelSoleAccountReplacement(context, routeFixture('group-single-account')));
+
+test('draft single-account quota is opt-in, scoped and never gates saving', { timeout: 30_000 },
+  context => inspectMemberQuota(context, routeFixture('group-single-account')));
