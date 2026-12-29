@@ -797,7 +797,11 @@ async fn request_capture_failure_preserves_admission_and_dispatches_once() {
     // job releases its permit between attempts; fence only the schema change.
     wait_for_request_settlement(&fixture, 1).await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        let _writers = fixture.state.db.saturate_gateway_persistence_for_test().await;
+        let _writers = fixture
+            .state
+            .db
+            .saturate_gateway_persistence_for_test()
+            .await;
         sqlx::query("DROP TRIGGER reject_request_capture")
             .execute(&pool)
             .await
