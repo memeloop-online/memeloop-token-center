@@ -33365,6 +33365,7 @@
                 "key_id",
                 "clusters",
                 "observed_requests",
+                "failed_unknown_requests",
                 "last_activity_at",
                 "requests",
                 "input_tokens",
@@ -33388,6 +33389,11 @@
                 "observed_requests": {
                   "type": "integer",
                   "format": "int64"
+                },
+                "failed_unknown_requests": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Observed native requests outside requests with terminal HTTP status >= 400 and explicit evidence that authoritative usage is unavailable. Older snapshots without that evidence remain unclassified."
                 },
                 "last_activity_at": {
                   "type": [

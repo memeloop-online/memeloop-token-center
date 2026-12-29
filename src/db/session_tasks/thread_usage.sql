@@ -16,6 +16,7 @@ WITH confirmed AS MATERIALIZED (
 SELECT e.explicit_session_id, e.key_id, COUNT(DISTINCT e.cluster_id) AS clusters,
        __usage_totals__
 FROM eligible e LEFT JOIN request_stats_facts f
-  ON f.request_id = e.request_id AND f.tenant_id = $1 AND f.key_id = e.key_id AND f.session_id = e.cluster_id
+  ON f.request_id = CASE WHEN e.usage_state = 'eligible' THEN e.request_id END
+ AND f.tenant_id = $1 AND f.key_id = e.key_id AND f.session_id = e.cluster_id
 GROUP BY e.explicit_session_id, e.key_id
 ORDER BY e.explicit_session_id, e.key_id

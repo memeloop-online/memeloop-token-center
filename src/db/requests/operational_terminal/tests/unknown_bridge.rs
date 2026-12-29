@@ -109,20 +109,17 @@ async fn correction_contract(
             .await
             .unwrap();
     }
-    let check_usage = async |count: i64| {
-        if let Some(id) = &thread {
+    let check_usage = async |count: i64, failed_unknown: i64| {
+        let Some(id) = &thread else { return };
+        for key in [Some(fixture.key.key_id), None] {
             let usage = fixture
                 .database
-                .resolve_session_threads(
-                    fixture.key.tenant_id,
-                    Some(fixture.key.key_id),
-                    std::slice::from_ref(id),
-                    true,
-                )
+                .resolve_session_threads(fixture.key.tenant_id, key, std::slice::from_ref(id), true)
                 .await
                 .unwrap();
             let row = &usage["thread_usage"][0];
             assert_eq!(row["observed_requests"], 1);
+            assert_eq!(row["failed_unknown_requests"], failed_unknown);
             assert_eq!(row["requests"], count);
             assert_eq!(row["input_tokens"], count * 5);
             assert_eq!(row["output_tokens"], count * 7);
@@ -160,6 +157,7 @@ async fn correction_contract(
         assert_eq!(count, 0);
     }
     fixture.record(receipt_id, &terminal).await.unwrap();
+    check_usage(0, 0).await;
     fixture
         .database
         .mark_pending_proxy_settlement_unknown(&fixture.claim)
@@ -178,7 +176,25 @@ async fn correction_contract(
     let stale_owner = Uuid::now_v7();
     if project_first {
         drain_terminal(&fixture).await;
-        check_usage(0).await;
+        check_usage(0, i64::from(status >= 400)).await;
+        if thread.is_some() {
+            let mut tx = fixture.database.pool.begin().await.unwrap();
+            let identity = sqlx::query("SELECT tenant_id, key_id, request_created_at AS created_at, CAST(1 AS BIGINT) AS revision FROM proxy_operational_terminals WHERE request_id=$1")
+                .bind(request_id.to_string()).fetch_one(&mut *tx).await.unwrap();
+            let (_, envelope) =
+                crate::db::history_immutable_outbox::source_native_envelope_in_transaction(
+                    &mut tx,
+                    &request_id.to_string(),
+                    &identity,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                envelope["read_model"]["failed_unknown"].as_bool(),
+                (status >= 400).then_some(true)
+            );
+            tx.rollback().await.unwrap();
+        }
         let stats = fixture
             .database
             .stats_filtered(fixture.key.key_id, stats_window())
@@ -221,7 +237,7 @@ async fn correction_contract(
     }
     fixture.finish(receipt_id).await.unwrap();
     fixture.finish(receipt_id).await.unwrap();
-    check_usage(0).await;
+    check_usage(0, 0).await;
     let awaiting_stats = fixture
         .database
         .stats_filtered(fixture.key.key_id, stats_window())
@@ -255,7 +271,7 @@ async fn correction_contract(
             .unwrap()
     );
     drain_terminal(&fixture).await;
-    check_usage(1).await;
+    check_usage(1, 0).await;
     fixture.record(receipt_id, &terminal).await.unwrap();
     assert!(
         fixture

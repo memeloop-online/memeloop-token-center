@@ -137,7 +137,7 @@ async fn thread_usage_contract(db: &Database) {
         result,
         json!({"sessions":[],"thread_usage":[{
             "key_id":owner.key_id,"explicit_session_id":thread,"clusters":2,"requests":2,
-            "observed_requests":2,"last_activity_at":17_280_000_000_i64,
+            "observed_requests":2,"failed_unknown_requests":0,"last_activity_at":17_280_000_000_i64,
             "input_tokens":4_870_000_000_i64,"output_tokens":40,"cached_input_tokens":12,"cache_write_tokens":4
         }]})
     );

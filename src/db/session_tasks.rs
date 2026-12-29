@@ -239,6 +239,7 @@ impl Database {
                     key_id: parse_uuid(row.try_get("key_id")?)?,
                     clusters: row.try_get("clusters")?,
                     observed_requests: row.try_get("observed_requests")?,
+                    failed_unknown_requests: row.try_get("failed_unknown_requests")?,
                     last_activity_at: row.try_get("last_activity_at")?,
                     requests: row.try_get("requests")?,
                     input_tokens: row.try_get("input_tokens")?,
