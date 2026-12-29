@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   postgres-contract:
+    if: github.ref == 'refs/heads/experiment/pg16-summary-74e6eb57-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -14,7 +15,14 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:15432/memeloop_token_center_test
+      COMMIT: 74e6eb575da19f5e2d9f94149eccdda6577422d4
+      TREE: baf82eeb66ab80b191685904c213b7c13e632404
+      SUMMARY: db::request_pool::summary_tests::postgres_summary_reads_share_admission_and_cancel_on_reset_or_deadline
+      DEADLINE: db::session_tasks::tests::history::usage_deadline::postgres_thread_usage_shared_deadline_and_real_http_cancellation
+      TOTALS: db::session_tasks::tests::postgres_thread_usage_matches_batched_membership
+      UNKNOWN: db::requests::operational_terminal::tests::unknown_bridge::postgres_unknown_bridge_preserves_failures_and_replaces_financial_facts_once
+      LOCKING: db::history_immutable_outbox::command_only_tests::request_history_real_services_acceptance_postgres_immutable_capture_command_only_keeps_identity_and_exact_bytes
     services:
       postgres:
         image: postgres:16-alpine
@@ -22,27 +30,64 @@ jobs:
           POSTGRES_USER: token_center
           POSTGRES_PASSWORD: token_center
           POSTGRES_DB: memeloop_token_center_test
-        ports: ["5432:5432"]
+        ports: ["127.0.0.1:15432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ env.COMMIT }}
           persist-credentials: false
+      - name: Verify unmodified integration tree and isolated PG16
+        env:
+          PG_SERVICE_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          git diff --exit-code HEAD
+          git log -1 --format='Target %H tree %T'
+          test -n "$MTC_TEST_POSTGRES_URL"
+          test "$(docker port "$PG_SERVICE_CONTAINER" 5432/tcp)" = 127.0.0.1:15432
+          docker exec "$PG_SERVICE_CONTAINER" psql -XAtqw -U token_center -d memeloop_token_center_test \
+            -c "SELECT current_database(), current_setting('server_version_num')::int/10000" |
+            grep -Fx 'memeloop_token_center_test|16'
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
-      - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify production library compilation
-        run: cargo check --locked --all-features --lib
-      - name: Verify low-lock partitioned migration with real PostgreSQL
+      - name: Compile the fixed library test binary and require all five entry points
         run: |
-          cargo test --locked --all-features --lib postgres_capability_ -- --nocapture
-          cargo test --locked --all-features --lib postgres_history_proof_guard_rejects_missing_and_below_floor_catalog -- --nocapture
-          cargo test --locked --all-features --lib history_proof_guard_rejects_missing_postgres_capability -- --nocapture
-      - name: Verify existing-session activation through exact PostgreSQL HTTP
+          set -euo pipefail
+          git diff --exit-code HEAD
+          binary=$(cargo test --locked --lib --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.reason=="compiler-artifact" and .target.name=="memeloop_token_center" and .executable!=null) | .executable')
+          test -x "$binary"
+          sha256sum "$binary"
+          "$binary" --list --format terse > "$RUNNER_TEMP/available-tests"
+          for case_name in "$SUMMARY" "$DEADLINE" "$TOTALS" "$UNKNOWN" "$LOCKING"; do
+            grep -Fx "$case_name: test" "$RUNNER_TEMP/available-tests"
+          done
+          echo "LAB_BINARY=$binary" >> "$GITHUB_ENV"
+      - name: PG16 real HTTP cancellation and saturation, totals, unknown usage and locking
         run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib api::semantic_session_view::http_contract::postgres_existing_session_activation_keeps_exact_http_scope -- --exact --ignored --nocapture 2>&1 | tee /tmp/existing-session-http.log
-          grep -E 'test result: ok\. 1 passed; 0 failed; 0 ignored;' /tmp/existing-session-http.log
+          set -euo pipefail
+          passed=0
+          for case_name in "$SUMMARY" "$DEADLINE" "$TOTALS" "$UNKNOWN" "$LOCKING"; do
+            flags=(--exact --test-threads=1 --format pretty)
+            if [[ "$case_name" = "$LOCKING" ]]; then
+              flags+=(--ignored)
+            fi
+            echo "::group::$case_name"
+            log="$RUNNER_TEMP/pg16-$case_name.log"
+            if "$LAB_BINARY" "${flags[@]}" "$case_name" 2>&1 | tee "$log" &&
+                grep -Fxq "test $case_name ... ok" "$log" &&
+                grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"; then
+              passed=$((passed+1))
+            else
+              echo "::error::Missing or failed exact case $case_name"
+            fi
+            echo "::endgroup::"
+          done
+          echo "Verified $passed/5 exact cases for $COMMIT"
+          test "$passed" -eq 5
