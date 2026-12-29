@@ -5,7 +5,39 @@ on:
 permissions:
   contents: read
 jobs:
+  thread-usage-pg16:
+    if: github.ref == 'refs/heads/experiment/pg16-thread-31073-1229'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: synthetic_threads
+          POSTGRES_PASSWORD: synthetic-only
+        # No host ports. Only psql on the service's own Unix socket is used.
+        options: --health-cmd "pg_isready -U postgres -d synthetic_threads" --health-interval 2s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/conversation.rs
+            /src/db/session_tasks.rs
+            /src/db/session_tasks/thread_usage.sql
+            /migrations/postgres/0001_initial.sql
+            /migrations/postgres/0002_query_indexes.sql
+            /migrations/postgres/0009_structured_conversation_hints.sql
+            /migrations/common/
+            /tests/ops/thread-usage-pg16/
+      - name: Check exact thread counts and record PG16 buffer traffic
+        env:
+          PG_SERVICE_CONTAINER: ${{ job.services.postgres.id }}
+        run: node tests/ops/thread-usage-pg16/experiment.mjs
+
   postgres-contract:
+    if: github.ref != 'refs/heads/experiment/pg16-thread-31073-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
