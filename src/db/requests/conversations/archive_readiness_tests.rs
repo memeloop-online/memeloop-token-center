@@ -5964,7 +5964,7 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
     historical_session_retirement_case(true).await;
     run_postgres(Some("isolated request-copy pair"), request_copy_pair).await;
     run_postgres(Some("isolated request-only retirement"), |url| async move {
-        exact_request_archive_case(url, false, true, true, true).await;
+        Box::pin(exact_request_archive_case(url, false, true, true, true)).await;
     })
     .await;
 }
@@ -7204,10 +7204,19 @@ async fn exact_request_archive_binding_requires_published_readable_root() {
 }
 
 async fn exact_request_archive_root_contract(url: String) {
+    // The case includes the real-service branch even when services is false.
+    // Keep its state out of the enclosing SQLite and PostgreSQL test futures.
     for (competing, terminal) in [(true, false), (false, false), (false, true)] {
-        exact_request_archive_case(url.clone(), competing, terminal, false, false).await;
+        Box::pin(exact_request_archive_case(
+            url.clone(),
+            competing,
+            terminal,
+            false,
+            false,
+        ))
+        .await;
     }
-    exact_request_archive_case(url, false, true, false, true).await;
+    Box::pin(exact_request_archive_case(url, false, true, false, true)).await;
 }
 
 async fn exact_request_archive_case(
@@ -7224,9 +7233,9 @@ async fn exact_request_archive_case(
     };
     use sha2::{Digest, Sha256};
     let fixture = if services {
-        historical_retirement_fixture(url).await
+        Box::pin(historical_retirement_fixture(url)).await
     } else {
-        Fixture::new(url, true).await
+        Box::pin(Fixture::new(url, true)).await
     };
     let db = &fixture.state.db;
     let archive = &fixture.state.archive;
@@ -7678,13 +7687,13 @@ async fn exact_request_archive_case(
         );
         assert_eq!(delivered.read_model["archive"]["response_object"], gap);
         let verify = async |copy: &crate::db::ExactRequestArchiveCopy, request, revision| {
-            crate::archive_reaper::verify_request_copy_with_reader(
+            Box::pin(crate::archive_reaper::verify_request_copy_with_reader(
                 (*fixture.state.config).clone(),
                 copy,
                 request,
                 revision,
                 |_| Ok(reader.clone()),
-            )
+            ))
             .await
             .unwrap()
         };
