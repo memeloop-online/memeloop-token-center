@@ -1260,6 +1260,10 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const scopedUpstreams = useMemo(() => upstreams.filter(value => !value.tenant_external_id || value.tenant_external_id === writeTenant), [upstreams, writeTenant]);
   const manageableRoutes = useMemo(() => routes.filter(route => Boolean(writeTenant) && route.tenant_external_id === writeTenant), [routes, writeTenant]);
   const groupRouteOptions = useMemo(() => credentialRouteOptions(manageableRoutes, scopedUpstreams, providers, locale), [manageableRoutes, scopedUpstreams, providers, locale]);
+  const quotaAccounts = useMemo(() => {
+    const readable = quotaCapabilityFor(providers);
+    return new Map(scopedUpstreams.filter(readable).map(account => [account.id, account]));
+  }, [scopedUpstreams, providers]);
   const activeDraft = editing ? editForm : form;
   const draftName = activeDraft.public_model.trim();
   const priorityPeers = useMemo(() => {
@@ -1375,6 +1379,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     {catalogError && <Notice action={onRetryCatalog && <Button appearance="secondary" type="button" onClick={onRetryCatalog}>{t('common.retry')}</Button>}>{catalogError}</Notice>}<section className="routing-group-managers">
     <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} accountsComplete={accountCatalogComplete} onChanged={providerGroups.load} />
     <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} accountsComplete={accountCatalogComplete} routesComplete={routesComplete && providerGroups.complete}
+      quotaAccounts={quotaAccounts}
       sharedAccount={{ choices: sharedChoices, disabled: Boolean(busy) || workspaceOpen, onCreate: beginSingleAccount }}
       onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>

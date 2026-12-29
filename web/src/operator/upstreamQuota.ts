@@ -53,6 +53,16 @@ export interface UpstreamQuotaSnapshot {
     evidence: 'server_driver_contract' | 'unknown_provider';
   };
   error_code: string | null;
+  /** Scoped scheduler evidence. The next check can include a local cooldown. */
+  routing_availability?: {
+    upstream_model: string;
+    credential_generation: number;
+    transport_revision: number;
+    state: 'eligible' | 'recoverable' | 'exhausted_until' | 'unknown';
+    dispatch_eligible: boolean;
+    reason: string;
+    next_check_hint: number | null;
+  }[] | null;
   /** Additive sanitized diagnostics; older gateways may omit these fields. */
   attempts?: UpstreamQuotaAttempt[];
   cache_hit?: boolean;
@@ -158,6 +168,21 @@ export function quotaWindowExhausted(window: UpstreamQuotaSnapshot['windows'][nu
   return (window.remaining !== null && Number.isFinite(window.remaining) && window.remaining <= 0)
     || (window.used !== null && Number.isFinite(window.used) && window.used >= window.limit)
     || (window.used_percent !== null && Number.isFinite(window.used_percent) && window.used_percent >= 100);
+}
+
+/** Codex repeats a single scope's denial on both windows. Neither reset proves
+ * the model will recover, and once a boundary passes we need new evidence. */
+export function restrictedQuotaScopes(snapshot: Pick<UpstreamQuotaSnapshot, 'provider' | 'windows'>, now: number) {
+  const scopes = new Map<string, UpstreamQuotaSnapshot['windows']>();
+  for (const window of snapshot.windows) {
+    const scope = snapshot.provider === 'openai-codex' ? window.id.replace(/:(primary|secondary)_window$/, '') : window.id;
+    const windows = scopes.get(scope) ?? [];
+    windows.push(window);
+    scopes.set(scope, windows);
+  }
+  return [...scopes.values()].filter(windows =>
+    windows.some(window => quotaWindowExhausted(window) || window.allowed === false)
+    && windows.every(window => window.reset_at === null || window.reset_at > now));
 }
 
 type KimiWindowKind = 'total' | 'calendar_month' | 'weekly' | 'other';

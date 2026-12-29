@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { quotaCreditPresentation } from '../src/operator/upstreamQuota.js';
+import { quotaCreditPresentation, restrictedQuotaScopes } from '../src/operator/upstreamQuota.js';
 import { formatCountdown } from '../src/format.js';
 import { UPSTREAM_QUOTA_BATCH_TIMEOUT_MILLIS, UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, quotaEffectiveSnapshot, quotaHighestUsageWindow, quotaSummaryWindow, quotaObservationState, quotaRefreshDiagnostic, quotaRemaining, quotaResetCreditExpiry, quotaSummaryPresentation, quotaUnitMessage, quotaUsedPercent, quotaWindowExhausted, quotaWindowPresentation, upstreamQuotaBatchPath, upstreamQuotaPath, type UpstreamQuotaSnapshot } from '../src/operator/upstreamQuota.js';
 
@@ -25,6 +25,19 @@ test('quota batch URL carries no caller-selected tenant', () => {
   assert.equal(url.pathname, '/internal/v1/upstreams/quota/batch');
   assert.equal(url.search, '');
   assert.equal(UPSTREAM_QUOTA_BATCH_TIMEOUT_MILLIS, 5 * 60_000, 'the list action has a bounded total wait');
+});
+
+test('a Codex denial is scoped, never inferred from percentages or carried across reset', () => {
+  const primary = {
+    id: 'code:primary_window', label: 'Primary', used_percent: 20, used: null, remaining: null, limit: null, unit: null,
+    reset_at: 2_000, period_seconds: 18_000, source: 'codex_usage', reset_is_estimated: true, allowed: false, limit_reached: true,
+  };
+  const weekly = { ...primary, id: 'code:secondary_window', used_percent: 100, reset_at: 5_000 };
+  const review = { ...primary, id: 'code_review:primary_window', limit_reached: null, reset_at: null };
+  const unknown = { ...weekly, id: 'extra:primary_window', allowed: null, limit_reached: null };
+  const snapshot = { provider: 'openai-codex', windows: [primary, weekly, review, unknown] };
+  assert.deepEqual(restrictedQuotaScopes(snapshot, 1_500), [[primary, weekly], [review]]);
+  assert.deepEqual(restrictedQuotaScopes(snapshot, 2_000), [[review]]);
 });
 
 test('unknown windows stay unknown and exact usage is not rounded or capped by the summary', () => {

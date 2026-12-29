@@ -11,6 +11,16 @@ export interface SharedRouteAccount {
   label: string;
 }
 
+// Call only for a resolved candidate. Provider-group members use the route
+// default even when a stale override remains for a formerly direct account.
+export function routeAccountModel(tenant: string, route: ModelRouteView, account: UpstreamAccount, direct: boolean) {
+  if (!tenant || route.tenant_external_id !== tenant || !route.enabled || account.status !== 'active') return;
+  if (route.tenant_id && account.tenant_id && account.tenant_id !== route.tenant_id) return;
+  if (account.tenant_external_id ? account.tenant_external_id !== tenant
+    : !route.tenant_id || account.tenant_id !== route.tenant_id) return;
+  return (direct && route.upstream_models_by_account?.[account.id]?.trim()) || route.upstream_model.trim();
+}
+
 // Only the resolved range accounts for both provider-group inclusion and
 // exclusion. Never reconstruct an unknown range from the explicit accounts.
 export function sharedRouteAccounts(tenant: string, routes: ModelRouteView[], accounts: UpstreamAccount[], providers: ProviderType[]) {
@@ -29,15 +39,11 @@ export function sharedRouteAccounts(tenant: string, routes: ModelRouteView[], ac
     const direct = new Set(route.upstream_account_ids ?? [route.upstream_account_id]);
     for (const accountId of candidates) {
       const account = byId.get(accountId);
-      if (!account || account.status !== 'active') continue;
-      if (route.tenant_id && account.tenant_id && account.tenant_id !== route.tenant_id) continue;
-      if (account.tenant_external_id ? account.tenant_external_id !== tenant
-        : !route.tenant_id || account.tenant_id !== route.tenant_id) continue;
+      if (!account) continue;
+      const upstreamModel = routeAccountModel(tenant, route, account, direct.has(accountId));
+      if (!upstreamModel) continue;
       const provider = byDriver.get(account.driver);
       if (!provider?.protocols.includes(protocol)) continue;
-      const override = direct.has(accountId) && route.upstream_models_by_account?.[accountId]?.trim();
-      const upstreamModel = override || route.upstream_model.trim();
-      if (!upstreamModel) continue;
       const label = `${route.public_model} · ${account.name} (${provider.display_name}) → ${upstreamModel} · ${protocol}`;
       if (labels.has(label)) duplicates.add(label);
       labels.add(label);

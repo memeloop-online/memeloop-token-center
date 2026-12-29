@@ -4,10 +4,11 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
-import type { GroupKind, GroupView, ModelRouteView } from '../types';
+import type { GroupKind, GroupView, ModelRouteView, UpstreamAccount } from '../types';
 import { MultiCombobox, type ComboboxOption } from './MultiCombobox';
 import { strategyAccounts } from './groupStrategyResources';
 import { GroupStrategyEditor } from './GroupStrategyEditor';
+import { RouteMemberQuota } from './RouteMemberQuota';
 import type { SharedRouteAccount } from './sharedRouteAccounts';
 
 const paths: Record<GroupKind, string> = {
@@ -98,6 +99,7 @@ interface GroupManagerProps {
   resources: ComboboxOption[];
   accounts?: ComboboxOption[];
   routes?: ModelRouteView[];
+  quotaAccounts?: ReadonlyMap<string, UpstreamAccount>;
   providerGroups?: GroupView[];
   accountsComplete?: boolean;
   routesComplete?: boolean;
@@ -105,7 +107,7 @@ interface GroupManagerProps {
   onChanged: () => Promise<void>;
 }
 
-export function GroupManager({ kind, token, tenant, groups, resources, accounts = resources, routes = [], providerGroups = [], accountsComplete = true, routesComplete = true, sharedAccount, onChanged }: GroupManagerProps) {
+export function GroupManager({ kind, token, tenant, groups, resources, accounts = resources, routes = [], quotaAccounts, providerGroups = [], accountsComplete = true, routesComplete = true, sharedAccount, onChanged }: GroupManagerProps) {
   const { locale, t } = useI18n();
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, kind]);
   const [selectedId, setSelectedId] = useState('');
@@ -206,6 +208,8 @@ export function GroupManager({ kind, token, tenant, groups, resources, accounts 
           return () => { drafts.current.nameDirty = false; rememberSaved(saved); };
         }, t('groups.renamed', { name: renameDraft.trim() }))}>{t('common.save')}</button></div>
         <MultiCombobox disabled={busy} label={t(`groups.${kind}.members`)} options={resources} value={memberDraft} onChange={value => { drafts.current.membersDirty = true; setMemberDraft(value); }} placeholder={t('groups.searchMembers')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} />
+        {kind === 'route' && selected.tenant_external_id === tenant && quotaAccounts?.size && memberDraft.length > 0 ?
+          <RouteMemberQuota key={selected.id} token={token} tenant={tenant} members={memberDraft} routes={routes} accounts={quotaAccounts} /> : null}
         <div className="group-editor-actions"><button type="button" disabled={busy} onClick={() => void perform(async () => {
           const saved = await api<GroupView>(`/internal/v1/${paths[kind]}/${selected.id}/members`, token, { method: 'PUT', body: JSON.stringify({ tenant_external_id: tenant, member_ids: memberDraft.map((item) => item.value), expected_updated_at: selected.updated_at }) });
           return () => { drafts.current.membersDirty = false; rememberSaved(saved); };

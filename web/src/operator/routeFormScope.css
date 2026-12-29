@@ -6,3 +6,6 @@
 .shared-route-account { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 12px; overflow-wrap: anywhere; }
 .shared-route-account .fui-Select { min-width: 0; max-width: 100%; }
 .shared-route-account .fui-Button { justify-self: start; max-width: 100%; }
+.route-member-quota { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.route-member-quota > :first-child { min-width: 0; max-width: 100%; font-size: 12px; }
+.route-member-quota > [role="status"] { flex-basis: 100%; display: grid; gap: 4px; }
