@@ -65,7 +65,9 @@ pub(super) const SEMANTIC_COVERAGE: Index = Index {
     name: "conversation_semantic_coverage_order_idx",
     table: "conversation_projection_outbox",
     keys: "observed_at, request_id",
-    predicate: Some("((projected_at IS NOT NULL) AND (lease_owner = 'semantic-coverage-v2'::text))"),
+    predicate: Some(
+        "((projected_at IS NOT NULL) AND (lease_owner = 'semantic-coverage-v2'::text))",
+    ),
 };
 
 // Retirement runs after projection, outside all the pending-only indexes.
