@@ -32,10 +32,15 @@ threads-required = 4
 # budgets even with a saturated archive queue or concurrent file writes.
 # Keep the 3s unknown-receipt and 5s original-writer recovery checks clear
 # of unrelated fixture I/O, without serializing the writers inside each case.
+# Interrupted resize also drains a real journal after the PostgreSQL commit.
 # Keep these before the broader memory_admission and SQLite overrides (first match).
 [[profile.default.overrides]]
 filter = '''
 test(=api::auth::http1_rejection_tests::http1_declared_oversize_rejects_headers_only_with_and_without_expect)
+or test(=api::proxy::lifecycle::cancellation::tests::postgres_interrupted_resize_uses_committed_hold_and_prior_delivery_evidence)
+or test(=api::proxy::tests::anthropic_bridge::responses_via_anthropic_delivers_non_json_http_rejection_without_translation)
+or test(=api::proxy::tests::buffered_chat_usage_diagnostics_preserve_failure_accounting_and_error_precedence)
+or test(=api::proxy::tests::buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies)
 or test(=api::proxy::tests::chat_sse_usage::recovery::oversized_chat_event_errors_downstream_and_cannot_recover_into_done)
 or test(=api::proxy::tests::chat_sse_usage::recovery::responses_done_then_trailing_partial_is_rejected_with_unknown_responsibility)
 or test(=api::proxy::tests::streaming_text_delivery_does_not_wait_for_an_unavailable_archive_worker)

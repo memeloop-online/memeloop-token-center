@@ -1,16 +1,11 @@
 use super::*;
+use crate::api::tests::test_state;
 
 #[tokio::test]
 async fn cancelled_error_preview_keeps_the_full_original_separate_from_discarded_attempts() {
     use futures_util::{StreamExt, stream};
 
-    let directory = tempfile::tempdir().unwrap();
-    let state = AppState::initialize(crate::config::Config::for_test(format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("attempt-originals.db").display()
-    )))
-    .await
-    .unwrap();
+    let (state, _directory) = test_state().await;
     let identity = crate::db::ArchiveSpoolIdentity {
         tenant_id: Uuid::now_v7(),
         request_id: Uuid::now_v7(),
@@ -115,13 +110,7 @@ async fn cancelled_error_preview_keeps_the_full_original_separate_from_discarded
 #[tokio::test]
 async fn original_capture_owns_silent_and_empty_bodies_through_shutdown() {
     for empty in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState::initialize(crate::config::Config::for_test(format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("lazy-original.db").display()
-        )))
-        .await
-        .unwrap();
+        let (state, _directory) = test_state().await;
         let identity = crate::db::ArchiveSpoolIdentity {
             tenant_id: Uuid::now_v7(),
             request_id: Uuid::now_v7(),
@@ -198,13 +187,7 @@ async fn original_capture_owns_silent_and_empty_bodies_through_shutdown() {
 
 #[tokio::test]
 async fn original_capture_does_not_wait_for_bounded_writers_or_upload_memory() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = AppState::initialize(crate::config::Config::for_test(format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("overlapping-originals.db").display()
-    )))
-    .await
-    .unwrap();
+    let (state, _directory) = test_state().await;
     // Simulate every upload worker and all multipart memory being held by
     // slow object storage. A fifth original must still be captured completely.
     let permits = state
@@ -303,13 +286,7 @@ async fn original_capture_does_not_wait_for_bounded_writers_or_upload_memory() {
 #[tokio::test]
 async fn cancelled_unsealed_capture_releases_source_while_upload_resources_remain_busy() {
     for wait_for_memory in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState::initialize(crate::config::Config::for_test(format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("cancel-original.db").display()
-        )))
-        .await
-        .unwrap();
+        let (state, _directory) = test_state().await;
         let permits = if wait_for_memory {
             None
         } else {
@@ -816,13 +793,18 @@ async fn request_capture_failure_preserves_admission_and_dispatches_once() {
         &request,
     )
     .await;
-    // The retained metadata job retries until this injected outage is removed.
-    sqlx::query("DROP TRIGGER reject_request_capture")
-        .execute(&pool)
-        .await
-        .unwrap();
-    drain_completed_response_archive(&fixture).await;
+    // Prove settlement while metadata is still rejected. The retained source
+    // job releases its permit between attempts; fence only the schema change.
     wait_for_request_settlement(&fixture, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let _writers = fixture.state.db.saturate_gateway_persistence_for_test().await;
+        sqlx::query("DROP TRIGGER reject_request_capture")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("restore request metadata between writer attempts");
     assert_exactly_once_side_effects(&fixture, rows[0].request_id, Some("resp-codex")).await;
     upstream.verify().await;
     pool.close().await;
@@ -1066,13 +1048,7 @@ async fn terminal_delivery_transfers_capture_to_the_owned_writer_or_records_a_ga
 #[tokio::test]
 async fn consumed_and_discarded_readers_retain_full_capture_with_bounded_backpressure() {
     for consume_tail in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState::initialize(crate::config::Config::for_test(format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("raw-reader.db").display()
-        )))
-        .await
-        .unwrap();
+        let (state, _directory) = test_state().await;
         let identity = crate::db::ArchiveSpoolIdentity {
             tenant_id: Uuid::now_v7(),
             request_id: Uuid::now_v7(),
@@ -1141,13 +1117,7 @@ async fn consumed_and_discarded_readers_retain_full_capture_with_bounded_backpre
 
 #[tokio::test]
 async fn original_delivery_reaches_eof_while_object_storage_is_paused() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut state = AppState::initialize(crate::config::Config::for_test(format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("local-original.db").display(),
-    )))
-    .await
-    .unwrap();
+    let (mut state, _directory) = test_state().await;
     state.archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
     state.db = state.db.clone().with_archive(state.archive.clone());
     state.persistence_db = state
