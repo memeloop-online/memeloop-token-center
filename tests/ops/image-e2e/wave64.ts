@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { databasePressure } from './database-pressure.ts';
 import { diagnosePublished, evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
-import { startLiveReads } from './live-reads.ts';
+import { startLiveReads, verifyWriterUsage } from './live-reads.ts';
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 type Row = Record<string, any>;
@@ -393,6 +393,11 @@ export async function run64(waveSql: (ids: string[]) => string,
       evidence({ phase: 'wave_live_reads', ...await readResult, during_delivery: delivered,
         during_background: atProjection - delivered });
       assert(delivered > 0 && atProjection > delivered, 'missing live reads during delivery or projection');
+      const usage = await verifyWriterUsage(complete.map((identity, i) => ({
+        ...identity, key: fixtures[i]!.key, nonce: fixtures[i]!.nonce,
+      })));
+      assert.equal(usage.verified, width);
+      evidence({ phase: 'wave_writer_usage', ...usage });
     }
   } catch (error) {
     pressure.failure();
