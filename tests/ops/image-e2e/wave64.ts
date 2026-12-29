@@ -279,7 +279,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     const background: Row[] = [];
     // Reuse the read-only observer inside the existing sampling interval.
     // A response header alone is not evidence that accounting has started.
-    let submitted = false;
+    let settled = 0, probes = 0, probeMs = 0;
     assert(ids.every(id => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)));
     const settlements = `SELECT json_build_object('n',count(*))
       FROM request_records r JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
@@ -293,13 +293,22 @@ export async function run64(waveSql: (ids: string[]) => string,
       for (const row of rows) if (seen.get(row.id)?.revision !== row.revision)
         seen.set(row.id, { revision: row.revision, ms: now() - start });
       const next = now() + 2000;
-      while (credentials && live && !submitted) {
+      while (credentials && live && settled === 0 && probes < 32) {
+        if (!credentials.readyForSettlement()) {
+          if (rows.length === width || now() + 100 >= next) break;
+          await delay(100);
+          continue;
+        }
+        const beganProbe = now();
         const [sample] = await pg.query(settlements);
+        probes++;
+        probeMs += now() - beganProbe;
         assert(sample && Number.isInteger(sample.n) && sample.n >= 0 && sample.n <= width);
-        if (sample.n > 0) {
-          evidence({ phase: 'wave_credential_trigger', settled: sample.n, pending: width - sample.n });
+        settled = sample.n;
+        if (settled === width) break;
+        if (settled > 0) {
+          evidence({ phase: 'wave_credential_trigger', settled, pending: width - settled });
           credentials.submit('first_settlement', live.overlap);
-          submitted = true;
           break;
         }
         if (attempt >= 4 || rows.length === width || now() + 100 >= next) break;
@@ -308,6 +317,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       if (rows.length === width) break;
       await delay(Math.max(0, next - now()));
     }
+    if (credentials) evidence({ phase: 'wave_credential_probes', probes, probeMs, settled });
     const atProjection = reads?.count() ?? 0;
     const readResult = reads?.stop();
     void credentials?.stop();

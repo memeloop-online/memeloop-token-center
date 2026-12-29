@@ -21,12 +21,12 @@ jobs:
       A_RUN: '52452868196'
       A_ID: '18117440757'
       A_DIGEST: 'sha256:7aec946317f624dac35554ece18374f94710be211763b2e2e822a26f8987bf5f'
-      # B: avoid historical event scans for new server-issued identities.
+      # B: issuance fast path, recent write evidence and pooled transaction handoff.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 'e251a8e3a33a5a235ee327723a3fb60cc94a4247'
-      INPUT_RUN: '52466475321'
-      INPUT_ID: '18123265594'
-      INPUT_DIGEST: 'sha256:111c9ec8df3c2aeecff1fda152edb8b26091fab23b3058ab422fa390257783a1'
+      INPUT_SHA: '398acae52d60057ca090dab37a20a03f1fcc674f'
+      INPUT_RUN: '52475892436'
+      INPUT_ID: '18125799240'
+      INPUT_DIGEST: 'sha256:352b0b90a3d7a30a1bd9c88073e98cf66895f52e6e40d20bd275fa1f3ee9b05e'
     steps:
       - name: Require a distinct pinned B before contacting either producer
         shell: bash
@@ -49,8 +49,8 @@ jobs:
           case "$INPUT_RUN" in
             52452868196)
               export PR=1819 JOB=162262982094 HEAD_SHA=5ae0d0dd41ca863d3b1387224e56c9aa74bf89c3 TREE=ae8f69f0b07ed5e4ca6593f322209fc036ba0236 ;;
-            52466475321)
-              export PR=1832 JOB=162307595106 HEAD_SHA=93e5d36da7d6b7c6688b8506f868bf6b2d263b0c TREE=5571d62b0c3fe782689e0cfbc053c9988423d803 ;;
+            52475892436)
+              export PR=1832 JOB=162338415162 HEAD_SHA=f96143781a917492717fec53d5040b8ec5c2e435 TREE=607571698facf2d21479cf50e7f6effb65008ada ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"

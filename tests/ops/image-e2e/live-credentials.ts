@@ -16,7 +16,7 @@ export async function prepareLiveCredentials() {
   let pending = Promise.resolve(), stopped = false, failed = false;
 
   function submit(trigger: Trigger, overlap: Overlap) {
-    const queued = performance.now();
+    const queued = performance.now(), triggered_at = Date.now();
     // No timer, retry or concurrent POST. Never launch queued work after the wave.
     pending = pending.then(async () => {
       if (stopped || failed) return;
@@ -26,6 +26,7 @@ export async function prepareLiveCredentials() {
       let stage = 'create';
       let create_ms: number | undefined;
       const start = Date.now(), began = performance.now();
+      evidence({ phase: 'wave_credential_start', trigger, triggered_at, start });
       try {
         const during = overlap();
         const response = await http.request('/internal/v1/keys', 'POST', body, undefined, 15_000, principal);
@@ -85,12 +86,19 @@ export async function prepareLiveCredentials() {
   async function verify(settledAt: number[]) {
     await stop();
     assert(settledAt.every(Number.isSafeInteger));
+    let withStats = false, withSettlements = false;
     for (const { start, end, ...sample } of samples) {
       // Same-host wall-clock marks, not commit times. Exclude clock-tick ties.
+      const marks = settledAt.filter(t => t > start && t < end).length;
+      if (sample.trigger === 'first_stats') withStats = sample.stats_reads > 0;
+      if (sample.trigger === 'first_settlement') withSettlements = marks > 0;
       evidence({ phase: 'wave_credential', ...sample, unique: true, limits: true, authorized: true,
-        settlement_marks_during_create: settledAt.filter(t => t > start && t < end).length });
+        start, end, settlement_marks_during_create: marks });
     }
-    assert(!failed && samples.length === 2 && keys.size === 2 && accounts.size === 2, 'incomplete live credential coverage');
+    const created = !failed && samples.length === 2 && keys.size === 2 && accounts.size === 2;
+    evidence({ phase: 'wave_credential_coverage', created, withStats, withSettlements });
+    assert(created, 'incomplete live credential creation');
+    assert(withStats && withSettlements, 'missing credential pressure overlap');
   }
-  return { submit, stop, verify };
+  return { submit, stop, verify, readyForSettlement: () => !failed && samples.length === 1 };
 }
