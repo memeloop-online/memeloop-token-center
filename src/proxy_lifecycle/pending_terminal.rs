@@ -1756,6 +1756,27 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) async fn hold_operational_retry_for_test(
+        &self,
+        request_id: Uuid,
+    ) -> tokio::sync::OwnedSemaphorePermit {
+        loop {
+            let progress = self.progress.notified();
+            let gate = self.hold_operational_for_test().await;
+            if self.pending.lock().unwrap().values().any(|entry| {
+                entry.snapshot.request_id == request_id
+                    && entry.operational_attempted
+                    && !entry.writes.operational.initialized()
+                    && !entry.operational_reconcile
+            }) {
+                return gate;
+            }
+            drop(gate);
+            progress.await;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_publication_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.publication_gate.clone().acquire_owned().await.unwrap()
     }
