@@ -262,15 +262,18 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     .unwrap();
     let upstream = MockServer::start().await;
     let original = br#"{"error": { "type": "rate_limit_exceeded" }}"#;
+    let primary_reply = std::sync::Arc::new(std::sync::OnceLock::new());
+    let rejected = primary_reply.clone();
     Mock::given(method("POST"))
         .and(path(codex_transport::RESPONSES_PATH))
         .and(header_matcher("chatgpt-account-id", "account-123"))
         .and(body_partial_json(json!({"model": fixture.upstream_model})))
-        .respond_with(
+        .respond_with(move |_: &wiremock::Request| {
+            rejected.set(tokio::time::Instant::now()).unwrap();
             ResponseTemplate::new(429)
                 .set_body_raw(original.as_slice(), "application/json")
-                .insert_header("retry-after", "37"),
-        )
+                .insert_header("retry-after", "37")
+        })
         .expect(1)
         .mount(&upstream)
         .await;
@@ -303,7 +306,11 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     .await
     .unwrap();
     let held = fixture.state.pending_terminals.hold_writer_for_test().await;
-    let (request_id, delivered) = tokio::time::timeout(Duration::from_secs(2), async {
+    // All phases share the original budget. Only report timings on failure.
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_secs(2);
+    let mut headers = None;
+    let result = tokio::time::timeout_at(deadline, async {
         let response = send_codex_route(
             &fixture,
             &upstream,
@@ -311,6 +318,7 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
             json!({"model": fixture.model, "input": "second candidate claim", "stream": false}),
         )
         .await;
+        headers = Some(start.elapsed());
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         assert_eq!(response.headers()[header::RETRY_AFTER], "37");
@@ -321,8 +329,14 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
             .unwrap();
         (request_id, delivered)
     })
-    .await
-    .expect("primary response headers and body must precede journal and operational ACK");
+    .await;
+    let (request_id, delivered) = result.unwrap_or_else(|_| {
+        let rejected = primary_reply.get().map(|at| at.duration_since(start));
+        panic!(
+            "primary response must precede journal and operational ACK within 2s; \
+             rejected={rejected:?}, headers={headers:?}"
+        )
+    });
     assert_eq!(delivered.as_ref(), original.as_slice());
     assert!(!String::from_utf8_lossy(&delivered).contains("PRIVATE_CANARY"));
     let authority = sqlx::query(

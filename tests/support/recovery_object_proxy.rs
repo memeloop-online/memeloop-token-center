@@ -40,6 +40,7 @@ struct Faults {
     abort_gate: Option<Arc<ObjectReadGate>>,
     puts: HashSet<String>,
     put_prefixes: HashSet<String>,
+    observed_puts: Option<(String, tokio::sync::watch::Sender<HashSet<String>>)>,
     put_scopes: HashSet<(String, String)>,
 }
 struct ProxyState {
@@ -105,6 +106,7 @@ impl RecoveryObjectProxy {
         let mut faults = self.state.faults.lock().unwrap();
         faults.puts.clear();
         faults.put_prefixes.clear();
+        faults.observed_puts = None;
         faults.put_scopes.clear();
         for gate in faults.gets.values() {
             gate.release();
@@ -252,6 +254,13 @@ async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Resp
     {
         // Upstream has persisted the bytes, but the caller receives no ACK.
         return Response::builder().status(503).body(Body::empty()).unwrap();
+    }
+    if class == "body_put"
+        && response.status().is_success()
+        && let Some((prefix, observed)) = &state.faults.lock().unwrap().observed_puts
+        && let Some(path) = parts.uri.path().strip_prefix(prefix.as_str())
+    {
+        observed.send_if_modified(|paths| paths.insert(path.to_owned()));
     }
     if let Some(gate) = response_gate {
         assert!(response.status().is_success());
