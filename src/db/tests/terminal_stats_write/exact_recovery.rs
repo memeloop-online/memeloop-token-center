@@ -72,6 +72,13 @@ async fn assert_allocation_once(db: &Database, key: &AuthenticatedKey, now: i64)
     assert_eq!(usage.iter().map(|row| row.requests).sum::<u64>(), 1);
 }
 
+fn generic_plan_url(isolated: &PostgresTestDatabase) -> url::Url {
+    let mut url = url::Url::parse(isolated.url()).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", "-c plan_cache_mode=force_generic_plan");
+    url
+}
+
 #[tokio::test]
 async fn postgres_event_delivery_rolls_back_on_missing_ack_and_retries_once() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
@@ -79,7 +86,9 @@ async fn postgres_event_delivery_rolls_back_on_missing_ack_and_retries_once() {
         return;
     };
     let isolated = PostgresTestDatabase::create(&url).await;
-    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    let db = Database::connect_with_max(generic_plan_url(&isolated).as_str(), 4)
+        .await
+        .unwrap();
     db.migrate().await.unwrap();
     let db = db
         .with_terminal_stats_write_enabled(true)
@@ -101,6 +110,33 @@ async fn postgres_event_delivery_rolls_back_on_missing_ack_and_retries_once() {
     let before = state().await;
     assert_eq!(before.0, 1);
     assert!(before.1.is_some());
+    // A busy live request forces both the SKIP LOCKED probe and the
+    // existence recheck. Neither may wait for DDL on an unrelated day.
+    sqlx::query(
+        "CREATE TABLE event_old_day PARTITION OF request_records FOR VALUES FROM (86400000) TO (172800000)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut busy = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+        .bind(id.to_string())
+        .fetch_one(&mut *busy)
+        .await
+        .unwrap();
+    sqlx::query("LOCK TABLE event_old_day IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *busy)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        db.publish_pending_request_events(false),
+    )
+    .await
+    .expect("event owner probes must prune unrelated request days")
+    .unwrap();
+    assert_eq!(state().await, before);
+    busy.rollback().await.unwrap();
     let mut owner = db.pool.begin().await.unwrap();
     sqlx::query(
         "SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 FOR UPDATE",
@@ -926,10 +962,9 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
         return;
     };
     let isolated = PostgresTestDatabase::create(&url).await;
-    let mut url = url::Url::parse(isolated.url()).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", "-c plan_cache_mode=force_generic_plan");
-    let db = Database::connect(url.as_str()).await.unwrap();
+    let db = Database::connect(generic_plan_url(&isolated).as_str())
+        .await
+        .unwrap();
     db.migrate().await.unwrap();
     // Test databases default both capabilities to false. Use the verified
     // drain gate while keeping the producer synchronous, as in recover-one.

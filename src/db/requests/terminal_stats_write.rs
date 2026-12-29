@@ -634,9 +634,21 @@ impl Database {
             if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 // Never wait behind a terminal owner or hold its row while
                 // waiting for the global observation cursor.
-                let locked = sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
-                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
-                    .fetch_optional(&mut *transaction).await?;
+                // SKIP LOCKED skips rows, not unrelated partition locks. Keep
+                // both probes on the same request day even in a generic plan.
+                let scope = format!(
+                    "FROM request_records r WHERE r.id=$1 AND r.created_at=$2 AND r.tenant_id=$3 AND r.key_id=$4{}",
+                    Self::native_day_guard(created_at)
+                );
+                let locked = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "SELECT r.id {scope} FOR UPDATE SKIP LOCKED"
+                )))
+                .bind(&id)
+                .bind(created_at)
+                .bind(&tenant_id)
+                .bind(&key_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
                 if locked.is_none() {
                     // A frozen receipt survives pruning of its request partition.
                     // Keep skipping a busy live row; a missing row has no writer
@@ -644,9 +656,15 @@ impl Database {
                     if !deferred || exact.is_some() {
                         continue;
                     }
-                    let still_live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
-                        .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
-                        .fetch_one(&mut *transaction).await?;
+                    let still_live: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT COUNT(*) {scope}"
+                    )))
+                    .bind(&id)
+                    .bind(created_at)
+                    .bind(&tenant_id)
+                    .bind(&key_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
                     if still_live != 0 {
                         continue;
                     }
