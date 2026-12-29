@@ -216,17 +216,18 @@ jobs:
       IMAGE_PGSS: 'false'
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
       DOCKER_BUILD_SUMMARY: 'false'
-      # A is the accepted B from the previous comparison.
-      A_SHA: 'd61b639f06f497d557e8a3f049ea53eb98b423cb'
-      A_RUN: '52413761888'
-      A_ID: '18101050350'
-      A_DIGEST: 'sha256:6721745bfe342a3ee50fa1f5137a999b8ae6f9584e7dae48778856213a6f9145'
-      # B: retain an eligible fact via a savepoint on cursor contention.
+      # Both synthetic merges must have this first parent. A changes only CI and tests.
+      BASE_SHA: 'ce2cbdd31cf52efbc732b9306f9f093a1a1aa8bc'
+      A_SHA: '72cad269fa81b1aec8c5cdfc92f17ac96777d8b0'
+      A_RUN: '52422519687'
+      A_ID: '18104307553'
+      A_DIGEST: 'sha256:30837ba368439d561ac602889cc5ddff491b4c05b3bad02f641c212654622810'
+      # B: bounded history continuation and borrowed decoding.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 'eedb6f687f937b1a0c8bb2b01882cea70f60c515'
-      INPUT_RUN: '52414898706'
-      INPUT_ID: '18099049826'
-      INPUT_DIGEST: 'sha256:005fcc1dbba29797abe3e0f914fb93619a73dc3cc2be9b40e750d18f94067fc7'
+      INPUT_SHA: 'b6ae7a6d80c5ded10a40a0322319dc7dfcfd2501'
+      INPUT_RUN: '52423422355'
+      INPUT_ID: '18104348479'
+      INPUT_DIGEST: 'sha256:53ff1d210aa87aef1b71fbee8983e0005c562e46a447c029cf3d41c152abad60'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
@@ -234,14 +235,41 @@ jobs:
       - name: Require a distinct pinned B before contacting either producer
         shell: bash
         run: |
-          [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ && "$INPUT_RUN" =~ ^[1-9][0-9]*$ &&
+          [[ "$A_ID" =~ ^[1-9][0-9]*$ && "$A_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
+             "$INPUT_SHA" =~ ^[0-9a-f]{40}$ && "$INPUT_RUN" =~ ^[1-9][0-9]*$ &&
              "$INPUT_ID" =~ ^[1-9][0-9]*$ && "$INPUT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
              "$INPUT_SHA" != "$A_SHA" && "$INPUT_RUN" != "$A_RUN" &&
              "$INPUT_ID" != "$A_ID" && "$INPUT_DIGEST" != "$A_DIGEST" ]] || {
-            echo "::error::Pin the successful body-fairness B revision, run, artifact ID and digest."
+            echo "::error::Pin both history comparison binaries and digests."
             exit 1
           }
-      - *producer
+      - &pr-producer
+        name: Verify the exact checked-out merge, producer job and pinned artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_RUN" in
+            52422519687)
+              export PR=1819 JOB=162161721243 HEAD_SHA=f5101d5c58b1b27a1e368760194655de7b5e489c TREE=3b629339a67f4e3c6e9da3d7030622a12559dc00 ;;
+            52423422355)
+              export PR=1825 JOB=162164862461 HEAD_SHA=e036fd8ea376b1ca64b3bab9cb2008d261e994a4 TREE=49e46e892aab93460b10198fa9e9b9cb1616cd2e ;;
+            *) exit 1 ;;
+          esac
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/actions/runs/$INPUT_RUN" |
+            jq -e '.event == "pull_request" and .run_attempt == 1 and .path == ".github/workflows/ci.yml"
+              and .head_repository.full_name == env.GITHUB_REPOSITORY and .head_sha == env.HEAD_SHA
+              and any(.pull_requests[]; .number == (env.PR|tonumber) and .head.sha == env.HEAD_SHA and .base.ref == "master")'
+          gh api "$repo/git/commits/$INPUT_SHA" |
+            jq -e '.sha == env.INPUT_SHA and .tree.sha == env.TREE and [.parents[].sha] == [env.BASE_SHA, env.HEAD_SHA]'
+          gh api "$repo/actions/jobs/$JOB" |
+            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.HEAD_SHA and .name == "memory-binary" and .conclusion == "success"'
+          gh api "$repo/actions/artifacts/$INPUT_ID" |
+            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("memory-binary-" + env.INPUT_SHA)
+              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.HEAD_SHA
+              and .digest == env.INPUT_DIGEST'
       - *checkout
       - *node
       - *download
@@ -256,7 +284,7 @@ jobs:
           echo "INPUT_RUN=$A_RUN" >> "$GITHUB_ENV"
           echo "INPUT_ID=$A_ID" >> "$GITHUB_ENV"
           echo "INPUT_DIGEST=$A_DIGEST" >> "$GITHUB_ENV"
-      - *producer
+      - *pr-producer
       - *download
       - *verify
       - *assemble
