@@ -215,7 +215,7 @@ export function RequestDiagnostics({
 }: {
   request: RequestView;
   currency?: string;
-  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string) => void;
+  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => void;
   upstreamName?: string;
   /** Resolved parent session of a confirmed sub-session, loaded on demand by the owner layer. */
   sessionParent?: { label: string; sessionId: string; keyId?: string };
@@ -272,7 +272,7 @@ export function RequestDiagnostics({
       {context && <section className="request-detail-group request-detail-session" aria-label={t('request.session')}><div className="request-detail-wide"><b>{t('request.session')}</b>
       {context.association === 'confirmed'
         ? context.session_id && onOpenSession
-          ? <button type="button" className="table-link request-diagnostic-session" onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id)}>{sessionLabel}</button>
+          ? <button type="button" className="table-link request-diagnostic-session" onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionLabel}</button>
           : <span>{sessionLabel}</span>
         : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
       <RequestMetadata label={zh ? '会话信息' : 'Session details'} fields={[
@@ -299,7 +299,7 @@ export function RequestTable({
 }: {
   requests: RequestView[];
   onSelect?: (request: RequestView) => void;
-  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string) => void;
+  onOpenSession?: (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => void;
   currency?: string;
   credentialAlias?: string;
   upstreamNames?: ReadonlyMap<string, string>;
@@ -385,7 +385,7 @@ export function RequestTable({
                   ? '—'
                   : context.association === 'confirmed'
                     ? context.session_id && onOpenSession
-                      ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id)}>{sessionDisplay}</button></DetailTooltip>
+                      ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
                       : <DetailTooltip content={sessionLabel}><span className={`request-session-name${contextualSession ? ' request-session-context' : ''}`} tabIndex={0}>{sessionDisplay}</span></DetailTooltip>
                     : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
                 {sessionMeta && <RequestSessionMetadata value={sessionMeta} />}

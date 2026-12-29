@@ -1,6 +1,6 @@
 import { SemanticSessionPanel } from './SemanticSessionPanel.js';
 import { SessionThreadHistory } from './SessionThreadHistory.js';
-import { sessionUuid, type ThreadReader } from './sessionThread.js';
+import { confirmedThreadId, matchedThreadOrigin, type ThreadOrigin, type ThreadReader } from './sessionThread.js';
 import type { SemanticViewLoader } from './semanticViewReader.js';
 import { DrawerFrame } from './components.js';
 import { Button, DetailTooltip, Disclosure, LoadingState } from './design-system';
@@ -361,8 +361,9 @@ function SessionActivity({ detail, summary, currency, loading, onSelect }: {
   </div>;
 }
 
-export function SessionDetailSurface({ detail, initialRequestId, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, threadReader, marker = '' }: {
+export function SessionDetailSurface({ detail, initialRequestId, initialThread, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, threadReader, marker = '' }: {
   initialRequestId?: string;
+  initialThread?: ThreadOrigin;
   marker?: string;
   detail: LogicalSessionDetail;
   summary?: LogicalSessionSummary;
@@ -391,10 +392,11 @@ export function SessionDetailSurface({ detail, initialRequestId, summary, curren
   const reportedSessionId = [...detail.requests].reverse().find((request) => request.structure?.session_id)?.structure?.session_id;
   // A cluster may include several client IDs. Only use the linked request (or the latest on a direct visit).
   const anchor = initialRequestId ? detail.requests.find(request => request.request_id === initialRequestId) : detail.requests.at(-1);
-  const threadId = anchor?.structure?.session_id?.trim().toLowerCase();
+  const linked = matchedThreadOrigin(initialThread, threadReader, detail.session_id, initialRequestId);
+  const threadId = anchor ? confirmedThreadId(anchor, linked?.threadId) : linked?.threadId;
   const reading = <>
     {!detail.unlinked && <SessionUsage detail={detail} summary={summary} />}
-    {!detail.unlinked && !threadReader && threadId && sessionUuid.test(threadId) &&
+    {!detail.unlinked && !threadReader && threadId &&
       <p className="muted">{t('sessions.localOnly')}</p>}
     {earlierFailure ?? (detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>)}
     {semanticLoader && !detail.unlinked && <SemanticSessionPanel key={`${summary?.key_id}:${detail.session_id}:${initialRequestId ?? ''}`} initialRequestId={initialRequestId} detail={detail} loader={semanticLoader} />}
@@ -422,9 +424,9 @@ export function SessionDetailSurface({ detail, initialRequestId, summary, curren
     {taskRelations}
     {showDiagnosticIds && <div className="session-diagnostics"><Disclosure title={t('sessions.diagnostics')}><small>{t('filter.field.session_id')}</small><code className="break-anywhere">{detail.session_id}</code><CopyDiagnostic value={detail.session_id} kind="session" />{reportedSessionId && <><small>{t('sessions.reportedSession')}</small><code className="break-anywhere">{reportedSessionId}</code><CopyDiagnostic value={reportedSessionId} kind="session" /><small>{t('sessions.identitySource')}</small><span>{reportedIdentitySources.join(' · ')}</span></>}</Disclosure></div>}
     {!detail.unlinked && threadReader && summary && threadReader.keyId === summary.key_id && summary.session_id === detail.session_id
-      && threadId && sessionUuid.test(threadId)
+      && threadId
       ? <SessionThreadHistory key={`${summary.key_id}:${detail.session_id}:${threadId}:${initialRequestId ?? ''}`}
-          reader={threadReader} threadId={threadId} anchorTime={anchor?.created_at}
+          reader={threadReader} threadId={threadId} anchorTime={anchor?.created_at ?? linked?.createdAt}
           origin={initialRequestId ? { sessionId: detail.session_id, requestId: initialRequestId } : undefined}>
           {reading}
         </SessionThreadHistory> : reading}

@@ -1,11 +1,57 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { checkedThreadUsage, threadTokens } from '../src/sessionThread.js';
+import { checkedThreadUsage, confirmedThreadId, matchedThreadOrigin, requestThreadOrigin, selfThreadReader, threadTokens } from '../src/sessionThread.js';
+import type { ConversationRequest, RequestView } from '../src/types.js';
 
 const view = await readFile(new URL('../src/SessionViews.tsx', import.meta.url), 'utf8');
 const monitor = await readFile(new URL('../src/operator/SessionMonitor.tsx', import.meta.url), 'utf8');
 const credential = await readFile(new URL('../src/operator/SessionCredentialFilter.tsx', import.meta.url), 'utf8');
+
+test('thread evidence is case-sensitive, source-specific and tied to the exact originating request', () => {
+  const threadId = '12345678-1234-4123-8123-123456789AbC';
+  const detail = (source?: string) => ({
+    structure: { session_id: threadId }, execution: { labels: source ? { mtc_session_identity_source: source } : {} },
+  } as ConversationRequest);
+  for (const source of [undefined, 'body:prompt_cache_key', 'compatibility_session_header',
+    'compatibility_session_body', 'header:x-mtc-conversation-id', 'legacy_compatibility_hint', 'body:other.thread_id']) {
+    assert.equal(confirmedThreadId(detail(source)), undefined);
+  }
+  for (const source of ['header:thread-id', 'body:thread_id', 'body:metadata.thread_id', 'body:client_metadata.thread_id']) {
+    assert.equal(confirmedThreadId(detail(source)), threadId);
+  }
+  const request = {
+    request_id: 'request', created_at: 1000, credential_identity: { tenant_external_id: 'tenant', key_id: 'key' },
+    session_context: { association: 'confirmed', session_id: 'session', captured: { thread_id: threadId, source: 'header:thread-id' } },
+  } as RequestView;
+  const origin = requestThreadOrigin(request);
+  const reader = { tenant: 'tenant', keyId: 'key' };
+  assert.equal(matchedThreadOrigin(origin, reader, 'session', 'request')?.threadId, threadId);
+  assert.equal(matchedThreadOrigin(origin, { ...reader, tenant: 'other' }, 'session', 'request'), undefined);
+  assert.equal(matchedThreadOrigin(origin, { ...reader, keyId: 'other' }, 'session', 'request'), undefined);
+  assert.equal(matchedThreadOrigin(origin, reader, 'other', 'request'), undefined);
+  assert.equal(matchedThreadOrigin(origin, reader, 'session', 'other'), undefined);
+  assert.equal(confirmedThreadId(detail('header:thread-id'), threadId.toLowerCase()), undefined);
+  assert.equal(confirmedThreadId(detail('body:prompt_cache_key'), threadId), undefined);
+});
+
+test('self history rejects repeated boundaries, stale pages and operator identities', async () => {
+  const reader = selfThreadReader('fixture', 'owner');
+  const before = { before_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', before_created_at: 1000 };
+  const row = { request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', created_at: 1000 };
+  const original = globalThis.fetch;
+  try {
+    for (const page of [
+      { requests: [{ ...row, request_id: before.before_id }], next_cursor: null },
+      { requests: [{ ...row, created_at: 1001 }], next_cursor: null },
+      { requests: [row], next_cursor: before },
+      { requests: [{ ...row, credential_identity: { key_id: 'other' } }], next_cursor: null },
+    ]) {
+      globalThis.fetch = async () => Response.json(page);
+      await assert.rejects(reader.history('12345678-1234-4123-8123-123456789AbC', before, new AbortController().signal), /Invalid thread/);
+    }
+  } finally { globalThis.fetch = original; }
+});
 
 test('explicit-thread usage is scoped to one key and never adds cache to inclusive input twice', () => {
   const usage = {
