@@ -222,12 +222,12 @@ jobs:
       A_RUN: '52452868196'
       A_ID: '18117440757'
       A_DIGEST: 'sha256:7aec946317f624dac35554ece18374f94710be211763b2e2e822a26f8987bf5f'
-      # B: one coalesced capacity recheck on ordered progress after a busy tick.
+      # B: share the first ordered page with newly acknowledged facts.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 'f126fb86f6ca1ec5dac0c30abe97d12e2cbea0d7'
-      INPUT_RUN: '52457701564'
-      INPUT_ID: '18119430907'
-      INPUT_DIGEST: 'sha256:8997c4d85642b418b7a2e16d86cc282953bc8e09be60ec37664fc615ee83fe82'
+      INPUT_SHA: 'f784595d175cc5520b5d5144e0a32c52f619f33b'
+      INPUT_RUN: '52467140832'
+      INPUT_ID: '18123825155'
+      INPUT_DIGEST: 'sha256:118f96565ba0a551f0244defae94b897087168ef4a1da5f229da2f7ef63a9fad'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
@@ -253,8 +253,8 @@ jobs:
           case "$INPUT_RUN" in
             52452868196)
               export PR=1819 JOB=162262982094 HEAD_SHA=5ae0d0dd41ca863d3b1387224e56c9aa74bf89c3 TREE=ae8f69f0b07ed5e4ca6593f322209fc036ba0236 ;;
-            52457701564)
-              export PR=1831 JOB=162278826800 HEAD_SHA=a418f265e39adbc8311b5569869aea482ae1e41a TREE=197d00a36183627a6a1587d6a560ecad90002299 ;;
+            52467140832)
+              export PR=1833 JOB=162309777274 HEAD_SHA=3ccb2c72d5ed536a437782a23962ed5f6bc67d4d TREE=aec2cf098db9227a1b007d6d7a6959d2139a09d7 ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
@@ -307,7 +307,7 @@ jobs:
         if: ${{ !cancelled() && steps.a.outputs.cleaned == 'yes' }}
         env:
           INPUT_SHA: ${{ env.B_SHA }}
-          IMAGE_FACT_SCHEDULING: notify
+          IMAGE_FACT_SCHEDULING: baseline
         run: bash tests/ops/image-e2e/mixed-round.sh b
       - name: Release only the local comparison tags
         if: always()
