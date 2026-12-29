@@ -217,17 +217,17 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
       DOCKER_BUILD_SUMMARY: 'false'
       # Both synthetic merges must have this first parent. A changes only CI and tests.
-      BASE_SHA: '67fb92f3e7155c20d13c8d21d6344efca2253f1b'
-      A_SHA: '13eef9f619d7915fadfcf3fe1462cd3821bc5f22'
-      A_RUN: '52446792159'
-      A_ID: '18115250310'
-      A_DIGEST: 'sha256:8fc0e1f675b3ad5245ee904cea1ecec5624f292f6cb10fa1f5536fa75edf26ed'
-      # B: day-scoped point reads and borrowed decoding, ordinary polling.
+      BASE_SHA: 'e0bcf7ca869677d3aa90146cce0446185da27901'
+      A_SHA: '4574f52fc3e6286017aecbda3cae161ac7b49c55'
+      A_RUN: '52452868196'
+      A_ID: ''
+      A_DIGEST: ''
+      # B: one coalesced capacity recheck on ordered progress after a busy tick.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: '889e4c3f03793a8ab5dad24f946f322746e1524a'
-      INPUT_RUN: '52446771836'
-      INPUT_ID: '18115176239'
-      INPUT_DIGEST: 'sha256:4fd804fb18ad9f41a5c53af89186801ea33a2dc6d116fc217f37d2d35f4c3c14'
+      INPUT_SHA: '8dfa6f335a6827af4d2e0e411798beea16903a67'
+      INPUT_RUN: '52453709418'
+      INPUT_ID: ''
+      INPUT_DIGEST: ''
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
@@ -240,7 +240,7 @@ jobs:
              "$INPUT_ID" =~ ^[1-9][0-9]*$ && "$INPUT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
              "$INPUT_SHA" != "$A_SHA" && "$INPUT_RUN" != "$A_RUN" &&
              "$INPUT_ID" != "$A_ID" && "$INPUT_DIGEST" != "$A_DIGEST" ]] || {
-            echo "::error::Pin both history comparison binaries and digests."
+            echo "::error::Pin both worker comparison binaries and digests."
             exit 1
           }
       - &pr-producer
@@ -251,10 +251,10 @@ jobs:
         run: |
           set -euo pipefail
           case "$INPUT_RUN" in
-            52446792159)
-              export PR=1827 JOB=162242870560 HEAD_SHA=4ac4f3c814148c1f2f3bc2b546d56cd0d6e44851 TREE=5bb2a39f103493d3850a9d6e65da55d5d13d26df ;;
-            52446771836)
-              export PR=1822 JOB=162242803135 HEAD_SHA=64b2b941bb6da8442187fca649642dcd70feeb64 TREE=0d30f50b8ee8ab951a69600c4b290e831e3124d6 ;;
+            52452868196)
+              export PR=1819 JOB=162262982094 HEAD_SHA=5ae0d0dd41ca863d3b1387224e56c9aa74bf89c3 TREE=ae8f69f0b07ed5e4ca6593f322209fc036ba0236 ;;
+            52453709418)
+              export PR=1829 JOB=162265711740 HEAD_SHA=405a675cd3ffd029f9a0b19eeaaea7c5373b4bc7 TREE=3729712250993c1bc43640b535a441ff8ceaae53 ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
@@ -273,7 +273,8 @@ jobs:
           gh api "$repo/git/commits/$INPUT_SHA" |
             jq -e '.sha == env.INPUT_SHA and .tree.sha == env.TREE and [.parents[].sha] == [env.BASE_SHA, env.HEAD_SHA]'
           gh api "$repo/actions/jobs/$JOB" |
-            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.HEAD_SHA and .name == "memory-binary" and .conclusion == "success"'
+            jq -e '.id == (env.JOB|tonumber) and .run_attempt == 1 and .run_id == (env.INPUT_RUN|tonumber)
+              and .head_sha == env.HEAD_SHA and .name == "memory-binary" and .conclusion == "success"'
           gh api "$repo/actions/artifacts/$INPUT_ID" |
             jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("memory-binary-" + env.INPUT_SHA)
               and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.HEAD_SHA
@@ -299,11 +300,14 @@ jobs:
       - *oracle
       - name: A — fresh 128 + 64
         id: a
+        env:
+          IMAGE_FACT_SCHEDULING: baseline
         run: bash tests/ops/image-e2e/mixed-round.sh a
       - name: B — fresh 128 + 64, even if A failed acceptance
         if: ${{ !cancelled() && steps.a.outputs.cleaned == 'yes' }}
         env:
           INPUT_SHA: ${{ env.B_SHA }}
+          IMAGE_FACT_SCHEDULING: notify
         run: bash tests/ops/image-e2e/mixed-round.sh b
       - name: Release only the local comparison tags
         if: always()

@@ -64,6 +64,8 @@ type SourceTrace = Map<string, SourceEvent[]>;
 async function observeWorker(args: string[]) {
   const events: SourceTrace = new Map();
   const statsBatches: Row[] = [];
+  const scheduling = { zero_capacity_ticks: 0, progress_rechecks: 0, positive_rechecks: 0 };
+  let awaitingProgress = false, invalidSchedule = false;
   // Keep lease identities in memory only. Both binaries already log the
   // individual claim/apply stages; empty claims have no info-level summary.
   const claims = new Map<string, { start: number; claimed?: number; end?: number;
@@ -112,6 +114,18 @@ async function observeWorker(args: string[]) {
     }
     if (event?.target !== 'memeloop_token_center::worker') return;
     workerLines++;
+    if (f?.message === 'terminal fact scheduling') {
+      if (event.level !== 'DEBUG') invalidSchedule = true;
+      else if (f.stage === 'busy_tick') {
+        scheduling.zero_capacity_ticks++;
+        awaitingProgress = true;
+      } else if (f.stage === 'progress_recheck' && awaitingProgress && count(f.slots)) {
+        scheduling.progress_rechecks++;
+        if (f.slots > 0) scheduling.positive_rechecks++;
+        awaitingProgress = false;
+      } else invalidSchedule = true;
+      return;
+    }
     if (f?.message === 'terminal statistics write stage' || f?.stage === 'claim_failed' || f?.stage === 'apply_failed') {
       const ms = Date.parse(event.timestamp) - startedAt;
       if (!Number.isFinite(ms) || !uuid.test(f.lease_owner)) { malformed++; return; }
@@ -180,7 +194,8 @@ async function observeWorker(args: string[]) {
     close();
     throw new Error('worker launch not observed');
   }
-  return { events, statsBatches, historyBatches, captureBatches, claims, startedAt, close, status: () => ({ started, malformed, dropped, worker_lines: workerLines,
+  return { events, statsBatches, historyBatches, captureBatches, claims, startedAt, close, scheduling,
+    status: () => ({ started, malformed, dropped, invalidSchedule, worker_lines: workerLines,
     connected: child.exitCode === null && !child.stdout.destroyed }) };
 }
 
@@ -445,6 +460,17 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
       }) : [];
     evidence({ phase: 'worker_fact_probe', valid, starts: claims.length, empty: claims.filter(c => c.claimed === 0).length,
       failed: claims.filter(c => c.failed).length, windows });
+    // A has no scheduling instrumentation. Silence on B is not proof of zero
+    // busy ticks. Positive capacity is not a successful claim or projection.
+    const baseline = process.env.IMAGE_FACT_SCHEDULING === 'baseline';
+    const counters = source?.scheduling;
+    const available = process.env.IMAGE_FACT_SCHEDULING === 'notify' && status?.started
+      && status.connected && !status.malformed && !status.dropped && !status.invalidSchedule
+      && counters && counters.zero_capacity_ticks > 0;
+    evidence({ phase: 'worker_fact_scheduling', baseline, missing_evidence: !available,
+      zero_capacity_ticks: available ? counters.zero_capacity_ticks : null,
+      progress_rechecks: available ? counters.progress_rechecks : null,
+      positive_rechecks: available ? counters.positive_rechecks : null });
     for (const batch of source?.statsBatches ?? []) evidence({ phase: 'worker_stats_batch', ...batch });
     for (const batch of source?.historyBatches ?? []) evidence({ phase: 'worker_history_batch', ...batch });
     for (const batch of source?.captureBatches ?? []) evidence({ phase: 'worker_capture_batch', ...batch });
