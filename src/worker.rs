@@ -1383,11 +1383,16 @@ async fn next_fact_capacity(
         if slots > 0 {
             return Some(slots);
         }
+        tracing::debug!(stage = "busy_tick", "terminal fact scheduling");
         tokio::select! {
             biased;
             _ = wait_for_shutdown(shutdown) => return None,
             _ = ticks.tick() => continue,
-            _ = progress => return Some(capacity()),
+            _ = progress => {
+                let slots = capacity();
+                tracing::debug!(stage = "progress_recheck", slots, "terminal fact scheduling");
+                return Some(slots);
+            },
         }
     }
 }
@@ -2415,7 +2420,19 @@ mod tests {
         );
         assert_eq!(checks.get(), 2);
         assert_eq!(start.elapsed(), WRITE_INTERVAL * 4);
-        stop.send(true).unwrap();
+        let (result, ()) = tokio::join!(
+            next_fact_capacity(&mut ticks, &mut shutdown, &progress, || {
+                sampled.notify_one();
+                0
+            }),
+            async {
+                sampled.notified().await;
+                stop.send(true).unwrap();
+                progress.notify_waiters();
+            }
+        );
+        assert_eq!(result, None);
+        assert_eq!(start.elapsed(), WRITE_INTERVAL * 5);
         assert_eq!(
             next_fact_capacity(&mut ticks, &mut shutdown, &progress, || unreachable!()).await,
             None
