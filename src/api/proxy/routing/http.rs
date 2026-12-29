@@ -323,13 +323,12 @@ where
                     .clone()
             })
             .unwrap_or_default();
-        request = crate::api::anthropic::apply_declared_request_headers(
-            request,
-            headers,
-            &declared,
-            route.route.driver == crate::oauth::claude::PROVIDER_DRIVER,
-        )
-        .map_err(|_| ProxySendError::CandidateUnavailable)?;
+        request =
+            crate::api::anthropic::apply_declared_request_headers(request, headers, &declared)
+                .map_err(|_| ProxySendError::CandidateUnavailable)?;
+        if let Some(policy) = state.providers.client_headers(&route.route.driver) {
+            request = policy.apply(request, headers);
+        }
     }
     let attempt = dispatch::HttpAttempt::new(state, &route.route, "proxy", request, None)
         .track_proxy(request_id, outbound_attempt, selected);
@@ -1079,6 +1078,8 @@ mod tests {
             "anthropic-version",
             "anthropic-beta",
             "x-claude-code-client-extension",
+            "x-claude-code-telemetry-event",
+            "x-claude-code-analytics-session",
         ] {
             let mut rejected_manifest = manifest.clone();
             rejected_manifest["contributions"]["provider_forward"]["headers"][forbidden] =
@@ -1273,8 +1274,12 @@ mod tests {
         let protocol_headers = [
             ("anthropic-version", "2023-06-01"),
             ("anthropic-beta", "feature-one,feature-two"),
-            ("x-claude-code-client-extension", "fixture"),
         ];
+        assert!(received.iter().all(|request| {
+            !request
+                .headers
+                .contains_key("x-claude-code-client-extension")
+        }));
         for (name, value) in protocol_headers {
             assert!(!received[0].headers.contains_key(name));
             assert_eq!(

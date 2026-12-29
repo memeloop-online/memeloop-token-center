@@ -56,7 +56,7 @@ import { upstreamFormTemplates } from '../UpstreamFormTemplates';
 import { providerConfigSchema, providerEditSchema } from '../providerEditSchema';
 import { AuthorizationCodeConnection } from '../AuthorizationCodeConnection';
 import { OAuthLoginLinkActions } from '../OAuthLoginLinkActions';
-import { authorizationCompleteError, canReauthorizeAccount, claudeCompletionLimits, claudeCompletionRetryMillis, claudeCompletionStopReason, parseClaudeCompletion } from '../authorizationCode';
+import { canReauthorizeAccount } from '../authorizationCode';
 import { providerConnectionCopy } from '../providerConnectionCopy';
 import { ProviderAccountIdentity } from '../ProviderAccountIdentity';
 import { mergeProviderRenameReceipt, providerSettingsConfigChanged, providerSettingsUpdate, providerSettingsValidator } from '../providerAccountSettings';
@@ -783,10 +783,8 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   useEffect(() => { setNativeLocked(false); }, [token, tenant]);
   const selectedProvider = oauthProviders.find((provider) => provider.id === providerChoice);
   const journeyCopy = authorizationJourneyCopy(locale, selectedProvider?.id);
-  const isClaude = selectedProvider?.oauth_adapter?.flow_kind === 'claude_manual_pkce';
   const [name, setName] = useState(existing?.name ?? initialProvider?.display_name ?? '');
   const [session, setSession] = useState<NativeAuthorizationSession>();
-  const [manualCode, setManualCode] = useState('');
   const [proxyUrl, setProxyUrl] = useState('');
   const [useProxy, setUseProxy] = useState(false);
   const proxyMode = oauthCreationProxyMode(selectedProvider);
@@ -797,8 +795,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   const [pollStopped, setPollStopped] = useState(false);
   const pollLock = useRef(false);
   const pollRequest = useRef<AbortController | undefined>(undefined);
-  const [claudePending, setClaudePending] = useState(false);
-  const claudeCompletion = useRef<{ deadline: number; attempts: number; nextAt: number; code: string; phase: 'pending' | 'dispatched' | 'unknown' } | undefined>(undefined);
   const [nextPollAt, setNextPollAt] = useState(0);
   const [now, setNow] = useState(Date.now);
   const [listRetry, setListRetry] = useState(false);
@@ -807,17 +803,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   useEffect(() => { onLock?.(authorizing || polling || listLoading || Boolean(session) || nativeLocked || listRetry || Boolean(savedAccount.current)); }, [authorizing, polling, listLoading, session, nativeLocked, listRetry, onLock]);
   const scopeVersion = useRef(0);
   useEffect(() => () => { scopeVersion.current += 1; pollRequest.current?.abort(); }, [token, tenant]);
-  useLayoutEffect(() => {
-    if (!isClaude) return;
-    if (!active) {
-      setPolling(false); setAuthorizing(false);
-      if (claudeCompletion.current?.phase === 'dispatched') {
-        claudeCompletion.current.phase = 'unknown';
-        setClaudePending(false); setError(journeyCopy.completeClosedUnknown);
-      }
-    }
-    return () => { scopeVersion.current += 1; pollRequest.current?.abort(); pollLock.current = false; };
-  }, [active, isClaude, token, tenant]);
   const isKimi = isKimiDeviceProvider(selectedProvider);
   const expired = Boolean(!session?.resumed && (!session?.session_id || pollStopped) && session?.expires_at && now >= session.expires_at);
   useEffect(() => {
@@ -828,7 +813,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   }, [session]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const reset = () => { savedAccount.current = undefined; scopeVersion.current += 1; pollRequest.current?.abort(); pollLock.current = false; claudeCompletion.current = undefined; setClaudePending(false); setSession(undefined); setManualCode(''); setProxyUrl(''); setUseProxy(false); setMessage(''); setError(''); setNextPollAt(0); setListRetry(false); setListLoading(false); setAuthorizing(false); setPolling(false); setPollStopped(false); };
+  const reset = () => { savedAccount.current = undefined; scopeVersion.current += 1; pollRequest.current?.abort(); pollLock.current = false; setSession(undefined); setProxyUrl(''); setUseProxy(false); setMessage(''); setError(''); setNextPollAt(0); setListRetry(false); setListLoading(false); setAuthorizing(false); setPolling(false); setPollStopped(false); };
   useEffect(() => {
     reset();
     const recovery = readDeviceLoginRecovery(tenant);
@@ -858,8 +843,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       const flow = selectedProvider.oauth_adapter?.flow_kind;
       if (flow === 'openai_device') {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/codex/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
-      } else if (flow === 'claude_manual_pkce') {
-        await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/claude/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
       } else if (flow === 'github_device_copilot') {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/copilot/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
       } else if (isKimi) {
@@ -917,60 +900,10 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   const pollAction = useRef(poll);
   pollAction.current = poll;
   useEffect(() => {
-    if (!session || polling || pollStopped || expired || selectedProvider?.oauth_adapter?.flow_kind === 'claude_manual_pkce') return;
+    if (!session || polling || pollStopped || expired) return;
     const timer = window.setTimeout(() => void pollAction.current(), Math.max(0, nextPollAt - Date.now()));
     return () => window.clearTimeout(timer);
   }, [session, polling, pollStopped, expired, nextPollAt, selectedProvider?.oauth_adapter?.flow_kind]);
-  const complete = async (automatic = false) => {
-    if (!active || !session || !isClaude || pollLock.current || pollStopped || !manualCode.includes('#') || (!automatic && claudePending)) return;
-    if (automatic && claudeCompletion.current?.phase !== 'pending') return;
-    const budget = claudeCompletion.current ??= { deadline: Date.now() + claudeCompletionLimits.durationMillis, attempts: 0, nextAt: 0, code: manualCode, phase: 'unknown' };
-    const stopped = claudeCompletionStopReason(session.expires_at, budget.deadline, budget.attempts, Date.now());
-    if (stopped) { budget.phase = 'unknown'; setClaudePending(false); setPollStopped(true); setMessage(''); setError(journeyCopy[stopped]); return; }
-    if (Date.now() < budget.nextAt) return;
-    if (!automatic) budget.code = manualCode;
-    budget.phase = 'dispatched'; setClaudePending(false);
-    budget.attempts += 1;
-    pollLock.current = true;
-    const request = new AbortController(); pollRequest.current = request;
-    const attempt = scopeVersion.current;
-    const deadline = Math.min(budget.deadline, Number.isFinite(session.expires_at) ? session.expires_at! : Infinity);
-    const timer = window.setTimeout(() => request.abort(), Math.min(claudeCompletionLimits.requestMillis, deadline - Date.now()));
-    setPolling(true); setError(''); setMessage('');
-    try {
-      const response = await new Promise<unknown>((resolve, reject) => {
-        request.signal.addEventListener('abort', () => reject(new Error('Completion stopped')), { once: true });
-        void api<unknown>('/internal/v1/oauth/claude/complete', token, { method: 'POST', body: JSON.stringify({ session_token: session.session_token, authorization_code: budget.code }), signal: request.signal }).then(resolve, reject);
-      });
-      if (scopeVersion.current !== attempt || request.signal.aborted) return;
-      const elapsed = claudeCompletionStopReason(session.expires_at, budget.deadline, 0, Date.now());
-      if (elapsed) { budget.phase = 'unknown'; setClaudePending(false); setPollStopped(true); setError(journeyCopy[elapsed]); return; }
-      const result = parseClaudeCompletion(response, tenant, existing?.id);
-      if (!('id' in result)) {
-        budget.phase = 'pending';
-        budget.nextAt = Date.now() + claudeCompletionRetryMillis(result.retry_after_seconds);
-        setNextPollAt(budget.nextAt); setClaudePending(true);
-        return;
-      }
-      setMessage(t(existing ? 'providers.reauthorized' : 'providers.ready', { name: result.name }));
-      savedAccount.current = result; claudeCompletion.current = undefined; setClaudePending(false); setSession(undefined); setManualCode(''); await reloadList();
-    } catch (reason) { if (scopeVersion.current === attempt) {
-      budget.phase = 'unknown';
-      const elapsed = claudeCompletionStopReason(session.expires_at, budget.deadline, 0, Date.now());
-      setClaudePending(false); setPollStopped(Boolean(elapsed)); setError(journeyCopy[elapsed ?? authorizationCompleteError(reason)]);
-    } }
-    finally { window.clearTimeout(timer); if (scopeVersion.current === attempt) { pollLock.current = false; setPolling(false); } }
-  };
-  const completeAction = useRef(complete);
-  completeAction.current = complete;
-  useEffect(() => {
-    if (!active || !isClaude || !session || !claudePending || polling || pollStopped || claudeCompletion.current?.phase !== 'pending') return;
-    const budget = claudeCompletion.current;
-    const due = budget.attempts >= claudeCompletionLimits.attempts ? Date.now() : Math.min(budget.nextAt, budget.deadline, Number.isFinite(session.expires_at) ? session.expires_at! : Infinity);
-    const attempt = scopeVersion.current;
-    const timer = window.setTimeout(() => { if (scopeVersion.current === attempt) void completeAction.current(true); }, Math.max(0, due - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [active, isClaude, session, claudePending, polling, pollStopped, nextPollAt]);
   return <div className="authorization-form"><p className="muted">{existing ? t('providers.oauthSecurity') : journeyCopy.setup}</p>
     {journeyCopy.identityHelp && !isKimi && existing && <p>{journeyCopy.identityHelp}</p>}
     {error && <Notice>{error}</Notice>}
@@ -997,15 +930,11 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       <Button appearance="primary" type="button" onClick={() => void start()} disabled={!tenant || !name.trim() || connectionEditing || authorizing || polling || listLoading || Boolean(session) || listRetry || Boolean(savedAccount.current) || !proxyValid}>{authorizing ? t('common.loading') : isKimi && existing ? providerConnectionCopy(locale).signInAgain : t('common.startLogin')}</Button>
       {session && !expired && <>
         <OAuthLoginLinkActions url={session.verification_url ?? session.login_url} />
-        {selectedProvider?.oauth_adapter?.flow_kind !== 'claude_manual_pkce' && !pollStopped && <p role="status">{polling ? journeyCopy.checking : journeyCopy.automatic}</p>}
+        {!pollStopped && <p role="status">{polling ? journeyCopy.checking : journeyCopy.automatic}</p>}
       </>}
       {(expired || pollStopped) && <Button appearance="secondary" type="button" disabled={polling} onClick={reset}>{t('providers.backToLoginSetup')}</Button>}
       {listRetry && <Button appearance="secondary" type="button" disabled={listLoading} onClick={() => void reloadList()}>{t('providers.reloadAccountList')}</Button>}
     </div>}
-    {session && isClaude && <>
-      {expired ? error !== journeyCopy.completeExpired && <p role="status">{journeyCopy.completeExpired}</p> : (polling || claudePending) && <p role="status">{polling ? journeyCopy.completeChecking : journeyCopy.completePending}</p>}
-      <div className="manual-authorization"><label>{t('providers.manualCode')}<Input value={manualCode} disabled={polling || claudePending || expired || pollStopped} onChange={(event) => setManualCode(event.target.value)} placeholder={t('providers.manualCodeHint')} /></label><Button appearance="primary" type="button" disabled={polling || claudePending || expired || pollStopped || !manualCode.includes('#')} onClick={() => void complete()}>{t('providers.completeAuthorization')}</Button></div>
-    </>}
     {session?.user_code && !expired && <div className="device-authorization"><p>{selectedProvider?.oauth_adapter?.flow_kind === 'openai_device' ? t('providers.codexSecurity') : t('providers.deviceSecurity', { provider: selectedProvider?.display_name ?? '' })}</p><DeviceAuthorizationCode key={session.user_code} value={session.user_code} /></div>}
     {isKimi && session && selectedProvider && <p role="status">{expired
       ? t('providers.deviceLoginExpired')

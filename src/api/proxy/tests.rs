@@ -1256,12 +1256,12 @@ async fn anthropic_messages_preserves_open_headers_tool_envelope_and_retry_metad
         "prompt-caching-2024-07-31,context-management-2025-06-27"
     );
     assert_eq!(request.headers["anthropic-workspace-id"], "workspace-a");
-    assert_eq!(
-        request.headers["x-claude-code-session-id"],
-        "claude-session-a"
+    assert!(
+        !request
+            .headers
+            .keys()
+            .any(|name| name.as_str().starts_with("x-claude-code-"))
     );
-    assert_eq!(request.headers["x-claude-code-agent-id"], "agent-a");
-    assert_eq!(request.headers["x-claude-code-parent-agent-id"], "parent-a");
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["tools"][0]["name"], "run");
     assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
@@ -3280,10 +3280,19 @@ async fn assert_exactly_once_side_effects_for(
     // Once claimed, drive the real worker to completion outside that wait budget:
     // parsing an archived 64 MiB stream is not a request-delivery deadline.
     let mut discovery_budget = Duration::from_secs(10);
+    let mut claim_turn = 0;
+    let mut empty_polls = 0;
+    let mut deferred = 0;
+    let mut backoff = false;
     loop {
         let started = tokio::time::Instant::now();
         let tasks = tokio::time::timeout(discovery_budget, async {
             loop {
+                // Empty claims still open SQLite write transactions. Leave room
+                // for the publisher; charge every pause to the discovery budget.
+                if backoff {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 for pending_id in fixture
                     .state
                     .db
@@ -3308,12 +3317,15 @@ async fn assert_exactly_once_side_effects_for(
                             .unwrap()
                     );
                 }
+                // Match the worker's terminal-projection fence, not the
+                // unrestricted claim used to prepare bodies ahead of stats.
                 let tasks = fixture
                     .state
                     .db
-                    .claim_conversation_archive_tasks(archive_owner, 32)
+                    .claim_conversation_archive_tasks_from_turn(archive_owner, 32, claim_turn)
                     .await
                     .unwrap();
+                claim_turn += 1;
                 if !tasks.is_empty() {
                     return Some(tasks);
                 }
@@ -3327,20 +3339,28 @@ async fn assert_exactly_once_side_effects_for(
                 if observation_count == 1 {
                     return None;
                 }
-                tokio::task::yield_now().await;
+                empty_polls += 1;
+                backoff = true;
             }
         })
         .await
-        .expect("conversation archive publication/claim");
+        .unwrap_or_else(|_| {
+            panic!(
+                "conversation archive publication/claim: request={request_id}, turns={claim_turn}, empty={empty_polls}, deferred={deferred}"
+            )
+        });
         discovery_budget = discovery_budget.saturating_sub(started.elapsed());
         let Some(tasks) = tasks else { break };
+        backoff = true;
         for task in tasks {
             if !crate::worker::archive_session_body(&fixture.state, archive_owner, task.request_id)
                 .await
                 .unwrap()
             {
+                deferred += 1;
                 continue;
             }
+            backoff = false;
             assert!(
                 !fixture
                     .state
@@ -3960,12 +3980,12 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
         .await;
 
     let cases = [
-        json!({"temperature": 0.7}),
-        json!({"max_tokens": 63}),
-        json!({"service_tier": "flex"}),
-        allowed,
+        ("temperature", json!({"temperature": 0.7})),
+        ("max_tokens", json!({"max_tokens": 63})),
+        ("service_tier_flex", json!({"service_tier": "flex"})),
+        ("allowed_tools", allowed),
     ];
-    for extra in &cases {
+    for (scenario, extra) in &cases {
         let mut request = json!({
             "model": fixture.model,
             "messages": [{"role": "user", "content": "translate"}],
@@ -3976,7 +3996,17 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let response = send_codex_route(&fixture, &upstream, "/v1/chat/completions", request).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "scenario={scenario} error_category={}",
+            response
+                .extensions()
+                .get::<crate::error::PublicErrorCode>()
+                .map(|code| code.0)
+                .filter(|code| crate::error::is_public_error_code(code))
+                .unwrap_or("unclassified")
+        );
         let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
@@ -5198,8 +5228,9 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     assert_eq!(rendered.matches("upstream request failed").count(), 1);
 
     accepted.await.unwrap();
-    cancellation::assert_single_unknown_receipt(&fixture, 502, Some("upstream_stream_read_error"))
-        .await;
+    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    assert_eq!(receipt["status_code"], 502);
+    assert_eq!(receipt["error_code"], "upstream_stream_read_error");
     let rows = fixture
         .state
         .db
@@ -5760,8 +5791,9 @@ async fn codex_streaming_output_then_failure_keeps_unobserved_usage_out_of_actua
     assert!(rendered.contains("billable output"));
     assert!(rendered.contains("provider explanation"));
     assert!(!rendered.contains("credential-fixture"));
-    cancellation::assert_single_unknown_receipt(&fixture, 502, Some("upstream_failed_response"))
-        .await;
+    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    assert_eq!(receipt["status_code"], 502);
+    assert_eq!(receipt["error_code"], "upstream_failed_response");
     let rows = fixture
         .state
         .db
@@ -7173,6 +7205,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut headers = HeaderMap::new();
     headers.insert("x-mtc-subagent", "true".parse().unwrap());
     let from_header = conversation_hints(
+        None,
         Protocol::OpenAiResponses,
         &headers,
         &json!({"metadata": {"parent_turn_id": "parent-header"}}),
@@ -7181,6 +7214,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     assert_eq!(from_header.parent_turn_id.as_deref(), Some("parent-header"));
 
     let from_body = conversation_hints(
+        None,
         Protocol::OpenAiResponses,
         &HeaderMap::new(),
         &json!({
@@ -7194,7 +7228,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut orphan_headers = HeaderMap::new();
     orphan_headers.insert("x-mtc-subagent", "true".parse().unwrap());
     assert!(
-        !conversation_hints(Protocol::OpenAiResponses, &orphan_headers, &json!({})).subagent,
+        !conversation_hints(None, Protocol::OpenAiResponses, &orphan_headers, &json!({})).subagent,
         "an explicit marker without a parent reference must fail closed"
     );
 
@@ -7233,7 +7267,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
             headers.insert("x-mtc-subagent", value.parse().unwrap());
         }
         assert!(
-            !conversation_hints(Protocol::OpenAiResponses, &headers, &body).subagent,
+            !conversation_hints(None, Protocol::OpenAiResponses, &headers, &body).subagent,
             "unsupported marker was accepted: headers={headers:?}, body={body}"
         );
     }
@@ -7264,7 +7298,7 @@ fn execution_metadata_accepts_bounded_declared_values_and_w3c_trace_context() {
             .unwrap(),
     );
 
-    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
+    let hints = conversation_hints(None, Protocol::OpenAiResponses, &headers, &json!({}));
     assert_eq!(hints.session_id.as_deref(), Some("codex-session-7"));
     assert_eq!(hints.session_name.as_deref(), Some("release dogfood"));
     assert_eq!(
@@ -7305,7 +7339,7 @@ fn execution_metadata_fails_closed_for_invalid_trace_and_secret_like_labels() {
             .parse()
             .unwrap(),
     );
-    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
+    let hints = conversation_hints(None, Protocol::OpenAiResponses, &headers, &json!({}));
     assert!(hints.trace_id.is_none());
     assert!(hints.span_id.is_none());
     assert!(hints.parent_span_id.is_none());
