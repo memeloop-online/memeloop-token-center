@@ -50,7 +50,8 @@ async function verifySelfThread(page: import('playwright').Page) {
       usageReads++;
       if (usageReads <= 2) return route.fulfill({ status: usageReads === 1 ? 504 : 503, json: {} });
       return route.fulfill({ json: { sessions: [], thread_usage: [{
-        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 2, requests: 1,
+        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 3, requests: 1,
+        failed_unknown_requests: 1,
         input_tokens: 42, output_tokens: 12, cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000,
       }] } });
     }
@@ -98,7 +99,9 @@ async function verifySelfThread(page: import('playwright').Page) {
   await region.getByText('Could not load thread usage.', { exact: true }).waitFor();
   await retryUsage.click();
   await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
-  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('2 MTC sessions · Linked: 3 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('Failed requests with unknown usage: 1. Excluded from the total.', { exact: true }).waitFor();
+  await region.getByText('Other requests not yet counted: 1.', { exact: true }).waitFor();
   assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
   assert.equal(usageReads, 3);
   assert.equal(pages.length, 2);

@@ -51,6 +51,8 @@ export interface ThreadUsage {
   clusters: number;
   observed_requests: number;
   requests: number;
+  /** Older servers cannot distinguish these rows from unfinished accounting. */
+  failed_unknown_requests?: number;
   last_activity_at: number | null;
   input_tokens: number;
   output_tokens: number;
@@ -70,8 +72,11 @@ export function checkedThreadUsage(rows: ThreadUsage[], keyId: string, threadId:
   if (!rows.length) return undefined;
   const row = rows[0]!;
   if (row.key_id !== keyId || row.explicit_session_id !== threadId
-    || ![row.clusters, row.observed_requests, row.requests, row.input_tokens, row.output_tokens, row.cached_input_tokens, row.cache_write_tokens]
+    || ![row.clusters, row.observed_requests, row.requests,
+      row.failed_unknown_requests === undefined ? 0 : row.failed_unknown_requests,
+      row.input_tokens, row.output_tokens, row.cached_input_tokens, row.cache_write_tokens]
       .every(n => Number.isSafeInteger(n) && n >= 0) || !row.clusters || row.clusters > row.observed_requests
+    || row.requests > row.observed_requests - (row.failed_unknown_requests ?? 0)
     || (row.last_activity_at !== null && (!Number.isSafeInteger(row.last_activity_at)
       || !Number.isFinite(new Date(row.last_activity_at).valueOf())))) throw new Error('Invalid thread usage');
   return row;

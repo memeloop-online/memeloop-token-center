@@ -74,6 +74,8 @@ export function SessionThreadHistory({ reader, threadId, origin, anchorTime, chi
 
   const usage = typeof result === 'object' ? result : undefined;
   const total = usage && threadTokens(usage);
+  const unknown = usage?.failed_unknown_requests ?? 0;
+  const remaining = usage ? usage.observed_requests - usage.requests - unknown : 0;
   const failed = result === 'failed' || result === 'timeout';
   return <>
     <div className="session-usage">
@@ -91,7 +93,9 @@ export function SessionThreadHistory({ reader, threadId, origin, anchorTime, chi
           observed: number(usage.observed_requests), requests: number(usage.requests), clusters: number(usage.clusters),
         })}</div>
         {usage.last_activity_at !== null && <div>{t('sessions.threadLatest', { time: new Date(usage.last_activity_at).toLocaleString(locale) })}</div>}
-        {usage.requests > 0 && (usage.requests !== usage.observed_requests || usage.last_activity_at === null
+        {unknown > 0 && <div>{t('sessions.threadFailedUnknown', { count: number(unknown) })}</div>}
+        {unknown > 0 && remaining > 0 && <div>{t('sessions.threadNotCounted', { count: number(remaining) })}</div>}
+        {usage.requests > 0 && (remaining > 0 || usage.last_activity_at === null
           || (anchorTime !== undefined && usage.last_activity_at < anchorTime))
           && <div className="notice warning">{t('sessions.threadPending')}</div>}
       </>}
