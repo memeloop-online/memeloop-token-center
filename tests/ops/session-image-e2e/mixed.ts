@@ -21,6 +21,28 @@ type Thread = {
   input?: number; output?: number; pages?: number; isolated?: boolean; errors: number;
 };
 const threads: Thread[] = [];
+// Observe rather than reinterpret a 409. The original client and all checks
+// below still receive the original response; no body, IDs or URL are logged.
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (input, init) => {
+  const result = await originalFetch(input, init);
+  if (result.status === 409) {
+    const path = new URL(result.url).pathname;
+    const match = /^\/self\/v1\/sessions\/[^/]+\/requests\/([^/]+)\/(dialogue|context)$/.exec(path);
+    const thread = threads.find(t => t.turns.some(turn => turn.id === match?.[1]));
+    const turn = thread?.turns.find(t => t.id === match?.[1]);
+    const detail = (await result.clone().json().catch(() => null))?.error;
+    const kind = detail?.code === 'conflict' && detail.message_en === 'conflict: session dialogue is still being prepared'
+      ? 'dialogue_projection_pending'
+      : detail?.code === 'archive_content_unavailable' && detail.reason === 'archive_pending'
+        ? 'archive_pending'
+        : detail?.message_en === 'conflict: retained context path is incomplete or inconsistent'
+          ? 'context_gap' : 'other';
+    evidence({ phase: 'mixed_conflict', label: thread?.label, ordinal: turn?.ordinal,
+      historyConfirmed: Boolean(turn?.session), endpoint: match?.[2] ?? (path.endsWith('/history') ? 'history' : 'other'), kind });
+  }
+  return result;
+};
 const hits = new Map<string, number>();
 const state = new MockState();
 let overlapping = Promise.withResolvers<void>();
