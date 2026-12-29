@@ -91,8 +91,14 @@ env:
     git rev-parse 'HEAD^@' | cmp - .git/shallow
     git fsck --connectivity-only --no-dangling
     if [[ -z "${INTERNAL_PACK:-}" ]]; then
-      (cd "$RUNNER_TEMP/ci-source" && timeout 20s bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256") ||
+      # The shared broker's PUT hook retries once and can exit zero after both
+      # attempts fail. Avoid fanning out compiler writes for this job only.
+      put_errors=$(cd "$RUNNER_TEMP/ci-source" && timeout 20s bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256" 2>&1 >/dev/null) ||
         echo "::warning::Skipping optional internal source cache fill"
+      if [[ $(grep -Fxc 'curl: (22) The requested URL returned error: 503' <<<"$put_errors") == 2 ]]; then
+        echo 'MTC_CI_PUT_UNAVAILABLE=true' >> "$GITHUB_ENV"
+        echo "::warning::Source cache PUT returned 503 twice; skipping optional compiler cache and gateway fills for this job"
+      fi
     fi
     mv -T "$stage" "$GITHUB_WORKSPACE"
   PREPARE_LIGHTWEIGHT_WORKSPACE: |
@@ -249,7 +255,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
       - name: Enable internal Rust compiler cache
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/archive-contract
@@ -619,7 +625,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Enable internal Rust compiler cache
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/rust-cache
@@ -834,7 +840,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Enable internal Rust compiler cache
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/rust-cache
@@ -977,7 +983,7 @@ jobs:
       # The long suite often starts well before the three gateway consumers.
       # Do not wait for the producer, or add a job/dependency to any consumer.
       - id: gateway-proof
-        if: runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true'
+        if: runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
         continue-on-error: true
         timeout-minutes: 1
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -1145,7 +1151,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Enable internal Rust compiler cache
-        if: needs.memory-binary.outputs.memory != 'true' && runner.environment == 'self-hosted'
+        if: needs.memory-binary.outputs.memory != 'true' && runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
         continue-on-error: true
         run: bash /opt/github-ci-hooks/ci-storage.sh compiler
       - uses: ./.github/actions/rust-cache

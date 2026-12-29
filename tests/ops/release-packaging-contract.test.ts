@@ -116,7 +116,7 @@ test('ARC compiler cache starts before Cargo without repository credentials', ()
       if (step.run !== 'bash /opt/github-ci-hooks/ci-storage.sh compiler') continue;
       compilers.push(job);
       assert.equal(step.if, (job === 'migration-smoke' ? "needs.memory-binary.outputs.memory != 'true' && " : '') +
-        "runner.environment == 'self-hosted'");
+        "runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'");
       assert.equal(step['continue-on-error'], true);
       const build = job === 'archive-contract' ? 'archive-contract' : 'rust-cache';
       assert.ok(steps.indexOf(step) < steps.findIndex(s => s.uses === `./.github/actions/${build}`));
@@ -348,7 +348,7 @@ test('only the long ARC suite overlaps a confirmed cold gateway with mandatory n
   const steps = jobs['rust-suite']!.steps!;
   const start = steps.findIndex(step => step.id === 'gateway-proof');
   const [proof, probe, tests, download, seed, result] = steps.slice(start, start + 6);
-  assert.equal(proof?.if, "runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true'");
+  assert.equal(proof?.if, "runner.environment == 'self-hosted' && matrix.name == 'suite' && needs.changes.outputs.memory == 'true' && env.MTC_CI_PUT_UNAVAILABLE != 'true'");
   assert.equal(proof?.with?.name, 'gateway-proof-${{ github.sha }}');
   assert.equal(probe?.if, "steps.gateway-proof.outcome == 'success'");
   inOrder(probe!.run!, ['"$revision" == "$GITHUB_SHA"', 'ci-storage.sh get gateway.xz', '[[ $? == 22 ]]', 'error: 404', 'echo "cold=true"']);
@@ -495,9 +495,14 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling/);
   inOrder(restoreScript, [
     'git fsck --connectivity-only --no-dangling', 'if [[ -z "${INTERNAL_PACK:-}" ]]',
-    'timeout 20s bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256") ||',
+    'put_errors=$(cd "$RUNNER_TEMP/ci-source" && timeout 20s bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256" 2>&1 >/dev/null) ||',
+    `if [[ $(grep -Fxc 'curl: (22) The requested URL returned error: 503' <<<"$put_errors") == 2 ]]; then`,
+    `echo 'MTC_CI_PUT_UNAVAILABLE=true' >> "$GITHUB_ENV"`,
     'mv -T "$stage" "$GITHUB_WORKSPACE"',
   ]);
+  assert.equal(occurrences(restoreScript, 'ci-storage.sh put source.pack'), 1);
+  assert.equal(occurrences(restoreScript, '$put_errors'), 1);
+  assert.doesNotMatch(probe, /MTC_CI_PUT_UNAVAILABLE/);
   assert.ok(restoreScript.trimEnd().endsWith('mv -T "$stage" "$GITHUB_WORKSPACE"'));
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
   const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
@@ -872,7 +877,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, "${{ steps.internal.outcome == 'success' && 'success' || steps.gateway.outcome }}");
   assert.equal(verifyGateway?.env?.GATEWAY_SHA256, '${{ inputs.sha256 }}');
   assert.equal(verifyGateway?.env?.XZ_SHA256, '${{ inputs.compressed-sha256 }}');
-  assert.equal(seed?.if, "runner.environment == 'self-hosted' && steps.gateway.outcome == 'success'");
+  assert.equal(seed?.if, "runner.environment == 'self-hosted' && steps.gateway.outcome == 'success' && env.MTC_CI_PUT_UNAVAILABLE != 'true'");
   assert.equal(seed?.['continue-on-error'], true);
   assert.match(seed?.run ?? '', /ci-storage\.sh put gateway\.xz memeloop-token-center\.xz "\$XZ_SHA256"/);
   const restoreScript = verifyGateway?.run ?? '';
