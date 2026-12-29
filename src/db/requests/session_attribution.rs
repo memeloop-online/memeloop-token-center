@@ -39,9 +39,53 @@ pub(super) fn captured_identity(
     })
 }
 
+/// Projection jobs are transient. Once their ingress hints have expired,
+/// the observation still preserves the original source and explicit ID.
+/// Recover only an evidenced thread, not arbitrary labels or legacy hints.
+pub(super) fn observed_thread(
+    explicit_id: Option<String>,
+    labels_json: Option<&str>,
+) -> Option<CapturedRequestSessionIdentity> {
+    #[derive(serde::Deserialize)]
+    struct ObservedSource {
+        mtc_session_identity_source: String,
+    }
+    let id = explicit_id.filter(|id| !id.is_empty())?;
+    let source: ObservedSource = serde_json::from_str(labels_json?).ok()?;
+    captured_identity(&ConversationHints {
+        session_id: Some(id),
+        labels: [(
+            "mtc_session_identity_source".to_owned(),
+            source.mtc_session_identity_source,
+        )]
+        .into(),
+        ..ConversationHints::default()
+    })
+    .filter(|identity| identity.thread_id.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn archived_observation_needs_a_thread_source_and_exposes_no_unrelated_labels() {
+        let identity = |labels| observed_thread(Some("thread-A".into()), Some(labels));
+        let persisted = identity(
+            r#"{"mtc_session_identity_source":"header:thread-id","mtc_client_session_id":"private","mtc_parent_thread_id":"other"}"#,
+        )
+        .unwrap();
+        assert_eq!(persisted.thread_id.as_deref(), Some("thread-A"));
+        assert!(persisted.client_session_id.is_none() && persisted.parent_thread_id.is_none());
+        for labels in [
+            "{}",
+            "{",
+            r#"{"mtc_session_identity_source":"compatibility_session_header"}"#,
+            r#"{"mtc_session_identity_source":"body:prompt_cache_key"}"#,
+        ] {
+            assert!(identity(labels).is_none());
+        }
+    }
+
     #[test]
     fn captured_identity_preserves_provenance_without_confirming_shared_sessions() {
         let mut hints = ConversationHints {
