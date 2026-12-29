@@ -11,7 +11,11 @@ import { operatorFixtureSessionHeaders } from './support/operator-session-fixtur
 // hand-assembled page fixture. Only network data is synthetic and core-owned.
 test('production AppShell typography and actions share Fluent tokens in both themes and sizes', { timeout: 90_000 }, async () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createServer({ root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  const server = await createServer({
+    root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent',
+    optimizeDeps: { entries: ['index.html'] },
+    server: { host: '127.0.0.1', port: 0, watch: null, warmup: { clientFiles: ['./src/main.tsx'] } },
+  });
   await server.listen();
   const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;

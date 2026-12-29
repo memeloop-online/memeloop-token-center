@@ -28,7 +28,9 @@ function fixtureServer(entries: string[], plugins: InlineConfig['plugins'] = [])
     server = await createIsolatedFixtureServer({
       root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false, logLevel: 'silent', plugins,
       optimizeDeps: { entries: paths.map(path => `${path}.html`) },
-      server: { host: '127.0.0.1', port: 0 },
+      // These fixtures have fixed inputs. Don't crawl/watch the whole web tree
+      // or process screenshot writes from concurrent browser contracts.
+      server: { host: '127.0.0.1', port: 0, watch: null },
     });
     if (stopped) await server.close();
     else await server.listen();
