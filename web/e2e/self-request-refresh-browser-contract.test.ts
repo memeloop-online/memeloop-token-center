@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { readWindowedTableColumn, revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['self-request-refresh', 'self-operator-refresh-isolation']);
+
+function openFixture(context: TestContext) {
+  const launch = chromium.launch({ headless: true });
+  context.after(() => launch.then(browser => browser.close(), () => {}));
+  return Promise.all([getOrigin(), launch]);
+}
 
 const key = (alias: string, generation: number) => ({
   key_id: `key-${alias.toLowerCase()}`, alias, currency: 'USD', credential_generation: generation, created_at: 1,
@@ -25,15 +32,11 @@ function deferredRoute() {
 
 test('self request polling is accessible, identity-safe, visibility-aware, and history-stable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ headless: true });
   let heldFirstRequest: Route | undefined;
   let heldHistoryRefresh: Route | undefined;
   let listReads = 0;
   let historyRefresh = false;
-  try {
+  await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.route('**/self/v1/**', async route => {
@@ -50,7 +53,7 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       if (historyRefresh) { heldHistoryRefresh = route; return; }
       return route.fulfill({ json: firstPage });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
+    await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
     const credential = page.getByLabel('Client credential', { exact: true });
     await credential.fill('first');
     // Keep the clipboard mock in the browser realm without Node-side
@@ -278,23 +281,19 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     assert.ok((await region.locator('.session-detail-heading h2').innerText()).endsWith('#00000001-2'));
     await region.locator('.session-detail-heading').getByRole('button', { name: 'Close' }).click();
     assert.ok(await chosen.evaluate(element => element === document.activeElement));
-  } finally { await browser.close(); await server.close(); }
+  });
 });
 
 test('Portal and Operator refresh preferences stay isolated in both directions', { timeout: 20_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ headless: true });
-  try {
+  await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
     await page.addInitScript(() => {
       localStorage.setItem('mtc-locale', 'en');
       if (localStorage.getItem('mtc.operator.request-refresh-ms.v1') === null) localStorage.setItem('mtc.operator.request-refresh-ms.v1', '0');
       if (localStorage.getItem('mtc.self.request-refresh-ms.v1') === null) localStorage.setItem('mtc.self.request-refresh-ms.v1', '30000');
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-operator-refresh-isolation.html`);
+    await page.goto(`${origin}/e2e/fixtures/self-operator-refresh-isolation.html`);
     const operator = page.locator('[data-refresh-scope="operator"] input[type="range"]');
     const portal = page.locator('[data-refresh-scope="portal"] input[type="range"]');
     assert.equal(await operator.inputValue(), '0', 'Operator restores its live-stream preference');
@@ -322,5 +321,5 @@ test('Portal and Operator refresh preferences stay isolated in both directions',
     assert.equal(await restoredOperator.getAttribute('aria-valuetext'), '5s');
     assert.equal(await restoredPortal.inputValue(), '0', 'Portal preference persists independently');
     assert.equal(await restoredPortal.getAttribute('aria-valuetext'), 'Manual');
-  } finally { await browser.close(); await server.close(); }
+  });
 });

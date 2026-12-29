@@ -2,18 +2,23 @@ import assert from 'node:assert/strict';
 import { editProviderAccount } from './support/provider-account-navigation.js';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
-import { chromium, type Browser } from 'playwright';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import test, { type TestContext } from 'node:test';
+import { chromium } from 'playwright';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { fixtureAssets } from './support/fixture-assets.js';
 
-test('AppShell workspaces retain failed drafts, return after success, and prioritize the one-time credential', { timeout: 60_000 }, async () => {
+const getOrigin = fixtureOrigin(['form-journey', 'operator-credential-workspace'], [fixtureAssets()]);
+
+function openFixture(context: TestContext) {
+  const launch = chromium.launch({ headless: true });
+  // The test observes launch failures; cleanup owns only Chromium, never Vite warmup.
+  context.after(() => launch.then(browser => browser.close(), () => {}));
+  return Promise.all([getOrigin(), launch]);
+}
+
+test('AppShell workspaces retain failed drafts, return after success, and prioritize the one-time credential', { timeout: 60_000 }, async context => {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createServer({ root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
-  const browser = await chromium.launch({ headless: true });
-  try {
+  await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const productionWrites: string[] = [], errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -171,17 +176,11 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
     assert.equal(await page.getByText('late routing conflict must stay hidden', { exact: true }).count(), 0);
     assert.deepEqual(productionWrites, []);
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  });
 });
 
-test('upstream create groups configuration and retains advanced and secret drafts across locale and method changes', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createServer({ root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
-  const browser = await chromium.launch({ headless: true });
-  try {
+test('upstream create groups configuration and retains advanced and secret drafts across locale and method changes', { timeout: 60_000 }, async context => {
+  await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage({ viewport: { width: 390, height: 1000 } });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -241,14 +240,11 @@ test('upstream create groups configuration and retains advanced and secret draft
     assert.equal(await workspace.locator('#root_credential_value').inputValue(), '');
     assert.equal(await page.evaluate(() => window.formJourneyWrites), 2);
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  });
 });
 
 test('catalog API-key creation preserves empty prefixes, locks submits and separates saved-list recovery from creation', { timeout: 60_000 }, async context => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  let server: Awaited<ReturnType<typeof createServer>> | undefined;
-  let browser: Browser | undefined;
-  let stage = 'fixture-server-create';
+  let stage = 'fixture-and-browser-start';
   const errors: string[] = [];
   const pageErrors: { stage: string; module: string; name: string; message: string }[] = [];
   const moduleFailures: { stage: string; module: string; status: number }[] = [];
@@ -263,13 +259,7 @@ test('catalog API-key creation preserves empty prefixes, locks submits and separ
     .replace(/\{.*\}|\[.*\]/g, '[structured]')
     .slice(0, 320);
   try {
-    server = await createServer({ root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-    stage = 'fixture-server-listen';
-    await server.listen();
-    const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-    const origin = `http://127.0.0.1:${address.port}`;
-    stage = 'browser-launch';
-    browser = await chromium.launch({ headless: true });
+    const [origin, browser] = await openFixture(context);
     stage = 'page-create';
     const page = await browser.newPage();
     page.on('pageerror', error => {
@@ -399,10 +389,10 @@ test('catalog API-key creation preserves empty prefixes, locks submits and separ
     stage = 'pageerror-assertion';
     assert.deepEqual(errors, []);
   } catch (error) {
-    const startup = ['fixture-server-create', 'fixture-server-listen', 'browser-launch', 'page-create', 'fixture-navigation'].includes(stage);
+    const startup = ['fixture-and-browser-start', 'page-create', 'fixture-navigation'].includes(stage);
     context.diagnostic(`fixture failure: ${JSON.stringify({ stage, name: error instanceof Error ? safeMessage(error.name) : typeof error, ...(startup && error instanceof Error ? { message: safeMessage(error.message) } : {}) })}`);
     context.diagnostic(`fixture page errors (last 8): ${JSON.stringify(pageErrors)}`);
     context.diagnostic(`fixture module failures (last 8): ${JSON.stringify(moduleFailures)}`);
     throw error;
-  } finally { await browser?.close(); await server?.close(); }
+  }
 });
