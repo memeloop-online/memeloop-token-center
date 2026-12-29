@@ -7250,11 +7250,13 @@ async fn call_anthropic_model(world: &mut TokenCenterWorld, model: String) {
 async fn send_full_context_session(world: &mut TokenCenterWorld, model: String) {
     world.full_context_scenario = true;
     world.full_context_request_ids.clear();
+    // This generic Chat fixture has no verified client plugin installed.
+    let session = "full-context-session-a";
     let first = world
         .client
         .post(format!("{}/v1/chat/completions", world.service_url))
         .bearer_auth(&world.current_key)
-        .header("x-claude-code-session-id", "claude-session-a")
+        .header("x-session-id", session)
         .json(&json!({
             "model": model,
             "messages": [{"role": "user", "content": "one"}]
@@ -7279,7 +7281,7 @@ async fn send_full_context_session(world: &mut TokenCenterWorld, model: String) 
         .client
         .post(format!("{}/v1/chat/completions", world.service_url))
         .bearer_auth(&world.current_key)
-        .header("x-claude-code-session-id", "claude-session-a")
+        .header("x-session-id", session)
         .json(&json!({
             "model": model,
             "messages": [

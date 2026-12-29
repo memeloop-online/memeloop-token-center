@@ -364,18 +364,12 @@ impl Database {
         prepared_paths: &prefix_storage::PreparedCandidatePaths,
         independent: bool,
     ) -> Result<(), ConversationContentError> {
-        if let Some(terminal) = sqlx::query(
-            "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
-        )
-        .bind(request_id.to_string())
-        .fetch_optional(&mut **transaction)
-        .await?
-            && (terminal
-                .try_get::<Option<i64>, _>("projected_at")?
-                .is_none()
+        let terminal = conversation_terminal_times(transaction, request_id).await?;
+        if let Some((created_at, projected_at)) = terminal
+            && (projected_at.is_none()
                 || super::super::terminal_stats_write::statistics_pruned_in_transaction(
                     transaction,
-                    terminal.try_get("created_at")?,
+                    created_at,
                 )
                 .await?)
         {
@@ -422,10 +416,11 @@ impl Database {
         };
         let client_name: Option<String> = row.try_get("client_name")?;
         let response_id: Option<String> = row.try_get("upstream_response_id")?;
-        if independent
-            && !independent_body::try_lock_membership(transaction, request_id, None).await?
-        {
-            return Err(ConversationContentError::RequiresRebuild);
+        if independent {
+            let (at, _) = terminal.ok_or(ConversationContentError::RequiresRebuild)?;
+            if !independent_body::try_lock_membership(transaction, request_id, None, at).await? {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
         }
         self.record_conversation_observation_with_prepared_paths_in_transaction(
             transaction,

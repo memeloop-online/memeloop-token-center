@@ -996,15 +996,11 @@ impl Database {
         let mut phase = self.pool.diagnostics().begin();
         let statement = Some(sqlx::SqlStr::from_static(statement));
         let connection = connection.into_pool();
-        // Borrow the pooled socket so SQLx retains its rollback guard on
-        // cancellation, but a known commit can hand it directly to dispatch.
+        // SQLx must own the socket until BEGIN is confirmed. An unconfirmed
+        // BEGIN can already be live on the server at driver depth zero.
         let result = match handoff {
             Some(slot) => {
-                Box::pin(Transaction::begin(
-                    &mut **slot.insert(connection),
-                    statement,
-                ))
-                .await
+                Box::pin(Transaction::begin_for_handoff(connection, statement, slot)).await
             }
             None => Box::pin(Transaction::begin(connection, statement)).await,
         };

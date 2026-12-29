@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{ClickHouse, HistoryCursor, HistoryError, HistoryQuery, HistorySnapshot};
+use super::{ClickHouse, HistoryError, HistoryQuery, HistorySnapshot};
 use crate::model::{CacheStats, OperatorStats, StatsBucket, StatsSummary, UsageAnalysisCost};
 
 #[derive(Default)]
@@ -180,21 +180,8 @@ impl ClickHouse {
         let mut query = query.clone();
         query.cursor = None;
         let mut expected = StatisticsAccumulator::default();
-        loop {
-            let mut page = self.read_snapshots(&query, true).await?;
-            page.truncate(query.limit);
-            if page.is_empty() {
-                break;
-            }
-            for snapshot in &page {
-                expected.accumulate(snapshot)?;
-            }
-            let last = page.last().ok_or(HistoryError::Mismatch)?;
-            query.cursor = Some(HistoryCursor {
-                before_created_at: last.identity.created_at,
-                before_id: last.identity.request_id,
-            });
-        }
+        self.scan_mode(query, true, |snapshot| expected.accumulate(&snapshot))
+            .await?;
         expected.finish()
     }
 }

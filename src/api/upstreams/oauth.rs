@@ -3,6 +3,7 @@ use super::accounts::{
     default_provider_driver, validate_provider_config_schema, validate_provider_schema,
     validate_upstream_destination_with_proxy,
 };
+use crate::oauth::authorization_code;
 
 pub(super) async fn fixed_oauth_start_config(
     state: &AppState,
@@ -962,26 +963,51 @@ pub(in crate::api) async fn disconnect_upstream_oauth(
     account.attach_proxy_metadata(&credential, state.config.key_pepper.as_bytes())?;
     account.can_update_transport_proxy = false;
     super::restrict_transport_proxy_capability(&service, &mut account);
-    let provider_revocation = if oauth_driver == crate::oauth::claude::OAUTH_DRIVER {
-        let status = crate::oauth::claude::revoke_claude_credential(
+    let provider_revocation = async {
+        let adapter = state
+            .providers
+            .get(&account.driver)?
+            .oauth_adapter
+            .as_ref()?;
+        adapter
+            .authorization_code
+            .as_ref()?
+            .revocation_url
+            .as_ref()?;
+        let adopted;
+        let current = if oauth_driver == authorization_code::FLOW {
+            &credential
+        } else {
+            let legacy = state
+                .providers
+                .legacy_adapter(&account.driver, &oauth_driver)?;
+            let (lifecycle, url) = state.db.upstream_oauth_lifecycle(account_id).await.ok()?;
+            adopted = authorization_code::adopt_legacy(
+                &credential,
+                legacy,
+                &account.driver,
+                &lifecycle,
+                &url,
+            )
+            .ok()?;
+            &adopted
+        };
+        authorization_code::revoke(
             &state.http,
-            &credential,
+            current,
+            adapter,
             state.config.allow_oauth_loopback,
         )
-        .await?;
-        json!({
-            "kind": "provider_and_local",
-            "attempted": status.attempted,
-            "revoked": status.revoked,
-            "status_code": status.status_code
-        })
-    } else {
+        .await
+    }
+    .await
+    .unwrap_or_else(|| {
         json!({
             "kind": "local_only",
             "attempted": false,
             "revoked": false
         })
-    };
+    });
     Ok(Json(json!({
         "account": super::config_secrets::public_account(&state, account)?,
         "provider_revocation": provider_revocation
@@ -1071,6 +1097,19 @@ async fn refresh_managed_upstream_oauth_impl(
         if !state.providers.allows_oauth_refresh(&account.driver) {
             return Err(AppError::Conflict("OAuth provider is unavailable".into()));
         }
+        let (driver, credential) =
+            if let Some(adapter) = state.providers.legacy_adapter(&account.driver, &driver) {
+                let adopted = authorization_code::adopt_legacy(
+                    &credential,
+                    adapter,
+                    &account.driver,
+                    &driver,
+                    &refresh_url,
+                )?;
+                (authorization_code::FLOW.to_owned(), adopted)
+            } else {
+                (driver, credential)
+            };
         if credential.proxy().is_some() && !supports_oauth_refresh_proxy(&driver) {
             return Err(AppError::BadRequest(
                 "this OAuth lifecycle does not support a private proxy".into(),
@@ -1130,16 +1169,6 @@ async fn refresh_managed_upstream_oauth_impl(
                     &state.http,
                     transport_credential,
                     adapter,
-                    unix_millis(),
-                    state.config.allow_oauth_loopback,
-                    &request_guard,
-                )
-                .await?
-            }
-            (None, crate::oauth::claude::OAUTH_DRIVER) => {
-                crate::oauth::claude::refresh_claude_credential(
-                    &state.http,
-                    &credential,
                     unix_millis(),
                     state.config.allow_oauth_loopback,
                     &request_guard,
@@ -1360,7 +1389,6 @@ fn supports_oauth_refresh_proxy(driver: &str) -> bool {
         crate::oauth::codex_device::OAUTH_DRIVER
             | crate::oauth::managed::kimi::PROVIDER_DRIVER
             | crate::oauth::authorization_code::FLOW
-            | crate::oauth::claude::OAUTH_DRIVER
             | crate::oauth::copilot::OAUTH_DRIVER
             | "cursor"
             | "provider_adapter"
@@ -1484,9 +1512,6 @@ mod oauth_proxy_tests {
         ));
         assert!(supports_oauth_refresh_proxy(
             crate::oauth::copilot::OAUTH_DRIVER
-        ));
-        assert!(supports_oauth_refresh_proxy(
-            crate::oauth::claude::OAUTH_DRIVER
         ));
         assert!(supports_oauth_refresh_proxy("cursor"));
         assert!(supports_oauth_refresh_proxy("provider_adapter"));

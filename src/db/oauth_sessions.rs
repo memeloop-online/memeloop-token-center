@@ -456,7 +456,6 @@ fn validate_session_scope(
             | "generic_authorization_code"
             | "cursor_pkce"
             | "provider_adapter_cursor_pkce"
-            | "claude_manual_pkce"
             | "github_copilot_device"
             | "kimi-oauth"
     ) || tenant.is_empty()

@@ -86,7 +86,7 @@ async fn postgres_rich_event_parent_preparation_does_not_hold_global_cursor() {
     tokio::time::timeout(Duration::from_secs(5), async {
         crate::db::requests::conversations::emit_conversation_projected_event_in_transaction(
             &mut second_tx,
-            second_id,
+            (second_id, None),
             fixture.key.tenant_id,
             fixture.key.key_id,
             true,

@@ -1005,6 +1005,53 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     let mut paged_ids = ids(first_rows, "session_id");
     paged_ids.extend(ids(last_rows, "session_id"));
     assert_eq!(paged_ids, all_ids);
+
+    // The ClickHouse list reads the PG directory before merging history.
+    // A historical name is a search term, not the displayed session title.
+    sqlx::query(
+        "INSERT INTO conversation_observations
+         (id,cluster_id,request_id,key_id,atom_hashes_json,created_at,inference_version,session_name)
+         VALUES ($1,$2,$3,$4,'{\"context_prefix_v1\":null,\"atom_count\":0}',$5,2,'previous name')",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(&all_ids[0])
+    .bind(Uuid::now_v7().to_string())
+    .bind(key.key_id.to_string())
+    .bind(base)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut filter = LogicalSessionListFilter {
+        key_id: Some(key.key_id),
+        ..Default::default()
+    };
+    let directory = state
+        .db
+        .history_session_directory(key.tenant_id, &filter)
+        .await
+        .unwrap();
+    assert_eq!(directory.len(), 101);
+    assert!(directory.iter().all(|entry| entry.names.is_empty()));
+    filter.query = Some("previous".into());
+    let named = state
+        .db
+        .history_session_directory(key.tenant_id, &filter)
+        .await
+        .unwrap();
+    let entry = named
+        .iter()
+        .find(|entry| entry.session_id == all_ids[0])
+        .unwrap();
+    assert_eq!(entry.names, ["previous name"]);
+    filter.key_id = Some(Uuid::now_v7());
+    assert!(
+        state
+            .db
+            .history_session_directory(key.tenant_id, &filter)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 async fn insert_history(

@@ -48,6 +48,7 @@ Feature: Logical conversations across supported coding clients and protocols
     Then the response status is 200
     And the Anthropic turns have a direct compaction edge
 
+  @serial
   Scenario: Embeddings and token counting do not create conversation observations
     Given a token center backed by SQLite and memory object storage
     And the mock utility and OpenAI upstreams return successful responses
