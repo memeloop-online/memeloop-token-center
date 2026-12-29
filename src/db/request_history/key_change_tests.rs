@@ -180,10 +180,21 @@ async fn fresh_credential_contract(db: &Database) {
     sqlx::raw_sql(
         "CREATE FUNCTION check_fresh_credential() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
-           IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND relation IN
-             ('request_history_source_ids'::regclass,'request_records'::regclass,'request_events'::regclass))
+           IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND
+             (relation IN ('request_history_source_ids'::regclass,'request_records'::regclass,
+                           'request_events'::regclass,'request_history_export'::regclass)
+              OR relation IN (SELECT inhrelid FROM pg_inherits
+                              WHERE inhparent IN ('request_records'::regclass,'request_events'::regclass))))
              OR COALESCE(current_setting('mtc.fresh_credential', true),'') <> '' THEN
              RAISE EXCEPTION 'fresh credential touched history or left a marker';
+           END IF;
+           IF TG_TABLE_NAME='ledger_entries' AND (
+             EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+                     AND relation='ledger_entries'::regclass AND mode='AccessShareLock')
+             OR NOT EXISTS (SELECT 1 FROM pg_stat_xact_user_tables WHERE relid='ledger_entries'::regclass
+                            AND seq_scan=0 AND idx_tup_fetch=0 AND n_tup_ins=1 AND n_tup_upd=0 AND n_tup_del=0)
+           ) THEN
+             RAISE EXCEPTION 'expected one ledger insert without reading prior entries';
            END IF;
            RETURN NULL;
          END $$;
@@ -220,6 +231,115 @@ async fn fresh_credential_contract(db: &Database) {
         .await
         .unwrap();
     assert_ne!(issued.key_id, cloud.key_id);
+    if std::env::var("MTC_TEST_CREDENTIAL_HISTORY_COST").as_deref() == Ok("1") {
+        funded_credential_cost(db, pepper).await;
+    }
+}
+
+async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
+    // Count the migrated default and current UTC partitions towards the total.
+    // Day zero already contains the pre-upgrade events. Only seed older, disjoint days.
+    sqlx::raw_sql(
+        "DO $$
+         DECLARE days integer;
+         BEGIN
+           SELECT 137-count(*) INTO days FROM pg_partition_tree('request_events') WHERE isleaf;
+           IF days < 1 THEN RAISE EXCEPTION 'unexpected event partition layout'; END IF;
+           FOR d IN 1..days LOOP
+             EXECUTE format('CREATE TABLE cost_events_%s PARTITION OF request_events
+                             FOR VALUES FROM (%s) TO (%s)', d, d*86400000::bigint, (d+1)*86400000::bigint);
+           END LOOP;
+           INSERT INTO request_events(event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,input_tokens,output_tokens,cost_micros)
+             SELECT 'old-'||d,'tenant','key','old-'||d,d*86400000::bigint,'started','openai','fixture',0,0,0
+             FROM generate_series(1,days) d;
+           INSERT INTO ledger_entries(id,account_id,key_id,kind,amount_micros,currency,source,created_at)
+             SELECT 'old-'||d,'restored','key','usage',-1,'USD','old-'||d,d FROM generate_series(1,days) d;
+         END $$;
+         CREATE CONSTRAINT TRIGGER check_funding AFTER INSERT ON ledger_entries
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION check_fresh_credential();",
+    ).execute(&db.pool).await.unwrap();
+
+    // An unmarked import must still consult history. The second control
+    // reuses the rolled-back ledger ID, but only reads the historical ledger.
+    for (probe, expected_locks, expected) in [
+        (
+            "INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,status,credential_generation,created_at,updated_at)
+             VALUES('control','tenant','p','control','control','USD','{}','active',1,6,6) RETURNING 1",
+            137,
+            "fresh credential touched history or left a marker",
+        ),
+        (
+            "SELECT amount_micros FROM ledger_entries WHERE id='old-1'",
+            0,
+            "expected one ledger insert without reading prior entries",
+        ),
+    ] {
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query(probe).fetch_one(&mut *tx).await.unwrap();
+        let partitions: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT relation) FROM pg_locks JOIN pg_inherits ON inhrelid=relation
+             WHERE pid=pg_backend_pid() AND inhparent='request_events'::regclass",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(partitions, expected_locks);
+        sqlx::query(
+            "INSERT INTO ledger_entries(id,account_id,key_id,kind,amount_micros,currency,source,created_at)
+             VALUES('control','control','control','grant',1,'USD','initial',6)",
+        ).execute(&mut *tx).await.unwrap();
+        let rejected = tx.commit().await.unwrap_err();
+        assert_eq!(rejected.as_database_error().unwrap().message(), expected);
+    }
+
+    let revision = db.history_revision().await.unwrap();
+    let input = || CreateKeyInput {
+        tenant_external_id: "fresh-tenant".into(),
+        principal_external_id: "funded-principal".into(),
+        alias: "funded".into(),
+        currency: "USD".into(),
+        policy: KeyPolicy::default(),
+        initial_balance: Decimal::ONE,
+        idempotency_key: Some("funded-create".into()),
+    };
+    let started = std::time::Instant::now();
+    let issued = db
+        .create_key_with_source(input(), &[], &[], pepper, "manual")
+        .await
+        .unwrap();
+    let create_ms = started.elapsed().as_millis();
+    let replay = db
+        .create_key_with_source(input(), &[], &[], pepper, "manual")
+        .await
+        .unwrap();
+    assert!(issued.key_id == replay.key_id && issued.account_id == replay.account_id);
+    let started = std::time::Instant::now();
+    db.grant(issued.account_id, Decimal::ONE, "top-up", "funded-grant")
+        .await
+        .unwrap();
+    let grant_ms = started.elapsed().as_millis();
+    let valid: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT 1 FROM key_records WHERE id='control')
+           AND NOT EXISTS (SELECT 1 FROM ledger_entries WHERE id='control')
+           AND count(*)=2
+           AND count(*) FILTER (WHERE l.source='initial' AND l.key_id=$2)=1
+           AND count(*) FILTER (WHERE l.source='top-up' AND l.account_usage_micros_snapshot=0)=1
+           AND bool_and(l.kind='grant' AND l.amount_micros=1000000 AND l.currency='USD')
+         FROM credit_accounts a JOIN ledger_entries l ON l.account_id=a.id
+         JOIN account_usage_state s ON s.account_id=a.id
+         WHERE a.id=$1 AND a.available_micros=2000000 AND a.reserved_micros=0
+           AND s.settled_lifetime_micros=0",
+    )
+    .bind(issued.account_id.to_string())
+    .bind(issued.key_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(valid);
+    assert_eq!(db.history_revision().await.unwrap(), revision);
+    println!(
+        "credential_history_cost passed partitions=137 create_ms={create_ms} grant_ms={grant_ms} history_locks=0 ledger_reads=0 grants=2"
+    );
 }
 
 #[tokio::test]

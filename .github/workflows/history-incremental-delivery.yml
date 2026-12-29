@@ -1,6 +1,11 @@
 name: history-incremental-delivery
 on:
   workflow_dispatch:
+    inputs:
+      credential_history_cost:
+        description: Check manual credential creation and funding against 137 PostgreSQL event partitions
+        type: boolean
+        default: false
   push:
     branches: [feat/capped-history-incremental-delivery]
 concurrency:
@@ -46,10 +51,16 @@ jobs:
       - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Compile and verify immutable delivery regression contracts
+        env:
+          MTC_TEST_CREDENTIAL_HISTORY_COST: ${{ inputs.credential_history_cost && '1' || '0' }}
+        shell: bash
         run: |
           cargo check --locked --bin memeloop-token-center
           cargo test --locked --lib request_history -- --nocapture
-          cargo test --locked --lib request_history_real_services_acceptance -- --ignored --nocapture --test-threads=1
+          cargo test --locked --lib request_history_real_services_acceptance -- --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/history-acceptance.log"
+          if [[ "$MTC_TEST_CREDENTIAL_HISTORY_COST" == 1 ]]; then
+            grep -Fq 'credential_history_cost passed ' "$RUNNER_TEMP/history-acceptance.log"
+          fi
       - name: Installed session reader takeover, ceiling, outage and interrupted ACK
         env:
           MTC_REQUEST_HISTORY_DATABASE: incremental_delivery_acceptance
