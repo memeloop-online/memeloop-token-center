@@ -258,10 +258,18 @@ jobs:
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
-          gh api "$repo/actions/runs/$INPUT_RUN" |
-            jq -e '.event == "pull_request" and .run_attempt == 1 and .path == ".github/workflows/ci.yml"
-              and .head_repository.full_name == env.GITHUB_REPOSITORY and .head_sha == env.HEAD_SHA
-              and any(.pull_requests[]; .number == (env.PR|tonumber) and .head.sha == env.HEAD_SHA and .base.ref == "master")'
+          # The nested PR follows its live branch. Only accept an advance if
+          # the pinned producer head is still in its ancestry.
+          live=$(gh api "$repo/actions/runs/$INPUT_RUN" |
+            jq -er 'select(.id == (env.INPUT_RUN|tonumber) and .event == "pull_request" and .run_attempt == 1
+              and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
+              and .head_sha == env.HEAD_SHA) | .pull_requests[]
+              | select(.number == (env.PR|tonumber) and .base.ref == "master") | .head.sha')
+          [[ "$live" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$live" != "$HEAD_SHA" ]]; then
+            gh api "$repo/compare/$HEAD_SHA...$live?per_page=1" |
+              jq -e '.status == "ahead" and .merge_base_commit.sha == env.HEAD_SHA'
+          fi
           gh api "$repo/git/commits/$INPUT_SHA" |
             jq -e '.sha == env.INPUT_SHA and .tree.sha == env.TREE and [.parents[].sha] == [env.BASE_SHA, env.HEAD_SHA]'
           gh api "$repo/actions/jobs/$JOB" |
