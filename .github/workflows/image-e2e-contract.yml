@@ -220,14 +220,14 @@ jobs:
       BASE_SHA: 'e0bcf7ca869677d3aa90146cce0446185da27901'
       A_SHA: '4574f52fc3e6286017aecbda3cae161ac7b49c55'
       A_RUN: '52452868196'
-      A_ID: ''
-      A_DIGEST: ''
+      A_ID: '18117440757'
+      A_DIGEST: 'sha256:7aec946317f624dac35554ece18374f94710be211763b2e2e822a26f8987bf5f'
       # B: one coalesced capacity recheck on ordered progress after a busy tick.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
       INPUT_SHA: '8dfa6f335a6827af4d2e0e411798beea16903a67'
       INPUT_RUN: '52453709418'
-      INPUT_ID: ''
-      INPUT_DIGEST: ''
+      INPUT_ID: '18117028182'
+      INPUT_DIGEST: 'sha256:10a922fdfe04f61287b587b126f7a12462779ee7021c2877d95a4f2de3dae950'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
