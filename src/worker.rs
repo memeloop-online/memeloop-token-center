@@ -1362,6 +1362,36 @@ async fn update_conversation_identity_page(
     }
 }
 
+// A busy pool at the periodic tick gets one more capacity check on ordered
+// progress. No permit survives a successful check, an empty claim or a retry.
+async fn next_fact_capacity(
+    ticks: &mut tokio::time::Interval,
+    shutdown: &mut watch::Receiver<bool>,
+    ordered: &tokio::sync::Notify,
+    capacity: impl Fn() -> i64,
+) -> Option<i64> {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => return None,
+        _ = ticks.tick() => {}
+    }
+    loop {
+        // Register before sampling: notify_waiters also covers a Notified
+        // created but not yet polled, without storing stale progress.
+        let progress = ordered.notified();
+        let slots = capacity();
+        if slots > 0 {
+            return Some(slots);
+        }
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown) => return None,
+            _ = ticks.tick() => continue,
+            _ = progress => return Some(capacity()),
+        }
+    }
+}
+
 // Both roles must be able to make progress when the other is offline.
 // Facts can commit before ordered notifications; body projection still waits
 // for the terminal event. Keep all three lanes independent of archive I/O.
@@ -1372,6 +1402,8 @@ fn spawn_projection_inputs(
     archive_ready: Option<Arc<tokio::sync::Notify>>,
 ) {
     let dedicated = archive_ready.is_none();
+    let fact_ready = Arc::new(tokio::sync::Notify::new());
+    let progress = fact_ready.clone();
     // Ordered projection must not wait for identity scans or response I/O.
     // Keep one writer per role: publication still serializes on the cursor.
     let ordered = state.clone();
@@ -1380,8 +1412,13 @@ fn spawn_projection_inputs(
         run_periodic(WRITE_INTERVAL, stop.clone(), || async {
             while !*stop.borrow() && stop.has_changed().is_ok() {
                 let limit = projection_batch_limit(&ordered, dedicated);
-                let projected =
-                    process_terminal_batch(&ordered, Uuid::now_v7(), limit, false).await;
+                let projected = process_terminal_batch(
+                    &ordered,
+                    Uuid::now_v7(),
+                    limit,
+                    TerminalLane::Ordered(&progress),
+                )
+                .await;
                 if projected == 0 {
                     break;
                 }
@@ -1410,23 +1447,28 @@ fn spawn_projection_inputs(
         "request_event_delivery"
     });
     let state = state.clone();
-    let shutdown = shutdown.clone();
+    let mut shutdown = shutdown.clone();
     roles.spawn(async move {
-        run_periodic(WRITE_INTERVAL, shutdown.clone(), || async {
-            while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
-                let capacity = state
-                    .db
-                    .terminal_fact_capacity(projection_batch_limit(&state, dedicated));
-                if capacity == 0
-                    || process_terminal_batch(&state, Uuid::now_v7(), capacity, true).await
-                        != capacity
+        let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let capacity = || {
+            state
+                .db
+                .terminal_fact_capacity(projection_batch_limit(&state, dedicated))
+        };
+        while let Some(mut slots) =
+            next_fact_capacity(&mut ticks, &mut shutdown, &fact_ready, capacity).await
+        {
+            while slots > 0 && !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+                if process_terminal_batch(&state, Uuid::now_v7(), slots, TerminalLane::Facts).await
+                    != slots
                 {
                     break;
                 }
                 tokio::task::yield_now().await;
+                slots = capacity();
             }
-        })
-        .await;
+        }
         "terminal_facts"
     });
 }
@@ -1474,12 +1516,18 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     .await;
 }
 
+enum TerminalLane<'a> {
+    Ordered(&'a tokio::sync::Notify),
+    Facts,
+}
+
 async fn process_terminal_batch(
     state: &AppState,
     lease_owner: Uuid,
     limit: i64,
-    facts_only: bool,
+    lane: TerminalLane<'_>,
 ) -> i64 {
+    let facts_only = matches!(lane, TerminalLane::Facts);
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
@@ -1501,6 +1549,12 @@ async fn process_terminal_batch(
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
         elapsed_ms = started.elapsed().as_millis() as u64, "terminal statistics write stage");
     let claim_ms = started.elapsed().as_millis() as u64;
+    // A multi-row serial batch can span several ticks. Signal only its first
+    // committed projection; the receiver must still check actual pool capacity.
+    let mut progress = match lane {
+        TerminalLane::Ordered(ready) if tasks.len() > 1 => Some(ready),
+        _ => None,
+    };
     let concurrency = if facts_only { tasks.len().max(1) } else { 1 };
     let writes = stream::iter(tasks).map(|claim| async move {
         let request_id = claim.request_id;
@@ -1515,6 +1569,11 @@ async fn process_terminal_batch(
     tokio::pin!(writes);
     while let Some((request_id, started, result, timings)) = writes.next().await {
         batch.observe(result.as_ref().ok().copied(), &timings);
+        if matches!(result, Ok(true))
+            && let Some(ready) = progress.take()
+        {
+            ready.notify_waiters();
+        }
         match result {
             Ok(projected) => tracing::debug!(%lease_owner, %request_id, stage = "apply_done",
                 projected, elapsed_ms = started.elapsed().as_millis() as u64,
@@ -2306,6 +2365,62 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_progress_rechecks_zero_fact_capacity_once_per_tick() {
+        let (stop, mut shutdown) = watch::channel(false);
+        let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let progress = tokio::sync::Notify::new();
+        let sampled = tokio::sync::Notify::new();
+        let checks = std::cell::Cell::new(0);
+        let start = ticks.tick().await;
+
+        for (tick, spare) in [(1, 0), (2, 1)] {
+            // Neither stale progress nor a burst should fund an extra claim.
+            progress.notify_waiters();
+            checks.set(0);
+            let (slots, ()) = tokio::join!(
+                next_fact_capacity(&mut ticks, &mut shutdown, &progress, || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 {
+                        sampled.notify_one();
+                        0
+                    } else {
+                        spare
+                    }
+                }),
+                async {
+                    sampled.notified().await;
+                    for _ in 0..8 {
+                        progress.notify_waiters();
+                    }
+                }
+            );
+            assert_eq!(slots, Some(spare));
+            assert_eq!(checks.get(), 2);
+            assert_eq!(start.elapsed(), WRITE_INTERVAL * tick);
+        }
+
+        // Without new progress, zero capacity waits for the following tick.
+        progress.notify_waiters();
+        checks.set(0);
+        assert_eq!(
+            next_fact_capacity(&mut ticks, &mut shutdown, &progress, || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 { 0 } else { 2 }
+            })
+            .await,
+            Some(2)
+        );
+        assert_eq!(checks.get(), 2);
+        assert_eq!(start.elapsed(), WRITE_INTERVAL * 4);
+        stop.send(true).unwrap();
+        assert_eq!(
+            next_fact_capacity(&mut ticks, &mut shutdown, &progress, || unreachable!()).await,
+            None
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn dedicated_archive_replaces_only_the_committed_slot_without_waiting_for_a_tick() {
