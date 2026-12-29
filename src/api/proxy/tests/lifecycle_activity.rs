@@ -132,17 +132,44 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     .expect("all 65 stream owners must exit");
     // Writers may enqueue metadata before exiting. Fence them before the gateway drain.
     fixture.state.persistence.drain_for_test().await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    let terminal_counts = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT COUNT(o.completed_at),
+                    COUNT(CASE WHEN q.completed_at IS NOT NULL OR
+                        (o.completed_at IS NOT NULL AND p.unknown_reason IS NOT NULL) THEN 1 END)
+             FROM request_records q
+             LEFT JOIN proxy_operational_terminals o ON o.request_id = q.id
+             LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id
+             WHERE q.key_id = $1",
+        )
+        .bind(fixture.key_id.to_string())
+        .fetch_one(&pool)
+    };
     // Idle stream owners do not imply that the independent SQLite writers
     // have finished. Fence their handoffs before the worker claims its first batch.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        fixture.state.pending_terminals.drain().await;
-        fixture.state.responses_request_spool.drain_uploads().await;
-        fixture.state.routing_persistence.drain().await;
-        drain_archive_capture(&fixture).await;
-    })
-    .await
-    .expect("terminal, request upload, routing and archive writers must drain");
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    // Keep one drain waiter. Only committed operational or financial progress
+    // for these 65 streams can renew its stall deadline, not journal wakeups.
+    let stall = Duration::from_secs(5);
+    let mut previous = terminal_counts().await.unwrap();
+    let mut drain = std::pin::pin!(fixture.state.pending_terminals.drain());
+    while tokio::time::timeout(stall, &mut drain).await.is_err() {
+        let (operational, ready) = terminal_counts().await.unwrap();
+        assert!(
+            operational >= previous.0 && ready >= previous.1 && (operational, ready) != previous,
+            "terminal drain stalled: previous={previous:?}, operational={operational}, ready={ready}"
+        );
+        previous = (operational, ready);
+    }
+    tokio::time::timeout(stall, fixture.state.responses_request_spool.drain_uploads())
+        .await
+        .expect("request uploads must drain");
+    tokio::time::timeout(stall, fixture.state.routing_persistence.drain())
+        .await
+        .expect("routing writers must drain");
+    tokio::time::timeout(stall, drain_archive_capture(&fixture))
+        .await
+        .expect("archive writers must drain");
     // Drive the worker's two queues in batches. Bound stalls, not the sum
     // of 65 real SQLite transactions. A deferred write is eligible next pass.
     let db = &fixture.state.db;
@@ -169,8 +196,7 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
             progress = tokio::time::Instant::now();
             continue;
         }
-        let ready: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records q LEFT JOIN proxy_operational_terminals o ON o.request_id = q.id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id WHERE q.key_id = $1 AND (q.completed_at IS NOT NULL OR (o.completed_at IS NOT NULL AND p.unknown_reason IS NOT NULL))")
-            .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+        let (_, ready) = terminal_counts().await.unwrap();
         let finished: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM request_events WHERE key_id = $1 AND event_kind = 'finished'",
         )
@@ -189,7 +215,7 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
             continue;
         }
         assert!(
-            progress.elapsed() < Duration::from_secs(5),
+            progress.elapsed() < stall,
             "terminal worker stalled: ready={ready}, finished={finished}, pending={pending}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
