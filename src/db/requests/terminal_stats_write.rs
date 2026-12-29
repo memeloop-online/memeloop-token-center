@@ -1473,7 +1473,18 @@ impl Database {
         let _key_id: String = task.try_get("key_id")?;
         // The claimed outbox row and its acknowledgement are the financial
         // publication fence; semantic archive also use this event kind.
-        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats(_)) && !pruned;
+        let mut defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats(_)) && !pruned;
+        // A projected ACK also advances native history. On cursor contention
+        // discard that entire suffix, never undo projected_at with a second UPDATE.
+        let keep_fresh_fact = matches!(mode, TerminalWriteMode::Worker)
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
+            && self.can_drain_deferred_terminal_events()
+            && !pruned && !daily_replaced && !notification_only
+            && task.try_get::<Option<String>, _>("statistics_outcome")?.is_none();
+        if keep_fresh_fact {
+            sqlx::query("SAVEPOINT terminal_fact_written").execute(&mut *transaction).await?;
+        }
+        let (pending_started, prepared, cursor_busy) = loop {
         // Build the event from the exact row acknowledged by this owner.
         let draft_row = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL
@@ -1530,14 +1541,54 @@ impl Database {
             // publication. Never acquire the event cursor with these rows held.
             timings.enter(StatsWriteStage::Commit);
             transaction.commit().await?;
-            return Ok(true);
+            // An ordered claim is still incomplete until its notification commits.
+            return Ok(matches!(mode, TerminalWriteMode::HistoricalStats(_)));
         }
         timings.enter(StatsWriteStage::EventPrepare);
+        let cursor_busy = self.can_drain_deferred_terminal_events()
+            && !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
+        if cursor_busy && keep_fresh_fact && pending_started.is_none() {
+            sqlx::query("ROLLBACK TO SAVEPOINT terminal_fact_written")
+                .execute(&mut *transaction).await?;
+            // The original lease, stats fence and new fact predate the savepoint.
+            // Recheck the facts-only contract without waiting on settlement.
+            // A skipped started duty is not proof that there is no predecessor.
+            let eligible = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT t.request_id FROM terminal_projection_outbox t
+                 JOIN request_stats_facts f ON {SUCCESS_FACT_MATCH}
+                 JOIN usage_reservations u ON u.id=t.reservation_id AND u.account_id=t.account_id
+                   AND u.key_id=t.key_id AND u.status='settled' AND u.actual_micros=t.cost_micros
+                 WHERE t.request_id=$1 AND t.lease_owner=$2 AND t.lease_expires_at>$3
+                   AND t.account_projected_at IS NOT NULL AND t.projected_at IS NULL
+                   AND t.statistics_outcome IS NULL AND {NO_UNKNOWN_SETTLEMENT}
+                   AND (SELECT COUNT(*)=1 AND SUM(l.amount_micros)+t.cost_micros=0
+                               AND MIN(l.currency)=t.currency
+                        FROM ledger_entries l WHERE l.account_id=t.account_id AND l.key_id=t.key_id
+                          AND l.source=t.reservation_id AND l.kind='usage')
+                   AND NOT EXISTS (SELECT 1 FROM request_started_event_duties WHERE request_id=$1)
+                   AND EXISTS (SELECT 1 FROM request_started_duty_receipt WHERE singleton=1
+                               AND (NOT legacy_column OR legacy_sweep_complete))
+                 FOR SHARE OF u SKIP LOCKED"
+            ))).bind(&request_id).bind(&owner).bind(unix_millis())
+                .fetch_optional(&mut *transaction).await?;
+            if eligible.is_some() && terminal_events_are_delivered_in_transaction(
+                &mut transaction, &request_id, self.can_drain_archive_events(),
+            ).await? {
+                timings.cursor_busy = true;
+                timings.enter(StatsWriteStage::AckUpdate);
+                defer_notification = true;
+                continue;
+            }
+        }
+        break (pending_started, prepared, cursor_busy);
+        };
         if self.can_drain_deferred_terminal_events() {
-            let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
-            if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
+            let events_pending = !cursor_busy && !terminal_events_are_delivered_in_transaction(
+                &mut transaction, &request_id, self.can_drain_archive_events(),
+            ).await?;
+            if cursor_busy || events_pending {
                 timings.cursor_busy = cursor_busy;
-                timings.events_pending = !cursor_busy;
+                timings.events_pending = events_pending;
                 transaction.rollback().await?;
                 // Only a committed fact can cross the rollback boundary. A
                 // started duty still belongs to its original transaction.
