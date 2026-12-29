@@ -1,29 +1,27 @@
 import assert from 'node:assert/strict';
 import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createServer } from 'vite';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['typed-filter-models']);
 
 test('request filters find older astra routes, accept historical names, and preview saved conditions on mobile', { timeout: 60_000 }, async (t) => {
   if (!existsSync(chromium.executablePath())) {
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for filter model contracts');
     t.skip('Chromium is not installed'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ headless: true });
-  try {
+  const launch = chromium.launch({ headless: true });
+  t.after(() => launch.then(browser => browser.close(), () => {}));
+  await Promise.all([getOrigin(), launch]).then(async ([origin, browser]) => {
     for (const locale of ['en', 'zh-CN']) {
       const page = await browser.newPage({ viewport: { width: 320, height: 900 } });
       setFixtureTimeouts(page, 8_000);
       const errors: string[] = [];
       page.on('pageerror', (error) => errors.push(error.message));
       await page.addInitScript((value) => localStorage.setItem('mtc-locale', value), locale);
-      const url = `http://127.0.0.1:${address.port}/e2e/fixtures/typed-filter-models.html`;
+      const url = `${origin}/e2e/fixtures/typed-filter-models.html`;
       await page.goto(url);
       const open = () => page.locator('.typed-filter-actions button').first().click();
       await open();
@@ -79,18 +77,7 @@ test('request filters find older astra routes, accept historical names, and prev
       await page.locator('.typed-filter-dialog').waitFor({ state: 'detached' });
       const contains = JSON.parse(await page.locator('#applied-filter').innerText()).conditions[0];
       assert.equal(contains.operator, 'contains'); assert.equal(contains.value.value, 'astra');
-      await page.goto(`${url}?catalogError=1`);
-      await open();
-      await model.fill('gpt-6-astra');
-      await page.locator('.shared-model-popover [role="alert"]').waitFor();
-      assert.equal(await model.inputValue(), 'gpt-6-astra');
-      await model.press('Escape');
-      await apply.click();
-      await page.locator('.typed-filter-dialog').waitFor({ state: 'detached' });
-      assert.equal(JSON.parse(await page.locator('#applied-filter').innerText()).conditions[0].value.value, 'gpt-6-astra');
-      // Shared quick-range controls: a preset replaces only the time row and
-      // all time drops it, while every other condition stays as entered.
-      await page.goto(url);
+      // Keep the saved model condition on the same page while changing only the range.
       await open();
       await page.getByRole('button', { name: locale === 'en' ? 'Last 7 days' : '最近 7 天', exact: true }).click();
       assert.equal(await page.locator('.typed-filter-row').count(), 2, 'a quick range adds one time row beside the model row');
@@ -115,6 +102,7 @@ test('request filters find older astra routes, accept historical names, and prev
       assert.equal(ranged.conditions.filter((condition: { field: string }) => condition.field === 'created_at').length, 1, 'repeated quick ranges never stack time rows');
       assert.equal(ranged.conditions[0].operator, 'between');
       assert.equal(ranged.conditions[1].field, 'model');
+      assert.deepEqual(ranged.conditions[1], contains);
       await open();
       await page.getByRole('button', { name: locale === 'en' ? 'Last 30 days' : '最近 30 天', exact: true }).click();
       assert.equal(await page.locator('.typed-filter-row').count(), 2, 'choosing another range replaces the existing time row');
@@ -125,8 +113,18 @@ test('request filters find older astra routes, accept historical names, and prev
       const openEnded = JSON.parse(await page.locator('#applied-filter').innerText());
       assert.equal(openEnded.conditions.some((condition: { field: string }) => condition.field === 'created_at'), false);
       assert.equal(openEnded.conditions[0].field, 'model');
+      assert.deepEqual(openEnded.conditions[0], contains);
+      await page.goto(`${url}?catalogError=1`);
+      await open();
+      await model.fill('gpt-6-astra');
+      await page.locator('.shared-model-popover [role="alert"]').waitFor();
+      assert.equal(await model.inputValue(), 'gpt-6-astra');
+      await model.press('Escape');
+      await apply.click();
+      await page.locator('.typed-filter-dialog').waitFor({ state: 'detached' });
+      assert.equal(JSON.parse(await page.locator('#applied-filter').innerText()).conditions[0].value.value, 'gpt-6-astra');
       assert.deepEqual(errors, []);
       await page.close();
     }
-  } finally { await browser.close(); await server.close(); }
+  });
 });

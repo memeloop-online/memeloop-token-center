@@ -39,6 +39,7 @@ const tenant = 'drilldown-tenant';
 const now = Date.UTC(2026, 8, 8, 12, 0, 0);
 const bucketStart = now - 3_600_000;
 const usageSessions = new URLSearchParams(location.search).has('usage-sessions');
+let pendingFirstRead = new URLSearchParams(location.search).has('pending-first-read');
 const requestSession = new URLSearchParams(location.search).has('request-session');
 const threadSession = new URLSearchParams(location.search).has('thread');
 const explicitThread = '12345678-1234-4123-8123-123456789AbC';
@@ -190,6 +191,11 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (url.searchParams.has('content_cursor')) return new Response(JSON.stringify({ manifest_revision: '1', instance_id: 'checklist-answer', part_index: 0, field: 'text', format: 'text', byte_offset: 0,
       text: 'The checklist is ready for review.', next_cursor: null, complete: true }) + '\n', { headers: { 'content-type': 'application/x-ndjson' } });
     if (url.searchParams.has('atom_cursor')) return json({ role: 'assistant', parts: [{ kind: 'text', text: 'The checklist is ready for review.' }] });
+    if (pendingFirstRead) {
+      pendingFirstRead = false;
+      return json({ status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+        coverage: { observed_terminal: true, projection_state: 'partial', gaps: ['semantic_publication_pending'], omissions: [] } });
+    }
     return json({ status: 'published', manifest_revision: '1',
       coverage: { observed_terminal: true, projection_state: 'complete', gaps: [], omissions: [] },
       instances: [{ instance_id: 'checklist-answer', request_id: url.pathname.split('/').at(-2), branch_id: null,

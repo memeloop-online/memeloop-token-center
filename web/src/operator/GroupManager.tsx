@@ -1,4 +1,4 @@
-import { Field, Input, Notice } from '../design-system';
+import { Button, Field, Input, Notice, Select } from '../design-system';
 import { useConfirmDialog } from '../useConfirmDialog';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
@@ -8,6 +8,7 @@ import type { GroupKind, GroupView, ModelRouteView } from '../types';
 import { MultiCombobox, type ComboboxOption } from './MultiCombobox';
 import { strategyAccounts } from './groupStrategyResources';
 import { GroupStrategyEditor } from './GroupStrategyEditor';
+import type { SharedRouteAccount } from './sharedRouteAccounts';
 
 const paths: Record<GroupKind, string> = {
   provider: 'provider-groups',
@@ -58,6 +59,37 @@ export function useGroups(kind: GroupKind, token: string, tenant: string) {
   return { groups, error, loading, complete, load };
 }
 
+interface SharedAccountAction {
+  choices: SharedRouteAccount[];
+  disabled: boolean;
+  onCreate: (choice: SharedRouteAccount, groupId: string) => void;
+}
+
+function SharedAccountPicker({ action, group, busy, members }: {
+  action: SharedAccountAction; group: GroupView; busy: boolean; members: ComboboxOption[];
+}) {
+  const { t } = useI18n();
+  const [value, setValue] = useState('');
+  const keyOf = (choice: SharedRouteAccount) => `${choice.routeId}:${choice.accountId}`;
+  const { choices } = action;
+  const only = choices.length === 1;
+  const choice = only ? choices[0] : choices.find(item => keyOf(item) === value);
+  const saved = new Set(group.member_ids);
+  const membersChanged = members.length !== saved.size || members.some(item => !saved.has(item.value));
+  const disabled = busy || action.disabled || membersChanged;
+  return <div className="shared-route-account">
+    {only ? <span>{choice?.label}</span> : <Field label={t('groups.route.sharedChoice')}>
+      <Select value={choice ? value : ''} disabled={disabled} onChange={event => setValue(event.target.value)}>
+        <option value="">{t('common.select')}</option>
+        {choices.map(item => <option key={keyOf(item)} value={keyOf(item)}>{item.label}</option>)}
+      </Select>
+    </Field>}
+    {membersChanged && <small className="field-hint">{t('groups.route.saveMembersFirst')}</small>}
+    <Button type="button" appearance="secondary" disabled={disabled || !choice}
+      onClick={() => { if (choice) action.onCreate(choice, group.id); }}>{t('groups.route.addSingle')}</Button>
+  </div>;
+}
+
 interface GroupManagerProps {
   kind: GroupKind;
   token: string;
@@ -69,10 +101,11 @@ interface GroupManagerProps {
   providerGroups?: GroupView[];
   accountsComplete?: boolean;
   routesComplete?: boolean;
+  sharedAccount?: SharedAccountAction;
   onChanged: () => Promise<void>;
 }
 
-export function GroupManager({ kind, token, tenant, groups, resources, accounts = resources, routes = [], providerGroups = [], accountsComplete = true, routesComplete = true, onChanged }: GroupManagerProps) {
+export function GroupManager({ kind, token, tenant, groups, resources, accounts = resources, routes = [], providerGroups = [], accountsComplete = true, routesComplete = true, sharedAccount, onChanged }: GroupManagerProps) {
   const { locale, t } = useI18n();
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, kind]);
   const [selectedId, setSelectedId] = useState('');
@@ -184,6 +217,8 @@ export function GroupManager({ kind, token, tenant, groups, resources, accounts 
             return () => { setSavedGroups(current => { const next = { ...current }; delete next[selected.id]; return next; }); setSelectedId(''); };
           }, t('groups.deleted', { name: selected.name }));
         }}>{t('common.remove')}</button></div>
+        {kind === 'route' && selected.tenant_external_id === tenant && sharedAccount && sharedAccount.choices.length > 0 &&
+          <SharedAccountPicker key={selected.id} action={sharedAccount} group={selected} busy={busy} members={memberDraft} />}
         {kind !== 'credential' && <GroupStrategyEditor key={`${token}\0${tenant}\0${kind}\0${selected.id}`} kind={kind} token={token} tenant={tenant} group={selected} accounts={strategyAccounts(selected, kind, accounts, routes, providerGroups)} resourcesComplete={accountsComplete && (kind === 'provider' || routesComplete)} onChanged={onChanged} onSaved={rememberSaved} />}
       </div>}
     </div>}

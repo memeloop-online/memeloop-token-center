@@ -15,7 +15,7 @@ pub struct CasArchiveObject {
 }
 
 impl CasArchiveObject {
-    pub(super) fn validate_tenant(&self, tenant_id: Uuid) -> Result<(), AppError> {
+    pub(crate) fn validate_tenant(&self, tenant_id: Uuid) -> Result<(), AppError> {
         let compressed = self.object_locator.ends_with(super::compressed::SUFFIX);
         if path::tenant_cas_location(tenant_id, &self.blake3_digest, compressed)?
             != super::routing::split(&self.object_locator)?

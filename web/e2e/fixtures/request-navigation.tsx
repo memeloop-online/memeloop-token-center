@@ -23,7 +23,7 @@ declare global {
       detailHeld: boolean;
       streamOpen: boolean;
       emit: (kind: 'started' | 'finished') => void;
-      releaseQuery: () => void;
+      releaseQuery: (sessionCases?: boolean) => void;
       releaseDetail: () => void;
     };
   }
@@ -89,12 +89,32 @@ window.requestNavigationFixture = {
     const event = streamEvent(kind);
     streamController.enqueue(encoder.encode(`id: ${event.event_id}\nevent: request.${event.event_kind}\ndata: ${JSON.stringify(event)}\n\n`));
   },
-  releaseQuery() {
+  releaseQuery(sessionCases) {
     const held = heldQueries.find((entry) => entry.active);
     if (!held) throw new Error('no held query to release');
     held.active = false;
     window.requestNavigationFixture.queryHeld = heldQueries.some((entry) => entry.active);
-    held.resolve(Response.json({ requests: [restRow], next_cursor: null }));
+    const owner = { tenant_external_id: 'fixture-tenant', key_id: 'fixture-key', key_alias: 'Fixture', principal_external_id: 'tester' };
+    const linked = { ...restRow, credential_identity: owner };
+    const terminal = { ...linked, session_context: { ...confirmedContext, session_name: null },
+      operational_terminal: { completed_at: 2_800, stage: null, financial_state: 'applied' } };
+    held.resolve(Response.json({ requests: sessionCases ? [
+      linked,
+      { ...terminal, request_id: 'repeated', model: 'repeat' },
+      { ...terminal, request_id: 'other-key', model: 'other', credential_identity: { ...owner, key_id: 'second-key' } },
+      { ...linked, request_id: 'foreign', model: 'foreign', credential_identity: { ...owner, tenant_external_id: 'elsewhere' } },
+      { ...linked, request_id: 'missing', model: 'missing', session_context: null },
+      { ...linked, request_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', model: 'multi-segment',
+        session_context: { ...confirmedContext, session_name: '跨段对话', session_id: '11111111-1111-4111-8111-111111111111',
+          captured: { thread_id: '12345678-1234-4123-8123-123456789AbC', source: 'header:thread-id' } } },
+      ...['pending-link', 'cache-only', 'unknown-source', 'contradiction'].map(model => ({
+        ...linked, request_id: model, model, session_context: { ...unlinkedContext, captured: {
+          thread_id: '12345678-1234-4123-8123-123456789AbC',
+          source: model === 'cache-only' ? 'body:prompt_cache_key' : model === 'unknown-source' ? null : 'body:metadata.thread_id',
+          declared_id: model === 'contradiction' ? 'another-identity' : null,
+        } },
+      })),
+    ] : [restRow], next_cursor: null }));
   },
   releaseDetail() {
     if (!detailResolve) throw new Error('no held detail to release');
@@ -104,6 +124,14 @@ window.requestNavigationFixture = {
     resolve();
   },
 };
+
+window.addEventListener('terminal-burst', () => {
+  for (const [request_id, key_id] of [['other-key', 'second-key'], ['repeated', 'fixture-key']]) {
+    const event = { ...streamEvent('finished'), request_id, key_id, model: request_id, event_id: `finish-${request_id}`,
+      session_context: { ...confirmedContext, session_name: null } };
+    streamController!.enqueue(encoder.encode(`id: ${event.event_id}\nevent: request.finished\ndata: ${JSON.stringify(event)}\n\n`));
+  }
+});
 
 window.fetch = async (input, init) => {
   const url = new URL(String(input), location.origin);

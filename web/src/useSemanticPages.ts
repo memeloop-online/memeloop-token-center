@@ -12,6 +12,7 @@ export function useSemanticPages(loader: SemanticViewLoader, request: string) {
   const scrolls = useRef<{ window: number; viewport: number }[]>([]);
   const currentPosition = useRef(0);
   const active = useRef<AbortController | null>(null);
+  const retriedPending = useRef(false);
   const scope = useRef({ loader, request });
   const revision = useRef<string | null>(null);
   const read = useCallback(async (cursor?: string, target = 0, refresh = false, signal?: AbortSignal) => {
@@ -43,11 +44,22 @@ export function useSemanticPages(loader: SemanticViewLoader, request: string) {
   }, [loader, request]);
   useEffect(() => {
     scope.current = { loader, request }; revision.current = null;
+    retriedPending.current = false;
     history.current = [undefined]; scrolls.current = []; currentPosition.current = 0; setPage(undefined); setPosition(0);
     if (request) void read(undefined, 0, true);
     return () => active.current?.abort();
   }, [loader, request, read]);
   const visible = scope.current.loader === loader && scope.current.request === request ? page : undefined;
+  useEffect(() => {
+    if (visible?.status !== 'pending' || loading || error || position !== 0 || retriedPending.current) return;
+    const initial = active.current;
+    const timer = setTimeout(() => {
+      if (initial !== active.current || initial?.signal.aborted) return;
+      retriedPending.current = true;
+      void read(undefined, 0, true);
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [visible, loading, error, position, read]);
   return {
     page: visible, error, loading, host,
     refresh: () => read(undefined, 0, true),

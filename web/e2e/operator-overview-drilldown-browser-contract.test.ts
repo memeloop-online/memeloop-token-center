@@ -199,7 +199,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'session detail fits the viewport');
     };
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?usage-sessions=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?usage-sessions=1&pending-first-read=1`);
     await page.getByRole('tab', { name: 'Dimensions', exact: true }).click();
     await page.getByRole('button', { name: 'Sessions', exact: true }).click();
     await page.getByRole('button', { name: /Unlinked requests · Codex credential/ }).click();
@@ -230,7 +230,14 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     const focusedCalls = await page.evaluate(() => window.overviewDrilldownFixture.calls);
     assert.equal(focusedCalls.some(call => call === 'POST /internal/v1/sessions/summaries'), true, 'known identity uses the summary endpoint');
     assert.equal(focusedCalls.some(call => call.includes('/sessions?') && call.includes('q=')), false, 'exact focus never waits for a name-search list');
+    const pending = page.getByText('The archive is still being prepared. Try again later.', { exact: true });
+    await pending.waitFor();
     await readyDetail();
+    assert.equal(await pending.count(), 0);
+    const reads = await page.evaluate(() => window.overviewDrilldownFixture.calls.filter(call =>
+      call.startsWith('GET ') && call.includes('/semantic-view') && !call.includes('cursor=')));
+    assert.equal(reads.length, 2, 'one pending read, then one automatic refresh');
+    assert.equal(reads[0], reads[1], 'refresh reads the same request and scope');
     await page.screenshot({ path: join(evidence, 'real-session-detail-mobile.png'), fullPage: true });
     await page.setViewportSize({ width: 1440, height: 900 });
     await readyDetail();
@@ -296,6 +303,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.getByRole('button', { name: 'Back to originating request', exact: true }).click();
     await trendCanvas.waitFor();
     await page.waitForFunction(() => window.overviewDrilldownFixture.route === 'overview'
+      && document.activeElement?.getAttribute('data-open-session') === '00000000-0000-4000-8000-000000000002'
       && document.activeElement?.textContent === 'Named Codex conversation');
     const restoredScroll = await page.evaluate(() => window.scrollY);
     assert.ok(Math.abs(restoredScroll - requestScroll) <= 1, JSON.stringify({ requestScroll, restoredScroll }));

@@ -306,7 +306,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
         </Disclosure>
       </div>
       <div aria-busy={loading || refreshing}>
-        {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} currency={credentialView.currency} credentialAlias={credentialView.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
+        {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} sessionAccess={{ token: credential, self: credentialView }} currency={credentialView.currency} credentialAlias={credentialView.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
       </div>
       {hasOlder && <div className="load-more"><Button appearance="secondary" type="button" disabled={loading} onClick={() => void fetchPage(appliedFilters.current, 'append')}>{loading ? t('common.loading') : t('traffic.loadOlder')}</Button></div>}
     </article>

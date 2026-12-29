@@ -11,7 +11,7 @@ import { useI18n } from '../../i18n';
 import { useSessionParentLabel } from '../sessionTasks';
 import { unnamedSessionName } from '../../sessionTitles';
 import { credentialDisplayName } from '../../identityPresentation';
-import type { RequestDetail, RequestEvent, RequestListResponse, RequestView, TypedFilterAst, UpstreamAccount } from '../../types';
+import type { RequestDetail, RequestEvent, RequestListCursor, RequestListResponse, RequestView, TypedFilterAst, UpstreamAccount } from '../../types';
 import { requestThreadOrigin } from '../../sessionThread.js';
 import { RequestEgressDetails } from '../RequestEgressDetails';
 import type { SessionStreamState } from '../SessionMonitor';
@@ -337,6 +337,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     for (const requestId of reconciledOperationalEvents.current.keys()) {
       if (!visibleIds.has(requestId)) reconciledOperationalEvents.current.delete(requestId);
     }
+    const targets = new Map<string, { event: RequestEvent; createdAt: number }>();
     for (const request of requestsRef.current) {
       const event = liveEventsRef.current.get(request.request_id);
       const reconciled = reconciledOperationalEvents.current.get(request.request_id);
@@ -345,32 +346,64 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
       if (!request.operational_terminal
         || !event || (event.event_kind !== 'finished' && event.event_kind !== 'projected' && !retainedTerminal)
         || reconciled?.eventId === event.event_id || (reconciled !== undefined && event.event_at < reconciled.eventAt)) continue;
-      void api<RequestDetail>(`/internal/v1/requests/${request.request_id}${queryForTenant(tenant)}`, token, { signal: controller.signal })
-        .then(next => {
-          const latest = scope.current;
-          if (controller.signal.aborted || paused.current || loadingRef.current || sequence.current !== requestSequence
-            || latest.token !== currentScope.token || latest.tenant !== currentScope.tenant || latest.filters !== currentScope.filters
-            || next.request_id !== request.request_id || !next.operational_terminal) return;
-          reconciledOperationalEvents.current.set(request.request_id, { eventId: event.event_id, eventAt: event.event_at });
-          setRequests(current => current.map(row => {
-            if (row.request_id !== request.request_id) return row;
-            // Financial finality does not imply that late transport/session
-            // observations have already reached the list snapshot.
-            if (row.operational_terminal?.financial_state === 'applied') {
-              const observed = mergeRequestObservations(next, row);
-              return { ...row, egress: observed.egress, session_context: observed.session_context };
-            }
-            const hydrated = mergeRequestObservations(next, row);
-            const retained = liveEventsRef.current.get(row.request_id);
-            return retained ? requestViewFromEvent(retained, hydrated) ?? hydrated : hydrated;
-          }));
-        })
-        .catch(reason => {
-          if (controller.signal.aborted) return;
-          errorSource.current = 'refresh';
-          setError(apiDiagnosticMessage(reason, t('common.requestFailed'), diagnosticLabels));
-        });
+      targets.set(request.request_id, { event, createdAt: request.created_at });
     }
+    function accept(rows: RequestView[]) {
+      const latest = scope.current;
+      if (controller.signal.aborted || paused.current || loadingRef.current || sequence.current !== requestSequence
+        || latest.token !== currentScope.token || latest.tenant !== currentScope.tenant || latest.filters !== currentScope.filters) return;
+      const updates = new Map<string, RequestView>();
+      for (const next of rows) {
+        const target = targets.get(next.request_id);
+        if (!target || target.createdAt !== next.created_at || !next.operational_terminal) continue;
+        targets.delete(next.request_id);
+        updates.set(next.request_id, next);
+        reconciledOperationalEvents.current.set(next.request_id, { eventId: target.event.event_id, eventAt: target.event.event_at });
+      }
+      if (updates.size) setRequests(current => current.map(row => {
+        const next = updates.get(row.request_id);
+        if (!next) return row;
+        const hydrated = mergeRequestObservations(next, row);
+        // Financial finality does not imply that late transport/session
+        // observations have already reached the list snapshot.
+        if (row.operational_terminal?.financial_state === 'applied') {
+          return { ...row, egress: hydrated.egress, session_context: hydrated.session_context };
+        }
+        const retained = liveEventsRef.current.get(row.request_id);
+        return retained ? requestViewFromEvent(retained, hydrated) ?? hydrated : hydrated;
+      }));
+    }
+    async function reconcile() {
+      const signal = controller.signal;
+      if (targets.size === 1) {
+        const [id] = targets.keys();
+        accept([await api<RequestDetail>(`/internal/v1/requests/${id}${queryForTenant(tenant)}`, token, { signal })]);
+        return;
+      }
+      // A burst reads list projections, never N complete request bodies. Bound
+      // the scan by the already loaded window; absent rows stay unreconciled.
+      const times = Array.from(targets.values(), target => target.createdAt);
+      const ast: TypedFilterAst = { logical_operator: 'and', conditions: [{
+        field: 'created_at', operator: 'between', value: { type: 'timestamp', value: Math.min(...times) },
+        upper: { type: 'timestamp', value: Math.max(...times) },
+      }] };
+      let cursor: RequestListCursor | undefined;
+      for (let remaining = visibleIds.size; remaining > 0 && targets.size && !signal.aborted;) {
+        const body = typedRequestQueryBody(tenant, ast, cursor);
+        const page = await api<RequestListResponse>('/internal/v1/requests/query', token, {
+          method: 'POST', signal, body: JSON.stringify(body),
+        });
+        accept(page.requests);
+        if (!page.next_cursor) break;
+        cursor = page.next_cursor;
+        remaining -= body.limit;
+      }
+    }
+    if (targets.size) void reconcile().catch(reason => {
+      if (controller.signal.aborted) return;
+      errorSource.current = 'refresh';
+      setError(apiDiagnosticMessage(reason, t('common.requestFailed'), diagnosticLabels));
+    });
     return () => {
       controller.abort();
       if (operationalAbort.current === controller) operationalAbort.current = null;
@@ -542,7 +575,7 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
     </section>}
     {requests.length > 0 && <p className="request-metrics-scope">{locale === 'zh-CN' ? '统计范围是当前已加载的请求。背景图按接收时间展示这些记录。' : 'These figures cover the requests loaded on this page. Background charts group them by reception time.'}</p>}
     <LoadingProgress active={loading && requests.length > 0} label={t('common.loading')} />
-    {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} upstreamNames={new Map(upstreams.map((account) => [account.id, account.name]))} onSelect={(request) => void onSelect(request)} onOpenSession={onOpenSession} />}
+    {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} sessionAccess={{ token, tenant }} upstreamNames={new Map(upstreams.map((account) => [account.id, account.name]))} onSelect={(request) => void onSelect(request)} onOpenSession={onOpenSession} />}
     {hasOlder && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('traffic.loadOlder')}</Button></div>}
   </article>;
 }

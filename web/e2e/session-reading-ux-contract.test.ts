@@ -78,6 +78,12 @@ test('explicit-thread usage is scoped to one key and never adds cache to inclusi
   assert.throws(() => checkedThreadUsage([usage], 'owner', 'other'));
   assert.throws(() => checkedThreadUsage([usage, usage], 'owner', 'thread'));
   assert.throws(() => checkedThreadUsage([{ ...usage, observed_requests: 0 }], 'owner', 'thread'));
+  const partial = { ...usage, observed_requests: 17, failed_unknown_requests: 5 };
+  assert.equal(threadTokens(checkedThreadUsage([partial], 'owner', 'thread')!), 50_231);
+  for (const invalid of [-1, 0.5, 6, Number.NaN]) {
+    assert.throws(() => checkedThreadUsage([{ ...partial, failed_unknown_requests: invalid }], 'owner', 'thread'));
+  }
+  assert.throws(() => checkedThreadUsage([{ ...usage, requests: 13 }], 'owner', 'thread'));
   assert.equal(threadTokens(checkedThreadUsage([{ ...usage, requests: 0, last_activity_at: null }], 'owner', 'thread')!), undefined);
   assert.equal(threadTokens({ ...usage, requests: 0 }), undefined);
   assert.equal(threadTokens({ ...usage, input_tokens: Number.MAX_SAFE_INTEGER }), undefined);

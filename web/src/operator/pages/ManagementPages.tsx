@@ -34,6 +34,7 @@ import { ResourceBoundary } from '../ResourceBoundary';
 import { ManagedModelSync } from '../ManagedModelSync';
 import type { CatalogRouteAction } from '../managedModelSync';
 import { consumeRouteDraftPrefill, consumeRouteFocus, storeCatalogRouteAction } from '../routePrefill';
+import { sharedRouteAccounts, type SharedRouteAccount } from '../sharedRouteAccounts';
 import { providerDisplayName } from '../providerDisplayName';
 import { ProviderAccountStatus, providerAccountStatus } from '../providerAccountStatus';
 import { accountDetailFromList, accountEditorFromList, isPendingApiKey, quotaCapabilityFor } from '../providerAccountState';
@@ -1105,6 +1106,13 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
 
 const RouteFlow = lazy(() => import('../RouteFlow'));
 
+function singleAccountDraft({ accountId, upstreamModel, protocol }: Pick<SharedRouteAccount, 'accountId' | 'upstreamModel' | 'protocol'>, publicModel: string, groupId?: string): RouteDraft {
+  return {
+    ...emptyRouteDraft, upstream_account_id: accountId, upstream_account_ids: [accountId],
+    upstream_model: upstreamModel, public_model: publicModel, protocol, route_group_ids: groupId ? [groupId] : [],
+  };
+}
+
 function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, providers, catalogReady = false, catalogLoading = false, catalogError = '', onRetryCatalog, renderModelRouteActions }: {
   token: string; tenant: string; writeTenant?: string; upstreams: UpstreamAccount[]; providers: ProviderType[];
   catalogReady?: boolean; catalogLoading?: boolean; catalogError?: string; onRetryCatalog?: () => void;
@@ -1125,6 +1133,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const providerGroups = useGroups('provider', token, writeTenant);
   const routeGroups = useGroups('route', token, writeTenant);
   const [form, setForm] = useState<RouteDraft>(emptyRouteDraft);
+  const [sharedSource, setSharedSource] = useState<{ name: string; revision: number }>();
   const [formCatalog, setFormCatalog] = useState({ valid: false, allowCustom: false });
   const [editing, setEditing] = useState<ModelRouteView>();
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
@@ -1199,6 +1208,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setEditing(undefined); setWorkspaceOpen(false); setEditForm(emptyRouteDraft); setEditCatalog({ valid: false, allowCustom: false });
     setBusy(''); setMessage(''); setError(''); setModelSearch(''); focusedRoute.current = '';
     prefillAttemptedScope.current = '';
+    setSharedSource(undefined);
     const scope = `${token}\0${tenant}\0${writeTenant}`;
     if (focusConsumedScope.current !== scope) {
       focusConsumedScope.current = scope;
@@ -1218,7 +1228,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       && account.status === 'active');
     const prefillProvider = providers.find((provider) => provider.id === prefillAccount?.driver);
     if (!prefill || !prefillAccount || !prefillProvider?.protocols.includes(prefill.protocol)) return;
-    setForm({ ...emptyRouteDraft, upstream_account_id: prefill.accountId, upstream_account_ids: [prefill.accountId], upstream_model: prefill.upstreamModel, public_model: prefill.publicModel, protocol: prefill.protocol });
+    setForm(singleAccountDraft(prefill, prefill.publicModel));
     setWorkspaceOpen(true); setCredentialsRequested(true); setMessage(t('routes.prefilled'));
   }, [catalogReady, token, tenant, writeTenant, upstreams, providers, editing, workspaceOpen, t]);
   const search = useDeferredValue(modelSearch.trim().toLocaleLowerCase(locale));
@@ -1321,7 +1331,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     try {
       await api('/internal/v1/model-routes', token, { method: 'POST', body: JSON.stringify({ ...routeRequest(form, formCatalog.allowCustom), tenant_external_id: writeTenant }) });
       if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || scopeRef.current.writeTenant !== writeTenant) return;
-      setForm(emptyRouteDraft); setFormCatalog({ valid: false, allowCustom: false }); setWorkspaceOpen(false);
+      setForm(emptyRouteDraft); setSharedSource(undefined); setFormCatalog({ valid: false, allowCustom: false }); setWorkspaceOpen(false);
       await Promise.all([load(), routeGroups.load()]);
       if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && scopeRef.current.writeTenant === writeTenant) setMessage(t('routes.created'));
     } catch (reason) {
@@ -1347,11 +1357,26 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     finally { setBusy(''); }
   };
   const accountCatalogComplete = catalogReady && !catalogLoading && !catalogError;
+  const sharedChoices = useMemo(() => routesComplete && routeGroups.complete && routeGroups.groups.length && accountCatalogComplete
+    ? sharedRouteAccounts(writeTenant, manageableRoutes, scopedUpstreams, providers) : [],
+  [routesComplete, routeGroups.complete, routeGroups.groups.length, accountCatalogComplete, writeTenant, manageableRoutes, scopedUpstreams, providers]);
+  const beginSingleAccount = async (choice: SharedRouteAccount, groupId: string) => {
+    if (busy || workspaceOpen || !writeTenant) return;
+    if (form !== emptyRouteDraft && !await confirm(t('groups.route.replaceDraft'))) return;
+    // A previously closed journey keeps its picker mounted. A fresh draft must
+    // verify this account's catalog without borrowing any previous consent.
+    setSharedSource(previous => ({ name: choice.sourceName, revision: (previous?.revision ?? 0) + 1 }));
+    setForm(singleAccountDraft(choice, '', groupId));
+    setFormCatalog({ valid: false, allowCustom: false });
+    setError(''); setMessage(''); setCredentialsRequested(true); setWorkspaceOpen(true);
+  };
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} /><LoadingProgress active={catalogLoading || routesLoading} label={t('common.loading')} level="section" />
     {routeListError && <Notice action={<Button appearance="secondary" type="button" disabled={routesLoading} onClick={() => void load()}>{t('common.retry')}</Button>}>{routeListError}</Notice>}
     {catalogError && <Notice action={onRetryCatalog && <Button appearance="secondary" type="button" onClick={onRetryCatalog}>{t('common.retry')}</Button>}>{catalogError}</Notice>}<section className="routing-group-managers">
     <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} accountsComplete={accountCatalogComplete} onChanged={providerGroups.load} />
-    <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} accountsComplete={accountCatalogComplete} routesComplete={routesComplete && providerGroups.complete} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
+    <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} accountsComplete={accountCatalogComplete} routesComplete={routesComplete && providerGroups.complete}
+      sharedAccount={{ choices: sharedChoices, disabled: Boolean(busy) || workspaceOpen, onCreate: beginSingleAccount }}
+      onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>
   {writeTenant && <div>
     <Button aria-expanded={showFlow} onClick={() => { setShowFlow(!showFlow); setCredentialsRequested(true); }}>{t('routes.flow')}</Button>
@@ -1374,7 +1399,8 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     <CreateJourney title={editing ? t('routes.editTitle', { model: editing.public_model }) : t('routes.createTitle')} description={t('routes.description')} open={workspaceOpen} busy={Boolean(busy)} onOpenChange={(open) => { setWorkspaceOpen(open); if (!open) setEditing(undefined); }} onOpen={() => { setCredentialsRequested(true); setMessage(''); }}>
       {message && workspaceOpen && <div className="notice success" role="status">{message}</div>}
       {(error || providerGroups.error || routeGroups.error || credentialError) && <Notice>{error || providerGroups.error || routeGroups.error || credentialError}</Notice>}
-      <RouteFields key={editing?.id ?? 'create'} token={token} tenant={writeTenant} draft={activeDraft} priorityPeers={priorityPeers} existingSelection={Boolean(editing)} upstreams={scopedUpstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups} credentials={credentials} onChange={editing ? setEditForm : setForm} onCatalogValidity={(valid, allowCustom) => editing ? setEditCatalog({ valid, allowCustom }) : setFormCatalog({ valid, allowCustom })} />
+      {!editing && sharedSource && <p className="field-hint" role="note">{t('groups.route.singleHint', { name: sharedSource.name })}</p>}
+      <RouteFields key={editing?.id ?? `create-${sharedSource?.revision ?? 0}`} token={token} tenant={writeTenant} draft={activeDraft} priorityPeers={priorityPeers} existingSelection={Boolean(editing)} upstreams={scopedUpstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups} credentials={credentials} onChange={editing ? setEditForm : setForm} onCatalogValidity={(valid, allowCustom) => editing ? setEditCatalog({ valid, allowCustom }) : setFormCatalog({ valid, allowCustom })} />
       <div className="journey-actions"><p>{t('routes.description')}</p><Button appearance="primary" type="button" disabled={Boolean(busy) || !canSubmit(editing ? editForm : form, editing ? editCatalog.valid : formCatalog.valid)} onClick={() => void (editing ? saveEdit() : createRoute())}>{t(editing ? 'common.save' : 'routes.create')}</Button></div>
     </CreateJourney>
   </section></>;

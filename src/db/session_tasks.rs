@@ -2,6 +2,17 @@ use super::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) enum ThreadTenant {
+    Authenticated(Uuid),
+    Managed(String),
+}
+
+impl From<Uuid> for ThreadTenant {
+    fn from(id: Uuid) -> Self {
+        Self::Authenticated(id)
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -156,7 +167,7 @@ impl Database {
 
     pub(crate) async fn resolve_session_threads(
         &self,
-        tenant: Uuid,
+        tenant: impl Into<ThreadTenant>,
         key: Option<Uuid>,
         threads: &[String],
         usage_only: bool,
@@ -175,10 +186,48 @@ impl Database {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        if usage_only && let Some(client) = self.history_reader().await? {
+        // A saturated observer may wait indefinitely even for the mode lookup.
+        // Charge both lookups and the original scoped SELECT to one deadline.
+        let deadline = (usage_only
+            && key.is_some()
+            && threads.len() == 1
+            && matches!(self.backend, DatabaseBackend::PostgreSql))
+        .then(|| tokio::time::Instant::now() + Duration::from_millis(4_500));
+        let lookup = async {
+            let tenant = match tenant.into() {
+                ThreadTenant::Authenticated(id) => id,
+                ThreadTenant::Managed(external) => self.session_task_tenant(&external).await?,
+            };
+            let reader = if usage_only {
+                self.history_reader().await?
+            } else {
+                None
+            };
+            Ok::<_, AppError>((tenant, reader))
+        };
+        let (tenant, reader) = if let Some(end) = deadline {
+            tokio::time::timeout_at(end, lookup)
+                .await
+                .map_err(|_| AppError::Overloaded)??
+        } else {
+            lookup.await?
+        };
+        if let Some(client) = reader {
             let usage = client.thread_usage(tenant, key, &threads).await?;
             return Ok(json!({"sessions": [], "thread_usage": usage}));
         }
+        // A scoped deadline implies exactly one key and one thread. Queue
+        // before building the statement, never while holding a connection.
+        let admission = if let Some((end, key)) = deadline.zip(key) {
+            let scope = self.pool.scoped_threads.enter(tenant, key, threads[0])?;
+            let slot = tokio::time::timeout_at(end, self.pool.long_read.acquire())
+                .await
+                .map_err(|_| AppError::Overloaded)?
+                .map_err(|_| AppError::Overloaded)?;
+            Some((slot, scope))
+        } else {
+            None
+        };
         let mut rows = Vec::new();
         for batch in threads.chunks(100) {
             let first_thread = if usage_only { 7 } else { 3 };
@@ -229,8 +278,17 @@ impl Database {
             for thread in batch {
                 query = query.bind(thread.as_str());
             }
-            rows.extend(query.fetch_all(&self.pool).await?);
+            if let Some(end) = deadline {
+                rows.extend(
+                    tokio::time::timeout_at(end, query.fetch_all(&self.pool))
+                        .await
+                        .map_err(|_| AppError::Overloaded)??,
+                );
+            } else {
+                rows.extend(query.fetch_all(&self.pool).await?);
+            }
         }
+        drop(admission);
         if usage_only {
             let mut usage = Vec::with_capacity(rows.len());
             for row in rows {
@@ -239,6 +297,7 @@ impl Database {
                     key_id: parse_uuid(row.try_get("key_id")?)?,
                     clusters: row.try_get("clusters")?,
                     observed_requests: row.try_get("observed_requests")?,
+                    failed_unknown_requests: row.try_get("failed_unknown_requests")?,
                     last_activity_at: row.try_get("last_activity_at")?,
                     requests: row.try_get("requests")?,
                     input_tokens: row.try_get("input_tokens")?,

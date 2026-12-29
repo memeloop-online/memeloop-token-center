@@ -1,21 +1,18 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, type Browser, type Page } from 'playwright';
-import { createServer } from 'vite';
 import { checkAnalyticsTimezone } from './analytics-timezone.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['analytics-interaction', 'analytics-timezone']);
 
 test('analytics browser behavior', { timeout: 60000 }, async context => {
   const executablePath=process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH??chromium.executablePath();
   if(!existsSync(executablePath)){if(process.env.MTC_REQUIRE_BROWSER==='1')throw new Error('Chromium required');return context.skip('Chromium required');}
-  const server=await createServer({root:fileURLToPath(new URL('..',import.meta.url)),configFile:false,logLevel:'silent',server:{host:'127.0.0.1',port:0}});
-  context.after(() => server.close());
-  await server.listen();
-  const address=server.httpServer!.address();assert.ok(address&&typeof address!=='string');
+  const origin = await getOrigin();
   const browser=await chromium.launch({executablePath,headless:true});
   context.after(() => browser.close());
-  const origin = `http://127.0.0.1:${address.port}`;
   await context.test('analytics background exposes actual indexed buckets through pointer, keyboard and touch',
     { timeout: 30000 }, () => checkAnalyticsInteraction(browser, `${origin}/e2e/fixtures/analytics-interaction.html`));
   await context.test('UTC bucket epochs display in the browser zone while local day queries keep their real boundaries',

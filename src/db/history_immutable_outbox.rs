@@ -210,7 +210,7 @@ async fn optional_native_envelope(
     };
     let egress =
         Database::history_egress_from_rows(history_identity.request_id, &captured_rows["egress"])?;
-    let (payload, archive) =
+    let (payload, archive, failed_unknown) =
         Database::history_native_views_in_transaction(transaction, &history_identity, &egress)
             .await?;
     let payload_json = serde_json::to_value(&payload)
@@ -267,7 +267,10 @@ async fn optional_native_envelope(
         } else {
             None
         };
-    let read_model = serde_json::json!({"archive":archive,"fact":fact,"upstream_name":upstream_name,"execution":execution,"structure":structure,"egress_attempts":egress,"transport_diagnostics":transport});
+    let mut read_model = serde_json::json!({"archive":archive,"fact":fact,"upstream_name":upstream_name,"execution":execution,"structure":structure,"egress_attempts":egress,"transport_diagnostics":transport});
+    if failed_unknown {
+        read_model["failed_unknown"] = Value::Bool(true);
+    }
     let envelope = serde_json::json!({
         "version": 1, "source": "native", "revision": revision,
         "tenant_id": tenant, "key_id": key, "request_id": request_id,
@@ -854,10 +857,15 @@ async fn insert_envelope_in_transaction(
     revision: i64,
     envelope: &Value,
 ) -> Result<(), AppError> {
-    capture_identity_in_transaction(transaction, identity, revision).await?;
+    let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+    if !postgres {
+        capture_identity_in_transaction(transaction, identity, revision).await?;
+    }
+    // Native writers can already hold the request row. Freeze before taking
+    // the identity lock and submit both writes in one PostgreSQL command.
     let frozen = serde_json::to_string(envelope)
         .map_err(|_| AppError::storage("history_envelope_serialization"))?;
-    let changed = sqlx::query(sqlx::AssertSqlSafe(immutable_envelope_insert_sql()))
+    let changed = sqlx::query(sqlx::AssertSqlSafe(immutable_envelope_insert_sql(postgres)))
         .bind(revision)
         .bind(&identity.source)
         .bind(identity.request_id.to_string())
@@ -868,13 +876,45 @@ async fn insert_envelope_in_transaction(
         .execute(&mut **transaction)
         .await?;
     if changed.rows_affected() == 0 {
+        // Zero can also mean the UPSERT rejected a different owner. Its
+        // conflict row stays locked even when the WHERE predicate was false.
+        // Check that owner before looking up (or locking) any revision.
+        if postgres
+            && sqlx::query(
+                "SELECT 1 FROM request_history_identities WHERE source=$1 AND request_id=$2
+                 AND tenant_id=$3 AND key_id=$4 AND created_at=$5 AND head_revision >= $6",
+            )
+            .bind(&identity.source)
+            .bind(identity.request_id.to_string())
+            .bind(identity.tenant_id.to_string())
+            .bind(identity.key_id.to_string())
+            .bind(identity.created_at)
+            .bind(revision)
+            .fetch_optional(&mut **transaction)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::storage("history_identity_changed"));
+        }
         verify_envelope_retry(transaction, identity, revision, &frozen).await?;
     }
     Ok(())
 }
 
-fn immutable_envelope_insert_sql() -> String {
-    immutable_envelope_insert_from("VALUES ($1,$2,$3,$4,$5,$6,$7)")
+fn immutable_envelope_insert_sql(postgres: bool) -> &'static str {
+    use std::sync::LazyLock;
+    static POSTGRES: LazyLock<String> = LazyLock::new(|| {
+        let owner = identity_upsert_sql("VALUES ($2,$3,$4,$5,$6,$1)");
+        // The head may already be newer. Freeze the input revision, never
+        // the head, and keep RETURNING internal (no snapshot DataRow).
+        let insert = immutable_envelope_insert_from(
+            "SELECT $1,$2,$3,$4,$5,$6,$7 WHERE EXISTS (SELECT FROM owned)",
+        );
+        format!("WITH owned AS ( {owner} RETURNING 1 ) {insert}")
+    });
+    static SQLITE: LazyLock<String> =
+        LazyLock::new(|| immutable_envelope_insert_from("VALUES ($1,$2,$3,$4,$5,$6,$7)"));
+    if postgres { &POSTGRES } else { &SQLITE }
 }
 
 fn immutable_envelope_insert_from(rows: &str) -> String {

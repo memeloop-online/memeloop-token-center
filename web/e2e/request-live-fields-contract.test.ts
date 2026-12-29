@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mergeLiveRequestEvents, mergeRefreshedRequestPage, requestViewFromEvent } from '../src/operator/traffic/requestTraffic.js';
+import { mergeLiveRequestEvents, mergeRefreshedRequestPage, mergeRequestObservations, requestViewFromEvent } from '../src/operator/traffic/requestTraffic.js';
+import { confirmedThreadId } from '../src/sessionThreadIdentity.js';
 import { coalesceRequestEvent } from '../src/operator/traffic/requestRefresh.js';
 import type { RequestEvent, RequestView } from '../src/types.js';
 
@@ -24,6 +25,39 @@ const recorded: RequestView = {
     task_kind: 'task', agent_id: 'agent', semantics_source: 'declared',
   },
 };
+
+test('late thread evidence enriches only the same request, owner and association', () => {
+  const captured = { source: 'header:thread-id', thread_id: '12345678-1234-4123-8123-123456789AbC',
+    client_session_id: null, parent_thread_id: null, declared_id: null };
+  for (const context of [recorded.session_context!, { ...recorded.session_context!, session_id: null, association: 'unlinked' as const }]) {
+    const prior = { ...recorded, session_context: context };
+    const late = { ...event, created_at: prior.created_at, session_context: { ...context, captured } };
+    const enriched = requestViewFromEvent(late, prior)!;
+    assert.deepEqual(enriched.session_context?.captured, captured);
+    assert.equal(enriched.session_context?.session_id, context.session_id);
+    assert.deepEqual(requestViewFromEvent(event, enriched)?.session_context?.captured, captured);
+    for (const other of [
+      { ...late, request_id: 'another' }, { ...late, created_at: 101 }, { ...late, key_id: 'another' },
+      { ...late, credential_identity: { ...recorded.credential_identity!, tenant_external_id: 'other' } },
+      { ...late, session_context: { ...late.session_context, session_id: 'other' } },
+      ...[null, 'body:prompt_cache_key', 'compatibility_session_header'].map(source => ({
+        ...late, session_context: { ...context, captured: { ...captured, source } },
+      })),
+    ]) assert.equal(requestViewFromEvent(other, prior)?.session_context?.captured, undefined);
+    const competing = { ...late, session_context: { ...context, captured: { ...captured, thread_id: captured.thread_id.toLowerCase() } } };
+    assert.equal(requestViewFromEvent(competing, enriched)?.session_context?.captured, null, 'conflicting raw thread IDs cannot authorize a lookup');
+    // RequestsPage hydrates from REST, then immediately reapplies the retained SSE event.
+    const hydrated = mergeRequestObservations({ ...prior, session_context: competing.session_context }, enriched);
+    const replayed = requestViewFromEvent(late, hydrated)!;
+    const [refreshed] = mergeRefreshedRequestPage([replayed], { requests: [enriched], next_cursor: null });
+    const confirmed = mergeRequestObservations({ ...recorded, session_context: { ...recorded.session_context!, captured } }, refreshed);
+    for (const row of [hydrated, replayed, refreshed, confirmed, requestViewFromEvent(late, confirmed)!]) {
+      assert.equal(row.session_context?.captured, null);
+      assert.equal(confirmedThreadId(row, captured.thread_id), undefined, 'a replay or fallback cannot resolve a recorded conflict');
+    }
+    assert.equal(confirmed.session_context?.session_id, recorded.session_context!.session_id);
+  }
+});
 
 test('sparse SSE preserves REST exit and confirmed session metadata through terminal updates', () => {
   const egress: NonNullable<RequestView['egress']> = {

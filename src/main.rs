@@ -16,6 +16,8 @@ use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+mod request_archive_copy;
+
 #[global_allocator]
 #[cfg(not(target_env = "msvc"))]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -110,6 +112,29 @@ enum Command {
         /// Authorize the reaper only for the verified old request attempt.
         #[arg(long, conflicts_with = "deliver_history")]
         retire_staging_attempt: Option<uuid::Uuid>,
+    },
+    /// Read-only check of one acknowledged request copy. Never deliver, bind or retire.
+    VerifyRequestArchiveCopy {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        manifest_sha256: String,
+        #[arg(long)]
+        request_id: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_revision: i64,
+    },
+    /// Execute one reviewed stage in order (1–64 exact copies, at most 1 MiB).
+    RecoverRequestArchiveCopyBatch {
+        /// JSON {stage, items: [{manifest: original JSON string, manifest_sha256, retire_staging_attempt?}]}.
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        /// SHA-256 of the exact reviewed batch bytes, including the stage.
+        #[arg(long)]
+        manifest_sha256: String,
+        /// Must match the reviewed stage. No binding, scanning or automatic retries.
+        #[arg(long, value_enum)]
+        stage: request_archive_copy::Stage,
     },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
@@ -261,8 +286,39 @@ fn read_event_manifest(
     serde_json::from_slice(&bytes).map_err(|_| "terminal_event_manifest_invalid")
 }
 
+fn read_request_archive_copy(
+    manifest: &std::path::Path,
+    digest: &str,
+) -> Result<memeloop_token_center::db::ExactRequestArchiveCopy, &'static str> {
+    let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
+    request_archive_copy::decode(&bytes, digest)
+}
+
+fn verification_exit(verified: bool) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({"read_only": true, "request_copy_verified": verified})
+    );
+    if verified {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().nth(1).as_deref()
+                    == Some(std::ffi::OsStr::new("verify-request-archive-copy")) =>
+        {
+            // Clap diagnostics can include the supplied value.
+            return verification_exit(false);
+        }
+        Err(error) => error.exit(),
+    };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if matches!(
         &cli.command,
@@ -352,6 +408,21 @@ fn gateway_glibc_default_respects_overrides_and_restarts_only_once() {
 
 #[tokio::main]
 async fn run_main(cli: Cli) -> ExitCode {
+    if matches!(&cli.command, Command::VerifyRequestArchiveCopy { .. }) {
+        // No diagnostic subscriber: even verbose transport logs can identify
+        // the target, object paths or request. Emit exactly one boolean result.
+        return verification_exit(run(cli).await.is_ok());
+    }
+    // Reserve stdout for flushed, per-item JSONL receipts only.
+    if matches!(&cli.command, Command::RecoverRequestArchiveCopyBatch { .. }) {
+        return match run(cli).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                eprintln!("{code}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
@@ -505,6 +576,25 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 serde_json::json!({ "claimed": claimed, "projected": projected })
             );
         }
+        Command::VerifyRequestArchiveCopy {
+            manifest,
+            manifest_sha256,
+            request_id,
+            expected_revision,
+        } => {
+            let exact = read_request_archive_copy(&manifest, &manifest_sha256)?;
+            if !memeloop_token_center::archive_reaper::verify_request_copy_read_only(
+                config,
+                &exact,
+                request_id,
+                expected_revision,
+            )
+            .await
+            .map_err(|_| "request_copy_verification_failed")?
+            {
+                return Err("request_copy_not_verified");
+            }
+        }
         Command::RecoverRequestArchiveCopy {
             manifest,
             manifest_sha256,
@@ -512,52 +602,35 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             project_session,
             retire_staging_attempt,
         } => {
-            use sha2::{Digest, Sha256};
-            let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
-            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
-                return Err("session_body_manifest_digest_mismatch");
-            }
-            let exact =
-                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
+            let exact = read_request_archive_copy(&manifest, &manifest_sha256)?;
             let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
-            if project_session {
-                let projected = db
-                    .project_exact_request_copy(&exact)
-                    .await
-                    .map_err(|_| "exact_request_archive_session_failed")?;
-                println!(
-                    "{}",
-                    serde_json::json!({"request_session_readable": projected})
-                );
-            } else if let Some(attempt) = retire_staging_attempt {
-                let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
-                    "reviewed-request-copy",
-                )
-                .map_err(|_| "invalid_cleanup_owner")?;
-                let reaper =
-                    memeloop_token_center::archive_reaper::ArchiveReaper::new(db, archive, owner);
-                let cleanup = reaper
-                    .reap_reviewed_request_copy(&exact, attempt)
-                    .await
-                    .map_err(|_| "exact_request_archive_retirement_failed")?;
-                println!("{}", serde_json::json!({"cleanup": cleanup}));
+            let stage = if project_session {
+                request_archive_copy::Stage::ProjectSession
             } else if deliver_history {
-                let acknowledged = worker::deliver_exact_request_archive_copy(&db, &exact)
-                    .await
-                    .map_err(|_| "exact_request_archive_history_delivery_failed")?;
-                println!(
-                    "{}",
-                    serde_json::json!({"history_acknowledged": acknowledged})
-                );
+                request_archive_copy::Stage::DeliverHistory
+            } else if retire_staging_attempt.is_some() {
+                request_archive_copy::Stage::RetireStagingAttempt
             } else {
                 let bound = db
                     .bind_exact_request_archive_copy(&exact)
                     .await
                     .map_err(|_| "exact_request_archive_binding_failed")?;
                 println!("{}", serde_json::json!({"request_bound": bound}));
-            }
+                return Ok(());
+            };
+            let (result, _) =
+                request_archive_copy::execute(&db, &archive, &exact, stage, retire_staging_attempt)
+                    .await?;
+            println!("{result}");
+        }
+        Command::RecoverRequestArchiveCopyBatch {
+            manifest,
+            manifest_sha256,
+            stage,
+        } => {
+            request_archive_copy::batch(&config, &manifest, &manifest_sha256, stage).await?;
         }
         Command::ActivateExistingSessionArchive {
             manifest,
@@ -1138,6 +1211,50 @@ mod lifecycle_tests {
         assert_eq!(process.await.unwrap(), Ok(()));
         assert_eq!(ordinary_stopped.load(Ordering::SeqCst), 1);
         assert_eq!(saved.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn request_copy_verification_is_pinned_and_cannot_select_recovery() {
+        let args = [
+            "mtc",
+            "verify-request-archive-copy",
+            "--manifest",
+            "copy.json",
+            "--manifest-sha256",
+            "digest",
+            "--request-id",
+            "501746f7-3501-4566-b2bf-d7be33ea30bd",
+            "--expected-revision",
+            "7",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::VerifyRequestArchiveCopy {
+                expected_revision: 7,
+                ..
+            }
+        ));
+        for index in [2, 4, 6, 8] {
+            let mut missing = args.to_vec();
+            missing.drain(index..index + 2);
+            assert!(Cli::try_parse_from(missing).is_err());
+        }
+        for extra in [
+            &["--deliver-history"][..],
+            &["--project-session"][..],
+            &["--retire-staging-attempt", args[7]][..],
+            &["--stage", "deliver-history"][..],
+        ] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).is_err());
+        }
+        let mut zero = args;
+        zero[9] = "0";
+        assert!(Cli::try_parse_from(zero).is_err());
+        let manifest = tempfile::NamedTempFile::new().unwrap();
+        assert!(matches!(
+            read_request_archive_copy(manifest.path(), &"0".repeat(64)),
+            Err("session_body_manifest_digest_mismatch")
+        ));
     }
 
     #[test]

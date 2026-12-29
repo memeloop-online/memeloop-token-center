@@ -1,7 +1,7 @@
 import type { ModelRouteView, ProviderType, UpstreamAccount } from '../types.js';
 
 /** Adjacent reversed identifiers determine the shortest unique suffix in O(n log n). */
-function identitySuffixes(ids: string[]) {
+export function identitySuffixes(ids: string[]) {
   const ordered = [...new Set(ids)].map(id => ({ id, reversed: [...id].reverse().join('') })).sort((a, b) => a.reversed < b.reversed ? -1 : a.reversed > b.reversed ? 1 : 0);
   const result = new Map<string, string>();
   for (let index = 0; index < ordered.length; index++) {

@@ -43,18 +43,26 @@ pub(super) fn observed_thread(
     struct ObservedSource {
         mtc_session_identity_source: String,
     }
-    let id = explicit_id.filter(|id| !id.is_empty())?;
+    let id = explicit_id?;
     let source: ObservedSource = serde_json::from_str(labels_json?).ok()?;
-    let source = source.mtc_session_identity_source;
-    crate::conversation::THREAD_ID_SOURCES
-        .contains(&source.as_str())
-        .then_some(CapturedRequestSessionIdentity {
+    CapturedRequestSessionIdentity::from_observation(id, source.mtc_session_identity_source)
+}
+
+impl CapturedRequestSessionIdentity {
+    /// A live observation and its immutable history projection expose the
+    /// same two fields. Never forward the rest of the execution labels.
+    pub(crate) fn from_observation(id: String, source: String) -> Option<Self> {
+        if id.is_empty() || !crate::conversation::THREAD_ID_SOURCES.contains(&source.as_str()) {
+            return None;
+        }
+        Some(Self {
             thread_id: Some(id),
             source: Some(source),
             declared_id: None,
             client_session_id: None,
             parent_thread_id: None,
         })
+    }
 }
 
 #[cfg(test)]

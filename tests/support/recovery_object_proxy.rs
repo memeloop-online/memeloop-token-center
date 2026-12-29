@@ -48,6 +48,7 @@ struct ProxyState {
     client: reqwest::Client,
     faults: Mutex<Faults>,
     failed_puts: AtomicUsize,
+    failed_raw_put: tokio::sync::watch::Sender<Option<uuid::Uuid>>,
     counts: Mutex<HashMap<String, usize>>,
     timings: Mutex<HashMap<String, Vec<u64>>>,
     lose_put_ack: AtomicBool,
@@ -81,6 +82,7 @@ impl RecoveryObjectProxy {
                 .unwrap(),
             faults: Mutex::new(Faults::default()),
             failed_puts: AtomicUsize::new(0),
+            failed_raw_put: tokio::sync::watch::channel(None).0,
             counts: Mutex::default(),
             timings: Mutex::default(),
             lose_put_ack: AtomicBool::new(false),
@@ -106,6 +108,7 @@ impl RecoveryObjectProxy {
         let mut faults = self.state.faults.lock().unwrap();
         faults.puts.clear();
         faults.put_prefixes.clear();
+        self.state.failed_raw_put.send_replace(None);
         faults.observed_puts = None;
         faults.put_scopes.clear();
         for gate in faults.gets.values() {
@@ -159,8 +162,12 @@ async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Resp
         .entry(class.into())
         .or_default() += 1;
     let path = request.uri().path();
-    let (gate, fail_put) = {
+    let (gate, fail_put, raw_failure) = {
         let faults = state.faults.lock().unwrap();
+        let raw = faults
+            .put_prefixes
+            .iter()
+            .find_map(|prefix| path.strip_prefix(prefix.as_str()));
         (
             if request.method() == axum::http::Method::GET {
                 faults.gets.get(path).cloned()
@@ -175,13 +182,17 @@ async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Resp
             },
             request.method() == axum::http::Method::PUT
                 && (faults.puts.contains(path)
-                    || faults
-                        .put_prefixes
-                        .iter()
-                        .any(|prefix| path.starts_with(prefix))
+                    || raw.is_some()
                     || faults.put_scopes.iter().any(|(prefix, suffix)| {
                         path.starts_with(prefix) && path.ends_with(suffix)
                     })),
+            raw.and_then(|name| {
+                let (id, side) = name.split_once('/')?;
+                if !matches!(side, "request.json" | "response.json") {
+                    return None;
+                }
+                uuid::Uuid::parse_str(id).ok()
+            }),
         )
     };
     if let Some(gate) = gate {
@@ -195,11 +206,26 @@ async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Resp
         }
     }
     if fail_put {
-        state.failed_puts.fetch_add(1, Ordering::SeqCst);
-        return Response::builder()
+        if raw_failure.is_some() {
+            // A conditional create can retry a 503, but not necessarily an
+            // interrupted upload. Do not reject it with bytes still in flight.
+            use futures_util::StreamExt as _;
+            let mut body = request.into_body().into_data_stream();
+            while let Some(chunk) = body.next().await {
+                if chunk.is_err() {
+                    return Response::builder().status(400).body(Body::empty()).unwrap();
+                }
+            }
+        }
+        let response = Response::builder()
             .status(503)
             .body(Body::from("temporarily unavailable"))
             .unwrap();
+        state.failed_puts.fetch_add(1, Ordering::SeqCst);
+        if let Some(id) = raw_failure {
+            state.failed_raw_put.send_replace(Some(id));
+        }
+        return response;
     }
     let response_gate = {
         let faults = state.faults.lock().unwrap();

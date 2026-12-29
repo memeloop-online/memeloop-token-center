@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { ApiError } from './api.js';
 import { Button, Disclosure, Select } from './design-system';
 import { useI18n } from './i18n.js';
 import { SessionContextDisclosure, SessionUserText } from './SessionContextContent.js';
@@ -35,18 +36,31 @@ function RequestContext({ requestId, loader, hiddenUsers, onItems, contextAnswer
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
   const [response, setResponse] = useState<SessionResponseSummary>();
-  const [dialogue, setDialogue] = useState<SessionDialogueTurn[] | null | undefined>(preferDialogue && loader.dialogue ? undefined : null);
+  const [dialogue, setDialogue] = useState<SessionDialogueTurn[] | 'pending' | null | undefined>(preferDialogue && loader.dialogue ? undefined : null);
+  const [dialogueRetry, setDialogueRetry] = useState(0);
   useEffect(() => {
-    if (!preferDialogue || !loader.dialogue) { setDialogue(null); return; }
+    const read = loader.dialogue;
+    if (!preferDialogue || !read) { setDialogue(null); return; }
     const controller = new AbortController();
-    setDialogue(undefined);
-    void loader.dialogue(requestId, controller.signal).then((turns) => {
-      if (!controller.signal.aborted) setDialogue(turns);
-    }).catch(() => {
-      if (!controller.signal.aborted) setDialogue(null);
-    });
-    return () => controller.abort();
-  }, [loader, requestId, preferDialogue]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!dialogueRetry) setDialogue(undefined);
+    const load = async () => {
+      try {
+        const turns = await read(requestId, controller.signal);
+        if (!controller.signal.aborted) setDialogue(turns);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 409 && error.code === 'conflict'
+          && error.retryableReason === 'session_dialogue_pending') {
+          setDialogue('pending');
+          // Allow one projection handoff without polling a long backlog.
+          if (!dialogueRetry && !timer) timer = setTimeout(() => { void load(); }, 1000);
+        } else setDialogue(null);
+      }
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [loader, requestId, preferDialogue, dialogueRetry]);
   useEffect(() => {
     if (page) onItems?.(requestId, page.items);
   }, [page, requestId, onItems]);
@@ -88,7 +102,7 @@ function RequestContext({ requestId, loader, hiddenUsers, onItems, contextAnswer
   }, [page?.response, loader, requestId]);
   const items = page?.items ?? [];
   const waitingForDialogue = preferDialogue && Boolean(loader.dialogue) && dialogue === undefined;
-  const dialogueTurns = dialogue ?? [];
+  const dialogueTurns = Array.isArray(dialogue) ? dialogue : [];
   const dialogueReadable = dialogueTurns.some((turn) => turn.parts.some((part) => part.kind === 'tool_call' || part.kind === 'tool_result' || Boolean(part.text) || Boolean(part.media_type)));
   const users = items.filter((item) => item.role === 'user' && ['message', 'agent_message'].includes(item.kind) && !hiddenUsers?.has(item.node_id));
   const tools = items.filter((item) => !['message', 'agent_message'].includes(item.kind) || item.role === 'tool');
@@ -106,6 +120,10 @@ function RequestContext({ requestId, loader, hiddenUsers, onItems, contextAnswer
   flush();
   return <div aria-busy={loading || waitingForDialogue}>
     {(loading || waitingForDialogue) && <p role="status">{t('common.loading')}</p>}
+    {dialogue === 'pending' && <div role="status">
+      <p>{t('sessionReplay.archivePending')}</p>
+      <Button appearance="secondary" onClick={() => setDialogueRetry((value) => value + 1)}>{t('common.retry')}</Button>
+    </div>}
     {failed && <div role="status"><p>{t('sessionReplay.contentFailed')}</p><Button disabled={loading} onClick={() => setRetry((value) => value + 1)}>{t('common.retry')}</Button></div>}
     {page?.next_cursor && !failed && <Button appearance="secondary" disabled={loading} onClick={() => setCursor(page.next_cursor!)}>{t('sessionReplay.contextEarlier')}</Button>}
     {!waitingForDialogue && dialogueReadable && <>

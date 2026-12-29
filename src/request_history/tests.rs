@@ -92,7 +92,7 @@ async fn thread_usage_splits_only_at_the_encoded_http_limit() {
                     }
                     (StatusCode::OK, json!({
                 "explicit_session_id":first,"key_id":key,"clusters":1,"observed_requests":1,
-                "requests":1,"last_activity_at":1,"input_tokens":1,"output_tokens":0,
+                "requests":1,"failed_unknown_requests":"0","last_activity_at":1,"input_tokens":1,"output_tokens":0,
                 "cached_input_tokens":0,"cache_write_tokens":0
             }).to_string())
                 }
@@ -325,23 +325,28 @@ async fn request_history_real_services_acceptance_readonly_reader() {
     let thread = Uuid::new_v4().to_string();
     let cluster = Uuid::new_v4();
     snapshot.identity.request_id = Uuid::new_v4();
-    for (revision, state, completed, input, projected, count) in [
-        (1, "unknown", None, 0, 0, 0),
-        (2, "pending", None, 0, 0, 0),
-        (3, "applied", Some(2), 5, 0, 0),
-        (4, "applied", Some(2), 5, 5, 1),
-        (5, "applied", Some(2), 0, 0, 1),
+    for (revision, state, completed, input, projected, count, failed_unknown) in [
+        (1, "unknown", None, 0, 0, 0, 0), // legacy: no exact reason
+        (2, "unknown", None, 0, 0, 0, 1),
+        (3, "pending", None, 0, 0, 0, 0),
+        (4, "applied", Some(2), 5, 0, 0, 0),
+        (5, "applied", Some(2), 5, 5, 1, 0),
+        (6, "applied", Some(2), 0, 0, 1, 0),
     ] {
         snapshot.revision = revision;
         snapshot.payload = Some(json!({
             "session_context":{"session_id":cluster}, "input_tokens":input,
-            "completed_at":completed, "operational_terminal":{"financial_state":state},
+            "status_code":429, "completed_at":completed, "operational_terminal":{"financial_state":state},
         }));
         snapshot.read_model = json!({
             "structure":{"session_id":thread},
             "execution":{"source":"declared","labels":{"mtc_session_identity_source":"body:thread_id"}},
             "fact":{"settled_fact":true, "input_tokens":projected, "output_tokens":0, "cost_micros":0}
         });
+        if revision > 1 {
+            // Even a stale marker must not override the latest settlement.
+            snapshot.read_model["failed_unknown"] = json!(true);
+        }
         writer
             .append(std::slice::from_ref(&snapshot))
             .await
@@ -356,6 +361,7 @@ async fn request_history_real_services_acceptance_readonly_reader() {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].observed_requests, 1);
+        assert_eq!(rows[0].failed_unknown_requests, failed_unknown);
         assert_eq!(rows[0].requests, count);
         assert_eq!(rows[0].input_tokens, projected);
         assert_eq!(rows[0].last_activity_at, (count == 1).then_some(1));
@@ -381,6 +387,64 @@ async fn request_history_real_services_acceptance_readonly_reader() {
             .is_empty()
     );
     admin(format!("DROP USER {user}")).await;
+}
+
+#[test]
+fn legacy_list_restores_only_the_scoped_declared_thread() {
+    let mut snapshot = batchable_snapshot(3, 0);
+    let tenant = HistoryScope::Tenant(snapshot.identity.tenant_id);
+    let key = HistoryScope::Key {
+        tenant_id: snapshot.identity.tenant_id,
+        key_id: snapshot.identity.key_id,
+    };
+    let thread = Uuid::new_v4();
+    snapshot.payload = Some(json!({
+        "request_id": snapshot.identity.request_id, "created_at": snapshot.identity.created_at,
+        "credential_identity": {"key_id": snapshot.identity.key_id},
+        "session_context": {"association":"confirmed", "session_id":Uuid::new_v4(), "semantics_source":"declared"}
+    }));
+    snapshot.read_model = json!({
+        "structure":{"source":"client_protocol","session_id":thread},
+        "execution":{"source":"declared","labels":{"mtc_session_identity_source":"header:thread-id","mtc_client_session_id":"private"}},
+    });
+    let row = snapshot.clone().into_list_payload(&tenant).unwrap();
+    let own = snapshot.clone().into_list_payload(&key).unwrap();
+    assert_eq!(row["session_context"], own["session_context"]);
+    assert_eq!(
+        row["session_context"]["captured"]["thread_id"],
+        thread.to_string()
+    );
+    assert_eq!(
+        row["session_context"]["captured"]["source"],
+        "header:thread-id"
+    );
+    assert!(!row.to_string().contains("private"));
+    assert!(row["credential_identity"].is_object());
+    assert!(own["credential_identity"].is_null());
+
+    for (path, value) in [
+        ("/request_id", json!(Uuid::new_v4())),
+        ("/created_at", json!(4)),
+        ("/credential_identity/key_id", json!(Uuid::new_v4())),
+        ("/session_context/association", json!("unlinked")),
+    ] {
+        let mut other = snapshot.clone();
+        *other.payload.as_mut().unwrap().pointer_mut(path).unwrap() = value;
+        assert_eq!(other.clone().into_list_payload(&tenant), other.payload);
+    }
+    let mut captured = snapshot.clone();
+    captured.payload.as_mut().unwrap()["session_context"]["captured"] =
+        json!({"source":"compatibility_session_header"});
+    assert_eq!(
+        captured.clone().into_list_payload(&tenant),
+        captured.payload
+    );
+    snapshot.read_model["execution"]["labels"]["mtc_session_identity_source"] =
+        json!("body:prompt_cache_key");
+    assert_eq!(
+        snapshot.clone().into_list_payload(&tenant),
+        snapshot.payload
+    );
 }
 
 #[test]
@@ -431,6 +495,8 @@ fn latest_state_filters_follow_version_replacement_and_bind_values() {
     };
     let sql = query.list_sql().unwrap();
     assert!(sql.sql.contains("FINAL PREWHERE tenant_id"));
+    assert!(sql.sql.contains("AND source != 'event') WHERE deleted = 0"));
+    assert!(!query.latest().unwrap().sql.contains("source != 'event'"));
     assert!(sql.sql.contains(") WHERE deleted = 0 AND (model ="));
     assert!(!sql.sql.contains("OR 1=1"));
     assert!(sql.parameters.iter().any(|(_, value)| value == "x' OR 1=1"));

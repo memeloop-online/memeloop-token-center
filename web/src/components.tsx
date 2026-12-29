@@ -3,10 +3,12 @@ import { requestColumnFilter, requestColumnHint } from './requestTablePresentati
 import { siteIconUrl, siteName } from './siteBrand';
 import { TableColumnHeader } from './tables/TableColumnHeader';
 import { useTableRows, type TableColumn } from './tables/useTableRows';
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Popover, PopoverSurface, PopoverTrigger, PortalMountNodeProvider } from '@fluentui/react-components';
 import { CopyButton } from './CopyButton.js';
-import type { RequestView, StatsBucket } from './types.js';
+import type { KeyView, RequestView, StatsBucket } from './types.js';
+import type { RequestHistoryAnchor } from './RequestHistory.js';
+import { confirmedThreadId } from './sessionThreadIdentity.js';
 import { useI18n } from './i18n.js';
 import { formatCurrency, formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatMetricNumber, formatMilliseconds, formatNumber } from './format.js';
 import { useAnchoredPopover } from './useAnchoredPopover.js';
@@ -288,11 +290,15 @@ export function RequestDiagnostics({
 }
 
 const requestTableKey = (request: RequestView) => request.request_id;
+const RequestHistory = lazy(() => import('./RequestHistory.js'));
+type SessionAccess = { token: string; tenant: string }
+  | { token: string; self: KeyView };
 
 export function RequestTable({
   requests,
   onSelect,
   onOpenSession,
+  sessionAccess,
   currency,
   credentialAlias,
   upstreamNames,
@@ -300,16 +306,27 @@ export function RequestTable({
   requests: RequestView[];
   onSelect?: (request: RequestView) => void;
   onOpenSession?: (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => void;
+  sessionAccess?: SessionAccess;
   currency?: string;
   credentialAlias?: string;
   upstreamNames?: ReadonlyMap<string, string>;
 }) {
   const { locale, t } = useI18n();
-  const showsSession = requests.some((request) => request.session_context !== undefined);
+  const showsSession = Boolean(sessionAccess) || requests.some(request => request.session_context !== undefined);
+  const self = sessionAccess && 'self' in sessionAccess ? sessionAccess.self : undefined;
+  const operator = sessionAccess && 'tenant' in sessionAccess ? sessionAccess : undefined;
+  const scope = useMemo(() => ({}), [sessionAccess?.token, operator?.tenant, self?.key_id, self?.tenant_external_id, self?.credential_generation]);
+  const [history, setHistory] = useState<{ scope: typeof scope; anchor: RequestHistoryAnchor }>();
+  const sessionContext = (request: RequestView) => {
+    const owner = request.credential_identity;
+    if (owner && (self || (operator && owner.tenant_external_id !== operator.tenant))) return;
+    return request.session_context;
+  };
   const sessionTitle = (request: RequestView) => {
+    const context = sessionContext(request);
     const sessionCredential = request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined;
-    return request.session_context?.association === 'confirmed'
-      ? request.session_context.session_name?.trim() || unnamedSessionName(t, locale, request.created_at, sessionCredential)
+    return context?.association === 'confirmed'
+      ? context.session_name?.trim() || unnamedSessionName(t, locale, request.created_at, sessionCredential)
       : t('sessions.unlinkedRequests');
   };
   const columns = useMemo<TableColumn<RequestView>[]>(() => [
@@ -320,7 +337,7 @@ export function RequestTable({
     { id: 'cost', label: t('request.cost'), value: request => requestIsPending(request) || requestCostCopy(request, locale).unknown ? null : Number(requestDisplayedCost(request)) },
     ...(showsSession ? [{ id: 'session', label: t('request.session'), value: sessionTitle,
       search: (request: RequestView) => {
-        const context = request.session_context;
+        const context = sessionContext(request);
         return [sessionTitle(request), context?.association === 'confirmed' ? context.session_id : null, context?.captured?.thread_id,
           context?.captured?.declared_id, context?.captured?.client_session_id].filter(Boolean).join(' ');
       },
@@ -328,7 +345,7 @@ export function RequestTable({
     { id: 'status', label: t('request.status'), value: request => request.status_code },
     { id: 'duration', label: t('request.duration'), value: request => request.duration_ms },
     { id: 'tps', label: 'TPS', value: request => generationRequestOutputTps(request) },
-  ], [t, locale, credentialAlias, showsSession]);
+  ], [t, locale, credentialAlias, showsSession, scope]);
   const table = useTableRows(requests, columns, requestTableKey, locale);
   const filterHintId = useId();
   if (!requests.length) return <div className="empty">{t('common.noRequests')}</div>;
@@ -347,11 +364,17 @@ export function RequestTable({
           hint={column.id === 'tps' ? copy.tpsHint : undefined} />)}{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
         <WindowedTableBody rows={table.values} rowKey={requestTableKey} columnCount={columns.length + Number(Boolean(onSelect))}>
           {(request) => {
-            const context = request.session_context;
+            const context = sessionContext(request);
             const sessionCredential = request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined;
             const sessionLabel = sessionTitle(request);
             const contextualSession = context?.association === 'confirmed' && !context.session_name?.trim();
             const sessionDisplay = contextualSession ? unnamedSessionName(t, locale, request.created_at, sessionCredential, true) : sessionLabel;
+            const keyId = self?.key_id ?? request.credential_identity?.key_id;
+            const sessionId = context?.association === 'confirmed' ? context.session_id : undefined;
+            const threadId = sessionAccess && keyId && (self || operator?.tenant) && context?.captured?.source && context.captured.thread_id
+              && (sessionId || (context?.association === 'unlinked' && context.session_id == null))
+              ? confirmedThreadId(request) : undefined;
+            const displayId = threadId ?? sessionId;
             const sessionMeta = [context?.task_kind, context?.agent_id].filter(Boolean).join(' · ');
             const currencyForRequest = recordedCurrency(request, currency);
             const technicalSummary = [
@@ -382,12 +405,23 @@ export function RequestTable({
               <td className="request-cost-cell" data-label={t('request.cost')}><DetailTooltip content={pending ? copy.pendingUsage : costCopy.unknown ? costCopy.hint : `${cost.title ?? cost.text} ${costCopy.hint}`}><span className="request-value-info" tabIndex={0} aria-label={costCopy.unknown ? costCopy.label : undefined}>{pending ? cost.text : costCopy.unknown ? '—' : cost.text}</span></DetailTooltip></td>
               {showsSession && <td className="request-session-cell" data-label={t('request.session')}>
                 {!context
-                  ? '—'
+                  ? sessionAccess ? <span className="muted">{t('request.sessionUnavailable')}</span> : '—'
                   : context.association === 'confirmed'
-                    ? context.session_id && onOpenSession
-                      ? <DetailTooltip content={sessionLabel}><button type="button" className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
+                    ? context.session_id && onOpenSession && (!sessionAccess || keyId)
+                      ? <DetailTooltip content={sessionLabel}><button type="button" data-open-session={context.session_id} className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
                       : <DetailTooltip content={sessionLabel}><span className={`request-session-name${contextualSession ? ' request-session-context' : ''}`} tabIndex={0}>{sessionDisplay}</span></DetailTooltip>
                     : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
+                {sessionAccess && keyId && displayId && <>
+                  <small className="request-session-identity">
+                    {t(threadId ? 'sessions.thread' : 'sessions.logicalSession')} · <DetailTooltip content={displayId}>
+                      <code tabIndex={0} title={displayId}>{displayId.length > 12 ? `…${displayId.slice(-8)}` : displayId}</code>
+                    </DetailTooltip>
+                  </small>
+                  <button type="button" className="table-link request-session-history" onClick={() => setHistory({ scope,
+                    anchor: sessionId ? { keyId, sessionId, threadId, request_id: request.request_id, created_at: request.created_at, model: request.model }
+                      : { keyId, threadId: displayId, created_at: request.created_at },
+                  })}>{t(sessionId ? 'request.sessionHistory' : 'sessions.threadShow')}</button>
+                </>}
                 {sessionMeta && <RequestSessionMetadata value={sessionMeta} />}
               </td>}
               <td className="request-status-cell" data-label={t('request.status')}><RequestStatus request={request} /></td>
@@ -400,6 +434,12 @@ export function RequestTable({
       </table>
       {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
+    {sessionAccess && history?.scope === scope && <DrawerFrame title={t('request.sessionHistory')}
+      eyebrow={history.anchor.threadId ?? history.anchor.sessionId ?? ''} onClose={() => setHistory(undefined)}>
+      <Suspense fallback={<div role="status">{t('common.loading')}</div>}>
+        <RequestHistory anchor={history.anchor} token={sessionAccess.token} tenant={operator?.tenant} />
+      </Suspense>
+    </DrawerFrame>}
     </>
   );
 }

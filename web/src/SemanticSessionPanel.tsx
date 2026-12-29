@@ -90,6 +90,7 @@ export function SemanticSessionPanel({ detail, loader: source, initialRequestId 
     {!visiblePage && <p role={error ? 'alert' : 'status'}>{error ? String(error.message) : loading
       ? (zh ? '正在读取会话记录…' : 'Loading conversation record…')
       : (zh ? '尚未读取会话记录。' : 'Conversation record has not been read.')}</p>}
+    {visiblePage?.status === 'pending' && <p role="status">{t('sessionReplay.archivePending')}</p>}
     {visiblePage && <SemanticConversationViewer revision={revision} coverage={visiblePage.coverage}
       readOnlyMessage={zh ? '此视图只读' : 'This view is read-only'}
       incompleteMessage={zh ? '语义记录尚未完整发布。' : 'The semantic record is not fully published.'}

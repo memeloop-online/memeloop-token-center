@@ -22,7 +22,10 @@ const request = (request_id: string, created_at: number, model = request_id) => 
   request_id, created_at, completed_at: created_at + 1, protocol: 'openai', model, status_code: 200, duration_ms: 1,
   input_tokens: 1, output_tokens: 1, cost: '0', error_code: null, currency: 'USD', archive_state: 'complete', usage_basis: 'provider_reported',
 });
-const firstPage = Array.from({ length: 50 }, (_, index) => request(`second-${String(index).padStart(2, '0')}`, 1_000 - index));
+const firstPage = Array.from({ length: 50 }, (_, index) => ({
+  ...request(`second-${String(index).padStart(2, '0')}`, 1_000 - index),
+  ...(index === 0 ? { session_context: { association: 'confirmed', session_id: 'self-linked', session_name: 'Linked' } } : {}),
+}));
 
 function deferredRoute() {
   let resolve!: (route: Route) => void;
@@ -37,6 +40,7 @@ async function verifySelfThread(page: import('playwright').Page) {
   const bodies: string[] = [];
   const violations: string[] = [];
   const pages: string[] = [];
+  let usageReads = 0;
   await page.route('**/internal/**', route => { violations.push('management request'); return route.abort(); });
   await page.route('**/self/v1/**', route => {
     const request = route.request();
@@ -46,9 +50,16 @@ async function verifySelfThread(page: import('playwright').Page) {
       if (request.method() !== 'POST' || url.search || request.postData() !== JSON.stringify({ explicit_session_ids: [threadId] })) {
         violations.push('unexpected resolve parameters');
       }
+      usageReads++;
+      if (usageReads <= 2) return route.fulfill({ status: usageReads === 1 ? 504 : 503, json: {} });
+      const allUnknown = usageReads === 4;
       return route.fulfill({ json: { sessions: [], thread_usage: [{
-        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 2, requests: 1,
-        input_tokens: 42, output_tokens: 12, cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000,
+        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: usageReads === 3 ? 3 : 2,
+        ...(allUnknown
+          ? { requests: 0, failed_unknown_requests: 2, input_tokens: 0, output_tokens: 0,
+            cached_input_tokens: 0, cache_write_tokens: 0, last_activity_at: null }
+          : { requests: 1, failed_unknown_requests: 1, input_tokens: 42, output_tokens: 12,
+            cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000 }),
       }] } });
     }
     if (url.pathname === '/self/v1/sessions/history') {
@@ -77,19 +88,53 @@ async function verifySelfThread(page: import('playwright').Page) {
     page.getByRole('button', { name: 'Look up thread ID', exact: true }).click(),
   ]);
   await region.getByText(/^Requests listed: 1\./).waitFor();
-  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
-  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('The thread usage query timed out.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Metered tokens for the whole thread:/).count(), 0);
   await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
   await region.getByText(/^Requests listed: 2\./).waitFor();
   const query = `?explicit_session_id=${threadId}&limit=100`;
   assert.deepEqual(pages, [query, `${query}&before_created_at=1000&before_id=${latest.request_id}`]);
-  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.equal(await region.getByText(/^Request history and session totals are out of sync/).count(), 0);
   assert.deepEqual(bodies, [semanticPath(latest)], 'paging only loads the index, not other request bodies');
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
     region.getByRole('button', { name: 'Previous request', exact: true }).click(),
   ]);
   assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  const retryUsage = region.getByRole('button', { name: 'Retry usage', exact: true });
+  await retryUsage.click();
+  await region.getByText('Could not load thread usage.', { exact: true }).waitFor();
+  await retryUsage.click();
+  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  await region.getByText('2 MTC sessions · Linked: 3 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('Failed requests with unknown usage: 1. Excluded from the total.', { exact: true }).waitFor();
+  await region.getByText('Other requests not yet counted: 1.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.equal(usageReads, 3);
+  assert.equal(pages.length, 2);
+  assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  assert.equal(await region.locator('.session-detail select').inputValue(), older.request_id);
+  const refreshThread = region.getByRole('button', { name: 'Refresh thread', exact: true });
+  await refreshThread.click();
+  await region.getByText('Failed requests with unknown usage: 2. Excluded from the total.', { exact: true }).waitFor();
+  await region.getByText('Thread usage is unavailable. This does not mean zero usage.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Metered tokens for the whole thread:/).count(), 0);
+  assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(latest)),
+    refreshThread.click(),
+  ]);
+  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).count(), 0);
+  await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
+  await region.getByText(/^Requests listed: 2\./).waitFor();
+  assert.equal(await region.getByText(/^Request history and session totals are out of sync/).count(), 0);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
+    region.getByRole('button', { name: 'Previous request', exact: true }).click(),
+  ]);
   await page.evaluate(path => {
     const original = window.fetch;
     window.fetch = async (input, init) => {
@@ -120,6 +165,8 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
   let historyRefresh = false;
   await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
+    const sessionReads: string[] = [];
+    await page.route('**/internal/**', route => { sessionReads.push('unexpected operator read'); return route.abort(); });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.route('**/self/v1/**', async route => {
       const url = new URL(route.request().url());
@@ -128,6 +175,11 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       if (url.pathname.endsWith('/key')) return route.fulfill({ json: first ? key('First credential', 1) : key('Second credential', 2) });
       if (url.pathname.endsWith('/stats')) return route.fulfill({ json: stats(first ? 'key-first credential' : 'key-second credential') });
       if (url.pathname.endsWith('/sessions')) return route.fulfill({ json: { generated_at: 1, sessions: [], next_cursor: null } });
+      if (url.pathname.endsWith('/semantic-view')) {
+        sessionReads.push(authorization === 'Bearer second' ? url.pathname + url.search : 'wrong credential');
+        return route.fulfill({ json: { status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+          coverage: { observed_terminal: false, projection_state: 'pending', gaps: [], omissions: [] } } });
+      }
       if (!url.pathname.endsWith('/requests')) return route.fulfill({ json: [] });
       if (first) { heldFirstRequest = route; return; }
       listReads += 1;
@@ -171,6 +223,12 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await cadence.press('Home');
     assert.equal(await cadence.inputValue(), '0');
     await waitForCadenceText('Manual');
+    assert.deepEqual(sessionReads, []);
+    await page.getByRole('button', { name: 'Conversation history', exact: true }).click();
+    const contextDrawer = page.getByRole('dialog', { name: 'Conversation history' });
+    await contextDrawer.getByText('The semantic record is not fully published.', { exact: true }).waitFor();
+    assert.deepEqual(sessionReads, ['/self/v1/sessions/self-linked/requests/second-00/semantic-view']);
+    await contextDrawer.getByRole('button', { name: 'Close', exact: true }).click();
     await cadence.press('ArrowRight');
     assert.equal(await cadence.inputValue(), '1');
 
