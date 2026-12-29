@@ -25,8 +25,8 @@ jobs:
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
       INPUT_SHA: '2cf871b764455093abb4a37b36914139e79090f9'
       INPUT_RUN: '52447667371'
-      INPUT_ID: ''
-      INPUT_DIGEST: ''
+      INPUT_ID: '18113659289'
+      INPUT_DIGEST: 'sha256:c356aeaf2cdf94c1f193e6d97b4bd134d19d517d650b59bba9fc388a0f93f509'
     steps:
       - name: Require a distinct pinned B before contacting either producer
         shell: bash
