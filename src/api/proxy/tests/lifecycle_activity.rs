@@ -1,6 +1,8 @@
 use super::*;
 
-#[tokio::test]
+// Let the original-body writers run alongside the in-process TCP supplier
+// and the gateway as the fixture drives all 65 streams on the caller task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -187,7 +189,12 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     }
     tokio::time::timeout(stall, fixture.state.responses_request_spool.drain_uploads())
         .await
-        .expect("request uploads must drain");
+        .unwrap_or_else(|_| {
+            panic!(
+                "request uploads must drain: {}",
+                fixture.state.db.gateway_persistence_metrics()
+            )
+        });
     tokio::time::timeout(stall, fixture.state.routing_persistence.drain())
         .await
         .expect("routing writers must drain");

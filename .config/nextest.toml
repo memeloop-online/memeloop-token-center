@@ -34,6 +34,8 @@ filter = '''
 test(=api::auth::http1_rejection_tests::http1_declared_oversize_rejects_headers_only_with_and_without_expect)
 or test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
 or test(=api::proxy::tests::lifecycle_duration::sustained_stream_past_twenty_minutes_completes_or_cancels_and_settles_once)
+or test(=worker::oauth_role_tests::oauth_rejection_delivery_crosses_gateway_control_and_worker_process_roles)
+or (binary(=plugin_provider_gateway) and test(=component_provider_forwards_and_archives_the_supplier_http_error))
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
 or test(=api::operator_inference::tests::control_messages_returns_tool_use_and_settles_selected_billing_key)
 or test(=api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation)
