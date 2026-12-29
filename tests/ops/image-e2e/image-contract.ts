@@ -73,7 +73,9 @@ export async function runImageContract(options: {
   messages?: (nonce: string) => Value[];
   linkedSession?: boolean;
   beforeStream?: () => Promise<void>;
-  afterStream?: (requestId: string, keyId: string) => Promise<void>;
+  afterStream?: (requestId: string, keyId: string, body: Buffer) => Promise<void>;
+  standardPublication?: boolean;
+  exerciseStaging?: boolean;
   verifyPublished?: boolean;
   /** Gateway that staged the originals, not the Worker that later published the manifest. */
   stagingWriter?: 'legacy' | 'reader';
@@ -94,7 +96,7 @@ export async function runImageContract(options: {
   const issued = (await control.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
-  const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
+  const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: options.exerciseStaging ? 320 * 1024 : 4096, chunk_bytes: 4096, delay_ms: 0 } });
   const fault = client('http://127.0.0.1:19001', '');
   const mode = process.env.E2E_FAULT_MODE ?? 'normal';
   if (mode !== 'normal') await fault.request(`/__test__/${mode}`);
@@ -111,7 +113,8 @@ export async function runImageContract(options: {
   const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
-  if (options.afterStream) await options.afterStream(requestId, issued.key_id);
+  if (options.exerciseStaging) assert(body.length > 256 * 1024);
+  if (options.afterStream) await options.afterStream(requestId, issued.key_id, body);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
   let record: Value | undefined;
   for (let attempt = 0; attempt < 90; attempt++) {
@@ -182,10 +185,10 @@ export async function runImageContract(options: {
       const identity = fixtureIdentity(requestId, issued.key_id);
       const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
       const scope = { ...identity, revision, leaf, stagingWriter: options.stagingWriter, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
-      const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
-      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
+      const publication = exactFixtureMetadata(`${prefix}${revision}.json`, options.standardPublication);
+      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`, options.standardPublication);
       const manifest = boundManifest(publication, scope);
-      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`), receipt, publication, manifest);
+      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`, options.standardPublication), receipt, publication, manifest);
       fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the receipts.
       evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
     }

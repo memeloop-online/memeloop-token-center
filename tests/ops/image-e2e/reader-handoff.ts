@@ -10,15 +10,14 @@ assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME ==
 const { E2E_PG_PASSWORD: pg, E2E_S3_PASSWORD: s3, E2E_KEY_PEPPER: pepper, E2E_SERVICE_TOKEN: service } = process.env;
 assert(pg && s3 && service && pepper && /^[a-f0-9]{40}$/.test(pg));
 const old = '9d5ff3ef94e7d86ab1823f2f82f3965380d50539';
-const next = process.env.JOINED_BINARY === 'true' ? '90fe8a36ccf21299a7d78acb172b98071154d52b'
-  : process.env.PR_BINARY === 'true' ? '58dce3d30b3223a309066261563082252bf936dd' : 'b4c5702e2b3a798fc7e2c19c19f201f1085f6a3e';
+const next = 'c09094ca004bcf13aeae9b2e36861a7a9960f9f9';
 const registry = 'ghcr.io/memeloop-online/memeloop-token-center@sha256:';
-const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084, 'gateway-incident-surge': 18085 };
-const forward = process.env.PR_BINARY === 'true' && process.env.JOINED_BINARY !== 'true';
+const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084 };
+const forward = next === process.env.INPUT_SHA;
 type Role = keyof typeof ports;
 type ProcessRole = Role | 'history';
 const drainFirst = process.env.IMAGE_DRAIN_FIRST === 'true';
-const plan = drainFirst ? 'drain-before-178' : 'mixed-on-177';
+const plan = 'drain-before-178-standard';
 const running = new Map<ProcessRole, string>();
 const psql = ['image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test'];
 let phase = 'input';
@@ -53,7 +52,7 @@ function image(ref: string, revision: string) {
 }
 
 const buckets = { MTC_S3: 'image-e2e', MTC_ARCHIVE_OBJECT_S3: 'image-e2e-active',
-  MTC_ARCHIVE_HISTORICAL_OBJECT_S3: 'image-e2e-old', MTC_ARCHIVE_STAGING_S3: 'image-e2e-stage' };
+  MTC_ARCHIVE_HISTORICAL_OBJECT_S3: 'image-e2e-old' };
 function storage(operation: string, bucket: string, prefix?: string) {
   const result = spawnSync('aws', ['s3api', operation, '--endpoint-url', 'http://127.0.0.1:19000',
     '--region', 'us-east-1', '--bucket', bucket, '--no-paginate', '--output', 'json',
@@ -160,13 +159,12 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history',
     MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_TERMINAL_PROJECTION_ENABLED: 'true',
     MTC_DEFERRED_REQUEST_EVENTS: 'terminal_and_archive', MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123',
     MTC_ARCHIVE_BACKEND: 's3', MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({
-      version: 1, rules: [], ...(bridge ? { staging_rollout: 'reader' } : {}),
+      version: 1, rules: [], ...(bridge ? { staging_rollout: 'standard' } : {}),
       defaults: { cas_backend_identity: readerIdentity,
-        ...(bridge ? { staging_backend_identity: readerIdentity, legacy_root_writes: true } : {}) },
+        ...(bridge ? { staging_backend_identity: readerIdentity } : {}) },
     }),
   };
   for (const [prefix, bucket] of Object.entries(buckets)) {
-    if (!bridge && prefix === 'MTC_ARCHIVE_STAGING_S3') continue;
     Object.assign(env, { [`${prefix}_ENDPOINT`]: 'http://127.0.0.1:19001', [`${prefix}_BUCKET`]: bucket,
       [`${prefix}_REGION`]: 'us-east-1', [`${prefix}_ALLOW_HTTP`]: 'true',
       [`${prefix}_ACCESS_KEY`]: 'rustfs-test-fixture', [`${prefix}_SECRET_KEY`]: s3 });
@@ -182,7 +180,7 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history',
     : ['-d', '--name', name(role)];
   const command = role === 'migrate' ? ['migrate'] : role === 'history'
     ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16']
-    : ['serve', '--role', role === 'gateway-incident-surge' ? 'gateway' : role];
+    : ['serve', '--role', role];
   // Control checks that the directory exists and is empty before opening
   // journals. A fresh anonymous disk volume models its private emptyDir.
   if (bridge && role === 'control') args.push('--mount', 'type=volume,dst=/tmp/spool,volume-nocopy');
@@ -204,7 +202,7 @@ async function start(id: string, bridge: boolean, role: Role) {
     if (status.category === 'database_schema_outdated') throw new Error('missing migration');
     return status.category === 'ready';
   });
-  evidence({ phase, ready: role, bridge });
+  evidence({ phase, ready: role, rules: bridge ? 'standard-active-pair' : 'original-cas', separate_cache: false });
 }
 function stop(role: Role | 'history', fault = false) {
   const container = name(role);
@@ -378,6 +376,31 @@ function recoveryState(id: string, key: string) {
 }
 
 const trafficUrl = 'http://127.0.0.1:19001/__test__/receipt-traffic';
+async function placement(stage: 'retain' | 'takeover' | 'fresh' | 'counts') {
+  const response = await fetch(`http://127.0.0.1:19001/__test__/placement/${stage}`, {
+    method: stage === 'counts' ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(2000),
+  });
+  assert.equal(response.status, stage === 'counts' ? 200 : 204);
+  return stage === 'counts' ? await response.json() : null;
+}
+
+// The old gateway has already sealed its raw CAS. Its leftover scratch may be
+// reaped at Worker startup. Read the exact original *before* handing it over;
+// do not count this independent verifier as a Worker GET.
+let bareVerified = false;
+function bareResponse(id: string, body: Buffer) {
+  assert(uuid.test(id));
+  const candidates = storage('list-objects-v2', buckets.MTC_S3, `staging/proxy/${id}/response/`)
+    .filter(o => o.Size === body.length && /^staging\/proxy\/[a-f0-9-]{36}\/response\/[a-f0-9-]{36}\/carrier-[a-f0-9-]{36}$/.test(o.Key));
+  if (candidates.length !== 1) return null;
+  const entry = candidates[0]!;
+  const read = spawnSync('curl', ['--silent', '--fail', '--max-time', '10', '--max-filesize', '524288',
+    '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', `rustfs-test-fixture:${s3}`, '-H', `If-Match: ${entry.ETag}`,
+    `http://127.0.0.1:19000/${buckets.MTC_S3}/${entry.Key}`], { timeout: 15000, maxBuffer: 524288 });
+  assert(read.status === 0 && read.stdout.equals(body));
+  return entry;
+}
+
 async function recoveryProbe(id: string, key: string, started: number, stage: string) {
   const db = recoveryState(id, key);
   const worker = recoveryEvents(started);
@@ -522,15 +545,20 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
   return runImageContract({
     verifyPublished: true,
     stagingWriter: 'legacy',
+    standardPublication: true, exerciseStaging: true,
     beforeStream: async () => {
       stop('control');
       release = await holdBilling();
+      await placement('retain');
     },
-    afterStream: async (id, key) => {
+    afterStream: async (id, key, body) => {
       assert(release);
       const proof = await interrupt(id, key);
+      await placement('takeover');
       await release();
       release = undefined;
+      const bare = bareResponse(id, body);
+      evidence({ phase, bare_response_bytes: bare?.Size ?? null, exact: !!bare });
       phase = 'migrate-178';
       assert.deepEqual(schema(177), base);
       if (forward) await migrateAcrossSnapshot(candidate);
@@ -541,6 +569,9 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       assert.deepEqual(schema(178), upgraded);
       await drained();
       assert.deepEqual(durable(id, key), proof);
+      const after = bareResponse(id, body);
+      bareVerified = !!bare && !!after && bare.Key === after.Key && !!bare.ETag && bare.ETag === after.ETag;
+      evidence({ phase, bare_response_exact_after_upgrade: bareVerified, verifier: 's3-get' });
       phase = 'worker-only-recovery';
       evidence({ phase, stage: 'before_launch', db: recoveryState(id, key) });
       const armed = await fetch(trafficUrl, { method: 'POST', headers: { 'x-fixture-receipt': proof.receipt },
@@ -577,7 +608,6 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       launch(candidate, true, 'history');
       await start(candidate, true, 'conversation-projector');
       await start(candidate, true, 'control');
-      if (forward) await start(candidate, true, 'gateway-incident-surge');
       await start(candidate, true, 'gateway');
       assert.deepEqual(settled(id, key), recovered);
     },
@@ -588,8 +618,7 @@ async function main() {
   assert(forward && drainFirst && next === process.env.INPUT_SHA);
   evidence({ phase, plan, old, next });
   const oldImage = image(registry + 'b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d', old);
-  const candidate = image(process.env.PR_BINARY === 'true' ? 'reader-control:verified'
-    : registry + '8ec7b542508f9143202466855bba87bb9e7e4551622885a5ec44797725a3b8b7', next);
+  const candidate = image('reader-control:verified', next);
   const { base, prior } = await prepare(oldImage, candidate);
   const takeOver = async () => {
     const interrupted = await upgrade(candidate, base);
@@ -600,7 +629,7 @@ async function main() {
     // and one unbilled successor for the same replacement, then read both back.
     phase = 'old-settled-backlog';
     const backlog = await runImageContract({
-      verifyPublished: true, stagingWriter: 'legacy',
+      verifyPublished: true, stagingWriter: 'legacy', standardPublication: true,
       afterStream: async (id, key) => {
         await until(60, () => {
           if (!settled(id, key)) return false;
@@ -627,7 +656,9 @@ async function main() {
   await start(candidate, true, 'worker');
   await start(candidate, true, 'conversation-projector');
   // Require real post-restart work, not merely a second readiness response.
-  const fresh = await runImageContract({ verifyPublished: true, stagingWriter: 'reader' });
+  await placement('fresh');
+  const fresh = await runImageContract({ verifyPublished: true, stagingWriter: 'reader',
+    standardPublication: true, exerciseStaging: true });
   prior.push({ stream: fresh, proof: await checkpoint(fresh) });
   for (const { stream, proof } of prior) {
     assert(stream.rereadPublished);
@@ -641,7 +672,22 @@ async function main() {
   assert.deepEqual(markers.sort(), prior.map(({ stream }) => sha256(`synthetic image e2e ${stream.nonce}`)).sort());
   assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage'`), '4');
   assert.equal(sql(`SELECT count(*) FROM pending_proxy_settlements WHERE state='pending'`), '0');
-  assert.equal(storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/').length, 0);
+  phase = 'placement';
+  const traffic = await placement('counts');
+  evidence({ phase, ...traffic });
+  assert(bareVerified);
+  for (const sample of [traffic.takeover, traffic.fresh]) {
+    assert.equal(sample.old_staging_write + sample.old_cas_write + sample.old_root_write
+      + sample.old_other_write + sample.historical_write, 0);
+  }
+  assert(traffic.retain.old_staging_write > 0 && traffic.takeover.old_receipt_get > 0
+    && traffic.takeover.old_root_get > 0 && traffic.takeover.old_cas_get > 0);
+  assert(traffic.fresh.active_staging > 0 && traffic.fresh.active_cas > 0 && traffic.fresh.active_raw >= 2
+    && traffic.fresh.active_semantic > 0 && traffic.fresh.active_receipt > 0);
+  const primary = storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/');
+  for (const { stream } of prior.slice(1)) {
+    assert(primary.some(o => o.Key.includes(`/semantic/v2/requests/${stream.requestId}/`) && o.Size > 0));
+  }
   if (forward) {
     phase = 'final-readiness';
     checkProcesses();
@@ -659,11 +705,13 @@ async function main() {
     streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0 });
 }
 
-main().catch((error: unknown) => {
+main().catch(async (error: unknown) => {
   // No service logs, object keys, SQL, request payloads or credential-bearing errors.
   const location = error instanceof Error
     ? error.stack?.match(/^\s+at .*\/(reader-handoff|image-contract|retirement-contract)\.ts:(\d+):\d+\)?$/m)
     : null;
+  const windows = await placement('counts').catch(() => null);
+  if (windows) evidence({ phase: 'placement-at-failure', ...windows });
   evidence({ phase, plan, next, roles: [...running.keys()].map(state),
     accepted: false, check: location ? `${location[1]}:${location[2]}` : 'unknown' });
   process.exitCode = 1;

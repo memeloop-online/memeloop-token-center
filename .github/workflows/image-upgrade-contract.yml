@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'reader-178-drained-pr1839: isolated 177→178 with a held snapshot; CI test only'
+        description: 'standard-178-c0909: isolated 177→178 with the sealed master input; CI test only'
         required: true
         type: string
 permissions:
@@ -16,13 +16,11 @@ jobs:
     timeout-minutes: 30
     env:
       READER: 'true'
-      PR_BINARY: 'true'
-      JOINED_BINARY: 'false'
-      INPUT_SHA: 58dce3d30b3223a309066261563082252bf936dd
-      INPUT_HEAD: 2c87076f10f44e81825d3779c5e974bceb52ba4e
-      INPUT_BASE: 9d0c6441e89f623bb1846b0536cc098f08a1c535
-      INPUT_TREE: e9e8a94aa07c34b6ce74cc34938393265ba5dfde
-      INPUT_RUN: '52570123370'
+      INPUT_SHA: c09094ca004bcf13aeae9b2e36861a7a9960f9f9
+      INPUT_HEAD: adc9fe7ea4457f4c22daf76bcd9940aaa4bef8e8
+      INPUT_BASE: 244d68bc2e974428fa6a2f3b74d9055f119bdb95
+      INPUT_TREE: 010adeb2ccd1993f322fb287cccee317a487c185
+      INPUT_RUN: '52586477661'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -30,51 +28,37 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify the successful same-repository PR run, signed merge tree and hosted producer
+      - name: Verify signed master tree and successful hosted producer (not a release gate)
         id: producer
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          test "$PLAN" = reader-178-drained-pr1839
+          test "$PLAN" = standard-178-c0909
           gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
             .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD
-              and .event == "pull_request" and .run_attempt == 2 and .status == "completed" and .conclusion == "success"
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA
+              and .event == "push" and .run_attempt == 1 and .repository.id == 1332761055
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_branch == "perf/archive-copy-batch" and .head_repository.id == 1332761055
-              and any(.pull_requests[]; .number == 1839 and .base.sha == env.INPUT_BASE and .head.sha == env.INPUT_HEAD)'
-          # GitHub assigns new job IDs to carried successes. Require their execution
-          # receipts to be identical; only the failed suite may actually run again.
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/jobs?filter=all&per_page=100" |
-            jq -e '
-              def carried($n): [.jobs[] | select(.run_attempt==$n and .conclusion!="skipped"
-                and .name!="rust-suite (suite)") | {name,conclusion,started_at,completed_at,runner_id,steps}] | sort_by(.name);
-              carried(1) as $first |
-              .total_count==(.jobs|length) and all(.jobs[]; .run_id==(env.INPUT_RUN|tonumber)
-                and .head_sha==env.INPUT_HEAD and .status=="completed" and (.run_attempt==1 or .run_attempt==2))
-              and ($first|length)==13 and all($first[]; .conclusion=="success") and $first==carried(2)
-              and ([.jobs[]|select(.name=="rust-suite (suite)")|[.run_attempt,.id,.conclusion]]|sort)
-                == [[1,162660220223,"failure"],[2,162687625121,"success"]]
-              and any(.jobs[]; .id==162687625121 and
-                any(.steps[]; .name=="Run suite of the locked test suite" and .conclusion=="success"))'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162659984904" |
-            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_HEAD
+              and .head_branch == "master" and .head_repository.id == 1332761055'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162728756139" |
+            jq -e '.id == 162728756139 and .run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_SHA
               and .name == "memory-binary" and .labels == ["ubuntu-latest"] and .conclusion == "success"
+              and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
+              and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
               and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts?name=memory-binary-$INPUT_SHA" |
             jq -er 'select(.total_count == 1 and (.artifacts|length)==1) | .artifacts[0]
               | select(.expired==false and .name==("memory-binary-"+env.INPUT_SHA)
-                and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
+                and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_SHA
                 and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-                and .id==18167775246 and .size_in_bytes==115423882
-                and .digest=="sha256:ed5042b3b6769df84c48c2978e6d3f56a404c631e417407eed28cf3822c8630f")
+                and .id==18174772447 and .size_in_bytes==115445644
+                and .digest=="sha256:2e5afb289887b5ed71c986c226723d140b687da328f854f20147604f7c565ae9")
               | "artifact_id=\(.id)\nartifact_digest=\(.digest)"' | tee -a "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        if: env.PR_BINARY == 'true'
         with:
           artifact-ids: ${{ steps.producer.outputs.artifact_id }}
           merge-multiple: true
@@ -83,7 +67,6 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
       - name: Verify sealed service and binary manifests
-        if: env.PR_BINARY == 'true'
         run: |
           dir="$RUNNER_TEMP/release-service-input"
           node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
@@ -91,9 +74,7 @@ jobs:
             .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
             and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
       - uses: ./.github/actions/setup-hosted-buildx
-        if: env.PR_BINARY == 'true'
       - name: Package the verified binary locally without compiling or pushing
-        if: env.PR_BINARY == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
           context: .
