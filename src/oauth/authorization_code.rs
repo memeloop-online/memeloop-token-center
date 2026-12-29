@@ -21,6 +21,10 @@ use crate::{
 };
 
 pub const FLOW: &str = "generic_authorization_code";
+mod adoption;
+#[cfg(test)]
+pub(crate) mod contract_tests;
+pub(crate) use adoption::{adopt_for_reauthorization, adopt_legacy, revoke};
 pub(crate) fn supports_managed_transport(credential: &UpstreamCredential) -> bool {
     credential.auth_kind() == "oauth" && installed_state(credential).is_ok()
 }
@@ -40,6 +44,7 @@ pub(crate) fn validate_contribution(adapter: &OAuthAdapterContribution) -> Resul
     if let Some(identity) = &adapter.identity {
         validate_identity_contribution(identity)?;
     }
+    adoption::validate(adapter)?;
     if let Some(client) = adapter
         .authorization_code
         .as_ref()
@@ -351,9 +356,12 @@ async fn bind_declared_identity_with_transport(
     allow_test_loopback: bool,
 ) -> Result<(), AppError> {
     contribution.headers.validate()?;
+    let endpoint = &contribution.url;
+    #[cfg(test)]
+    let (endpoint, allow_test_loopback) = contract_tests::transport(endpoint, allow_test_loopback);
     let http = network::client_for_config_url_no_retry(
         &crate::http_settings::scoped(http, crate::http_settings::HttpPurpose::Oauth),
-        &contribution.url,
+        endpoint.as_str(),
         provider_config,
         credential.proxy(),
         allow_test_loopback,
@@ -361,7 +369,7 @@ async fn bind_declared_identity_with_transport(
     .await?;
     let response = credential
         .apply(
-            contribution.headers.apply(http.get(&contribution.url))?,
+            contribution.headers.apply(http.get(endpoint.as_str()))?,
             crate::db::unix_millis(),
         )?
         .send()
@@ -1120,6 +1128,11 @@ async fn prepare_token_request(
     encoding: OAuthTokenEncoding,
     allow_test_loopback: bool,
 ) -> Result<(reqwest::Client, reqwest::Request), AppError> {
+    #[cfg(test)]
+    let (test_endpoint, allow_test_loopback) =
+        contract_tests::transport(endpoint, allow_test_loopback);
+    #[cfg(test)]
+    let endpoint = test_endpoint.as_str();
     let http = network::client_for_config_url_no_retry(
         &crate::http_settings::scoped(http, crate::http_settings::HttpPurpose::Oauth),
         endpoint,
@@ -2267,6 +2280,7 @@ mod tests {
             token_encoding: OAuthTokenEncoding::Json,
             include_state: true,
             client_default: None,
+            ..Default::default()
         });
         let started = start(&db, input, key, 1000).await.unwrap();
         let session: Session = decode_handle(&started.session_token).unwrap();
@@ -2521,6 +2535,162 @@ mod tests {
         assert!(default_client("fixture-provider", &adapter).is_err());
         adapter.flow_kind = OAuthFlowKind::CursorPkce;
         assert!(validate_contribution(&adapter).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_authorization_refresh_and_reauthorization_keep_the_account() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/token"))
+            .and(wiremock::matchers::body_json(json!({
+                "client_id":"fixture-client", "grant_type":"refresh_token", "refresh_token":"original"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token":"renewed", "refresh_token":"rotated", "expires_in":3600
+            }))).expect(1).mount(&server).await;
+        let url = format!("{}/token", server.uri());
+        let mut setup = input(url.clone());
+        let lifecycle = "anthropic_claude_manual_pkce";
+        let client = json!({"client_id":"fixture-client","redirect_uri":"https://provider.example/callback","scopes":["profile"]});
+        setup.adapter.identity = Some(OAuthIdentityContribution {
+            url: "https://provider.example/profile".into(),
+            id_pointer: "/account/id".into(),
+            headers: Default::default(),
+        });
+        setup.adapter.authorization_code = Some(
+            serde_json::from_value(json!({
+                "client_default":client, "token_encoding":"json",
+                "legacy_credentials":[{
+                    "provider_driver":setup.provider_driver, "oauth_driver":lifecycle,
+                    "original_refresh_url":url, "original_client":client,
+                    "schema":"legacy-v1", "identity_pointer":"/account_id"
+                }]
+            }))
+            .unwrap(),
+        );
+        let now = crate::db::unix_millis();
+        let old = credential_with_state(
+            TokenResponse {
+                access_token: "initial".into(),
+                refresh_token: Some("original".into()),
+                expires_in: 3600,
+                token_type: None,
+            },
+            json!({"schema":"legacy-v1","account_id":"original-id"}),
+            now,
+            None,
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("adoption.db").display()
+        ))
+        .await
+        .unwrap();
+        db.migrate().await.unwrap();
+        let key = b"fixture-secret-material-for-adoption";
+        let account = db
+            .create_upstream_account(
+                crate::db::CreateUpstreamAccountInput {
+                    tenant_external_id: setup.tenant_external_id.clone(),
+                    name: setup.account_name,
+                    driver: setup.provider_driver.clone(),
+                    config: setup.provider_config,
+                    credential: old.clone(),
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some(lifecycle.into()),
+                    oauth_refresh_url: Some(url.clone()),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        let adopted = adopt_legacy(
+            &old,
+            &setup.adapter,
+            &setup.provider_driver,
+            lifecycle,
+            &url,
+        )
+        .unwrap();
+        let operation = "legacy-rotation";
+        assert!(
+            db.begin_upstream_oauth_refresh(account.id, operation, key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let guard = crate::oauth::DurableOAuthRefreshRequestGuard::new(
+            &db,
+            account.id,
+            operation,
+            account.credential_generation,
+        );
+        let renewed = refresh(
+            &reqwest::Client::new(),
+            &adopted,
+            &setup.adapter,
+            now,
+            true,
+            &guard,
+        )
+        .await
+        .unwrap();
+        let committed = db
+            .finish_upstream_oauth_refresh(account.id, renewed.clone(), operation, key)
+            .await
+            .unwrap();
+        let replay = db
+            .begin_upstream_oauth_refresh(account.id, operation, key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            replay.credential_generation,
+            account.credential_generation + 1
+        );
+        let reauthorize = |id: &str| {
+            let mut credential = renewed.clone();
+            let UpstreamCredential::OAuth {
+                adapter_state: Some(state),
+                ..
+            } = &mut credential
+            else {
+                unreachable!()
+            };
+            *state = json!({"authorization_code":state["authorization_code"]});
+            state["authorization_code"]["provider_identity"]["id"] = json!(id);
+            crate::db::ReauthorizeUpstreamAccountInput {
+                tenant_external_id: setup.tenant_external_id.clone(),
+                driver: setup.provider_driver.clone(),
+                expected_updated_at: committed.updated_at,
+                expected_credential_generation: committed.credential_generation,
+                oauth_session_id: Uuid::now_v7(),
+                oauth_driver: FLOW.into(),
+                oauth_refresh_url: Some(url.clone()),
+                provider_config: None,
+                credential,
+            }
+        };
+        assert!(
+            db.reauthorize_upstream_account(account.id, reauthorize("other-id"), key)
+                .await
+                .is_err()
+        );
+        let result = db
+            .reauthorize_upstream_account(account.id, reauthorize("original-id"), key)
+            .await
+            .unwrap();
+        assert_eq!(result.id, account.id);
+        assert_eq!(
+            result.credential_generation,
+            account.credential_generation + 2
+        );
+        assert_eq!(
+            db.upstream_oauth_lifecycle(account.id).await.unwrap(),
+            (FLOW.into(), url)
+        );
+        server.verify().await;
     }
 
     #[tokio::test]

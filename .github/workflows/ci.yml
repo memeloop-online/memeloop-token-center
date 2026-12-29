@@ -321,6 +321,7 @@ jobs:
           MTC_E2E_BINARY: ${{ env.MTC_RELEASE_GATEWAY_BINARY }}
       # This preview is for manual review; release builds use their own artifacts.
       - name: Retain browser preview for UI review
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         continue-on-error: true
         with:
@@ -770,6 +771,9 @@ jobs:
       matrix:
         name: ${{ fromJSON(needs.changes.outputs.unit_only == 'true' && '["suite"]' || '["suite","cucumber"]') }}
     env:
+      # Keep compiler counters through nextest's compile-free tail, at most
+      # the job budget. Set before the ARC hook starts the per-job daemon.
+      SCCACHE_IDLE_TIMEOUT: ${{ matrix.name == 'suite' && '3600' || '600' }}
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -911,6 +915,15 @@ jobs:
             echo 'MTC_TEST_S3_LIST_ONLY_ACCESS_KEY=mtc-list-only'
             echo 'MTC_TEST_S3_LIST_ONLY_SECRET_KEY=mtc-list-only-secret'
           } >> "$GITHUB_ENV"
+      # Both fixtures use the same job volume. Finish the timed MinIO canary
+      # before starting RustFS; the CAS case still races its own writes.
+      - name: Run serialized MinIO archive tests
+        if: matrix.name == 'cucumber'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          : "${MTC_TEST_S3_ENDPOINT:?}" "${MTC_TEST_S3_LIST_ONLY_ACCESS_KEY:?}" "${MTC_TEST_S3_LIST_ONLY_SECRET_KEY:?}"
+          cargo test --locked --all-features --test archive_s3 -- --test-threads=1
       - name: Start isolated RustFS for recovery acceptance
         if: matrix.name == 'cucumber'
         env:
@@ -997,9 +1010,6 @@ jobs:
           # job volume instead of the container writable layer.
           export TMPDIR="$RUNNER_TEMP"
           if [ "${{ matrix.name }}" = "cucumber" ]; then
-            # One MinIO serves all cases. Keep the readiness deadline independent
-            # of unrelated multipart I/O; the CAS case still races its own writes.
-            cargo test --locked --all-features --test archive_s3 -- --test-threads=1
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
@@ -1016,11 +1026,11 @@ jobs:
               done
             fi
             printf 'nextest filterset: %s\n' "$filter"
-            # Reuse the suite's PostgreSQL and target directory. The normal
-            # lifecycle cases run in nextest; export-lock runs in rust.
-            cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
-              postgres_fair_terminal_claims postgres_event_partition_locks_
             run_suite() {
+              # Overlap the initial build with a cold gateway fetch. The background
+              # caller captures status with ||, so propagate PG failures explicitly.
+              cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
+                postgres_fair_terminal_claims postgres_event_partition_locks_ || return $?
               cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
             }
             if [[ "$WARM_GATEWAY" != true ]]; then

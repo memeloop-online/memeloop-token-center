@@ -34,6 +34,26 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
   assert.equal(response.status(), 200, 'native authenticated provider-types response must succeed');
   const providerTypes: unknown = await response.json();
   assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
+  assert.equal(providerTypes.some(provider => provider.id === 'anthropic-claude'), false,
+    'the host without the subscription plugin must not advertise Claude Code');
+  // Model only the operator-facing DTO. The external package runs its own host contract.
+  providerTypes.push({
+    id: 'anthropic-claude',
+    display_name: 'Claude Code subscription (community)',
+    source: 'plugin:claude-code-wire@1.2.0',
+    protocols: ['anthropic', 'openai'],
+    modalities: ['text', 'image'],
+    config_schema: { type: 'object', properties: {} },
+    credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } },
+    oauth_adapter: {
+      api_version: 'oauth-adapter-v1',
+      flow_kind: 'authorization_code_pkce',
+      response_mode: 'fragment_manual',
+      login_url: 'https://authorization.example.test/start',
+      poll_url: 'https://authorization.example.test/token',
+      refresh_url: 'https://authorization.example.test/token',
+    },
+  });
   providerTypes.push({
     id: 'browser-dual-method',
     display_name: 'Browser dual method',
@@ -461,17 +481,19 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await assertVisible(onboarding.getByRole('button', { name: 'API 凭据', exact: true }));
   await onboarding.getByLabel('服务提供商').click();
   await assertVisible(onboarding.getByRole('option', { name: /Browser dual method/ }));
+  await assertNoCount(onboarding.getByRole('option', { name: /^Claude Code subscription/ }));
   await page.keyboard.press('Escape');
   await onboarding.getByRole('button', { name: '账户授权', exact: true }).click();
   await assertVisible(onboarding.getByLabel('服务提供商'));
   await onboarding.getByLabel('服务提供商').click();
-  for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
+  const authorizationProviders = ['Browser dual method', 'Cursor', 'Claude Code subscription', 'GitHub Copilot', 'OpenAI Codex'];
+  for (const provider of authorizationProviders) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await onboarding.getByRole('option', { name: /^OpenAI Codex/ }).click();
   await setAppPreference(page, 'en');
   await onboarding.getByLabel('Service provider').click();
-  for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
+  for (const provider of authorizationProviders) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await page.keyboard.press('Escape');
