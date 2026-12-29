@@ -31,8 +31,13 @@ async fn command_only_contract(db: &Database) {
             .unwrap();
         // Exercise the exact helper SQL through the protocol executor. A large
         // snapshot must yield a command result and no returned DataRow.
-        let statement = immutable_envelope_insert_sql();
-        assert!(!statement.contains("RETURNING"));
+        let postgres = matches!(db.backend, DatabaseBackend::PostgreSql);
+        let statement = immutable_envelope_insert_sql(postgres);
+        assert_eq!(statement.matches("RETURNING").count(), usize::from(postgres));
+        if postgres {
+            assert!(statement.contains("INSERT INTO request_history_identities"));
+            assert!(statement.contains("RETURNING 1 ) INSERT INTO request_history_immutable_outbox"));
+        }
         let mut output = sqlx::Executor::fetch_many(
             &mut *tx,
             sqlx::query(sqlx::AssertSqlSafe(statement))
@@ -76,10 +81,15 @@ async fn command_only_contract(db: &Database) {
                 "created_at" => wrong.created_at += 1,
                 _ => changed["different_bytes"] = Value::Bool(true),
             };
+            let expected = match field {
+                "tenant_id" | "key_id" | "created_at" => "history_identity_changed",
+                _ => "history_envelope_revision_conflict",
+            };
             assert!(
-                insert_envelope_in_transaction(&mut tx, &wrong, revision, &changed)
-                    .await
-                    .is_err(),
+                matches!(
+                    insert_envelope_in_transaction(&mut tx, &wrong, revision, &changed).await,
+                    Err(AppError::Storage { code, .. }) if code == expected
+                ),
                 "{field}"
             );
             tx.rollback().await.unwrap();
@@ -122,6 +132,56 @@ async fn command_only_contract(db: &Database) {
     }
 }
 
+async fn native_capture_keeps_owner_and_ack(db: &Database) {
+    let identity = crate::request_history::HistoryIdentity {
+        source: "native".into(),
+        request_id: Uuid::now_v7(),
+        tenant_id: Uuid::now_v7(),
+        key_id: Uuid::now_v7(),
+        created_at: 42,
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    insert_envelope_in_transaction(&mut tx, &identity, 902, &envelope(&identity, 902, 0))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE request_history_identities SET acknowledged_revision=902, acknowledged_hash='ack'
+         WHERE source='native' AND request_id=$1",
+    )
+    .bind(identity.request_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let older = envelope(&identity, 901, 0);
+    insert_envelope_in_transaction(&mut tx, &identity, 901, &older)
+        .await
+        .unwrap();
+    let mut wrong = identity.clone();
+    wrong.key_id = Uuid::now_v7();
+    // A free revision must not allow an insert when the owner CTE returned
+    // nothing. Check before rollback so a stray insert cannot go unnoticed.
+    assert!(matches!(
+        insert_envelope_in_transaction(&mut tx, &wrong, 903, &envelope(&wrong, 903, 0)).await,
+        Err(AppError::Storage {
+            code: "history_identity_changed",
+            ..
+        })
+    ));
+    let state: (i64, i64, String, String, i64) = sqlx::query_as(
+        "SELECT head_revision, acknowledged_revision, acknowledged_hash,
+                (SELECT snapshot FROM request_history_immutable_outbox WHERE revision=901),
+                (SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision=903)
+         FROM request_history_identities WHERE source='native' AND request_id=$1 AND key_id=$2",
+    )
+    .bind(identity.request_id.to_string())
+    .bind(identity.key_id.to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(state, (902, 902, "ack".into(), older.to_string(), 0));
+    tx.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn immutable_capture_command_only_keeps_identity_and_exact_bytes() {
     let root = tempfile::tempdir().unwrap();
@@ -150,6 +210,7 @@ async fn request_history_real_services_acceptance_postgres_immutable_capture_com
         .append_pair("options", &format!("-csearch_path={schema}"));
     let db = Database::connect(url.as_str()).await.unwrap();
     command_only_contract(&db).await;
+    native_capture_keeps_owner_and_ack(&db).await;
     // Concurrent retries share the existing compact identity lock and never
     // emit a large DataRow while the first transaction holds its revision.
     let identity = crate::request_history::HistoryIdentity {
