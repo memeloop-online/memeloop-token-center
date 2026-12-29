@@ -5962,6 +5962,7 @@ mod active_primary_lease_tests;
 async fn historical_retirement_waits_for_current_history_on_real_services() {
     historical_session_retirement_case(false).await;
     historical_session_retirement_case(true).await;
+    run_postgres(Some("isolated request-copy pair"), request_copy_pair).await;
     run_postgres(Some("isolated request-only retirement"), |url| async move {
         exact_request_archive_case(url, false, true, true, true).await;
     })
@@ -5986,6 +5987,90 @@ async fn historical_retirement_fixture(url: String) -> Fixture {
         true,
     )
     .await
+}
+
+async fn request_copy_pair(url: String) {
+    use crate::worker::deliver_exact_request_archive_copy as deliver;
+
+    let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(std::env::var("MTC_REQUEST_HISTORY_URL").unwrap() == endpoint);
+    let first = historical_retirement_fixture(url.clone()).await;
+    let second = historical_retirement_fixture(url).await;
+    let db = &first.state.db;
+    db.history_start().await.unwrap();
+    sqlx::query("UPDATE request_history_activation SET phase='drained' WHERE id=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let reader = crate::request_history::ClickHouse::reader_from_env(reqwest::Client::new())
+        .unwrap()
+        .unwrap();
+    let target = reader.target_identity().await.unwrap();
+    let (mut a, _) = exact_request_projection_fixture(&first).await;
+    let payload = Bytes::from_static(br#"{"messages":[{"role":"user","content":"second"}]}"#);
+    let (mut b, _) = exact_request_projection_with_payload(&second, payload).await;
+    let ids = [&mut a, &mut b].map(|copy| {
+        copy.expected_history_target = Some(target.clone());
+        crate::request_history::HistoryIdentity {
+            source: "native".into(),
+            tenant_id: copy.tenant_id,
+            key_id: copy.key_id,
+            request_id: copy.request_id,
+            created_at: copy.created_at,
+        }
+    });
+    for copy in [&a, &b] {
+        assert!(!db.request_copy_projection_matches(copy).await.unwrap());
+    }
+    // A committed prefix must survive a stop on B's live lease.
+    let owner = Uuid::now_v7();
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
+         terminal_lease_expires_at=$2 WHERE request_id=$3",
+    )
+    .bind(owner.to_string())
+    .bind(i64::MAX)
+    .bind(b.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.project_exact_request_copy(&a).await.unwrap());
+    assert!(!db.project_exact_request_copy(&b).await.unwrap());
+    assert!(db.request_copy_projection_matches(&a).await.unwrap());
+    assert!(
+        !db.finish_exact_request_copy_projection(&b, owner, Ok(false))
+            .await
+            .unwrap()
+    );
+    let prefix = db.history_native_heads(&ids).await.unwrap();
+    assert!(db.project_exact_request_copy(&a).await.unwrap());
+    assert_eq!(db.history_native_heads(&ids).await.unwrap(), prefix);
+    assert!(db.project_exact_request_copy(&b).await.unwrap());
+    let pending = db.history_native_heads(&ids).await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|h| h.acknowledged_revision.is_none()));
+    assert!(deliver(db, &a).await.unwrap());
+    let partial = db.history_native_heads(&ids).await.unwrap();
+    assert_eq!(partial[0].acknowledged_revision, Some(pending[0].revision));
+    assert_eq!(partial[1], pending[1]);
+    // Lost acknowledgement: re-enter the production readback without a new head.
+    assert!(deliver(db, &a).await.unwrap());
+    assert_eq!(db.history_native_heads(&ids).await.unwrap(), partial);
+    assert!(deliver(db, &b).await.unwrap());
+    let done = db.history_native_heads(&ids).await.unwrap();
+    assert_eq!(done[0], partial[0]);
+    assert_eq!(done[1].acknowledged_revision, Some(pending[1].revision));
+    for (copy, head) in [&a, &b].into_iter().zip(done) {
+        assert!(head.acknowledged_hash.is_some());
+        assert!(db.request_copy_projection_matches(copy).await.unwrap());
+        let archive = &first.state.archive;
+        assert_eq!(
+            archive.get(&copy.old_locator).await.unwrap(),
+            archive.get(&copy.request.object_locator).await.unwrap()
+        );
+    }
+    second.state.db.close().await;
+    db.close().await;
 }
 
 async fn historical_session_retirement_case(handoff_mode: bool) {
