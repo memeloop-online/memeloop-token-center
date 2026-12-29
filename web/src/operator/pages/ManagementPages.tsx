@@ -1432,6 +1432,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [writeDenied, setWriteDenied] = useState('');
   const [newRouteIds, setNewRouteIds] = useState<string[]>([]);
   const [createCredentialDraft, setCreateCredentialDraft] = useState<Record<string, unknown>>();
+  // Keep the create draft mounted, but do not read its account directory
+  // until creation is actually opened in this identity and tenant scope.
+  const [createAuthorizationScope, setCreateAuthorizationScope] = useState<number>();
   const [createPrincipalOverride, setCreatePrincipalOverride] = useState('');
   // A response can be lost after commit. Keep each unresolved draft's key in
   // this workspace only, including when the operator edits and then reverts it.
@@ -1967,12 +1970,18 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             { id: 'delete', label: t('credentials.delete'), disabled: !canManage(value) || Boolean(editActions[value.key_id]), onSelect: () => deleteKeys([value.key_id]) },
           ]} /></div>
         </div>})}</div>{keyListState === 'failed' ? <div className="load-more"><button type="button" className="secondary" onClick={() => void load()}>{t('credentials.retryLoad')}</button></div> : nextCursor && (keyListState === 'more' || keyListState === 'loading-more') && <div className="load-more"><button type="button" className="secondary" disabled={!canLoadMore} onClick={() => void loadMore()}>{loadingKeys ? t('common.loading') : t('credentials.loadMore')}</button></div>}</article>
-    <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => { if (open) { editorGeneration.current += 1; setWorkspace({ kind: 'create' }); } else { closeWorkspace(); setEditNotice(''); } }}>
+    <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => {
+      if (open) {
+        editorGeneration.current += 1;
+        setCreateAuthorizationScope(renderScope.current.generation);
+        setWorkspace({ kind: 'create' });
+      } else { closeWorkspace(); setEditNotice(''); }
+    }}>
       {(journeyError || routeError || routeGroups.error) && <Notice>{journeyError || routeError || routeGroups.error}</Notice>}
       {message && workspace && <div className="notice success" role="status">{message}</div>}
       {activeCredential && credentialEditor(activeCredential)}
       <div hidden={workspace?.kind !== 'create'} inert={busy === 'create-credential'}>
-      {createFormSchema ? <Form key={`${tenant}-${writeTenant}`} schema={localizeSchema(createFormSchema as RJSFSchema, locale)} formData={createCredentialDraft} onChange={({ formData }) => setCreateCredentialDraft(formData)} uiSchema={{ ...credentialCreateUiSchema, alias: { 'ui:help': t('credentials.aliasHelp') } }} formContext={{ principalField, authorizationFields: <FormSection title={formJourneyCopy(locale).access} description={t('credentials.createRoutingHint')}><CredentialRouteAuthorization token={token} tenant={writeTenant} routes={routeOptions} routesLoading={routesLoading} routesError={routeError} onRetryRoutes={() => void loadRoutes(token, tenant, scopeGeneration.current)} groups={routeGroupOptions} routeIds={newRouteIds} groupIds={newRouteGroupIds} onRoutes={setNewRouteIds} onGroups={setNewRouteGroupIds} /></FormSection> }} fields={credentialFormFields} validator={validator} widgets={fluentFormWidgets} templates={credentialFormTemplates} onSubmit={async ({ formData }) => {
+      {createFormSchema ? <Form key={`${tenant}-${writeTenant}`} schema={localizeSchema(createFormSchema as RJSFSchema, locale)} formData={createCredentialDraft} onChange={({ formData }) => setCreateCredentialDraft(formData)} uiSchema={{ ...credentialCreateUiSchema, alias: { 'ui:help': t('credentials.aliasHelp') } }} formContext={{ principalField, authorizationFields: createAuthorizationScope === renderScope.current.generation && <FormSection title={formJourneyCopy(locale).access} description={t('credentials.createRoutingHint')}><CredentialRouteAuthorization token={token} tenant={writeTenant} routes={routeOptions} routesLoading={routesLoading} routesError={routeError} onRetryRoutes={() => void loadRoutes(token, tenant, scopeGeneration.current)} groups={routeGroupOptions} routeIds={newRouteIds} groupIds={newRouteGroupIds} onRoutes={setNewRouteIds} onGroups={setNewRouteGroupIds} /></FormSection> }} fields={credentialFormFields} validator={validator} widgets={fluentFormWidgets} templates={credentialFormTemplates} onSubmit={async ({ formData }) => {
         if (!canWrite || busy || workspace?.kind !== 'create') return;
         const operation = beginSecretOperation();
         if (!operation) return;

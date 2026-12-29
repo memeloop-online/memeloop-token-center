@@ -363,6 +363,13 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertContains(providerAccount, '1 个中转模型');
   await providerAccount.getByRole('button', { name: '管理账号', exact: true }).click();
   const providerWorkspace = page.locator(`[id="provider-details-${seed.upstreamId}"]`);
+  const returnToProviderList = async () => {
+    // Each detail mount reads its own catalog. The initial idle render has
+    // no count yet; even an empty successfully parsed catalog shows one.
+    await assertVisible(providerWorkspace.locator('.provider-model-catalog > .muted').filter({ hasText: '个模型' }));
+    await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
+    await assertNoCount(providerWorkspace);
+  };
   await assertVisible(providerWorkspace);
   assert.equal(await page.locator('.provider-list').isVisible(), false);
   await providerWorkspace.getByRole('button', { name: '近期可用性', exact: true }).click();
@@ -401,8 +408,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   assert.equal((await disabledProvider).status(), 200);
   await assertContains(providerWorkspace, '已停用');
   await assertNotContains(providerWorkspace, '上游限流中');
-  await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
-  await assertNoCount(providerWorkspace);
+  await returnToProviderList();
   await page.locator('[data-resource-list-status-filter]').getByRole('button', { name: /显示非正常状态/ }).click();
   await assertContains(providerAccount, '已停用');
   await assertNotContains(providerAccount, '上游限流中');
@@ -411,8 +417,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await providerWorkspace.getByRole('button', { name: '危险操作', exact: true }).click();
   await providerWorkspace.getByRole('button', { name: '启用', exact: true }).click();
   await assertContains(providerWorkspace, '正常');
-  await providerWorkspace.getByRole('button', { name: '返回账号列表', exact: true }).click();
-  await assertNoCount(providerWorkspace);
+  await returnToProviderList();
   const enabledAccountStatus = providerAccount.locator('.provider-directory-summary > .status');
   await assertVisible(enabledAccountStatus);
   await assertExactText(enabledAccountStatus, '已启用');
