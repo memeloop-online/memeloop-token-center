@@ -99,14 +99,17 @@ async function observeWorker(args: string[]) {
       try {
         const end = Date.parse(event.timestamp) - startedAt;
         const sums = JSON.parse(f.stage_sum_us);
+        const peaks = JSON.parse(f.stage_max_us);
         if (!Number.isFinite(end) || typeof f.facts_only !== 'boolean' || !fields.every(k => count(f[k]))
           || JSON.stringify(JSON.parse(f.stage_names)) !== JSON.stringify(stages)
-          || !Array.isArray(sums) || sums.length !== stages.length || !sums.every(count)) {
+          || !Array.isArray(sums) || sums.length !== stages.length || !sums.every(count)
+          || !Array.isArray(peaks) || peaks.length !== stages.length || !peaks.every(count)) {
           malformed++;
           return;
         }
         statsBatches.push({ end_ms: end, facts_only: f.facts_only,
           ...Object.fromEntries(fields.map(k => [k, f[k]])),
+          max_us: Object.fromEntries(stages.map((stage, i) => [stage, peaks[i]])),
           sum_us: Object.fromEntries(stages.map((stage, i) => [stage, sums[i]])) });
       } catch { malformed++; }
       return;
@@ -238,6 +241,7 @@ export function progressSql(ids: string[]) {
     'events',e.total,'acked',e.acked,'projected',e.projected,
     'native',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',
     'terminal_lease',t.lease_owner IS NOT NULL,
+    'account_at',t.account_projected_at,'stats_deadline',t.lease_expires_at,
     'attempts',t.attempts,'completion',t.completed_at,
     'recent',t.status_code BETWEEN 200 AND 399 AND t.error_code='' AND t.completed_at >= clock.ms - 900000,
     'pending',t.projected_at IS NULL,'no_fact',t.statistics_outcome IS NULL,
@@ -291,6 +295,7 @@ type DelayWindow = {
 };
 
 function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
+  const firstClaim = new Map<string, number>();
   const traces = new Map<string, BodyTrace>();
   const waits = new Map<string, DelayWindow[]>();
   const owned = new Map<string, { attempt: number; ms: number }>();
@@ -301,6 +306,13 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
     const owners = new Set<string>();
     let long = 0;
     for (const r of rows) {
+      // The pinned worker assigns a 300s deadline using the batch clock.
+      // Only use a witnessed first lease. A fast claim between samples is
+      // unobserved, not a zero-duration claim. The receipt time is set in
+      // the account transaction and is not the transaction commit time.
+      if (r.attempts === 1 && r.terminal_lease && Number.isSafeInteger(r.stats_deadline)
+        && r.stats_deadline > r.sample_ms && r.stats_deadline <= r.sample_ms + 300_000)
+        firstClaim.set(r.id, r.stats_deadline - 300_000);
       if (r.terminal_at == null) continue;
       const trace: BodyTrace = traces.get(r.id) ?? {};
       traces.set(r.id, trace);
@@ -374,6 +386,11 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
       peak_long_leases: peakLong, peak_simultaneous_long_batches: peakBatches });
     for (const group of ['old', 'live']) {
       const projected = rows.filter(r => old.has(r.id) === (group === 'old') && r.terminal && r.body);
+      const sampled = projected.filter(r => firstClaim.has(r.id) && Number.isSafeInteger(r.account_at));
+      evidence({ phase: 'worker_receipt_wait', group, projected: projected.length,
+        first_claim_observed: sampled.length,
+        completed_to_claim_clock_ms: stats(sampled.map(r => firstClaim.get(r.id)! - r.completion)),
+        claim_clock_to_account_ms: stats(sampled.map(r => r.account_at - firstClaim.get(r.id)!)) });
       const causes = new Map<string, number>();
       let withEvents = 0;
       for (const r of projected) {
