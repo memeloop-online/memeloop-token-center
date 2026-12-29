@@ -25,6 +25,8 @@ threads-required = 4
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.
+# The short-idle pair runs two gateways concurrently; the delayed-capacity
+# case holds the upstream body closed throughout the five-second header check.
 # The 750ms headers-to-FIN check includes SQLite authentication on real TCP.
 # Pending delivery keeps its 2s response and 3s annotation checks against
 # real SQLite files, including the concurrent writers inside each fixture.
@@ -35,6 +37,8 @@ test(=api::auth::http1_rejection_tests::http1_declared_oversize_rejects_headers_
 or test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
 or test(=api::proxy::tests::lifecycle_duration::sustained_stream_past_twenty_minutes_completes_or_cancels_and_settles_once)
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
+or test(=api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections)
+or test(=api::proxy::tests::codex_quota::codex_single_route_delayed_capacity_respects_live_delivery_owner)
 or test(=api::operator_inference::tests::control_messages_returns_tool_use_and_settles_selected_billing_key)
 or test(=api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation)
 or test(=api::operator_inference::tests::control_responses_preserves_image_generation_and_archives_the_conversation)
