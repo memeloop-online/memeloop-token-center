@@ -64,6 +64,11 @@ type SourceTrace = Map<string, SourceEvent[]>;
 async function observeWorker(args: string[]) {
   const events: SourceTrace = new Map();
   const statsBatches: Row[] = [];
+  // Keep lease identities in memory only. Both binaries already log the
+  // individual claim/apply stages; empty claims have no info-level summary.
+  const claims = new Map<string, { start: number; claimed?: number; end?: number;
+    failed?: boolean; applied: number; last?: number }>();
+  let dropped = 0;
   const historyBatches: Row[] = [];
   const captureBatches: Row[] = [];
   const historyCounters = ['attempted', 'acked', 'selection_ms', 'build_envelope_ms', 'lease_ms',
@@ -107,6 +112,25 @@ async function observeWorker(args: string[]) {
     }
     if (event?.target !== 'memeloop_token_center::worker') return;
     workerLines++;
+    if (f?.message === 'terminal statistics write stage' || f?.stage === 'claim_failed' || f?.stage === 'apply_failed') {
+      const ms = Date.parse(event.timestamp) - startedAt;
+      if (!Number.isFinite(ms) || !uuid.test(f.lease_owner)) { malformed++; return; }
+      const claim = claims.get(f.lease_owner);
+      if (f.stage === 'claim_start') {
+        if (claims.size >= 1024) dropped++;
+        else if (claim) malformed++;
+        else claims.set(f.lease_owner, { start: ms, applied: 0 });
+      } else if (!claim) malformed++;
+      else if (f.stage === 'claim_done' && count(f.count)) {
+        claim.claimed = f.count;
+        claim.end = ms;
+      } else if (f.stage === 'claim_failed') claim.failed = true;
+      else if (f.stage === 'apply_done' || f.stage === 'apply_failed') {
+        claim.applied++;
+        claim.last = ms;
+      } else if (f.stage !== 'apply_start') malformed++;
+      return;
+    }
     if (f?.message === 'terminal statistics batch timing') {
       try {
         const end = Date.parse(event.timestamp) - startedAt;
@@ -156,7 +180,7 @@ async function observeWorker(args: string[]) {
     close();
     throw new Error('worker launch not observed');
   }
-  return { events, statsBatches, historyBatches, captureBatches, close, status: () => ({ started, malformed, worker_lines: workerLines,
+  return { events, statsBatches, historyBatches, captureBatches, claims, startedAt, close, status: () => ({ started, malformed, dropped, worker_lines: workerLines,
     connected: child.exitCode === null && !child.stdout.destroyed }) };
 }
 
@@ -167,6 +191,7 @@ export async function startRole(role: 'control' | 'worker') {
   const port = role === 'control' ? 18081 : 18083;
   const at = now();
   const args = ['-e', `MTC_LISTEN=127.0.0.1:${port}`,
+    ...(role === 'worker' ? ['-e', 'RUST_LOG=info,memeloop_token_center::worker=debug'] : []),
     '-e', 'MTC_RUN_MIGRATIONS_ON_START=false', service, binary, 'serve', '--role', role];
   const source = role === 'worker' ? await observeWorker(args) : undefined;
   if (!source) docker('control', ['exec', '-d', ...args]);
@@ -257,6 +282,16 @@ export function progressSql(ids: string[]) {
     'attempts',t.attempts,'completion',t.completed_at,
     'recent',t.status_code BETWEEN 200 AND 399 AND t.error_code='' AND t.completed_at >= clock.ms - 900000,
     'pending',t.projected_at IS NULL,'no_fact',t.statistics_outcome IS NULL,
+    'fact_candidate',CASE WHEN t.projected_at IS NULL AND t.statistics_outcome IS NULL
+      AND (t.lease_expires_at IS NULL OR t.lease_expires_at <= clock.ms)
+      AND t.usage_basis='provider_reported' AND t.status_code BETWEEN 200 AND 399 AND t.error_code=''
+      THEN NOT EXISTS (SELECT 1 FROM pending_proxy_settlements ps
+        WHERE ps.request_id=t.request_id AND ps.unknown_reason IS NOT NULL)
+      AND EXISTS (SELECT 1 FROM usage_reservations u WHERE u.id=t.reservation_id
+        AND u.account_id=t.account_id AND u.key_id=t.key_id AND u.status='settled' AND u.actual_micros=t.cost_micros)
+      AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b
+        WHERE b.scope='global' AND b.before_day>t.created_at/86400000)
+      ELSE false END,
     'fact',t.statistics_outcome IS NOT DISTINCT FROM 'applied',
     'unavailable',COALESCE(t.lease_expires_at > clock.ms,false),
     'locator_missing',p.id IS NULL,'sync_marker',o.finished_event_pending IS NULL,
@@ -391,6 +426,25 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
       : { n: 0 };
   }
   function report(rows: Row[], old: Map<string, Row>) {
+    const claims = Array.from(source?.claims.values() ?? []);
+    const status = source?.status();
+    const batches = source?.statsBatches ?? [];
+    const positive = claims.filter(c => c.applied > 0);
+    const valid = !!status?.connected && !status.malformed && !status.dropped && batches.length > 0
+      && claims.every(c => c.failed || (c.end !== undefined && c.claimed === c.applied))
+      && positive.length === batches.length && positive.every(c =>
+        positive.filter(p => p.claimed === c.claimed).length === batches.filter(b => b.claimed === c.claimed).length);
+    // A single ordered lane cannot start another claim while applying its
+    // batch. Use only sizes observed exclusively on that lane. Never infer
+    // that an absent start proves a zero-capacity poll.
+    const windows = valid ? positive.filter(c => !batches.some(b => b.facts_only && b.claimed === c.claimed))
+      .map(c => {
+        const inside = claims.filter(p => p.start > c.end! && p.start < c.last!);
+        return { from_ms: c.end, to_ms: c.last, ordered: c.claimed, fact_starts: inside.length,
+          fact_empty: inside.filter(p => p.claimed === 0).length, fact_errors: inside.filter(p => p.failed).length };
+      }) : [];
+    evidence({ phase: 'worker_fact_probe', valid, starts: claims.length, empty: claims.filter(c => c.claimed === 0).length,
+      failed: claims.filter(c => c.failed).length, windows });
     for (const batch of source?.statsBatches ?? []) evidence({ phase: 'worker_stats_batch', ...batch });
     for (const batch of source?.historyBatches ?? []) evidence({ phase: 'worker_history_batch', ...batch });
     for (const batch of source?.captureBatches ?? []) evidence({ phase: 'worker_capture_batch', ...batch });
@@ -402,6 +456,10 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
       const sampled = projected.filter(r => firstClaim.has(r.id) && Number.isSafeInteger(r.account_at));
       evidence({ phase: 'worker_receipt_wait', group, projected: projected.length,
         first_claim_observed: sampled.length,
+        ...(source && group === 'old' ? {
+          completed_to_exec_ms: stats(sampled.map(r => source.startedAt - r.completion)),
+          exec_to_claim_clock_ms: stats(sampled.map(r => firstClaim.get(r.id)! - source.startedAt)),
+        } : {}),
         completed_to_claim_clock_ms: stats(sampled.map(r => firstClaim.get(r.id)! - r.completion)),
         claim_clock_to_account_ms: stats(sampled.map(r => r.account_at - firstClaim.get(r.id)!)) });
       const causes = new Map<string, number>();
@@ -536,6 +594,9 @@ export function monitor(old: Map<string, Row>, at: number, source?: Awaited<Retu
           next.set(r.id, current);
         }
         const queue = {
+          // Visible eligibility only: this snapshot cannot see SKIP LOCKED or the private scan cursor.
+          fact_candidates: waiting.filter(r => r.fact_candidate).length,
+          fact_behind_events: waiting.filter(r => r.fact_candidate && (r.finish_gate || r.archive_gate)).length,
           full_scope: head !== null,
           missing: waiting.filter(r => r.locator_missing).length,
           sync_marker: waiting.filter(r => r.sync_marker).length,
@@ -560,7 +621,8 @@ export function monitor(old: Map<string, Row>, at: number, source?: Awaited<Retu
           event_acks: batch.reduce((n,r) => n+r.acked, 0), complete: batch.filter(complete).length };
         const fingerprint = JSON.stringify(state);
         if (checkpoint !== 'drain' || last.get(group) !== fingerprint)
-          evidence({ phase: 'worker_progress', checkpoint, group, target, since_worker_ms: observed - at, ...state });
+          evidence({ phase: 'worker_progress', checkpoint, group, target, since_worker_ms: observed - at,
+            sample_from_exec_ms: source && batch.length ? batch[0]!.sample_ms - source.startedAt : null, ...state });
         last.set(group, fingerprint);
       }
       prior = next;
