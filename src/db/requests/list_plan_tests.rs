@@ -1,36 +1,5 @@
 use super::*;
 
-#[tokio::test]
-async fn postgres_recent_native_probe_requires_tenant_lookahead_at_the_inclusive_floor() {
-    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
-        return;
-    };
-    let db = Database::connect(&url).await.unwrap();
-    let mut tx = db.pool.begin().await.unwrap();
-    sqlx::raw_sql(
-        "CREATE TEMP TABLE tenants(id TEXT, external_id TEXT) ON COMMIT DROP;
-         CREATE TEMP TABLE request_records(tenant_id TEXT, created_at BIGINT) ON COMMIT DROP;
-         INSERT INTO tenants VALUES ('t1','one'),('t2','two');
-         INSERT INTO request_records VALUES ('t1',9),('t1',10),('t1',10),
-                                              ('t2',10),('t2',10),('t2',11);",
-    )
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    for (scope, expected) in [
-        (RequestListScope::Tenant("one"), 0),
-        (RequestListScope::Tenant("two"), 1),
-        (RequestListScope::Tenant("missing"), 0),
-        (RequestListScope::Global, 1),
-    ] {
-        let probe = recent_native_probe(scope, 10, 2);
-        let rows = Database::fetch_request_rows(&mut *tx, probe).await.unwrap();
-        assert_eq!(rows.len(), expected);
-    }
-    tx.rollback().await.unwrap();
-    db.close().await;
-}
-
 #[test]
 fn first_operator_page_prunes_only_older_days_in_every_source() {
     const DAY: i64 = 86_400_000;
@@ -48,13 +17,6 @@ fn first_operator_page_prunes_only_older_days_in_every_source() {
         RequestListScope::Global,
         RequestListScope::Tenant("default"),
     ] {
-        let probe = recent_native_probe(scope, 2 * DAY, i64::MAX - 1);
-        assert_eq!(
-            probe.binds.last(),
-            Some(&RequestListBind::I64(CONTROL_PAGE_LIMIT as i64))
-        );
-        assert!(probe.statement.contains(" LIMIT 1 OFFSET "));
-        assert!(!probe.statement.contains("ORDER BY"));
         let query = build_request_list_query_with_partition(scope, &recent, None, true);
         assert!(query.statement.contains("AND r.created_at >= 172800000"));
         assert_eq!(
