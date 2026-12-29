@@ -18,11 +18,11 @@ jobs:
       READER: 'true'
       PR_BINARY: 'true'
       JOINED_BINARY: 'false'
-      INPUT_SHA: 30d99b6e1ded7f207051a1c965c624cf98abb58f
-      INPUT_HEAD: a868de0d282592bb622cf7dcbf440be285ebfcc0
+      INPUT_SHA: 58dce3d30b3223a309066261563082252bf936dd
+      INPUT_HEAD: 2c87076f10f44e81825d3779c5e974bceb52ba4e
       INPUT_BASE: 9d0c6441e89f623bb1846b0536cc098f08a1c535
-      INPUT_TREE: f7ab1bf86a6969e3e35e15dac64dccdd7e594872
-      INPUT_RUN: '52563830956'
+      INPUT_TREE: e9e8a94aa07c34b6ce74cc34938393265ba5dfde
+      INPUT_RUN: '52570123370'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -47,7 +47,7 @@ jobs:
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
               and .head_branch == "perf/archive-copy-batch" and .head_repository.id == 1332761055
               and any(.pull_requests[]; .number == 1839 and .base.sha == env.INPUT_BASE and .head.sha == env.INPUT_HEAD)'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162638025636" |
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162659984904" |
             jq -e '.run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_HEAD
               and .name == "memory-binary" and .labels == ["ubuntu-latest"] and .conclusion == "success"
               and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
@@ -56,7 +56,8 @@ jobs:
               | select(.expired==false and .name==("memory-binary-"+env.INPUT_SHA)
                 and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
                 and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-                and (.digest|test("^sha256:[0-9a-f]{64}$")) and .size_in_bytes>0)
+                and .id==18167775246 and .size_in_bytes==115423882
+                and .digest=="sha256:ed5042b3b6769df84c48c2978e6d3f56a404c631e417407eed28cf3822c8630f")
               | "artifact_id=\(.id)\nartifact_digest=\(.digest)"' | tee -a "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         if: env.PR_BINARY == 'true'
