@@ -965,9 +965,9 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}');
   const apiSteps = parsed.jobs?.['api-contract']?.steps ?? [];
   const generate = apiSteps.find(step => step.run?.includes('memeloop-token-center-openapi.json'));
-  const upload = apiSteps.find(step => step.with?.name === 'openapi-json-${{ github.sha }}');
+  const openApiUpload = apiSteps.find(step => step.with?.name === 'openapi-json-${{ github.sha }}');
   assert.equal(generate?.if, "github.event_name != 'pull_request'");
-  assert.equal(upload?.if, generate?.if);
+  assert.equal(openApiUpload?.if, generate?.if);
   for (const script of ['test-openapi-contract.ts', 'check-openapi-contract.ts']) {
     assert.ok(apiSteps.some(step => !step.if && step.run?.includes(`tests/ops/${script}`)));
   }
