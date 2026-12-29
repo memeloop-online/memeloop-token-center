@@ -26,6 +26,7 @@ pub(crate) struct DispatchCandidates {
     tenant_id: Uuid,
     key_id: Uuid,
     rows: std::sync::Arc<Vec<AnyRow>>,
+    has_eligible_rows: bool,
     pub(crate) price: Option<std::sync::Arc<(String, crate::model::ModelPrice)>>,
 }
 
@@ -540,7 +541,10 @@ impl Database {
                 batch
             }
         };
-        let rows = if rows.is_empty() && empty != EmptySnapshot::ReturnEmpty {
+        // Only the primary view enforces catalog eligibility and excluded groups.
+        // Neither legacy fallback can authorize disclosing supplier restrictions.
+        let has_eligible_rows = !rows.is_empty();
+        let rows = if !has_eligible_rows && empty != EmptySnapshot::ReturnEmpty {
             if matches!(empty, EmptySnapshot::CheckGrantBeforeFallback(_))
                 && !Box::pin(self.credential_has_authorized_route(
                     key_id,
@@ -581,6 +585,7 @@ impl Database {
             tenant_id,
             key_id,
             rows,
+            has_eligible_rows,
             price,
         })
     }
@@ -588,6 +593,9 @@ impl Database {
 
 impl DispatchCandidates {
     pub(crate) fn cooldown_hint(&self) -> Option<(&'static str, i64)> {
+        if !self.has_eligible_rows {
+            return None;
+        }
         super::availability::all_candidates_cooling(&self.rows, unix_millis())
     }
 
@@ -694,8 +702,7 @@ impl Database {
                     COALESCE(link.upstream_model, r.upstream_model) AS upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
-                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank,
-                    quota.reset_at, quota.failure_kind, legacy.cooldown_until, legacy.last_failure_kind
+                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN (
                SELECT direct.tenant_id, direct.model_route_id, direct.upstream_account_id,
@@ -776,8 +783,7 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, 100 AS scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
-                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank,
-                    quota.reset_at, quota.failure_kind, legacy.cooldown_until, legacy.last_failure_kind
+                    {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN upstream_accounts a
                ON a.id = r.upstream_account_id

@@ -195,6 +195,8 @@ async fn timed_supplier_rejection_reports_the_deadline_without_dispatch_or_billi
         assert!(!row.billing.billable);
         assert!(row.upstream_account_id.is_none() && row.route_id.is_none());
     }
+    // Keep the same live restriction, but remove the account's eligibility.
+    assert_excluded_cooldown_is_private(&fixture, &pool, &upstream).await;
     assert!(upstream.received_requests().await.unwrap().is_empty());
     let reservations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_reservations")
         .fetch_one(&pool)
@@ -202,6 +204,78 @@ async fn timed_supplier_rejection_reports_the_deadline_without_dispatch_or_billi
         .unwrap();
     assert_eq!(reservations, 0);
     pool.close().await;
+}
+
+async fn assert_excluded_cooldown_is_private(
+    fixture: &CodexRouteFixture,
+    pool: &sqlx::AnyPool,
+    upstream: &MockServer,
+) {
+    let route = fixture.route_id.to_string();
+    let group = Uuid::now_v7().to_string();
+    for statement in [
+        "INSERT INTO provider_groups (id,tenant_id,name,normalized_name,created_at,updated_at)
+         SELECT $1,tenant_id,'excluded','excluded',1,1 FROM model_routes WHERE id=$2",
+        "INSERT INTO upstream_account_provider_groups (tenant_id,provider_group_id,upstream_account_id,created_at)
+         SELECT tenant_id,$1,upstream_account_id,1 FROM model_routes WHERE id=$2",
+        "INSERT INTO model_route_excluded_provider_groups (tenant_id,provider_group_id,model_route_id,created_at)
+         SELECT tenant_id,$1,id,1 FROM model_routes WHERE id=$2",
+    ] {
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .bind(&group)
+            .bind(&route)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+    }
+    let eligible: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM model_route_eligible_upstream_accounts WHERE model_route_id=$1",
+    )
+    .bind(&route)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(eligible, 0);
+    let generic =
+        axum::response::IntoResponse::into_response(AppError::NoAuthorizedUpstreamCandidate);
+    let expected: Value =
+        serde_json::from_slice(&to_bytes(generic.into_body(), 4096).await.unwrap()).unwrap();
+    for route_only in [false, true] {
+        // First exercise the configured link, then the legacy route account.
+        if route_only {
+            let deleted =
+                sqlx::query("DELETE FROM model_route_upstream_accounts WHERE model_route_id=$1")
+                    .bind(&route)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            assert_eq!(deleted.rows_affected(), 1);
+        }
+        let response =
+            codex_transport::with_test_endpoint(upstream.uri(), reject_without_candidates(fixture))
+                .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        let id = Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body, expected);
+        fixture.state.early_requests.drain_for_test().await;
+        let rows = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        let row = rows.iter().find(|row| row.request_id == id).unwrap();
+        assert_eq!(
+            row.error_code.as_deref(),
+            Some("no_authorized_upstream_candidate")
+        );
+        assert!(!row.billing.billable);
+        assert!(row.upstream_account_id.is_none() && row.route_id.is_none());
+    }
 }
 
 #[tokio::test]
