@@ -13,6 +13,11 @@ permissions:
 env:
   # ARC ships the pinned toolchain; rustup selects it without fetching channel metadata.
   RUSTUP_TOOLCHAIN: 1.95.0
+  # Run these wall-clock fixtures on the hosted disk, in the existing lib build.
+  # Reserving the entire nextest shard cannot isolate other jobs' volume I/O.
+  HOSTED_PROXY_CASES: |-
+    api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections
+    api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once
   CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
@@ -445,6 +450,16 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Verify exact terminal receipt recovery and settlement fences
         run: cargo test --locked --all-features --lib -- proxy_lifecycle::pending_terminal::recovery_tests archive::terminal_receipts::tests
+      - name: Verify HTTP/2 reuse and concurrent stream settlement on isolated storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t cases <<< "$HOSTED_PROXY_CASES"
+          test "${#cases[@]}" -eq 2
+          for name in "${cases[@]}"; do
+            cargo test --locked --all-features --lib -- --exact "$name" | tee "$RUNNER_TEMP/proxy-case.log"
+            grep -Fx "test $name ... ok" "$RUNNER_TEMP/proxy-case.log"
+          done
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |
           # Path dependencies do not resolve their own dev dependencies in the
@@ -969,6 +984,9 @@ jobs:
           else
             # Keep a single filter: nextest 0.9.87 drops skip-only exact names.
             filter='not (binary(=cucumber) or binary(=archive_s3))'
+            while IFS= read -r name; do
+              filter+=" and not (binary(=memeloop-token-center) and test(=$name))"
+            done <<< "$HOSTED_PROXY_CASES"
             # Keep real elapsed-time coverage on release tags and manual runs.
             if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
               for elapsed_case in \
