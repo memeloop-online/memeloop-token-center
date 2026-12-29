@@ -1297,7 +1297,14 @@ fn native_archive_sql(scope: NativeArchiveScope) -> String {
         scope,
         NativeArchiveScope::Key | NativeArchiveScope::PostgresCapture
     ) {
-        query.push(", CAST(CASE WHEN financial.state = 'pending' AND financial.unknown_reason = 'authoritative_usage_unavailable' AND op.status_code >= 400 AND op.account_id = financial.account_id THEN 1 ELSE 0 END AS BIGINT) AS failed_unknown");
+        query.push(
+            ", CAST(CASE WHEN financial.state = 'pending'
+               AND financial.unknown_reason = 'authoritative_usage_unavailable'
+               AND op.status_code >= 400 AND op.account_id = financial.account_id
+               AND op.owner_token = financial.owner_token AND op.fence = financial.fence
+               AND op.contract_digest = financial.contract_digest
+             THEN 1 ELSE 0 END AS BIGINT) AS failed_unknown",
+        );
     }
     match scope {
         NativeArchiveScope::Key => query.push(", CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id"),
