@@ -4,9 +4,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import { chromium } from 'playwright';
-import { localChromiumExecutable } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { useBrowserFixture } from './support/fixture-origin.js';
 
 declare global {
   interface Window {
@@ -30,23 +28,16 @@ declare global {
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const fixtureNow = Date.UTC(2026, 8, 8, 12, 0, 0);
 const bucketStart = fixtureNow - 3_600_000;
+const fixture = useBrowserFixture('operator-overview-drilldown');
 
 test('hard reload restores applied filters only after current login and tenant revalidation', { timeout: 60_000 }, async (context) => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
-    return context.skip('Chromium required');
-  }
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ executablePath, headless: true });
-  try {
-    for (const boundary of ['tenant', 'logout', 'revoked-401', 'revoked-403', 'unavailable'] as const) {
-      const page = await browser.newPage();
+  const { browser, origin } = fixture();
+  if (!browser) return context.skip('Chromium required');
+  for (const boundary of ['tenant', 'logout', 'revoked-401', 'revoked-403', 'unavailable'] as const) {
+    const page = await browser.newPage();
+    try {
       await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?filter-state=1&reload-filter=1&initial-requests=1`);
+      await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?filter-state=1&reload-filter=1&initial-requests=1`);
       await page.waitForFunction(() => window.overviewDrilldownFixture.requestQueryBodies.length === 1);
       await page.evaluate(() => window.overviewDrilldownFixture.openOverview());
       const chart = page.locator('.overview-trend-card').first();
@@ -107,26 +98,17 @@ test('hard reload restores applied filters only after current login and tenant r
         tenant_external_id: boundary === 'tenant' ? 'second-tenant' : 'drilldown-tenant',
         limit: 100, paged: true, ast: { logical_operator: 'and', conditions: [] },
       }, 'a different authorized tenant or a new login cycle cannot restore the old filter');
-      await page.close();
-    }
-  } finally { await browser.close(); await server.close(); }
+    } finally { await page.close(); }
+  }
 });
 
 test('Overview request actions open focused details and bucket drilldowns preserve the tenant-scoped filter', { timeout: 60_000 }, async (context) => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the Overview drilldown browser gate');
-    return context.skip('a local Chromium runtime is required for Overview drilldown assertions');
-  }
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0, strictPort: false } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const { browser, origin } = fixture();
+  if (!browser) return context.skip('Chromium required');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?filter-state=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?filter-state=1`);
     await page.getByRole('button', { name: 'Open details for drilled-model', exact: true }).click();
     await page.getByRole('dialog', { name: 'drilled-model', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.overviewDrilldownFixture.route), 'requests', 'the Overview row action uses the operator request route');
@@ -194,25 +176,14 @@ test('Overview request actions open focused details and bucket drilldowns preser
       assert.equal(await page.getByText('stale-scope-error', { exact: false }).count(), 0);
     }
 
-  } finally {
-    await browser.close();
-    await server.close();
-  }
+  } finally { await page.close(); }
 });
 
 test('Usage virtual credential buckets open scoped requests while real sessions retain body navigation', { timeout: 45_000 }, async (context) => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
-    return context.skip('Chromium required');
-  }
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const { browser, origin } = fixture();
+  if (!browser) return context.skip('Chromium required');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const pageErrors: string[] = [];
     page.on('pageerror', error => pageErrors.push(error.message));
     page.on('console', message => {
@@ -228,7 +199,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'session detail fits the viewport');
     };
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?usage-sessions=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?usage-sessions=1`);
     await page.getByRole('tab', { name: 'Dimensions', exact: true }).click();
     await page.getByRole('button', { name: 'Sessions', exact: true }).click();
     await page.getByRole('button', { name: /Unlinked requests · Codex credential/ }).click();
@@ -265,7 +236,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await readyDetail();
     await page.screenshot({ path: join(evidence, 'real-session-detail-desktop.png'), fullPage: true });
 
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?initial-sessions=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?initial-sessions=1`);
     await page.waitForFunction(() => window.overviewDrilldownFixture.calls.some(call => call.includes('/sessions/00000000-0000-4000-8000-000000000002?')));
     assert.equal(await page.evaluate(() => window.overviewDrilldownFixture.route), 'sessions', 'an aggregate first row must not navigate automatically');
     assert.equal(await page.evaluate(() => window.overviewDrilldownFixture.requestQueryBodies.length), 0);
@@ -274,7 +245,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     assert.equal(await page.evaluate(() => window.overviewDrilldownFixture.route), 'requests', 'explicit aggregate selection navigates');
     assert.equal((await page.evaluate(() => window.overviewDrilldownFixture.calls)).some(call => /\/sessions\/unlinked(?::|%3A)/.test(call)), false);
 
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?initial-sessions=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?initial-sessions=1`);
     await page.setViewportSize({ width: 390, height: 844 });
     await readyDetail();
     const listOrigin = page.locator('.session-open').filter({ hasText: 'Named Codex conversation' });
@@ -298,7 +269,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     assert.ok(Math.abs(returnedListPosition.scrollY - listScroll) <= 1, JSON.stringify({ expectedScroll: listScroll, ...returnedListPosition }));
     await page.setViewportSize({ width: 1440, height: 900 });
 
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?request-session=1`);
     const requestOrigin = page.locator('.request-table').getByRole('button', { name: 'Named Codex conversation', exact: true });
     // The lazy chart above the recent requests can replace a shorter placeholder.
     const trendCanvas = page.locator('.overview-trend-primary canvas').first();
@@ -326,7 +297,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     const restoredScroll = await page.evaluate(() => window.scrollY);
     assert.ok(Math.abs(restoredScroll - requestScroll) <= 1, JSON.stringify({ requestScroll, restoredScroll }));
     await page.screenshot({ path: join(evidence, 'request-session-return-desktop.png'), fullPage: true });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&filter-state=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&filter-state=1`);
     await page.getByRole('button', { name: 'Open details for drilled-model', exact: true }).click();
     await page.getByRole('dialog', { name: 'drilled-model', exact: true }).waitFor();
     await page.locator('.request-diagnostic-session').click();
@@ -342,7 +313,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     });
 
 
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&initial-requests=1`);
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&initial-requests=1`);
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     await page.getByRole('button', { name: 'Add condition', exact: true }).click();
     await page.getByLabel('Field', { exact: true }).selectOption('protocol');
@@ -363,8 +334,5 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     assert.ok(Math.abs((await page.evaluate(() => window.scrollY)) - drawerScroll) <= 1);
     await page.screenshot({ path: join(evidence, 'request-filter-drawer-return-desktop.png'), fullPage: true });
 
-  } finally {
-    await browser.close();
-    await server.close();
-  }
+  } finally { await page.close(); }
 });
