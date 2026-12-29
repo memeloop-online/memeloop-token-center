@@ -144,6 +144,74 @@ async fn postgres_fair_terminal_claims() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn postgres_fair_terminal_claims_full_first_pass_shares_head_with_first_notice() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    db.deferred_operational_events_test = (true, false);
+
+    let oldest = enqueue(&db, 1, 0, None).await;
+    let second = enqueue(&db, 2, 0, None).await;
+    let now = unix_millis();
+    let mut fresh = Vec::new();
+    for offset in 2..=7 {
+        fresh.push(enqueue(&db, now - offset, 0, None).await);
+    }
+    let newest = enqueue(&db, now, 1, Some("applied")).await;
+    let sibling = enqueue(&db, now - 1, 1, Some("applied")).await;
+    let leased = enqueue(&db, now + 1, 1, Some("applied")).await;
+    let acknowledged = sqlx::query(
+        "UPDATE terminal_projection_outbox SET account_projected_at=completed_at,
+             lease_owner=CASE WHEN request_id=$3 THEN $4 ELSE NULL END,
+             lease_expires_at=CASE WHEN request_id=$3 THEN $5::bigint ELSE NULL END
+         WHERE request_id IN ($1,$2,$3) AND attempts=1 AND statistics_outcome='applied'",
+    )
+    .bind(newest.to_string())
+    .bind(sibling.to_string())
+    .bind(leased.to_string())
+    .bind(Uuid::now_v7().to_string())
+    .bind(now + 300_000)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(acknowledged.rows_affected(), 3);
+
+    // Six older first attempts can fill two live passes without ever opening
+    // Forward. Only one of three live slots may go to a notice on this page.
+    let owner = Uuid::now_v7();
+    let claimed = db.claim_terminal_stats_write_tasks(owner, 4).await.unwrap();
+    assert_eq!(claimed, [newest, fresh[0], fresh[1], oldest]);
+    assert!(
+        db.terminal_fifo_turn
+            .ordered
+            .pages
+            .lock()
+            .unwrap()
+            .live_before
+            .is_none()
+    );
+    let released = sqlx::query(
+        "UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL
+         WHERE request_id=$1 AND lease_owner=$2 AND attempts=2 AND projected_at IS NULL",
+    )
+    .bind(newest.to_string())
+    .bind(owner.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(released.rows_affected(), 1);
+    let next = db
+        .claim_terminal_stats_write_tasks(Uuid::now_v7(), 4)
+        .await
+        .unwrap();
+    assert_eq!(next, [sibling, fresh[2], fresh[3], second]);
+    db.pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn postgres_fair_terminal_claims_first_publication_revisits_gated_facts_once() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;

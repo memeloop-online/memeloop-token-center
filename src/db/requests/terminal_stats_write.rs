@@ -1044,10 +1044,21 @@ impl Database {
         // The account receipt commits before the fact. Either the fact or
         // just its notification can become ready behind the retry cursor.
         // Revisit each acknowledged first claim once at first-attempt priority.
+        let share_notices =
+            pg && require_events && previous.live_before.is_none() && live_limit > 1;
         let first_attempt = if require_events && previous.live_before.is_some() {
             " AND ((attempts = 0 AND statistics_outcome IS NULL)
                  OR (attempts = 1 AND account_projected_at IS NOT NULL
                      AND (statistics_outcome IS NULL OR statistics_outcome = 'applied')))"
+        } else if share_notices {
+            // A full First pass can keep Forward from ever opening a cursor.
+            // Admit at most half of the live slots as first notices from the
+            // same bounded page. Recheck the receipt on the locked candidate.
+            " AND ((attempts = 0 AND statistics_outcome IS NULL)
+                 OR (attempts = 1 AND account_projected_at IS NOT NULL
+                     AND statistics_outcome = 'applied' AND request_id IN (
+                         SELECT p.request_id FROM page p WHERE p.first_notice = 1
+                         ORDER BY p.completed_at DESC, p.request_id DESC LIMIT ($4::bigint / 2))))"
         } else {
             " AND attempts = 0 AND statistics_outcome IS NULL"
         };
@@ -1137,6 +1148,14 @@ impl Database {
                        AND (completed_at,request_id) > ($7,$8)
                        {retry_head}{rotation} THEN 1 ELSE 0 END AS retry_candidate"
                 )
+            } else if pass == Pass::First && share_notices {
+                // Do not spend the allowance on active leases or later retries.
+                ", CASE WHEN attempts = 1 AND account_projected_at IS NOT NULL
+                   AND statistics_outcome = 'applied' AND status_code BETWEEN 200 AND 399 AND error_code=''
+                   AND (lease_owner IS NULL OR lease_owner <> $1)
+                   AND (lease_expires_at IS NULL OR lease_expires_at <= $3)
+                   THEN 1 ELSE 0 END AS first_notice"
+                    .to_owned()
             } else {
                 String::new()
             };
