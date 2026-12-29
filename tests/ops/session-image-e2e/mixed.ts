@@ -47,6 +47,14 @@ const hits = new Map<string, number>();
 const state = new MockState();
 let overlapping = Promise.withResolvers<void>();
 let upstream = 0, completed = 0, errors = 0;
+let cooled = false;
+async function proxy(mode: 'slow' | 'normal' | 'count') {
+  const res = await originalFetch(`http://127.0.0.1:19001/__test__/${mode}`, {
+    redirect: 'error', signal: AbortSignal.timeout(5000),
+  });
+  assert(res.ok);
+  return Number(await res.text());
+}
 const mock = createServer((req, res) => {
   if (req.method !== 'POST' || req.url !== '/scenario/normal/v1/chat/completions') {
     res.writeHead(404); res.end(); return;
@@ -145,6 +153,13 @@ async function bodyLatency(t: Thread, turn: Turn, eof: number) {
   do {
     const [row] = (await history(t)).requests;
     if (row?.request_id === turn.id && row.session_context?.association === 'confirmed') {
+      if (!cooled) {
+        cooled = true;
+        const delayed = await proxy('count');
+        await proxy('normal');
+        evidence({ phase: 'mixed_wave', initialDelayedPuts: delayed });
+        if (!(delayed > 0)) errors++;
+      }
       turn.session = row.session_context.session_id;
       try {
         if (await contents(t, turn)) {
@@ -331,6 +346,8 @@ try {
     threads.push({ ...lane, thread: randomUUID(), label: `${prefix}${i + 1}`, turns: [], errors: 0 });
   });
   const old = threads.slice(0, width), fresh = threads.slice(width);
+  // Delay only initial synthetic S3 PUTs; revert at the first confirmed link.
+  await proxy('slow');
   for (const round of [1, 2]) await wave(old, round, []);
   for (const round of [1, 2]) await wave(fresh, round, old);
   await Promise.all(threads.map(t => check(t, 'final', async () => {
