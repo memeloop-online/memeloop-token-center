@@ -85,8 +85,15 @@ impl From<Uuid> for TerminalStatsClaim {
 pub(super) enum TerminalWriteMode {
     Worker,
     Exact(super::TerminalRecoveryIdentity),
+    ExactEvents(super::TerminalRecoveryIdentity),
     // Only recover-one carries a reviewed identity through both transactions.
     HistoricalStats(Option<super::TerminalRecoveryIdentity>),
+}
+
+impl TerminalWriteMode {
+    pub(super) fn requires_completed(self) -> bool {
+        matches!(self, Self::ExactEvents(_) | Self::HistoricalStats(Some(_)))
+    }
 }
 
 pub(super) enum ExactEventStep {
@@ -472,6 +479,7 @@ impl Database {
     pub(super) async fn publish_exact_request_event(
         &self,
         identity: super::TerminalRecoveryIdentity,
+        events_only: bool,
     ) -> Result<ExactEventStep, AppError> {
         if !self.can_drain_deferred_terminal_events() || self.legacy163_mode()? {
             return Ok(ExactEventStep::Clear);
@@ -501,7 +509,7 @@ impl Database {
             return Ok(ExactEventStep::Clear);
         }
         if self
-            .publish_request_event_rows(rows, archives, Some(identity))
+            .publish_request_event_rows(rows, archives, Some((identity, events_only)))
             .await?
         {
             Ok(ExactEventStep::Published)
@@ -516,7 +524,7 @@ impl Database {
         &self,
         rows: Vec<AnyRow>,
         archives: bool,
-        exact: Option<super::TerminalRecoveryIdentity>,
+        exact: Option<(super::TerminalRecoveryIdentity, bool)>,
     ) -> Result<bool, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
         let mut published = false;
@@ -577,7 +585,16 @@ impl Database {
                 transaction.commit().await?;
                 continue;
             }
-            if let Some(identity) = exact {
+            if let Some((identity, events_only)) = exact {
+                if events_only
+                    && !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(
+                        &mut transaction,
+                    )
+                    .await?
+                {
+                    transaction.rollback().await?;
+                    continue;
+                }
                 let lock = match self.backend {
                     DatabaseBackend::PostgreSql => " FOR UPDATE OF t SKIP LOCKED",
                     DatabaseBackend::Sqlite => "",
@@ -624,6 +641,10 @@ impl Database {
                         continue;
                     }
                 }
+            }
+            if let Some((identity, true)) = exact {
+                self.verify_locked_terminal_events(&mut transaction, identity, None)
+                    .await?;
             }
             if deferred {
                 use crate::db::history_immutable_outbox::{
@@ -1195,16 +1216,17 @@ impl Database {
         let request_id = claim.request_id;
         let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
-        let exact_stats = match mode {
-            TerminalWriteMode::HistoricalStats(identity) => identity,
-            _ => None,
+        let (exact_stats, exact_events) = match mode {
+            TerminalWriteMode::HistoricalStats(identity) => (identity, None),
+            TerminalWriteMode::ExactEvents(identity) => (None, Some(identity)),
+            _ => (None, None),
         };
-        if exact_stats.is_some_and(|identity| identity.request_id != request_id) {
+        if exact_stats.or(exact_events).is_some_and(|identity| identity.request_id != request_id) {
             return Err(AppError::Conflict("terminal stats recovery identity changed".into()));
         }
         // A committed account receipt skips a second checkout on retries.
         // The locked stats read below still requires the live receipt and lease.
-        if !claim.account_projected && !self
+        if exact_events.is_none() && !claim.account_projected && !self
             .apply_terminal_account_receipt(lease_owner, request_id, exact_stats)
             .await?
         {
@@ -1270,6 +1292,12 @@ impl Database {
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
+        if let Some(identity) = exact_events {
+            if !notification_only || pruned {
+                return Err(AppError::Conflict("terminal event receipt changed".into()));
+            }
+            self.verify_locked_terminal_events(&mut transaction, identity, Some(&owner)).await?;
+        }
         let mut daily_replaced = false;
         if notification_only {
             if matches!(mode, TerminalWriteMode::HistoricalStats(_)) {
@@ -1434,7 +1462,7 @@ impl Database {
                     && let Some(event) = prepared
                 {
                     timings.enter(StatsWriteStage::EventPublish);
-                    let published = self.publish_queued_notification(&owner, &task, event).await?;
+                    let published = self.publish_queued_notification(&owner, &task, event, exact_events).await?;
                     if !published {
                         self.release_terminal_stats_write_lease(&request_id, &owner).await?;
                     }

@@ -1,8 +1,35 @@
 import {createHash} from 'node:crypto';
 import {appendFileSync} from 'node:fs';
 import {createStagingMock} from '../../load/staging-peak/mock.ts';
-const {server}=createStagingMock();
+const {server,state}=createStagingMock();
+const traffic: Record<string, number> = {};
+let firstChat = 0, lastChat = 0, completedChat = 0;
 server.prependListener('request',(req,res)=>{
+ // Observe before the shared mock strips /scenario/normal. Never expose raw
+ // paths, query strings, credentials or request contents in the histogram.
+ if (process.env.IMAGE_WAVE === '64') {
+  const path = req.url?.split('?', 1)[0] ?? '';
+  if (path === '/evidence') {
+   res.setHeader('x-image-traffic', JSON.stringify({ traffic, completedChat, spanMs: lastChat - firstChat }));
+  } else if (path !== '/healthz' && path !== '/identity') {
+   const route = path.replace(/^\/scenario\/normal(?=\/)/, '').replace(/^\/v1(?=\/)/, '');
+   const normalized = route === '/models' || route === '/chat/completions' ? route : 'other';
+   const label = `${req.method} ${normalized}`;
+   traffic[label] = (traffic[label] ?? 0) + 1;
+   if (label !== 'POST /chat/completions') return;
+   lastChat = performance.now();
+   firstChat ||= lastChat;
+   res.once('finish', () => { completedChat++; });
+  }
+ }
+ if (process.env.IMAGE_WAVE === '64' && req.url === '/healthz') {
+  if (req.headers['x-image-wave'] === 'arm') {
+   const gate = state.armStreamStartBarrier(64, 30_000);
+   // Do not contaminate the later single-stream proofs if the driver exits.
+   setTimeout(() => { if (state.streamStartBarrier === gate) state.streamStartBarrier = undefined; }, 30_000).unref();
+  }
+  if (req.headers['x-image-wave'] === 'stop') state.streamStartBarrier = undefined;
+ }
  if (!req.url?.includes('/chat/completions')) return;
  const chunks:Buffer[]=[];req.on('data',(c:Buffer)=>chunks.push(Buffer.from(c)));
  req.on('end',()=>{

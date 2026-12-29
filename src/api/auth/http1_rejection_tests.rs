@@ -319,20 +319,26 @@ async fn http1_large_declared_and_chunked_uploads_deliver_413_and_recover() {
 #[tokio::test]
 async fn http1_declared_oversize_rejects_headers_only_with_and_without_expect() {
     let server = Server::start().await;
+    // Warm the real authentication path on a separate connection.
+    server.normal_request().await;
+    assert_eq!(server.reached_handler.load(Ordering::Relaxed), 1);
     for expect in ["", "Expect: 100-continue\r\n"] {
         let mut socket = TcpStream::connect(server.address).await.unwrap();
-        socket
-            .write_all(&server.headers(&format!("Content-Length: {}\r\n{expect}", LIMIT + 1024)))
-            .await
-            .unwrap();
-        // No upload bytes: this would deadlock if cleanup preceded the 413.
-        let response = tokio::time::timeout(Duration::from_millis(750), read_response(&mut socket))
-            .await
-            .expect("413 and FIN precede the one-second cleanup deadline");
+        let headers = server.headers(&format!("Content-Length: {}\r\n{expect}", LIMIT + 1024));
+        // No upload or client FIN. Include authentication and admission in
+        // the same deadline as the response, before one-second cleanup can win.
+        let response = tokio::time::timeout(Duration::from_millis(750), async {
+            socket.write_all(&headers).await.unwrap();
+            read_response(&mut socket).await
+        })
+        .await
+        .expect("413 and FIN precede the one-second cleanup deadline");
         assert_rejection(&response);
+        assert_eq!(server.reached_handler.load(Ordering::Relaxed), 1);
+        assert_eq!(server.state.gateway_body_reads.load(Ordering::Acquire), 0);
     }
-    assert_eq!(server.reached_handler.load(Ordering::Relaxed), 0);
     server.normal_request().await;
+    assert_eq!(server.reached_handler.load(Ordering::Relaxed), 2);
     server.stop().await;
 }
 
