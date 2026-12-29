@@ -7,7 +7,8 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { databasePressure } from './database-pressure.ts';
 import { diagnosePublished, evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
-import { startLiveReads } from './live-reads.ts';
+import { prepareLiveCredentials } from './live-credentials.ts';
+import { startLiveReads, verifyWriterUsage } from './live-reads.ts';
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 type Row = Record<string, any>;
@@ -178,6 +179,7 @@ export async function run64(waveSql: (ids: string[]) => string,
   assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void) {
   const readers = process.env.IMAGE_LIVE_READS === 'true'
     ? await Promise.all(Array.from({ length: 4 }, prepareReader)) : [];
+  const credentials = readers.length ? await prepareLiveCredentials() : undefined;
   const began = now();
   const fixtures: Fixture[] = [];
   for (let i = 0; i < width; i += 4)
@@ -206,7 +208,8 @@ export async function run64(waveSql: (ids: string[]) => string,
     const snapshot = resources();
     await gate('arm');
     const start = now();
-    reads?.begin();
+    const live = reads;
+    if (live) live.begin(() => credentials?.submit('first_stats', live.overlap));
     const samples: Row[] = [];
     let measuring = true;
     const observe = async () => {
@@ -274,6 +277,13 @@ export async function run64(waveSql: (ids: string[]) => string,
         AND t.projected_at IS NOT NULL
         AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
     const background: Row[] = [];
+    // Reuse the read-only observer inside the existing sampling interval.
+    // A response header alone is not evidence that accounting has started.
+    let settled = 0, probes = 0, probeMs = 0;
+    assert(ids.every(id => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)));
+    const settlements = `SELECT json_build_object('n',count(*))
+      FROM request_records r JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
+      WHERE r.id IN ('${ids.join("','")}') AND u.status='settled' AND u.settled_at IS NOT NULL;`;
     for (let attempt = 0; attempt < 90; attempt++) {
       const load = await pressure.sample();
       assert(load);
@@ -282,11 +292,35 @@ export async function run64(waveSql: (ids: string[]) => string,
       const rows = await pg.query(probe);
       for (const row of rows) if (seen.get(row.id)?.revision !== row.revision)
         seen.set(row.id, { revision: row.revision, ms: now() - start });
+      const next = now() + 2000;
+      while (credentials && live && settled === 0 && probes < 32) {
+        if (!credentials.readyForSettlement()) {
+          if (rows.length === width || now() + 100 >= next) break;
+          await delay(100);
+          continue;
+        }
+        const beganProbe = now();
+        const [sample] = await pg.query(settlements);
+        probes++;
+        probeMs += now() - beganProbe;
+        assert(sample && Number.isInteger(sample.n) && sample.n >= 0 && sample.n <= width);
+        settled = sample.n;
+        if (settled === width) break;
+        if (settled > 0) {
+          evidence({ phase: 'wave_credential_trigger', settled, pending: width - settled });
+          credentials.submit('first_settlement', live.overlap);
+          break;
+        }
+        if (attempt >= 4 || rows.length === width || now() + 100 >= next) break;
+        await delay(100);
+      }
       if (rows.length === width) break;
-      await delay(2000);
+      await delay(Math.max(0, next - now()));
     }
+    if (credentials) evidence({ phase: 'wave_credential_probes', probes, probeMs, settled });
     const atProjection = reads?.count() ?? 0;
     const readResult = reads?.stop();
+    void credentials?.stop();
     evidence({ phase: 'wave_convergence', observed: seen.size, samples: background.length,
       pg_peak: Math.max(...background.map(s => s.total)), pg_active_peak: Math.max(...background.map(s => s.active)),
       cumulative_containers: snapshot() });
@@ -393,6 +427,12 @@ export async function run64(waveSql: (ids: string[]) => string,
       evidence({ phase: 'wave_live_reads', ...await readResult, during_delivery: delivered,
         during_background: atProjection - delivered });
       assert(delivered > 0 && atProjection > delivered, 'missing live reads during delivery or projection');
+      const usage = await verifyWriterUsage(complete.map((identity, i) => ({
+        ...identity, key: fixtures[i]!.key, nonce: fixtures[i]!.nonce,
+      })));
+      assert.equal(usage.verified, width);
+      evidence({ phase: 'wave_writer_usage', ...usage });
+      await credentials!.verify(rows.map(row => row.settled_at));
     }
   } catch (error) {
     pressure.failure();
@@ -418,7 +458,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     }
     throw error;
   } finally {
-    await reads?.stop().catch(() => {});
+    await Promise.all([credentials?.stop(), reads?.stop().catch(() => {})]);
     for (const agent of agents) agent.destroy();
     pg.close();
     await gate('stop');
