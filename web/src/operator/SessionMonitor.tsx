@@ -920,6 +920,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         {!visibleDetail && !detailLoading && !visibleDetailError && visibleSessions.length > 0 && <div className="empty">{t('sessions.selectHint')}</div>}
         {visibleDetail && <SessionDetailSurface detail={visibleDetail} summary={selected} showDiagnosticIds loading={detailLoading} onLoadOlder={() => void loadEarlier()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader}
           threadReader={threadReader}
+          initialThread={returnOrigin?.thread}
           initialRequestId={focus?.sessionId === visibleDetail.session_id && focus.keyId && focus.keyId === selected?.key_id ? returnOrigin?.requestId : undefined}
           earlierFailure={earlierError?.scope === scopeKey ? <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void loadEarlier()}>{t('sessions.retryEarlier')}</Button>}>{earlierError.message}</Notice> : undefined}
           backNav={<p className="session-origin-nav"><Button appearance="transparent" className="table-link" onClick={returnFromDetail}><span aria-hidden="true">←</span> {t(returnOrigin ? 'sessions.backToRequest' : 'sessions.backToList')}</Button></p>}
