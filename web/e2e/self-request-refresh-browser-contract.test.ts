@@ -37,6 +37,7 @@ async function verifySelfThread(page: import('playwright').Page) {
   const bodies: string[] = [];
   const violations: string[] = [];
   const pages: string[] = [];
+  let usageReads = 0;
   await page.route('**/internal/**', route => { violations.push('management request'); return route.abort(); });
   await page.route('**/self/v1/**', route => {
     const request = route.request();
@@ -46,6 +47,8 @@ async function verifySelfThread(page: import('playwright').Page) {
       if (request.method() !== 'POST' || url.search || request.postData() !== JSON.stringify({ explicit_session_ids: [threadId] })) {
         violations.push('unexpected resolve parameters');
       }
+      usageReads++;
+      if (usageReads <= 2) return route.fulfill({ status: usageReads === 1 ? 504 : 503, json: {} });
       return route.fulfill({ json: { sessions: [], thread_usage: [{
         key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 2, requests: 1,
         input_tokens: 42, output_tokens: 12, cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000,
@@ -77,19 +80,30 @@ async function verifySelfThread(page: import('playwright').Page) {
     page.getByRole('button', { name: 'Look up thread ID', exact: true }).click(),
   ]);
   await region.getByText(/^Requests listed: 1\./).waitFor();
-  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
-  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('The thread usage query timed out.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Metered tokens for the whole thread:/).count(), 0);
   await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
   await region.getByText(/^Requests listed: 2\./).waitFor();
   const query = `?explicit_session_id=${threadId}&limit=100`;
   assert.deepEqual(pages, [query, `${query}&before_created_at=1000&before_id=${latest.request_id}`]);
-  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.equal(await region.getByText(/^Request history and session totals are out of sync/).count(), 0);
   assert.deepEqual(bodies, [semanticPath(latest)], 'paging only loads the index, not other request bodies');
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
     region.getByRole('button', { name: 'Previous request', exact: true }).click(),
   ]);
   assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  const retryUsage = region.getByRole('button', { name: 'Retry usage', exact: true });
+  await retryUsage.click();
+  await region.getByText('Could not load thread usage.', { exact: true }).waitFor();
+  await retryUsage.click();
+  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.equal(usageReads, 3);
+  assert.equal(pages.length, 2);
+  assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  assert.equal(await region.locator('.session-detail select').inputValue(), older.request_id);
   await page.evaluate(path => {
     const original = window.fetch;
     window.fetch = async (input, init) => {
