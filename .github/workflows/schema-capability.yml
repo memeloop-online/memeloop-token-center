@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   thread-usage-pg16:
-    if: github.ref == 'refs/heads/experiment/pg16-thread-31073-1229'
+    if: github.ref == 'refs/heads/experiment/pg16-thread-ab-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 6
     services:
@@ -31,13 +31,13 @@ jobs:
             /migrations/postgres/0009_structured_conversation_hints.sql
             /migrations/common/
             /tests/ops/thread-usage-pg16/
-      - name: Check exact thread counts and record PG16 buffer traffic
+      - name: Compare scoped thread membership against the pinned PG16 query
         env:
           PG_SERVICE_CONTAINER: ${{ job.services.postgres.id }}
         run: node tests/ops/thread-usage-pg16/experiment.mjs
 
   postgres-contract:
-    if: github.ref != 'refs/heads/experiment/pg16-thread-31073-1229'
+    if: github.ref != 'refs/heads/experiment/pg16-thread-ab-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
