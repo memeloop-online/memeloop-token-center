@@ -1,4 +1,4 @@
-/** The original 177 image owns the synthetic fixture. The signed candidate only previews. */
+/** Only the original image migrates. The signed candidate previews, applies and replays one pinned event manifest. */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -75,7 +75,8 @@ function schema177() {
   return row;
 }
 
-function preview(r: Row) {
+type Phase = 'preview' | 'apply' | 'repeat';
+function withManifest(r: Row, verify: (recover: (phase: Phase) => Row) => void) {
   assert([r.id, r.tenant, r.key, r.account, r.reservation].every(v => typeof v === 'string' && uuid.test(v)));
   const manifest = JSON.stringify([{ request_id: r.id, tenant_id: r.tenant, key_id: r.key, account_id: r.account,
     reservation_id: r.reservation, created_at: r.at }]) + '\n';
@@ -96,17 +97,21 @@ function preview(r: Row) {
       MTC_S3_REGION: 'us-east-1', MTC_S3_ALLOW_HTTP: 'true',
       MTC_S3_ACCESS_KEY: 'rustfs-test-fixture', MTC_S3_SECRET_KEY: process.env.E2E_S3_PASSWORD,
     };
-    const result = spawnSync('docker', ['run', '--pull=never', '--rm', '--network=host', '--read-only',
+    const command = ['run', '--pull=never', '--rm', '--network=host', '--read-only',
       '--tmpfs', '/tmp:rw,size=64m,mode=1777', '--mount', `type=bind,source=${file},target=${target},readonly`,
       ...Object.keys(env).flatMap(k => ['-e', k]), image, 'terminal-projection', 'recover-batch',
       '--from-created-at', String(r.at), '--to-created-at', String(r.at + 1), '--limit', '1',
-      '--events-only', '--manifest', target, '--manifest-sha256', sha256(manifest)],
-      { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 60_000 });
-    assert.equal(result.status, 0);
-    const actual = report(result.stdout);
-    assert.deepEqual(actual, { examined: 1, eligible: 1, applied: 0, events_pending: 1,
-      busy: 0, conflicts: 0, next: [r.at, r.id] });
-    return actual;
+      '--events-only', '--manifest', target, '--manifest-sha256', sha256(manifest)];
+    verify(phase => {
+      assert.equal(readFileSync(file, 'utf8'), manifest);
+      const result = spawnSync('docker', phase === 'preview' ? command : [...command, '--apply'],
+        { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 60_000 });
+      assert.equal(result.status, 0);
+      const actual = report(result.stdout);
+      assert.deepEqual(actual, { examined: 1, eligible: Number(phase !== 'repeat'), applied: Number(phase === 'apply'),
+        events_pending: Number(phase === 'preview'), busy: 0, conflicts: 0, next: [r.at, r.id] });
+      return actual;
+    });
   } finally {
     unlinkSync(file);
     rmdirSync(dir);
@@ -142,16 +147,18 @@ function pilot(streams: Stream[], times: Row[]) {
       'lifetime',(SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=u.account_id),
       'ack',t.account_projected_at,'stats',t.statistics_outcome,'projected',t.projected_at,
       'attempts',t.attempts,'free',t.lease_owner IS NULL AND t.lease_expires_at IS NULL,
-      'terminal_row',md5(to_jsonb(t)::text),
+      'terminal_row',md5((to_jsonb(t)-'attempts'-'projected_at')::text),
       'pending_payload',md5(jsonb_build_array(o.finished_event_envelope_json,p.finished_event_envelope_json)::text),
       'fact',md5((to_jsonb(f)-'session_id')::text),'session',f.session_id,
       'pending',o.finished_event_pending,'envelope',o.finished_event_envelope_json IS NOT NULL,
       'tail',p.finished_event_envelope_json IS NOT NULL,'archive',p.archive_event_envelope_json IS NOT NULL,
       'body',c.projected_at,'outcome',c.statistics_outcome,
-      'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at,e.event_kind='projected' AND e.xmin=t.xmin)
+      'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at,e.event_kind='projected' AND e.xmin=t.xmin,
+        (e.tenant_id,e.key_id)=(r.tenant_id,r.key_id) AND CASE WHEN e.event_kind='projected' THEN
+          (e.cost_micros,e.input_tokens,e.output_tokens,e.status_code)=(t.cost_micros,t.input_tokens,t.output_tokens,t.status_code)
+          ELSE true END)
         ORDER BY e.event_at,e.event_id),'[]') FROM request_events e
-        WHERE e.request_id=r.id AND e.key_id=r.key_id AND e.tenant_id=r.tenant_id
-          AND e.event_at >= ${lo - 60_000} AND e.event_at < ${hi + 86_400_000}))
+        WHERE e.request_id=r.id))
       FROM request_records r JOIN request_record_locators p ON p.id=r.id AND p.created_at=r.created_at
         AND p.key_id=r.key_id AND p.tenant_id=r.tenant_id
       JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
@@ -205,10 +212,44 @@ function pilot(streams: Stream[], times: Row[]) {
     terminal: before.filter(r => r.projected).length, body: before.filter(r => r.body).length });
   window();
   const migrations = schema177();
-  const actual = preview(before[0]!);
-  assert.deepEqual(schema177(), migrations);
-  assert.deepEqual(snapshot(), before);
-  return actual;
+  const b = before[0]!;
+  withManifest(b, recover => {
+    const preview = recover('preview');
+    assert.deepEqual(schema177(), migrations);
+    assert.deepEqual(snapshot(), before);
+    const { examined, eligible, events_pending, applied, busy, conflicts } = preview;
+    evidence({ phase: 'maintenance_preview_177', schema: migrations.version, migration_unchanged: true,
+      examined, eligible, events_pending, applied, busy, conflicts, snapshot_unchanged: true });
+
+    window();
+    const first = recover('apply');
+    const after = snapshot();
+    const r = after[0]!;
+    assert(r.projected && r.body === null && r.free && r.charged);
+    assert.deepEqual(r, { ...b, attempts: b.attempts + 1, projected: r.projected, pending: 0,
+      envelope: false, tail: false, archive: false, pending_payload: r.pending_payload, events: r.events });
+    const events: [string, string, number, boolean, boolean][] = r.events;
+    const kinds = events.map(e => e[0]);
+    assert.deepEqual(kinds.filter(k => !['archive_bound', 'archive_gap'].includes(k)), ['started', 'finished', 'projected']);
+    assert.equal(new Set(events.map(e => e[1])).size, events.length);
+    assert(events.every(e => e[4] && e[2] >= lo));
+    for (const prior of b.events) assert(events.some(e => e[1] === prior[1] && e[0] === prior[0] && e[2] === prior[2]));
+    // Without a Worker, the only projected event must share the terminal ACK transaction.
+    assert.equal(events.at(-1)?.[3], true);
+    assert.deepEqual(schema177(), migrations);
+    evidence({ phase: 'events_apply_177', examined: first.examined, applied: first.applied, pending: first.events_pending,
+      events: kinds, ack_same_transaction: true, single_charge: r.charged, ledger_unchanged: true });
+
+    window();
+    const second = recover('repeat');
+    assert.deepEqual(snapshot(), after);
+    assert.deepEqual(schema177(), migrations);
+    onceUpstream(streams);
+    evidence({ phase: 'events_only_177_accepted', schema: migrations.version, migration_unchanged: true,
+      applied: first.applied, second_examined: second.examined, second_apply: second.applied,
+      finished: kinds.filter(k => k === 'finished').length, projected: kinds.filter(k => k === 'projected').length,
+      single_charge: r.charged, ledger_unchanged: true, fact_unchanged: true, replay_unchanged: true, upstream_calls: streams.length });
+  });
 }
 
 export async function runEventsOnly() {
@@ -230,9 +271,6 @@ export async function runEventsOnly() {
       WHERE t.request_id IN (${keys}) AND t.completed_at IS NOT NULL`);
     return times.length === 1;
   });
-  const { examined, eligible, events_pending, applied, busy, conflicts } = pilot(streams, times);
+  pilot(streams, times);
   assert.deepEqual(schema177(), initial);
-  onceUpstream(streams);
-  evidence({ phase: 'maintenance_preview_177', schema: initial.version, migration_unchanged: true,
-    examined, eligible, events_pending, applied, busy, conflicts, snapshot_unchanged: true });
 }
