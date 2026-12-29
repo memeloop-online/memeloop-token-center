@@ -2445,7 +2445,8 @@ async fn native_codex_ambiguous_transport_after_request_bytes_is_not_replayed() 
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("upstream request failed"));
     accepted.await.unwrap();
-    cancellation::assert_single_unknown_receipt(&fixture, 502, Some("upstream_transport_request"))
+    // The supplier disconnected, but the client consumed the complete gateway 502.
+    cancellation::assert_unknown_receipt_after_eof(&fixture, 502, "upstream_transport_request")
         .await;
     let rows = fixture
         .state
