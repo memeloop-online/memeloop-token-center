@@ -65,7 +65,7 @@ import { appHref } from '../../app/routes';
 import { useNavigationGuard } from '../../app/NavigationGuard';
 import { credentialFormTemplates } from '../CredentialFormTemplates';
 import { credentialCreatePrincipal } from '../credentialCreatePrincipal';
-import { credentialAliasReady, credentialEditOperations, type CredentialEditSection } from '../credentialEditPlan';
+import { credentialAliasReady, credentialDraftIdentity, credentialEditOperations, type CredentialEditSection } from '../credentialEditPlan';
 import { serviceCredentialCreatePayload, serviceCredentialScopeGroups, serviceCredentialScopeSummary, serviceCredentialStatisticsGroupId, serviceCredentialStatisticsScopes, serviceCredentialUpdatePlan } from '../serviceCredentialScopes';
 import { CredentialRouteAuthorization } from '../CredentialRouteAuthorization';
 import { credentialRouteOptions } from '../credentialRouteOptions';
@@ -1436,6 +1436,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [newRouteIds, setNewRouteIds] = useState<string[]>([]);
   const [createCredentialDraft, setCreateCredentialDraft] = useState<Record<string, unknown>>();
   const [createPrincipalOverride, setCreatePrincipalOverride] = useState('');
+  // A response can be lost after commit. Keep each unresolved draft's key in
+  // this workspace only, including when the operator edits and then reverts it.
+  const pendingCreates = useRef(new Map<string, string>());
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, KeyView['policy']>>({});
   const [newRouteGroupIds, setNewRouteGroupIds] = useState<string[]>([]);
   const [groupFilter, setGroupFilter] = useState('all');
@@ -1632,6 +1635,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   };
   useEffect(() => {
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
+    pendingCreates.current.clear();
     clearPendingKeyRefresh(); editLocks.current.clear(); setEditActions({}); loadedKeyPages.current = 0; editorGeneration.current += 1; routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
     setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant({ amount: '', source: '' }); setBusy('');
     setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setEditError(''); setListNotice(''); setWriteDenied(''); setEditNotice('');
@@ -1903,7 +1907,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const editorOperationWriteTenant = writeTenant;
   const editorOperationScope = renderScope.current.generation;
   const editorOperationGeneration = editorGeneration.current;
-  const journeyError = workspace?.kind === 'edit' ? editError : error;
+  const journeyError = workspace?.kind === 'edit' ? editError : workspace?.kind === 'create' ? '' : error;
   const selectedDeletableKeys = selectedKeys.filter(id => !editActions[id] && !editLocks.current.has(id));
   const credentialEditor = (value: KeyView) => <div ref={activeEditorRegion} className="credential-active-editor">
           {editingEdit === value.key_id && <div className="inline-editor form-panel credential-edit-panel"><h3>{t('credentials.editTitle', { alias: value.alias })}</h3>
@@ -1936,7 +1940,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       {canWrite && <div className="row-actions"><Button appearance="subtle" disabled={Boolean(busy) || Boolean(visibleSecret) || !filteredValues.some(value => canManage(value) && !editActions[value.key_id])} onClick={() => setSelectedKeys(filteredValues.filter(value => canManage(value) && !editActions[value.key_id]).slice(-100).map(value => value.key_id))}>{t('credentials.selectPage')}</Button><Button appearance="subtle" disabled={Boolean(busy) || !selectedKeys.length} onClick={() => setSelectedKeys([])}>{t('credentials.clearSelection')}</Button><Button appearance="secondary" disabled={Boolean(busy) || Boolean(visibleSecret) || !selectedDeletableKeys.length} onClick={() => void deleteKeys(selectedDeletableKeys)}>{t(busy === 'delete-credentials' ? 'credentials.deleting' : 'credentials.deleteSelected', { count: formatNumber(selectedDeletableKeys.length, locale) })}</Button><span className="muted">{t('credentials.selectionHint')}</span></div>}
       <LoadingProgress active={loadingKeys} label={t('credentials.loadingList')} level="page" />
       <div className="credential-list-summary" role={listPresentation === 'loading' ? undefined : 'status'}>{listPresentation === 'loading' ? <LoadingState label={t('credentials.loadingList')} variant="inline" /> : listPresentation === 'loading-more' ? t('credentials.loadingMore', { count: formatNumber(values.length, locale) }) : listPresentation === 'failed' ? t('credentials.loadFailed', { count: formatNumber(values.length, locale) }) : listPresentation === 'filtered' ? t('credentials.filteredLoaded', { shown: formatNumber(filteredValues.length, locale), loaded: formatNumber(values.length, locale) }) : listPresentation === 'more' ? t('credentials.loadedMore', { count: formatNumber(values.length, locale) }) : t('credentials.loadedComplete', { count: formatNumber(values.length, locale) })}</div>
-      {keyError && <Notice>{keyError}</Notice>}{routeError && <Notice>{routeError}</Notice>}{error && <Notice>{error}</Notice>}{listNotice && <Notice>{listNotice}</Notice>}{credentialGroups.error && <Notice>{credentialGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{message && !workspace && <div ref={credentialSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
+      {keyError && <Notice>{keyError}</Notice>}{routeError && <Notice>{routeError}</Notice>}{workspace?.kind !== 'create' && error && <Notice>{error}</Notice>}{listNotice && <Notice>{listNotice}</Notice>}{credentialGroups.error && <Notice>{credentialGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{message && !workspace && <div ref={credentialSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
       <div className="account-list credential-compact-list">{filteredValues.length === 0 && (loadingKeys ? <LoadingState label={t('credentials.loadingList')} variant="list" /> : keyListState === 'failed' ? <div className="empty">{t('credentials.loadFailed', { count: formatNumber(values.length, locale) })}</div> : <ResourceListStatusEmpty totalCount={values.length} normalLabel={t('status.active')} empty={values.length === 0 ? t('credentials.empty') : t('credentials.noFilterResults')} />)}{filteredValues.map((value) => {
         const memberships = credentialGroups.groups.filter((group) => group.member_ids.includes(value.key_id));
         const budget = credentialBudgetPresentation(value, locale, t);
@@ -1970,9 +1974,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       {(journeyError || routeError || routeGroups.error) && <Notice>{journeyError || routeError || routeGroups.error}</Notice>}
       {message && workspace && <div className="notice success" role="status">{message}</div>}
       {activeCredential && credentialEditor(activeCredential)}
-      <div hidden={workspace?.kind !== 'create'}>
+      <div hidden={workspace?.kind !== 'create'} inert={busy === 'create-credential'}>
       {createFormSchema ? <Form key={`${tenant}-${writeTenant}`} schema={localizeSchema(createFormSchema as RJSFSchema, locale)} formData={createCredentialDraft} onChange={({ formData }) => setCreateCredentialDraft(formData)} uiSchema={{ ...credentialCreateUiSchema, alias: { 'ui:help': t('credentials.aliasHelp') } }} formContext={{ principalField, authorizationFields: <FormSection title={formJourneyCopy(locale).access} description={t('credentials.createRoutingHint')}><CredentialRouteAuthorization token={token} tenant={writeTenant} routes={routeOptions} routesLoading={routesLoading} routesError={routeError} onRetryRoutes={() => void loadRoutes(token, tenant, scopeGeneration.current)} groups={routeGroupOptions} routeIds={newRouteIds} groupIds={newRouteGroupIds} onRoutes={setNewRouteIds} onGroups={setNewRouteGroupIds} /></FormSection> }} fields={credentialFormFields} validator={validator} widgets={fluentFormWidgets} templates={credentialFormTemplates} onSubmit={async ({ formData }) => {
-        if (!writeTenant) return;
+        if (!canWrite || busy || workspace?.kind !== 'create') return;
         const operation = beginSecretOperation();
         if (!operation) return;
         const operationToken = token; const operationTenant = tenant; const operationWriteTenant = writeTenant; const operationScopeGeneration = renderScope.current.generation;
@@ -1980,18 +1984,51 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         const controller = new AbortController();
         secretRequest.current?.abort();
         secretRequest.current = controller;
+        const { signal } = controller;
+        const deadline = window.setTimeout(() => controller.abort(new DOMException('Credential creation timed out', 'TimeoutError')), 15_000);
+        let attempt: { draft: string; key: string } | undefined;
         try {
-          const created = await api<{ key: string; key_id: string }>('/internal/v1/keys', operationToken, { ...secretResponseRequestPolicy, method: 'POST', body: JSON.stringify({ ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds }), signal: controller.signal });
-          if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
+          const payload = { ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds };
+          const draft = credentialDraftIdentity(payload);
+          attempt = { draft, key: pendingCreates.current.get(draft) ?? crypto.randomUUID() };
+          // api may still be waiting for session confirmation before fetch.
+          // Stop waiting here and abort the signal so it cannot send later.
+          const interrupted = new Promise<never>((_, reject) => { signal.onabort = () => reject(signal.reason); });
+          const created = await Promise.race([
+            api<{ key: string; key_id: string }>('/internal/v1/keys', operationToken, {
+              ...secretResponseRequestPolicy, method: 'POST', headers: { 'Idempotency-Key': attempt.key }, body: JSON.stringify(payload), signal,
+            }),
+            interrupted,
+          ]);
+          if (signal.aborted || !ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
+          if (typeof created?.key !== 'string' || !created.key.trim() || typeof created.key_id !== 'string' || !created.key_id.trim()) {
+            throw new TypeError('Incomplete credential response');
+          }
+          pendingCreates.current.delete(draft);
           setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); showSecret({ value: created.key, kind: 'issued', displayId: crypto.randomUUID() });
-          setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes')); await load(true);
+          setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes'));
+          void load(true);
         } catch (reason) {
-          if (!controller.signal.aborted && ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) setError(writeMutationFailure(reason));
+          const timedOut = signal.reason?.name === 'TimeoutError';
+          if ((signal.aborted && !timedOut) || !ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
+          if (timedOut || reason instanceof TypeError || reason instanceof DOMException
+            || (reason instanceof ApiError && (reason.status < 400 || reason.status === 408 || reason.status >= 500))) {
+            if (attempt) pendingCreates.current.set(attempt.draft, attempt.key);
+            setError(`${t(timedOut ? 'credentials.createTimeout' : 'credentials.createUnconfirmed')} ${t('credentials.createRetry')}`);
+            void load(true);
+          } else {
+            setError(reason instanceof ApiError && reason.status === 401 ? t('operator.sessionExpired') : writeMutationFailure(reason));
+          }
         } finally {
+          window.clearTimeout(deadline);
+          signal.onabort = null;
           if (secretRequest.current === controller) secretRequest.current = undefined;
           if (ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) finishSecretOperation(operation);
         }
-      }}><div className="journey-actions"><p>{newRouteIds.length || newRouteGroupIds.length ? t('credentials.createRoutingHint') : formJourneyCopy(locale).draftNoRoutes}</p><Button appearance="primary" type="submit" disabled={!canWrite || Boolean(busy) || Boolean(visibleSecret)}>{busy === 'create-credential' ? t('common.loading') : t('credentials.create')}</Button></div></Form> : <div className="empty">{t('providers.schemaMissing')}</div>}
+      }}>
+        {workspace?.kind === 'create' && error && <Notice>{error}</Notice>}
+        <div className="journey-actions"><p>{newRouteIds.length || newRouteGroupIds.length ? t('credentials.createRoutingHint') : formJourneyCopy(locale).draftNoRoutes}</p><Button appearance="primary" type="submit" disabled={!canWrite || Boolean(busy) || Boolean(visibleSecret)}>{busy === 'create-credential' ? t('credentials.creating') : t('credentials.create')}</Button></div>
+      </Form> : <div className="empty">{t('providers.schemaMissing')}</div>}
       </div>
     </CreateJourney>
   </section>{writeTenant && <section className="credential-group-workspace"><Disclosure title={t('groups.credential.title')}><GroupManager kind="credential" token={token} tenant={writeTenant} groups={credentialGroups.groups} resources={values.filter(canManage).map((value) => ({ value: value.key_id, label: value.alias, description: value.key_id }))} onChanged={credentialGroups.load} /></Disclosure></section>}</>;

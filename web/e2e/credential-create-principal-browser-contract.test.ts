@@ -12,6 +12,11 @@ const webRoot = fileURLToPath(new URL('..', import.meta.url));
 
 declare global {
   interface Window {
+    confirmClientSession: () => void;
+    clientCreateKeys: (string | null)[];
+    firstClientSignal?: AbortSignal | null;
+    releaseClientIssue: () => void;
+    releaseClientListPage: () => void;
     credentialFixture: {
       calls: string[];
       requests: Array<{
@@ -181,6 +186,59 @@ test('client credential creation names the principal once and binds existing pri
     await duplicate.locator('.create-journey .notice.error').getByText('fixture duplicate alias', { exact: false }).waitFor();
     assert.equal(await duplicateCreate.locator('#root_alias').inputValue(), '研发工作区', 'a rejected duplicate name keeps the draft for correction');
     await duplicate.close();
+
+    const retry = await browser.newPage();
+    await retry.clock.install();
+    await retry.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await retry.goto(`${origin}/e2e/fixtures/operator-credential-workspace.html?scenario=client-form&retry-client-create&client-refresh&late-client-refresh`);
+    await retry.getByText('Refresh target 001', { exact: true }).waitFor();
+    const journey = retry.locator('.create-journey');
+    const open = journey.locator('[data-workspace-toggle]');
+    const alias = journey.locator('#root_alias');
+    const submit = journey.locator('button[type="submit"]');
+    const timeout = async () => {
+      await submit.click();
+      await journey.locator('button[type="submit"]:disabled').waitFor();
+      await submit.evaluate(button => button.closest('form')!.requestSubmit());
+      await retry.clock.fastForward(15_000);
+      await journey.getByText(/The request timed out.*submit the same form/).waitFor();
+      assert.equal(await alias.inputValue(), 'Retry client');
+      assert.equal(await submit.isEnabled(), true);
+    };
+    await open.click();
+    await alias.fill('Retry client');
+    await timeout();
+    await retry.evaluate(() => window.confirmClientSession());
+    assert.deepEqual(await retry.evaluate(() => window.clientCreateKeys), [], 'late session confirmation cannot send the expired POST');
+    await timeout();
+    assert.equal(await retry.evaluate(() => window.firstClientSignal?.aborted), true);
+    assert.equal(await retry.evaluate(() => window.clientCreateKeys.length), 1, 'no automatic POST retry');
+    await retry.evaluate(() => window.releaseClientIssue());
+    await alias.fill('Different client');
+    await submit.click();
+    await journey.getByText(/Could not confirm whether the credential was created/).waitFor();
+    assert.equal(await retry.locator('.one-time').count(), 0, 'neither a late reply nor an incomplete success issues a secret');
+    assert.equal(await alias.inputValue(), 'Different client');
+    await alias.fill('Retry client');
+    await retry.evaluate(() => { document.documentElement.dataset.deferNextClientListRequest = 'true'; });
+    await submit.click();
+    await retry.locator('.one-time').getByText('mtc_fixture_created', { exact: true }).waitFor();
+    const [first, changed, replay] = await retry.evaluate(() => window.clientCreateKeys);
+    assert.ok(first && changed && first !== changed, 'changed requests have distinct idempotency keys');
+    assert.equal(replay, first, 'returning to the unresolved draft reuses its original key');
+    retry.once('dialog', dialog => dialog.accept());
+    await retry.locator('.one-time .one-time-close').click();
+    await retry.locator('.one-time').waitFor({ state: 'hidden' });
+    assert.equal(await open.isEnabled(), true, 'the pending list refresh does not own the submit lock');
+    await retry.evaluate(() => window.releaseClientListPage());
+    await open.click();
+    await alias.fill('Retry client');
+    await submit.click();
+    await retry.locator('.one-time').getByText('mtc_fixture_created', { exact: true }).waitFor();
+    const attempts = await retry.evaluate(() => window.clientCreateKeys);
+    assert.equal(attempts.length, 4, 'only explicit, unlocked submissions reached the API');
+    assert.ok(attempts[3] && attempts[3] !== first, 'a confirmed submission retires its key');
+    await retry.close();
   } finally {
     await browser.close();
     await server.close();

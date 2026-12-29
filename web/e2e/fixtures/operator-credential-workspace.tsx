@@ -2,6 +2,7 @@ import { activateOperatorFixtureSession } from '../support/operator-session-fixt
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import { registerOperatorSessionWrites, setOperatorSessionWrites } from '../../src/api';
 import { I18nProvider, useI18n } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
 import { CredentialsPage, ServiceCredentialsPage } from '../../src/operator/pages/ManagementPages';
@@ -42,6 +43,10 @@ declare global {
     releaseServiceDirectoryPage: (status: number) => void;
     releaseClientListPage: () => void;
     releaseCredentialValueSave: (status: number) => void;
+    confirmClientSession: () => void;
+    clientCreateKeys: (string | null)[];
+    firstClientSignal?: AbortSignal | null;
+    releaseClientIssue: () => void;
   }
 }
 
@@ -383,6 +388,17 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     if (url.pathname === '/internal/v1/keys' && method === 'POST') {
       if (parameters.has('duplicate-alias')) return json({ error: { message: 'fixture duplicate alias' } }, 409);
+      if (parameters.has('retry-client-create')) {
+        window.clientCreateKeys.push(new Headers(init?.headers).get('Idempotency-Key'));
+        if (window.clientCreateKeys.length === 1) {
+          window.firstClientSignal = init?.signal;
+          // Deliberately allow a complete response to arrive after cancellation.
+          return new Promise<Response>(resolve => {
+            window.releaseClientIssue = () => resolve(json({ key_id: 'key-created', key: 'mtc_fixture_late' }));
+          });
+        }
+        if (window.clientCreateKeys.length === 2) return json({ key_id: 'key-created' }, 201);
+      }
       return json({ key_id: 'key-created', key: 'mtc_fixture_created' });
     }
     if (url.pathname === '/internal/v1/keys/key-form/policy' && method === 'PUT') {
@@ -531,5 +547,12 @@ function Fixture() {
   </>;
 }
 
-activateOperatorFixtureSession('mts_fixture');
+if (scenario === 'client-form' && parameters.has('retry-client-create')) {
+  window.clientCreateKeys = [];
+  const owner = {};
+  registerOperatorSessionWrites(owner, 'Synthetic operator session is not confirmed');
+  setOperatorSessionWrites(owner, undefined, new Promise<void>(resolve => {
+    window.confirmClientSession = () => { setOperatorSessionWrites(owner, 'mts_fixture'); resolve(); };
+  }));
+} else activateOperatorFixtureSession('mts_fixture');
 createRoot(document.getElementById('root')!).render(<I18nProvider><MtcFluentProvider><Fixture /></MtcFluentProvider></I18nProvider>);
