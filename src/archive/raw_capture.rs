@@ -564,6 +564,7 @@ impl ArchiveStore {
         let Some(encoded) = self.raw_optional(&key).await? else {
             return Ok(None);
         };
+        // Local cutover cannot fence an older writer retiring on a previous root.
         if self.raw_retirement(tenant, request, side).await?.is_some() {
             return Ok(None);
         }
