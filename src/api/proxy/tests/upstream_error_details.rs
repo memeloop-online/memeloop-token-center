@@ -461,6 +461,13 @@ async fn compatible_http_rejection_keeps_status_when_the_supplier_body_is_trunca
         drop(connection);
     });
     let fixture = response_usage_fixture_with_uri("stalled-error-detail", endpoint, 0).await;
+    // Pay only the lazy connection and schema setup before dispatch. Both
+    // terminal commits still use the fixture's original durability settings.
+    fixture
+        .state
+        .pending_terminals
+        .warm_terminal_connections_for_test()
+        .await;
     let response = tokio::time::timeout(
         Duration::from_secs(8),
         send_chat_usage_request(
