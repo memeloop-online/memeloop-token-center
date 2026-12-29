@@ -90,17 +90,16 @@ pub(crate) async fn verify_request_copy_with_reader(
     url.query_pairs_mut()
         .append_pair("options", "-cdefault_transaction_read_only=on");
     config.database_url = url.into();
-    // The long-lived worker retries initial pool timeouts indefinitely.
-    // A one-shot inspection must return an unverified result instead.
-    let (db, _) = tokio::time::timeout(
-        ARCHIVE_REAPER_OPERATION_TIMEOUT,
-        crate::worker::connect_reviewed_session_archive(&config),
-    )
+    // Both startup and later pool acquisitions can wait indefinitely.
+    // Share one deadline across initialization, remote reads and the final fence.
+    tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
+        let (db, _) = crate::worker::connect_reviewed_session_archive(&config).await?;
+        let reader = reader(&db)?;
+        db.verify_request_copy_read_only(exact, &reader, expected_revision)
+            .await
+    })
     .await
-    .map_err(|_| AppError::storage("request_copy_reader_startup_timeout"))??;
-    let reader = reader(&db)?;
-    db.verify_request_copy_read_only(exact, &reader, expected_revision)
-        .await
+    .unwrap_or(Ok(false))
 }
 
 // Only crash recovery needs prefix discovery. Normal publication and carrier
