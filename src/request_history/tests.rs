@@ -358,6 +358,75 @@ fn session_association_uses_identity_nullness_with_equal_and_not_equal() {
 }
 
 #[tokio::test]
+async fn history_scan_uses_lookahead_without_an_empty_tail_request() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let row = |revision| {
+        let snapshot = batchable_snapshot(revision, 0);
+        json!({
+            "snapshot": serde_json::to_string(&snapshot).unwrap(),
+            "snapshot_hash": canonical_hash(&snapshot).unwrap(),
+        })
+        .to_string()
+    };
+    let pages = [
+        [row(3), row(2), row(1)].join("\n"),
+        row(1),
+        [row(2), row(1)].join("\n"),
+    ];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            let body = pages.get(index).cloned().unwrap_or_default();
+            async move { body }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = ClickHouse::new(
+        reqwest::Client::new(),
+        &format!("http://{address}"),
+        "fixture".into(),
+        "default".into(),
+        String::new(),
+    )
+    .unwrap();
+    for (statistics, expected, requests) in [(false, vec![3, 2, 1], 2), (true, vec![2, 1], 3)] {
+        let query = HistoryQuery {
+            scope: HistoryScope::Key {
+                tenant_id: Uuid::from_u128(1),
+                key_id: Uuid::from_u128(2),
+            },
+            from_created_at: None,
+            to_created_at: None,
+            cursor: None,
+            limit: 2,
+            predicates: vec![],
+        };
+        let mut seen = Vec::new();
+        client
+            .scan_mode(query, statistics, |snapshot| {
+                seen.push(snapshot.revision);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(calls.load(Ordering::SeqCst), requests);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn baseline_page_reads_use_two_http_calls_and_validate_identity_hash() {
     use std::sync::{
         Arc, Mutex,
