@@ -16,15 +16,6 @@ export function sha256(bytes: string | Uint8Array): string { return createHash('
 export function decode(bytes: Uint8Array): string { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
 export function object(bytes: Uint8Array): Value { const value = JSON.parse(decode(bytes)); assert(value && typeof value === 'object' && !Array.isArray(value)); return value; }
 export function segment(value: string): string { return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`); }
-export async function verifySafely(run: () => Promise<unknown>): Promise<void> {
-  try { await run(); }
-  catch (error) {
-    if (process.env.IMAGE_WAVE !== '64') throw error;
-    // Do not dump assert operands, upstream bodies or SQL rows.
-    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|burst|verify|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
-    throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
-  }
-}
 export function evidence(value: Value): void {
   if (process.env.IMAGE_WAVE === '64') {
     for (const field of ['request_id', 'revision', 'usage', 'sha256', 'stream_sha256']) delete value[field];
@@ -53,12 +44,8 @@ export async function errorFacts(response: Response): Promise<{ code: string; re
 }
 
 export function client(base: string, serviceToken: string) {
-  const request = async (path: string, method = 'GET', data?: Value, token = serviceToken, timeout = 40_000, idempotencyKey?: string) => {
-    const response = await fetch(base + path, { method, redirect: idempotencyKey ? 'error' : 'follow', headers: {
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
-      'content-type': 'application/json', 'accept-encoding': 'identity',
-    }, body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(timeout) });
+  const request = async (path: string, method = 'GET', data?: Value, token = serviceToken, timeout = 40_000) => {
+    const response = await fetch(base + path, { method, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), 'content-type': 'application/json', 'accept-encoding': 'identity' }, body: data === undefined ? undefined : JSON.stringify(data), signal: AbortSignal.timeout(timeout) });
     if (!response.ok) throw new HttpFailure(response.status, await errorFacts(response));
     return { status: response.status, headers: response.headers, raw: Buffer.from(await response.arrayBuffer()) };
   };
@@ -97,32 +84,21 @@ type ImageOptions = {
   contract?: 'strict-live-raw';
 };
 
-export async function prepareImageRoute() {
-  const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
-  const http = client('http://127.0.0.1:18080', service);
-  const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`;
-  const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
-  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
-  return { http, nonce, tenant, model, route };
-}
-
 export async function prepareImageFixture(options: ImageOptions = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
-  const { http, nonce, tenant, model, route } = await prepareImageRoute();
-  const session = `${tenant}-session`;
+  const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
+  const gateway = client('http://127.0.0.1:18080', service);
+  const http = process.env.IMAGE_WORKER_FAIRNESS === 'true' ? client('http://127.0.0.1:18081', service) : gateway;
+  const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
+  const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
+  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
   await http.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
   const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
-  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
-}
-
-export function verifySingleDispatch(content: string) {
-  const marker = sha256(content);
-  const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
+  return { http: gateway, nonce, session, issued, key, messages, requestWire, requireRetired };
 }
 
 export async function runImageContract(options: ImageOptions = {}) {
@@ -140,7 +116,9 @@ export async function runImageContract(options: ImageOptions = {}) {
     const count = Number(decode((await fault.request('/__test__/count')).raw)); assert(Number.isSafeInteger(count) && count > 0, 'fault mode did not encounter an object PUT');
     await fault.request('/__test__/normal'); evidence({ fault_mode: mode, intercepted_puts: count });
   }
-  verifySingleDispatch(`synthetic image e2e ${nonce}`);
+  const marker = sha256(`synthetic image e2e ${nonce}`);
+  const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
   return verifyImageReadback(fixture, options, requestId, body);
@@ -163,11 +141,11 @@ async function matchingSession(fixture: Fixture, options: ImageOptions, requestI
     if (matched.length === 1 || options.waveSnapshot) break;
     await delay(2000);
   }
-  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
+  if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, worker_role: process.env.IMAGE_WORKER_FAIRNESS === 'true' ? 'split' : 'all' }); throw new Error('same request did not appear in session list'); }
   return { matched, sessionStatus };
 }
 
-export function expectedContents(fixture: Fixture, body: Buffer) {
+function expectedContents(fixture: Fixture, body: Buffer) {
   const expected = fixture.messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
   const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
   expected.push({ role: 'assistant', text: assistant });
