@@ -594,7 +594,8 @@ async fn wait_for_receipt(fixture: &CodexRouteFixture) -> (Uuid, Value) {
                 let receipt_id = Uuid::parse_str(receipt["receipt_id"].as_str().unwrap()).unwrap();
                 return (receipt_id, receipt);
             }
-            tokio::task::yield_now().await;
+            // The probe also scans the on-disk journal on this runtime thread.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -617,8 +618,11 @@ async fn install_terminal_fault(fixture: &CodexRouteFixture) {
 const OPERATIONAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::RequestView {
+    let mut reads = 0;
+    let mut last = None;
     tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
         loop {
+            reads += 1;
             let mut rows = fixture
                 .state
                 .db
@@ -628,15 +632,29 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
             if rows.len() == 1 && rows[0].operational_terminal.is_some() {
                 return rows.remove(0);
             }
+            // Distinguish a blocked read from an absent row or a missing terminal.
+            last = Some((
+                reads,
+                rows.len(),
+                rows.first().is_some_and(|row| row.completed_at.is_some()),
+            ));
             // Leave the writer a turn without continuously reloading the full view.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("runtime completion must be visible independently of financial acknowledgement")
+    .unwrap_or_else(|_| {
+        panic!(
+            "runtime completion must be visible independently of financial acknowledgement; \
+             started reads={reads}, last (read, rows, completed)={last:?}"
+        )
+    })
 }
 
-async fn assert_pending_usage(fixture: &CodexRouteFixture, receipt: &Value) {
+async fn assert_pending_usage(
+    fixture: &CodexRouteFixture,
+    receipt: &Value,
+) -> crate::model::RequestOperationalTerminalView {
     assert_eq!(receipt["usage"]["input_tokens"], 3);
     assert_eq!(receipt["usage"]["output_tokens"], 2);
     assert_eq!(receipt["usage_basis"], "provider_reported");
@@ -651,8 +669,9 @@ async fn assert_pending_usage(fixture: &CodexRouteFixture, receipt: &Value) {
     assert_eq!(record.completed_at, None);
     assert_eq!(record.billing.cost, None);
     assert!(record.usage.tokens.is_none());
+    let operational = record.operational_terminal.unwrap();
     assert_eq!(
-        record.operational_terminal.unwrap().financial_state,
+        operational.financial_state,
         crate::model::RequestFinancialState::Pending,
     );
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -663,6 +682,7 @@ async fn assert_pending_usage(fixture: &CodexRouteFixture, receipt: &Value) {
         .unwrap();
     assert_eq!(ledger, 0);
     pool.close().await;
+    operational
 }
 
 async fn release_fault_and_check_once(fixture: &CodexRouteFixture) {
@@ -921,11 +941,7 @@ async fn durable_receipt_recovers_after_worker_replacement_with_original_usage()
         .await
         .unwrap();
     let (receipt_id, original) = wait_for_receipt(&fixture).await;
-    assert_pending_usage(&fixture, &original).await;
-    let original_operational = wait_for_operational(&fixture)
-        .await
-        .operational_terminal
-        .unwrap();
+    let original_operational = assert_pending_usage(&fixture, &original).await;
     release_fault_and_check_once(&fixture).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while fixture
@@ -933,7 +949,7 @@ async fn durable_receipt_recovers_after_worker_replacement_with_original_usage()
             .pending_terminals
             .contains_receipt_for_test(receipt_id)
         {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
