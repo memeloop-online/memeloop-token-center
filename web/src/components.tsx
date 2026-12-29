@@ -322,6 +322,18 @@ export function RequestTable({
     if (owner && (self || (operator && owner.tenant_external_id !== operator.tenant))) return;
     return request.session_context;
   };
+  const threadFor = (request: RequestView, context: RequestView['session_context']) => {
+    if (!sessionAccess || !(self || operator?.tenant) || !context?.captured?.source || !context.captured.thread_id) return;
+    if (context.association === 'confirmed' ? context.session_id : context.association === 'unlinked' && context.session_id == null) {
+      return confirmedThreadId(request);
+    }
+  };
+  // The usage API counts linked members only. Even an older row can be missing
+  // from it, so check the already loaded page only while this drawer is open.
+  const anchor = history?.scope === scope ? history.anchor : undefined;
+  const hasUnlinked = !!anchor?.threadId && requests.some(request =>
+    (self?.key_id ?? request.credential_identity?.key_id) === anchor.keyId
+    && request.session_context?.association === 'unlinked' && threadFor(request, sessionContext(request)) === anchor.threadId);
   const sessionTitle = (request: RequestView) => {
     const context = sessionContext(request);
     const sessionCredential = request.credential_identity ? credentialDisplayName(request.credential_identity.key_alias, t) : undefined;
@@ -371,9 +383,7 @@ export function RequestTable({
             const sessionDisplay = contextualSession ? unnamedSessionName(t, locale, request.created_at, sessionCredential, true) : sessionLabel;
             const keyId = self?.key_id ?? request.credential_identity?.key_id;
             const sessionId = context?.association === 'confirmed' ? context.session_id : undefined;
-            const threadId = sessionAccess && keyId && (self || operator?.tenant) && context?.captured?.source && context.captured.thread_id
-              && (sessionId || (context?.association === 'unlinked' && context.session_id == null))
-              ? confirmedThreadId(request) : undefined;
+            const threadId = keyId ? threadFor(request, context) : undefined;
             const displayId = threadId ?? sessionId;
             const sessionMeta = [context?.task_kind, context?.agent_id].filter(Boolean).join(' · ');
             const currencyForRequest = recordedCurrency(request, currency);
@@ -434,10 +444,10 @@ export function RequestTable({
       </table>
       {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
-    {sessionAccess && history?.scope === scope && <DrawerFrame title={t('request.sessionHistory')}
-      eyebrow={history.anchor.threadId ?? history.anchor.sessionId ?? ''} onClose={() => setHistory(undefined)}>
+    {sessionAccess && anchor && <DrawerFrame title={t('request.sessionHistory')}
+      eyebrow={anchor.threadId ?? anchor.sessionId ?? ''} onClose={() => setHistory(undefined)}>
       <Suspense fallback={<div role="status">{t('common.loading')}</div>}>
-        <RequestHistory anchor={history.anchor} token={sessionAccess.token} tenant={operator?.tenant} />
+        <RequestHistory anchor={anchor} token={sessionAccess.token} tenant={operator?.tenant} hasUnlinked={hasUnlinked} />
       </Suspense>
     </DrawerFrame>}
     </>
