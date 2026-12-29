@@ -113,7 +113,7 @@ async fn qualified_request_source_binding(url: String) {
             );
         };
         replace(&wrong).await;
-        assert!(!bind().await.unwrap());
+        assert_eq!(bind().await.unwrap(), RawBinding::Rejected);
         replace(&restore).await;
         // Change only the proof, without bumping the staging timestamp, after
         // the published bytes have been checked but before the SQL hold.
@@ -128,7 +128,7 @@ async fn qualified_request_source_binding(url: String) {
         })
         .await
         .unwrap();
-        assert!(!result.unwrap());
+        assert_eq!(result.unwrap(), RawBinding::Rejected);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(stage)
                 .bind(&id)

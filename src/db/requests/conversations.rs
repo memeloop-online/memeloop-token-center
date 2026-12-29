@@ -1508,7 +1508,7 @@ impl Database {
         Self::defer_session_body_retry(&self.pool, lease_owner, request_id, None).await
     }
 
-    async fn defer_busy_session_body_archive(
+    pub(crate) async fn defer_busy_session_body_archive(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,

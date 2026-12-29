@@ -379,10 +379,21 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     assert_eq!(price["output_micros_per_million"], 1_000_000);
     assert_eq!(authority.get::<Option<i64>, _>("completed_at"), None);
     assert_eq!(authority.get::<i64, _>("operational_count"), 0);
-    sqlx::query("DROP TRIGGER fail_claim_failure_operational")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Finance stays gated. Fence a failed operational attempt for this request
+    // before changing SQLite's schema, then let the journal retry on its own.
+    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
+        let _retry = fixture
+            .state
+            .pending_terminals
+            .hold_operational_retry_for_test(request_id)
+            .await;
+        sqlx::query("DROP TRIGGER fail_claim_failure_operational")
+            .execute(&pool)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("the failed operational attempt must yield for fault removal");
     cancellation::assert_unknown_request(&fixture, request_id, 0).await;
     let record = wait_for_operational(&fixture).await;
     assert_eq!(record.request_id, request_id);

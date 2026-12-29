@@ -16,6 +16,12 @@ threads-required = 4
 filter = 'test(=db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker)'
 threads-required = 4
 
+# Keep unrelated SQLite migrations out of the reaper's one-second startup
+# window. The real cleanup claim and reference proof precede the blocked delete.
+[[profile.default.overrides]]
+filter = 'binary(=archive_reaper) and test(=shutdown_cancels_a_blocked_store_pass_without_finalizing_its_lease)'
+threads-required = 4
+
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.

@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     AppState,
     config::Config,
+    db::object_bodies::RawBinding,
     db::test_support::PostgresTestDatabase,
     response_archive_spool::{self, BufferedArchive, BufferedArchivePurpose},
 };
@@ -2201,15 +2202,15 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
         let db = &fixture.state.db;
         let request = fixture.request_id;
         let tenant = fixture.key.tenant_id;
-        let object = fixture
-            .state
-            .archive
-            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+        let [(_, question), (_, answer)] = archive_bodies();
+        let archive = &fixture.state.archive;
+        let input = archive.put_tenant_content(tenant, question).await.unwrap();
+        archive
+            .publish_raw_capture(tenant, request, "request", &input)
             .await
             .unwrap();
-        fixture
-            .state
-            .archive
+        let object = archive.put_tenant_content(tenant, answer).await.unwrap();
+        archive
             .publish_raw_capture(tenant, request, "response", &object)
             .await
             .unwrap();
@@ -2225,9 +2226,14 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
             .await
             .expect("binding must yield before the settlement transaction ends")
             .unwrap();
-        assert!(!busy);
+        assert_eq!(
+            busy,
+            RawBinding::Busy {
+                already_bound: false
+            }
+        );
         writer.rollback().await.unwrap();
-        assert!(bind(owner).await.unwrap());
+        assert_eq!(bind(owner).await.unwrap(), RawBinding::Bound);
         let versions = || {
             sqlx::query_as::<_, (String, String)>(
                 "SELECT r.xmin::text, o.xmin::text FROM request_records r
@@ -2239,9 +2245,78 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
             .fetch_one(&db.pool)
         };
         let before = versions().await.unwrap();
-        assert!(!bind(Uuid::now_v7()).await.unwrap());
-        assert!(bind(owner).await.unwrap());
+        assert_eq!(bind(Uuid::now_v7()).await.unwrap(), RawBinding::Rejected);
+        assert_eq!(bind(owner).await.unwrap(), RawBinding::Bound);
         assert_eq!(versions().await.unwrap(), before);
+
+        // Hold the opposite side's bind through the worker's release. The
+        // response already matches, but its request row is locked and the
+        // gateway wake sees an active owner. Neither transaction may wait
+        // for the other to commit before the worker yields.
+        let mut writer = db.pool.begin().await.unwrap();
+        let changed = sqlx::query(
+            "UPDATE request_records SET request_object=$1 WHERE id=$2 AND tenant_id=$3
+             AND request_object='gap://' || id || '/request'",
+        )
+        .bind(&input.object_locator)
+        .bind(request.to_string())
+        .bind(tenant.to_string())
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        wake_session_body_archive_in_transaction(&mut writer, request)
+            .await
+            .unwrap();
+        let started = unix_millis();
+        assert!(
+            !tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::worker::archive_session_body(&fixture.state, owner, request),
+            )
+            .await
+            .expect("busy response must yield before the request bind commits")
+            .unwrap()
+        );
+        let deadline: i64 = sqlx::query_scalar(
+            "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+             WHERE request_id=$1 AND terminal_lease_owner IS NULL AND projected_at IS NULL
+               AND lease_owner='terminal-v118' AND lease_expires_at=9223372036854775807",
+        )
+        .bind(request.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let delay = Database::busy_retry_ms(request);
+        assert!((1000..=2000).contains(&delay));
+        assert!((started + delay..=unix_millis() + delay).contains(&deadline));
+        writer.commit().await.unwrap();
+
+        // A later settlement lock leaves both pointers unchanged. Exercise
+        // the request-side decision without another response-side attempt.
+        let replacement = fixture.claim().await;
+        let mut writer = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(request.to_string())
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            db.bind_raw_capture_for_archive(tenant, request, "request", &input, replacement),
+        )
+        .await
+        .expect("busy request must yield before settlement ends")
+        .unwrap();
+        assert_eq!(
+            busy,
+            RawBinding::Busy {
+                already_bound: true
+            }
+        );
+        assert_eq!(bind(owner).await.unwrap(), RawBinding::Rejected);
+        writer.rollback().await.unwrap();
+        fixture.assert_completed_by(replacement, true).await;
     })
     .await;
 }
@@ -2332,8 +2407,8 @@ async fn source_contract(database_url: String) {
                     .execute(&fixture.state.db.pool)
             };
             set_pointer(qualified.clone()).await.unwrap();
-            assert!(
-                !fixture
+            assert_eq!(
+                fixture
                     .state
                     .db
                     .bind_raw_capture_for_archive(
@@ -2345,6 +2420,7 @@ async fn source_contract(database_url: String) {
                     )
                     .await
                     .unwrap(),
+                RawBinding::Rejected,
                 "a qualified source without an attempt is rejected before resolving its backend",
             );
             let retained: String =
@@ -2375,7 +2451,12 @@ async fn source_contract(database_url: String) {
                 .await
                 .expect("archive worker must yield while gateway owns request")
                 .unwrap();
-                assert!(!bound);
+                assert_eq!(
+                    bound,
+                    RawBinding::Busy {
+                        already_bound: false
+                    }
+                );
                 let attempts: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id=$1",
                 )
@@ -2391,8 +2472,8 @@ async fn source_contract(database_url: String) {
                 .bind(fixture.identity.tenant_id.to_string())
                 .bind(fixture.identity.reservation_id.to_string())
                 .execute(&fixture.state.db.pool).await.unwrap();
-            assert!(
-                !fixture
+            assert_eq!(
+                fixture
                     .state
                     .db
                     .bind_raw_capture_for_archive(
@@ -2404,6 +2485,7 @@ async fn source_contract(database_url: String) {
                     )
                     .await
                     .unwrap(),
+                RawBinding::Rejected,
                 "an active spool is not a missing registration"
             );
             sqlx::query("DELETE FROM request_archive_spools WHERE request_id=$1")
@@ -4446,8 +4528,8 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert!(
-        !db.bind_raw_capture_for_archive(
+    assert_eq!(
+        db.bind_raw_capture_for_archive(
             fixture.key.tenant_id,
             fixture.request_id,
             "response",
@@ -4455,7 +4537,8 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
             Uuid::now_v7()
         )
         .await
-        .unwrap()
+        .unwrap(),
+        RawBinding::Rejected
     );
     let mut different = response.to_vec();
     different[0] = b'[';
@@ -4465,8 +4548,8 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .put(&response_locator, Bytes::from(different))
         .await
         .unwrap();
-    assert!(
-        !db.bind_raw_capture_for_archive(
+    assert_eq!(
+        db.bind_raw_capture_for_archive(
             fixture.key.tenant_id,
             fixture.request_id,
             "response",
@@ -4475,6 +4558,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         )
         .await
         .unwrap(),
+        RawBinding::Rejected,
         "same length with different decoded bytes must not replace the original"
     );
     let after_rejection: String = sqlx::query_scalar(
@@ -4514,8 +4598,8 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .execute(&db.pool)
         .await
         .unwrap();
-    assert!(
-        !db.bind_raw_capture_for_archive(
+    assert_eq!(
+        db.bind_raw_capture_for_archive(
             fixture.key.tenant_id,
             fixture.request_id,
             "response",
@@ -4524,6 +4608,7 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         )
         .await
         .unwrap(),
+        RawBinding::Rejected,
         "a bare legacy object has no immutable writer authority"
     );
     sqlx::query("UPDATE request_records SET response_object=$2 WHERE id=$1 AND created_at=$3")
@@ -4571,8 +4656,9 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
         .await
         .unwrap();
         gate.1.notify_one();
-        assert!(
-            !task.await.unwrap().unwrap(),
+        assert_eq!(
+            task.await.unwrap().unwrap(),
+            RawBinding::Rejected,
             "inspection changed: {mutation}"
         );
         let after: String = sqlx::query_scalar(
@@ -5755,10 +5841,11 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 .unwrap();
             };
             change_fixture_source(carrier_locator.clone()).await;
-            assert!(
-                !db.bind_raw_capture_for_archive(tenant, request, "request", &initial, owner)
+            assert_eq!(
+                db.bind_raw_capture_for_archive(tenant, request, "request", &initial, owner)
                     .await
-                    .unwrap()
+                    .unwrap(),
+                RawBinding::Rejected
             );
             let unchanged: String =
                 sqlx::query_scalar("SELECT request_object FROM request_records WHERE id=$1")
@@ -5776,10 +5863,11 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                     .unwrap()
             );
             change_fixture_source(old.clone()).await;
-            assert!(
+            assert_eq!(
                 db.bind_raw_capture_for_archive(tenant, request, "request", &initial, owner)
                     .await
-                    .unwrap()
+                    .unwrap(),
+                RawBinding::Bound
             );
             assert!(
                 crate::worker::archive_session_body(&fixture.state, owner, request)
