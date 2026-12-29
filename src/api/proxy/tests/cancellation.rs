@@ -112,7 +112,6 @@ async fn check_unknown_state(
     if active_owners == 0 {
         state.proxy_lifecycles.wait_for_idle().await;
     }
-    let single_request = request_id.is_none();
     let request_id = match request_id {
         Some(id) => id,
         None => {
@@ -233,9 +232,10 @@ async fn check_unknown_state(
             "owner count"
         };
         tokio::time::sleep(OBSERVATION_INTERVAL).await;
-        if single_request && published && !annotated {
-            // Owner release and publication can precede the annotation. Poll
-            // only its row, then recheck the complete accounting snapshot.
+        if published && !annotated {
+            // The request and key are pinned even when the ID came from a
+            // response header. Avoid polling every accounting table while
+            // the writer annotates this row; recheck the full snapshot after.
             loop {
                 let (completed, reason): (Option<i64>, Option<String>) = sqlx::query_as(
                     "SELECT q.completed_at, p.unknown_reason FROM request_records q \
