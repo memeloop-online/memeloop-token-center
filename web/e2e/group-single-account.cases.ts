@@ -185,13 +185,18 @@ export async function inspectMemberQuota(context: TestContext, { browser, fixtur
       const request = route.request();
       const url = new URL(request.url());
       reads.push(`${request.method()} ${url.pathname}${url.search}`);
-      if (reads.length === 4) return route.fulfill({ status: 403, json: { error: { code: 'forbidden' } } });
+      const n = reads.length;
+      if (n === 8) return route.fulfill({ status: 403, json: { error: { code: 'forbidden' } } });
+      const failed = n === 5 || n === 6;
+      const stale = n === 4 || failed;
       return route.fulfill({ json: {
         contract_version: 'upstream_quota_v1', upstream_account_id: 'first', tenant_external_id: 'alpha', provider: 'example',
-        status: 'ready', freshness: 'fresh', stale: false, observed_at: Date.now(), stale_after: Date.now() + 60_000,
-        routing_availability: [
+        status: failed ? 'error' : 'ready', error_code: failed ? 'quota_timeout' : null, freshness: stale ? 'stale' : 'fresh',
+        stale, observed_at: Date.now() - 2_000, stale_after: Date.now() + (stale ? -1_000 : 60_000),
+        routing_availability: n === 6 ? null : [
           { ...timed, upstream_model: 'default-model' }, { ...timed, credential_generation: 2 },
-          { ...timed, transport_revision: 1 }, ...(reads.length === 1 ? [timed] : []),
+          { ...timed, transport_revision: 1 },
+          ...(n === 2 ? [] : [{ ...timed, next_check_hint: n === 3 ? Date.now() - 1_000 : n === 5 ? reset + 7_200_000 : timed.next_check_hint }]),
         ],
         windows: [{ id: 'daily', label: 'Daily', period_seconds: 86_400, reset_is_estimated: false,
           limit_reached: reads.length === 1, limit: 80, remaining: reads.length === 1 ? 0 : 50,
@@ -227,8 +232,20 @@ export async function inspectMemberQuota(context: TestContext, { browser, fixtur
     await status.filter({ hasText: '尚不能确认当前额度限制。' }).waitFor();
     assert.equal(await status.innerText(), '尚不能确认当前额度限制。');
     await view.click();
+    await status.filter({ hasText: /建议复查：北京时间 .* 0?3:00:00/ }).waitFor();
+    assert.doesNotMatch(await status.innerText(), /已用|重置于/);
+    await view.click();
+    await status.filter({ hasText: '额度读取失败' }).waitFor();
+    assert.match(await status.innerText(), /建议复查：北京时间 .* 0?4:00:00/);
+    assert.doesNotMatch(await status.innerText(), /已用|重置于/);
+    await view.click();
+    await status.filter({ hasText: /^额度读取失败，请重试。$/ }).waitFor();
+    await view.click();
+    await status.filter({ hasText: '建议复查' }).waitFor();
+    await view.click();
     await status.filter({ hasText: '无权读取' }).waitFor();
-    assert.deepEqual(reads, Array(4).fill('GET /internal/v1/upstreams/first/quota?tenant_external_id=alpha&trigger=manual'));
+    assert.doesNotMatch(await status.innerText(), /建议复查|已用|重置于/);
+    assert.deepEqual(reads, Array(8).fill('GET /internal/v1/upstreams/first/quota?tenant_external_id=alpha&trigger=manual'));
     assert.deepEqual(writes, []);
     await save.click();
     await panel.getByText('组成员已保存', { exact: true }).waitFor();
