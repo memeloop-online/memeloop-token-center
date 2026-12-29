@@ -684,15 +684,32 @@ impl Database {
         let scope = tenant.map_or(RequestListScope::Global, RequestListScope::Tenant);
         if matches!(self.backend, DatabaseBackend::PostgreSql)
             && let Some(recent) = filter.recent_operator_page(unix_millis())
+            && let Some(start) = recent.from_created_at
         {
-            let query = build_request_list_query_with_partition(scope, &recent, None, true);
-            let rows = self.fetch_request_rows(query).await?;
-            // The bound applies to all three sources before sorting. A full
-            // page, including lookahead, proves no older row can displace it.
-            // Otherwise discard it entirely, never splice two snapshots.
-            if rows.len() as i64 > filter.limit {
-                return self.request_rows_with_egress(rows).await;
+            // A sparse tenant should pay for one enriched page, not two.
+            // Share the checkout; the probe is a hint, never an authority.
+            let mut connection = self.pool.acquire_queued("operator_first_page").await?;
+            connection.query_phase(true);
+            let probe = recent_native_probe(scope, start, filter.limit);
+            let mut rows = Vec::new();
+            if !Self::fetch_request_rows(&mut *connection, probe)
+                .await?
+                .is_empty()
+            {
+                let query = build_request_list_query_with_partition(scope, &recent, None, true);
+                rows = Self::fetch_request_rows(&mut *connection, query).await?;
             }
+            // Ownership filtering or a concurrent change can invalidate a positive
+            // hint. Require the actual lookahead or replace the entire snapshot.
+            if rows.len() as i64 <= filter.limit {
+                rows = Self::fetch_request_rows(
+                    &mut *connection,
+                    build_request_list_query(scope, filter),
+                )
+                .await?;
+            }
+            connection.finish();
+            return self.request_rows_with_egress(rows).await;
         }
         self.fetch_request_list(build_request_list_query(scope, filter))
             .await
@@ -702,12 +719,12 @@ impl Database {
         &self,
         query: PortableRequestListQuery,
     ) -> Result<Vec<RequestView>, AppError> {
-        let rows = self.fetch_request_rows(query).await?;
+        let rows = Self::fetch_request_rows(&self.pool, query).await?;
         self.request_rows_with_egress(rows).await
     }
 
-    async fn fetch_request_rows(
-        &self,
+    async fn fetch_request_rows<'e>(
+        executor: impl sqlx::Executor<'e, Database = Any>,
         query: PortableRequestListQuery,
     ) -> Result<Vec<AnyRow>, AppError> {
         // Both drivers accept `$N`. Native PostgreSQL point reads have one
@@ -719,7 +736,7 @@ impl Database {
                 RequestListBind::Text(value) => statement.bind(value),
             };
         }
-        Ok(statement.fetch_all(&self.pool).await?)
+        Ok(statement.fetch_all(executor).await?)
     }
 
     async fn request_rows_with_egress(
@@ -1709,6 +1726,23 @@ fn push_identity_eligibility(
         }
         _ => unreachable!("identity eligibility is only used by request list sources"),
     }
+}
+
+fn recent_native_probe(
+    scope: RequestListScope<'_>,
+    start: i64,
+    limit: i64,
+) -> PortableRequestListQuery {
+    // Only the server's UTC day is literal, for plan-time pruning. No sort,
+    // count, payload or join is needed to find one extra native row. Cap the
+    // hint at a standard page even if the requested result is larger.
+    let mut probe = PortableRequestListQuery::new(&format!(
+        "SELECT 1 AS recent_native_request FROM request_records r WHERE r.created_at >= {start}"
+    ));
+    push_list_scope_filter(&mut probe, scope, "r");
+    probe.push(" LIMIT 1 OFFSET ");
+    probe.bind_i64(limit.min(CONTROL_PAGE_LIMIT as i64));
+    probe
 }
 
 fn push_list_scope_filter(
