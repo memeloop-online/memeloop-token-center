@@ -5,6 +5,10 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+#[path = "session_pair_tests.rs"]
+mod session_pair_tests;
+
 pub(crate) struct SessionDirectory {
     pub key_id: uuid::Uuid,
     pub session_id: String,
@@ -37,6 +41,85 @@ struct Session {
     costs: BTreeMap<String, i64>,
 }
 impl ClickHouse {
+    /// One stream for the authorized batch, not a keyset walk through the
+    /// tenant. Only immutable sorting keys can narrow the input to FINAL:
+    /// a newer revision can move a request to another session or delete it.
+    async fn scan_session_pairs(
+        &self,
+        scope: HistoryScope,
+        pairs: &BTreeSet<(uuid::Uuid, &str)>,
+        mut visit: impl FnMut(HistorySnapshot) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError> {
+        let HistoryScope::Tenant(tenant) = scope else {
+            return Err(HistoryError::Invalid("session batch requires tenant scope"));
+        };
+        if tenant.is_nil() {
+            return Err(HistoryError::Invalid("tenant scope"));
+        }
+        let mut sql = super::query::BoundQuery::new("");
+        let tenant_param = sql.bind(tenant, "UUID");
+        let mut keys = BTreeMap::new();
+        let mut requested = Vec::with_capacity(pairs.len());
+        for (key, session) in pairs {
+            let key = keys.entry(*key).or_insert_with(|| sql.bind(key, "UUID"));
+            let session = sql.bind(session, "String");
+            requested.push(format!("({key}, {session})"));
+        }
+        sql.sql = format!(
+            "SELECT tenant_id, key_id, request_id, created_at, source, revision, session_id, snapshot, snapshot_hash
+             FROM (SELECT * FROM request_history_v1 FINAL PREWHERE tenant_id = {tenant_param}
+                   AND key_id IN ({}) AND source IN ('native', 'archive') AND created_at >= 0)
+             WHERE deleted = 0
+               AND (key_id, ifNull(session_id, concat('unlinked:', toString(key_id)))) IN ({})
+             FORMAT JSONEachRow",
+            keys.into_values().collect::<Vec<_>>().join(", "),
+            requested.join(", ")
+        );
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            tenant_id: uuid::Uuid,
+            key_id: uuid::Uuid,
+            request_id: uuid::Uuid,
+            #[serde(deserialize_with = "super::clickhouse::integer")]
+            created_at: i64,
+            #[serde(deserialize_with = "super::clickhouse::integer")]
+            revision: i64,
+            source: String,
+            session_id: Option<String>,
+            snapshot: String,
+            snapshot_hash: String,
+        }
+        self.visit_rows(sql, |row: Stored| {
+            let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+            let id = &snapshot.identity;
+            if row.tenant_id != tenant
+                || id.tenant_id != tenant
+                || id.key_id != row.key_id
+                || id.request_id != row.request_id
+                || id.created_at != row.created_at
+                || id.created_at < 0
+                || id.source != row.source
+                || snapshot.revision != row.revision
+                || !matches!(id.source.as_str(), "native" | "archive")
+                || canonical_hash(&snapshot)? != row.snapshot_hash
+            {
+                return Err(HistoryError::Mismatch);
+            }
+            let payload = snapshot.payload.as_ref().ok_or(HistoryError::Mismatch)?;
+            if payload["session_context"]["session_id"].as_str() != row.session_id.as_deref() {
+                return Err(HistoryError::Mismatch);
+            }
+            let session = row
+                .session_id
+                .unwrap_or_else(|| format!("unlinked:{}", id.key_id));
+            if !pairs.contains(&(id.key_id, session.as_str())) {
+                return Err(HistoryError::Mismatch);
+            }
+            visit(snapshot)
+        })
+        .await
+    }
+
     pub(crate) async fn session_summaries(
         &self,
         scope: HistoryScope,
@@ -49,16 +132,18 @@ impl ClickHouse {
                 "legacy session cursor requires key_id",
             ));
         }
-        let query = crate::request_history_api::query_from_request_filter(
-            scope,
-            &RequestListFilter {
-                limit: 500,
-                key_id: filter.key_id,
-                ..Default::default()
-            },
-        )?;
+        if let Some(ids) = identities
+            && (ids.is_empty() || matches!(scope, HistoryScope::EmptyTenant))
+        {
+            return Ok(Vec::new());
+        }
+        let requested = identities.map(|ids| {
+            ids.iter()
+                .map(|(key, session)| (*key, session.as_str()))
+                .collect::<BTreeSet<_>>()
+        });
         let mut sessions = BTreeMap::<(uuid::Uuid, String), Session>::new();
-        self.scan(query, |snapshot| {
+        let accumulate = |snapshot: HistorySnapshot| {
             // The existing session directory is native/archive, generation
             // usage has its own unlinked usage bucket rather than a session.
             if snapshot.identity.source == "generation" {
@@ -71,11 +156,6 @@ impl ClickHouse {
                 .as_ref()
                 .and_then(|c| c.session_id.clone())
                 .unwrap_or_else(|| format!("unlinked:{}", snapshot.identity.key_id));
-            if identities
-                .is_some_and(|values| !values.contains(&(snapshot.identity.key_id, id.clone())))
-            {
-                return Ok(());
-            }
             let session = sessions.entry((snapshot.identity.key_id, id)).or_default();
             session.models.insert(view.model.clone());
             if let Some(name) = view
@@ -132,12 +212,31 @@ impl ClickHouse {
                 session.latest = Some(view);
             }
             Ok(())
-        })
-        .await?;
+        };
+        if let Some(pairs) = &requested {
+            if filter
+                .key_id
+                .is_some_and(|key| pairs.iter().any(|(owner, _)| *owner != key))
+            {
+                return Err(HistoryError::Mismatch);
+            }
+            self.scan_session_pairs(scope, pairs, accumulate).await?;
+        } else {
+            let query = crate::request_history_api::query_from_request_filter(
+                scope,
+                &RequestListFilter {
+                    limit: 500,
+                    key_id: filter.key_id,
+                    ..Default::default()
+                },
+            )?;
+            self.scan(query, accumulate).await?;
+        }
         for entry in directory {
             if filter.key_id.is_some_and(|key| key != entry.key_id)
-                || identities
-                    .is_some_and(|ids| !ids.contains(&(entry.key_id, entry.session_id.clone())))
+                || requested
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(&(entry.key_id, entry.session_id.as_str())))
             {
                 continue;
             }
