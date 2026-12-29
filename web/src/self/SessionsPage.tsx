@@ -1,9 +1,9 @@
-import { createSemanticViewLoader } from '../semanticViewReader.js';
+import { sessionSemanticReader } from '../sessionThread.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createSessionContextLoader } from '../sessionContextReader.js';
 import { api } from '../api';
 import { readArchiveRange, type ArchiveRangeLoader } from '../archiveRange';
-import { Button, Notice } from '../design-system';
+import { Button, Field, Input, Notice } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
@@ -25,6 +25,8 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
   onOpenRequest: (request: RequestView) => void;
 }) {
   const { locale, t } = useI18n();
+  const [draft, setDraft] = useState(focusSessionId ?? '');
+  const [query, setQuery] = useState(focusSessionId ?? '');
   const [sessions, setSessions] = useState<LogicalSessionSummary[]>([]);
   const markers = useMemo(() => portalSessionMarkers(sessions), [sessions]);
   const listRegion = useRef<HTMLDivElement>(null);
@@ -38,9 +40,8 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
   const contextLoader = useMemo(() => detail ? createSessionContextLoader(detail.session_id, credential, (requestId, content) =>
     `/self/v1/sessions/${encodeURIComponent(detail.session_id)}/requests/${encodeURIComponent(requestId)}/context${content ? '/content' : ''}`,
   ) : undefined, [detail?.session_id, credential]);
-  const semanticLoader = useMemo(() => detail ? createSemanticViewLoader(credential, requestId =>
-    `/self/v1/sessions/${encodeURIComponent(detail.session_id)}/requests/${encodeURIComponent(requestId)}/semantic-view`,
-  ) : undefined, [detail?.session_id, credential]);
+  const readSession = useMemo(() => sessionSemanticReader(credential), [credential]);
+  const semanticLoader = useMemo(() => detail && readSession(detail.session_id), [detail?.session_id, readSession]);
   const [listLoading, setListLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const loading = listLoading || detailLoading;
@@ -69,7 +70,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
     if (mode === 'refresh') setRefreshing(true);
     else setListLoading(true);
     try {
-      const response = await api<LogicalSessionListResponse>(sessionsPath(before, before ? undefined : focusSessionId), credential, { signal: controller.signal });
+      const response = await api<LogicalSessionListResponse>(sessionsPath(before, query), credential, { signal: controller.signal });
       if (sequence !== listSequence.current || controller.signal.aborted) return;
       setListError('');
       if (mode === 'refresh') {
@@ -94,13 +95,14 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
       setGeneratedAt(response.generated_at);
       if (mode === 'append') historyLoaded.current = true;
       else historyLoaded.current = false;
-      if (!before && focusSessionId) {
-        const focused = response.sessions.find((session) => session.session_id === focusSessionId);
+      if (!before && query) {
+        // q also matches titles and aliases. Only an exact ID may open a request's session.
+        const focused = response.sessions.find((session) => session.session_id.toLowerCase() === query.toLowerCase());
         if (focused) {
           focusDetail.current = true;
           void selectSession(focused);
         }
-        else setListError(t('self.resourceMissing'));
+        else if (query === focusSessionId) setListError(t('self.resourceMissing'));
       } else if (!before && response.sessions[0]) {
         void selectSession(response.sessions[0]);
       }
@@ -208,7 +210,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
       listController.current?.abort();
       detailController.current?.abort();
     };
-  }, [credential, focusSessionId]);
+  }, [credential, query]);
 
   const { intervalMs, paused, setIntervalMs } = useSelfRequestRefresh(() => {
     if (listInFlight.current || document.hidden) return;
@@ -224,6 +226,16 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
           <Button appearance="secondary" type="button" disabled={loading || refreshing} onClick={() => void fetchSessions(undefined, hasSnapshot ? 'refresh' : 'replace')}>{t('sessions.refreshNow')}</Button>
         </div>
       </div>
+      <form className="session-refresh-controls" onSubmit={event => {
+        event.preventDefault();
+        setQuery(draft.trim());
+      }}>
+        <Field label={t('sessions.findSession')}>
+          <Input value={draft} maxLength={128} onChange={(_, data) => setDraft(data.value)} />
+        </Field>
+        <Button type="submit" appearance="primary">{t('sessions.search')}</Button>
+        <Button type="button" disabled={!query && !draft} onClick={() => { setDraft(''); setQuery(''); }}>{t('traffic.clearFilters')}</Button>
+      </form>
       <div className="session-workspace session-table-workspace">
         <div ref={listRegion}>
           {listError && <Notice>{listError}</Notice>}
@@ -240,7 +252,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
               : <Button appearance="secondary" onClick={() => void selectSession(selected)}>{t('sessions.retryDetail')}</Button>}
             {!detail && <Button appearance="secondary" onClick={returnToList}>{t('common.close')}</Button>}
           </>}>{detailError.message}</Notice>}
-          {detail && <SessionDetailSurface detail={detail} initialRequestId={detail.session_id === focusSessionId ? focusRequestId : undefined} marker={markers.get(detail.session_id)} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={returnToList} />}
+          {detail && <SessionDetailSurface detail={detail} showDiagnosticIds={!detail.unlinked} initialRequestId={query === focusSessionId && detail.session_id === focusSessionId ? focusRequestId : undefined} marker={markers.get(detail.session_id)} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={returnToList} />}
         </div>
       </div>
     </article>

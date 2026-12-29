@@ -30,6 +30,8 @@ const request: RequestView = {
   error_code: 'http_429',
   terminal_cause_code: 'upstream_transport_connection_reset',
   session_context: {
+    captured: { thread_id: 'codex-thread-fixture', declared_id: null, client_session_id: 'shared-client-fixture',
+      parent_thread_id: null, source: 'header:thread-id' },
     session_id: '726d4c8a-6641-4cb3-98bf-b21a64e4208f',
     association: 'confirmed',
     session_name: 'Fixture session',

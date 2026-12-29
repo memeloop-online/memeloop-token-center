@@ -1,4 +1,5 @@
-import { createSemanticViewLoader } from '../semanticViewReader.js';
+import { operatorThreadReader, sessionUuid as sessionIdentityUuid } from '../sessionThread.js';
+import { SessionThreadHistory } from '../SessionThreadHistory.js';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createSessionContextLoader } from '../sessionContextReader.js';
 import { api, apiRead, ApiError, apiDiagnosticMessage } from '../api.js';
@@ -45,7 +46,6 @@ export { LatestRequestGate, type LatestRequest } from './latestRequestGate.js';
 
 const emptySessionFilters: SessionFilters = { q: '', keyId: '', model: '', state: '' };
 const sessionPageLimit = 50;
-const sessionIdentityUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const titleEnqueueChunk = 100;
 
 function sessionsPath(tenant: string, filters: SessionFilters, before?: LogicalSessionCursor) {
@@ -176,6 +176,9 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     ? { ...emptySessionFilters, q: focus.sessionId, keyId: focus.keyId ?? '' }
     : emptySessionFilters, [focus?.revision, focus?.sessionId, focus?.keyId]);
   const [draft, setDraft] = useState<SessionFilters>(focusedFilters);
+  const [lookup, setLookup] = useState<{ scope: string; threadId: string; keyId: string }>();
+  const lookupReader = useMemo(() => lookup && lookup.scope === scopeKey
+    ? operatorThreadReader(token, tenant, lookup.keyId) : undefined, [lookup, scopeKey, tenant, token]);
   const [filters, setFilters] = useState<SessionFilters>(focusedFilters);
   const [refreshing, setRefreshing] = useState(false);
   const [localRefreshInterval, setLocalRefreshInterval] = useState(defaultSessionRefreshInterval);
@@ -223,11 +226,9 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     if (tenant) params.set('tenant_external_id', tenant);
     return `/internal/v1/sessions/${encodeURIComponent(selected.session_id)}/requests/${encodeURIComponent(requestId)}/context${content ? '/content' : ''}?${params}`;
   }) : undefined, [selected?.session_id, selected?.key_id, token, tenant]);
-  const semanticLoader = useMemo(() => selected ? createSemanticViewLoader(token, requestId => {
-    const params = new URLSearchParams({ key_id: selected.key_id });
-    if (tenant) params.set('tenant_external_id', tenant);
-    return `/internal/v1/sessions/${encodeURIComponent(selected.session_id)}/requests/${encodeURIComponent(requestId)}/semantic-view?${params}`;
-  }) : undefined, [selected?.session_id, selected?.key_id, token, tenant]);
+  const threadReader = useMemo(() => selected && operatorThreadReader(token, tenant, selected.key_id),
+    [selected?.key_id, token, tenant]);
+  const semanticLoader = useMemo(() => selected && threadReader?.semantic(selected.session_id), [selected?.session_id, threadReader]);
   const detailRef = useRef<LogicalSessionDetail | undefined>(detail);
   filtersRef.current = filters;
   selectedRef.current = selected;
@@ -587,6 +588,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     if (!focus) return;
     listReturn.current = undefined;
     setReturnOrigin(focus.origin);
+    setLookup(undefined);
     if (isUnlinkedSession(focus.sessionId)) {
       onOpenUnlinkedRequests?.(focus.sessionId, focus.keyId);
       return;
@@ -881,13 +883,23 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         : visibleNamingBatch.done
           ? t('sessions.name.batchDone', { count: visibleNamingBatch.submitted })
           : t('sessions.name.batchProgress', { done: visibleNamingBatch.submitted })}</p>}
-    <form className="session-controls" onSubmit={(event) => { event.preventDefault(); setFilters({ ...draft }); }}>
+    <form className="session-controls" onSubmit={(event) => { event.preventDefault(); setLookup(undefined); setFilters({ ...draft }); }}>
       <label>{t('sessions.search')}<input value={draft.q} onChange={(event) => setDraft({ ...draft, q: event.target.value })} placeholder={t('sessions.searchPlaceholder')} /></label>
       <SessionCredentialFilter value={draft.keyId} sessions={visibleSessions} token={token} tenant={tenant} onChange={(keyId) => setDraft({ ...draft, keyId })} />
       <label>{t('request.model')}<input value={draft.model} onChange={(event) => setDraft({ ...draft, model: event.target.value })} /></label>
       <label>{t('sessions.state')}<select value={draft.state} onChange={(event) => setDraft({ ...draft, state: event.target.value as SessionFilters['state'] })}><option value="">{t('common.all')}</option><option value="active">{t('sessions.filter.active')}</option><option value="has_errors">{t('sessions.filter.hasErrors')}</option></select></label>
       <div className="filter-actions"><button type="submit" disabled={loading}>{t('traffic.applyFilters')}</button><button type="button" className="secondary" disabled={loading || !Object.values(filters).some(Boolean)} onClick={() => { setDraft(emptySessionFilters); setFilters(emptySessionFilters); }}>{t('traffic.clearFilters')}</button></div>
     </form>
+    {sessionIdentityUuid.test(draft.q.trim()) && (sessionIdentityUuid.test(draft.keyId)
+      ? <Button appearance="secondary" disabled={!hasScope} onClick={() => setLookup({
+          scope: scopeKey, threadId: draft.q.trim().toLowerCase(), keyId: draft.keyId,
+        })}>{t('sessions.threadLookup')}</Button>
+      : <p className="muted">{t('sessions.threadKey')}</p>)}
+    {lookup && lookupReader && lookup.keyId === draft.keyId && lookup.threadId === draft.q.trim().toLowerCase() &&
+      <section className="session-detail" aria-label={t('sessions.thread')}>
+        <Button appearance="secondary" onClick={() => setLookup(undefined)}>{t('common.close')}</Button>
+        <SessionThreadHistory key={`${lookup.keyId}:${lookup.threadId}`} reader={lookupReader} threadId={lookup.threadId} />
+      </section>}
     {!listUnavailable && <>
     <p className="muted session-result-count">{loading && !visibleSessions.length ? t('common.loading') : t('sessions.serverFiltered', { count: visibleSessions.length })}{listScope === scopeKey && generatedAt > 0 && <> · {t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}</>}</p>
     <div className="session-workspace session-table-workspace">
@@ -907,6 +919,8 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         {!visibleDetail && detailLoading && <div className="session-detail-skeleton" role="status" aria-label={t('common.loading')}><i /><i /><i /><i /></div>}
         {!visibleDetail && !detailLoading && !visibleDetailError && visibleSessions.length > 0 && <div className="empty">{t('sessions.selectHint')}</div>}
         {visibleDetail && <SessionDetailSurface detail={visibleDetail} summary={selected} showDiagnosticIds loading={detailLoading} onLoadOlder={() => void loadEarlier()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader}
+          threadReader={threadReader}
+          initialRequestId={focus?.sessionId === visibleDetail.session_id && focus.keyId && focus.keyId === selected?.key_id ? returnOrigin?.requestId : undefined}
           earlierFailure={earlierError?.scope === scopeKey ? <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void loadEarlier()}>{t('sessions.retryEarlier')}</Button>}>{earlierError.message}</Notice> : undefined}
           backNav={<p className="session-origin-nav"><Button appearance="transparent" className="table-link" onClick={returnFromDetail}><span aria-hidden="true">←</span> {t(returnOrigin ? 'sessions.backToRequest' : 'sessions.backToList')}</Button></p>}
           parentNav={selectedParent ? <p className="session-parent-nav"><Button appearance="transparent" className="table-link"

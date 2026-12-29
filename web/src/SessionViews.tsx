@@ -1,9 +1,11 @@
 import { SemanticSessionPanel } from './SemanticSessionPanel.js';
+import { SessionThreadHistory } from './SessionThreadHistory.js';
+import { sessionUuid, type ThreadReader } from './sessionThread.js';
 import type { SemanticViewLoader } from './semanticViewReader.js';
 import { DrawerFrame } from './components.js';
 import { Button, DetailTooltip, Disclosure, LoadingState } from './design-system';
 import type { CSSProperties, ReactNode } from 'react';
-import { formatCurrencyDisplay, formatMetricDisplay, formatDurationDisplay, formatPercent } from './format.js';
+import { formatCurrencyDisplay, formatMetricDisplay, formatDurationDisplay, formatNumber, formatPercent } from './format.js';
 import type { Locale } from './i18n.js';
 import { useI18n } from './i18n.js';
 import { requestCostCopy, requestDisplayedCost } from './requestTablePresentation.js';
@@ -185,6 +187,31 @@ function SessionMetricNumber({ value }: { value: number }) {
   return <span title={formatted.title}>{formatted.text}</span>;
 }
 
+function SessionUsage({ detail, summary }: { detail: LogicalSessionDetail; summary?: LogicalSessionSummary }) {
+  const { locale, t } = useI18n();
+  const number = (value: number) => formatNumber(value, locale);
+  // The MTC summary excludes cache reads/writes and covers one cluster only.
+  const usage = summary?.session_id === detail.session_id && !summary.unlinked ? summary : undefined;
+  const valid = (value: number) => Number.isSafeInteger(value) && value >= 0;
+  const loaded = detail.requests.length;
+  return <div className="session-usage">
+    {usage && usage.requests > 0 && valid(usage.input_tokens) && valid(usage.output_tokens)
+      ? <div>{t('sessions.localTokens', { input: number(usage.input_tokens), output: number(usage.output_tokens) })}</div>
+      : <div>{t('sessions.noTokenTotal')}</div>}
+    {usage && usage.archived_only_requests > 0 && <div>{t('sessions.archiveOnlyTitle')} · {t('sessions.archiveOnlySummary', {
+      requests: number(usage.archived_only_requests), errors: number(usage.archived_only_errors),
+      tokens: number(usage.archived_only_input_tokens + usage.archived_only_output_tokens),
+      latency: formatMilliseconds(usage.archived_only_avg_duration_ms, locale),
+    })}</div>}
+    {usage && usage.active_requests > 0 && <div>{t('sessions.activeUsage', { count: number(usage.active_requests) })}</div>}
+    {detail.has_more
+      ? <div className="muted">{t('sessions.olderAvailable', { count: number(loaded) })}</div>
+      : usage && (loaded < usage.requests + usage.archived_only_requests
+        || loaded > usage.requests + usage.archived_only_requests + usage.active_requests)
+        && <div className="muted">{t('sessions.historyMismatch')}</div>}
+  </div>;
+}
+
 export function SessionList({ values, loading, showCredential, onSelect, selected, layout = 'cards', markers }: {
   markers?: ReadonlyMap<string, string>;
   values: LogicalSessionSummary[];
@@ -334,7 +361,7 @@ function SessionActivity({ detail, summary, currency, loading, onSelect }: {
   </div>;
 }
 
-export function SessionDetailSurface({ detail, initialRequestId, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, marker = '' }: {
+export function SessionDetailSurface({ detail, initialRequestId, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, threadReader, marker = '' }: {
   initialRequestId?: string;
   marker?: string;
   detail: LogicalSessionDetail;
@@ -357,10 +384,21 @@ export function SessionDetailSurface({ detail, initialRequestId, summary, curren
   parentNav?: ReactNode;
   contextLoader?: SessionContextLoader;
   semanticLoader?: SemanticViewLoader;
+  threadReader?: ThreadReader;
 }) {
   const { locale, t } = useI18n();
   const declaredSessionName = latestDeclaredSessionName(detail);
   const reportedSessionId = [...detail.requests].reverse().find((request) => request.structure?.session_id)?.structure?.session_id;
+  // A cluster may include several client IDs. Only use the linked request (or the latest on a direct visit).
+  const anchor = initialRequestId ? detail.requests.find(request => request.request_id === initialRequestId) : detail.requests.at(-1);
+  const threadId = anchor?.structure?.session_id?.trim().toLowerCase();
+  const reading = <>
+    {!detail.unlinked && <SessionUsage detail={detail} summary={summary} />}
+    {!detail.unlinked && !threadReader && threadId && sessionUuid.test(threadId) &&
+      <p className="muted">{t('sessions.localOnly')}</p>}
+    {earlierFailure ?? (detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>)}
+    {semanticLoader && !detail.unlinked && <SemanticSessionPanel key={`${summary?.key_id}:${detail.session_id}:${initialRequestId ?? ''}`} initialRequestId={initialRequestId} detail={detail} loader={semanticLoader} />}
+  </>;
   const reportedIdentitySources = [...new Set(detail.requests
     .filter(request => request.structure?.session_id)
     .map(request => identitySourceLabel(request.execution?.labels?.mtc_session_identity_source, t)))];
@@ -383,13 +421,18 @@ export function SessionDetailSurface({ detail, initialRequestId, summary, curren
     {titleAction}
     {taskRelations}
     {showDiagnosticIds && <div className="session-diagnostics"><Disclosure title={t('sessions.diagnostics')}><small>{t('filter.field.session_id')}</small><code className="break-anywhere">{detail.session_id}</code><CopyDiagnostic value={detail.session_id} kind="session" />{reportedSessionId && <><small>{t('sessions.reportedSession')}</small><code className="break-anywhere">{reportedSessionId}</code><CopyDiagnostic value={reportedSessionId} kind="session" /><small>{t('sessions.identitySource')}</small><span>{reportedIdentitySources.join(' · ')}</span></>}</Disclosure></div>}
-    {semanticLoader && !detail.unlinked && <SemanticSessionPanel key={`${summary?.key_id}:${detail.session_id}:${initialRequestId ?? ''}`} initialRequestId={initialRequestId} detail={detail} loader={semanticLoader} />}
+    {!detail.unlinked && threadReader && summary && threadReader.keyId === summary.key_id && summary.session_id === detail.session_id
+      && threadId && sessionUuid.test(threadId)
+      ? <SessionThreadHistory key={`${summary.key_id}:${detail.session_id}:${threadId}:${initialRequestId ?? ''}`}
+          reader={threadReader} threadId={threadId} anchorTime={anchor?.created_at}
+          origin={initialRequestId ? { sessionId: detail.session_id, requestId: initialRequestId } : undefined}>
+          {reading}
+        </SessionThreadHistory> : reading}
     {!semanticLoader && contextLoader && !detail.unlinked && <SessionContextPanel key={`${summary?.key_id}:${detail.session_id}`} detail={detail} loader={contextLoader} />}
     {!semanticLoader && !(detail.unlinked && detail.session_id.startsWith('unlinked:')) && (contextLoader && !detail.unlinked
       ? <DeferredSessionDetails label={t('sessionReplay.originalArchives')}><SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} /></DeferredSessionDetails>
       : <SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} />)}
     <Disclosure title={t('sessions.executionTimeline')} defaultOpen={detail.unlinked}><SessionActivity detail={detail} summary={summary} currency={currency} loading={loading} onSelect={onSelect} /></Disclosure>
-    {earlierFailure ?? (detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>)}
     {!detail.unlinked && <Disclosure title={t('sessions.semantic')}><SemanticExecutionPanel detail={detail} /></Disclosure>}
     <div className="session-relationships"><Disclosure title={t('sessions.relationships')}>{detail.edges_truncated && <div className="notice warning">{t('sessions.edgesTruncated')}</div>}<div className="edge-list">{confirmedEdges.map((edge) => <div className="edge" key={`${edge.from_request_id ?? 'root'}-${edge.to_request_id}-${edge.relation}`}>
       <span className="status ok">{t(`conversationRelation.${edge.relation}`)}</span>
