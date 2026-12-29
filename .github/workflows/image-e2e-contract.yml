@@ -21,12 +21,12 @@ jobs:
       A_RUN: '52446792159'
       A_ID: '18115250310'
       A_DIGEST: 'sha256:8fc0e1f675b3ad5245ee904cea1ecec5624f292f6cb10fa1f5536fa75edf26ed'
-      # B: scoped session directory and no extra read after the last history page.
+      # B: scoped session directory and lookahead for session lists and statistics.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: '2cf871b764455093abb4a37b36914139e79090f9'
-      INPUT_RUN: '52447667371'
-      INPUT_ID: '18113659289'
-      INPUT_DIGEST: 'sha256:c356aeaf2cdf94c1f193e6d97b4bd134d19d517d650b59bba9fc388a0f93f509'
+      INPUT_SHA: '9d66dba2a0bf0b175d3ea89dd4732f9ff769afef'
+      INPUT_RUN: '52452279021'
+      INPUT_ID: ''
+      INPUT_DIGEST: ''
     steps:
       - name: Require a distinct pinned B before contacting either producer
         shell: bash
@@ -49,8 +49,8 @@ jobs:
           case "$INPUT_RUN" in
             52446792159)
               export PR=1827 JOB=162242870560 HEAD_SHA=4ac4f3c814148c1f2f3bc2b546d56cd0d6e44851 TREE=5bb2a39f103493d3850a9d6e65da55d5d13d26df ;;
-            52447667371)
-              export PR=1828 JOB=162245790700 HEAD_SHA=031a28188b9148735190f9c39f621269dd2273d6 TREE=5d0f4a852db3923c9bd391948ef0fa1e77c83357 ;;
+            52452279021)
+              export PR=1828 JOB=162261057091 HEAD_SHA=f9665410932a987a954e73e74bfcc0b798702063 TREE=50a408200a06f30cb4bf2be96ab87fc194370536 ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"

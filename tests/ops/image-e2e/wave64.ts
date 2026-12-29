@@ -138,21 +138,25 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
 }
 
 // session_summaries uses tenant scope + an outer key predicate, 500 + lookahead.
-// Requests use 51; detail and key-scoped statistics use 101. A continuation
-// must carry this lane's sole request ID as the second half of its cursor.
+// Stats use a PREWHERE key + 100 + lookahead. Requests use 51; detail
+// also uses 101 but filters on session_id and excludes generation.
 function liveHistoryPages(keys: string[], ids: string[], begin: number, end: number,
-  sessions: number, side: 'a' | 'b') {
-  const unknown = { available: false, list_pattern_verified: false, read_reduction: 'not_accepted' };
+  sessions: number, stats: number, side: 'a' | 'b') {
+  const unknown = { available: false, list_available: false, stats_available: false,
+    list_pattern_verified: false, stats_pattern_verified: false, read_reduction: 'not_accepted' };
   if (process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted'
     || keys.length !== 4 || ids.length !== 4 || new Set([...keys, ...ids]).size !== 8
     || ![...keys, ...ids].every(k => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(k))
-    || end <= begin || !Number.isSafeInteger(sessions) || sessions < 4) return unknown;
+    || end <= begin) return unknown;
   // No log flush during measurement. The native observer is not HTTP and
   // logging is disabled for its own statements. Only integer totals leave CH.
+  const rollup = (route: 'listing' | 'stats_page') => `
+    sumIf(opened, ${route}), sumIf(closed, ${route}), sumIf(firsts, ${route}),
+    sumIf(followups, ${route}), sumIf(empty_followups, ${route}), sumIf(empty_pages, ${route}),
+    countIf(${route} AND firsts > 0), countIf(${route} AND firsts != followups)`;
   const input = `SYSTEM FLUSH LOGS;
     SELECT sum(inserts), sum(metadata), sum(other), sum(pages), sum(empty_pages),
-           sum(opened), sum(closed), sum(firsts), sum(followups), sum(empty_followups),
-           countIf(firsts > 0), countIf(firsts != followups)
+           ${rollup('listing')}, ${rollup('stats_page')}
     FROM (
     WITH query_kind = 'Select' AS reading,
          position(query, 'request_history_v1') > 0 AS history,
@@ -162,13 +166,16 @@ function liveHistoryPages(keys: string[], ids: string[], begin: number, end: num
            AND position(query, 'ORDER BY created_at DESC') > 0 AS scoped,
          scoped AND position(query, 'deleted') > 0 AND position(query, 'key_id') > position(query, 'deleted')
            AND match(query, ' LIMIT (.*[^0-9])?501([^0-9]|$)') AS listing,
+         scoped AND position(query, 'key_id') > 0 AND position(query, 'key_id') < position(query, 'deleted')
+           AND position(query, 'session_id') = 0 AND position(query, 'generation') = 0
+           AND match(query, ' LIMIT (.*[^0-9])?101([^0-9]|$)') AS stats_page,
          position(query, ' < ') > 0 AS seek,
          type = 'QueryFinish' AS finished
-    SELECT countIf(listing AND type = 'QueryStart') AS opened,
-           countIf(listing AND finished) AS closed,
-           countIf(listing AND finished AND NOT seek AND cursor_lane = 0 AND result_rows = 1) AS firsts,
-           countIf(listing AND finished AND seek AND cursor_lane = lane) AS followups,
-           countIf(listing AND finished AND seek AND cursor_lane = lane AND result_rows = 0) AS empty_followups,
+    SELECT listing, stats_page, countIf(type = 'QueryStart') AS opened,
+           countIf(finished) AS closed,
+           countIf(finished AND NOT seek AND cursor_lane = 0 AND result_rows = 1) AS firsts,
+           countIf(finished AND seek AND cursor_lane = lane) AS followups,
+           countIf(finished AND seek AND cursor_lane = lane AND result_rows = 0) AS empty_followups,
            countIf(scoped AND finished) AS pages,
            countIf(scoped AND finished AND result_rows = 0) AS empty_pages,
            countIf(finished AND query_kind = 'Insert' AND history) AS inserts,
@@ -177,24 +184,37 @@ function liveHistoryPages(keys: string[], ids: string[], begin: number, end: num
     FROM system.query_log
     WHERE is_initial_query = 1 AND interface = 2
       AND toUnixTimestamp64Milli(query_start_time_microseconds) BETWEEN ${begin} AND ${end}
-    GROUP BY lane)
+    GROUP BY lane, listing, stats_page)
     FORMAT TabSeparated;`;
   const result = spawnSync('docker', ['exec', '-i', 'image-e2e-history', 'clickhouse-client',
     '--multiquery', '--log_queries=0'], { input, encoding: 'utf8', timeout: 10_000, maxBuffer: 4096,
     stdio: ['pipe', 'pipe', 'ignore'] });
   const text = result.stdout?.trim();
-  if (result.status !== 0 || !text || !/^\d+(?:\t\d+){11}$/.test(text)) return unknown;
+  if (result.status !== 0 || !text || !/^\d+(?:\t\d+){20}$/.test(text)) return unknown;
   const totals = text.split('\t').map(Number);
   if (!totals.every(Number.isSafeInteger)) return unknown;
-  const [inserts, metadata, other, selects, empty, opened, closed, firsts, next, emptyNext, lanes, unpaired] = totals;
-  const expectedNext = side === 'a' ? sessions : 0;
-  const available = lanes === keys.length && opened === closed;
-  const verified = available && firsts === sessions && next === expectedNext && emptyNext === next
-    && closed === sessions + expectedNext && (side !== 'a' || unpaired === 0);
-  return { available, list_pattern_verified: verified,
+  const [inserts, metadata, other, selects, empty, ...routes] = totals;
+  // A GET returns exactly one verified fixture. A scans once more for EOF;
+  // B must stop after the first page. A partial last round can have fewer stats GETs.
+  function pattern(gets: number, counts: number[]) {
+    const [opened, closed, firsts, next, emptyNext, emptyPages, lanes, unpaired] = counts;
+    const expectedNext = side === 'a' ? gets : 0;
+    const available = Number.isSafeInteger(gets) && gets >= keys.length && lanes === keys.length && opened === closed;
+    const verified = available && firsts === gets && next === expectedNext && emptyNext === next
+      && emptyPages === emptyNext && closed === gets + expectedNext && (side !== 'a' || unpaired === 0);
+    return { available, verified, opened, closed, firsts, next, emptyNext, emptyPages };
+  }
+  const list = pattern(sessions, routes.slice(0, 8)), usage = pattern(stats, routes.slice(8));
+  const verified = list.verified && usage.verified;
+  return { available: list.available && usage.available,
+    list_available: list.available, list_pattern_verified: list.verified,
+    stats_available: usage.available, stats_pattern_verified: usage.verified,
     read_reduction: verified ? (side === 'a' ? 'baseline_verified' : 'candidate_verified') : 'not_accepted',
-    list_starts: opened, list_finishes: closed, list_single_row_firsts: firsts, list_continuations: next,
-    list_empty_continuations: emptyNext, user_page_selects: selects, empty_pages: empty,
+    list_starts: list.opened, list_finishes: list.closed, list_single_row_firsts: list.firsts,
+    list_continuations: list.next, list_empty_continuations: list.emptyNext, list_empty_pages: list.emptyPages,
+    stats_starts: usage.opened, stats_finishes: usage.closed, stats_single_row_firsts: usage.firsts,
+    stats_continuations: usage.next, stats_empty_continuations: usage.emptyNext, stats_empty_pages: usage.emptyPages,
+    user_page_selects: selects, empty_pages: empty,
     delivery_inserts: inserts, metadata_selects: metadata, other_history_selects: other };
 }
 
@@ -461,10 +481,11 @@ export async function run64(waveSql: (ids: string[]) => string,
       const side = process.env.IMAGE_READ_SIDE;
       if (side === 'a' || side === 'b') {
         const { by_route, count } = report.live;
-        const sessions = by_route.sessions!.count;
+        const sessions = by_route.sessions!.count, stats = by_route.stats!.count;
         const totals = liveHistoryPages(readers.map(r => r.keyId), readers.map(r => r.requestId),
-          liveBegin, liveEnd, sessions, side);
-        evidence({ phase: 'wave_live_history', side, live_gets: count, session_list_gets: sessions, ...totals });
+          liveBegin, liveEnd, sessions, stats, side);
+        evidence({ phase: 'wave_live_history', side, live_gets: count, session_list_gets: sessions,
+          stats_gets: stats, ...totals });
       }
     }
   } catch (error) {
