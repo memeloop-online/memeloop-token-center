@@ -188,10 +188,32 @@ impl Database {
         &self,
         tenant_id: Uuid,
         filter: &LogicalSessionListFilter,
+        identities: Option<&[(Uuid, String)]>,
     ) -> Result<Vec<crate::request_history::SessionDirectory>, HistoryError> {
         use futures_util::TryStreamExt;
+        if matches!(identities, Some([])) {
+            return Ok(Vec::new());
+        }
         let key_id = filter.key_id.map(|key| key.to_string()).unwrap_or_default();
-        let mut stream = sqlx::query(
+        // Keep the directory and its optional historical name search on the
+        // same exact pairs. A key IN (...) and a separate session IN (...) can
+        // cross credentials sharing a cluster.
+        let restriction = identities.map_or_else(String::new, |ids| {
+            format!(
+                " AND (p.key_id,p.cluster_id) IN (VALUES {})",
+                super::session_analytics::session_identity_values(ids.len(), 3)
+            )
+        });
+        let scoped = |sql: &'static str| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("{sql}{restriction}")))
+                .bind(tenant_id.to_string())
+                .bind(key_id.clone());
+            for (key, session) in identities.unwrap_or_default() {
+                query = query.bind(key.to_string()).bind(session);
+            }
+            query
+        };
+        let mut stream = scoped(
             "SELECT p.key_id,p.cluster_id,p.updated_at,COALESCE(k.alias,'__retired_credential__') AS key_alias,title.title
              FROM conversation_key_clusters p JOIN conversation_clusters c ON c.id=p.cluster_id
              LEFT JOIN key_records k ON k.id=p.key_id AND k.tenant_id=c.tenant_id
@@ -199,8 +221,6 @@ impl Database {
              WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2)
              AND NOT EXISTS (SELECT 1 FROM key_records wrong WHERE wrong.id=p.key_id AND wrong.tenant_id<>c.tenant_id)",
         )
-        .bind(tenant_id.to_string())
-        .bind(&key_id)
         .fetch(&self.pool);
         let mut directory = Vec::new();
         while let Some(row) = stream.try_next().await? {
@@ -224,13 +244,11 @@ impl Database {
             .enumerate()
             .map(|(index, d)| ((d.key_id.to_string(), d.session_id.clone()), index))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut names = sqlx::query(
-            "SELECT o.key_id,o.cluster_id,o.session_name FROM conversation_observations o
-             JOIN conversation_clusters c ON c.id=o.cluster_id
-             WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.session_name IS NOT NULL",
+        let mut names = scoped(
+            "SELECT p.key_id,p.cluster_id,p.session_name FROM conversation_observations p
+             JOIN conversation_clusters c ON c.id=p.cluster_id
+             WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2) AND p.session_name IS NOT NULL",
         )
-        .bind(tenant_id.to_string())
-        .bind(&key_id)
         .fetch(&self.pool);
         while let Some(row) = names.try_next().await? {
             let identity = (
