@@ -59,6 +59,23 @@ pub(crate) async fn run_until(
     .await;
 }
 
+// Zero starts a new burst after the normal pause. Never continue on a
+// partial ACK, an ambiguous export, or a short page.
+pub(super) fn next_burst_page(
+    report: Option<&ExportReport>,
+    page_size: i64,
+    page: usize,
+    limit: usize,
+) -> usize {
+    if page + 1 < limit
+        && report.is_some_and(|r| r.attempted == page_size as usize && r.acked == r.attempted)
+    {
+        page + 1
+    } else {
+        0
+    }
+}
+
 async fn run_batches<F>(page_size: i64, shutdown: impl Future, mut export: impl FnMut(i64) -> F)
 where
     F: Future<Output = Result<ExportReport, ExportFailure>>,
@@ -106,18 +123,11 @@ where
         };
         // Only a full, committed page warrants another normal export. Do not
         // probe the queue, reuse the previous ceiling, or accelerate a lost ACK.
+        full_pages = next_burst_page(report.as_ref(), page_size, full_pages, MAX_BURST_PAGES);
         if let Some(report) = report {
             backoff = next_delay(backoff, report.attempted, report.acked);
-            let full_ack =
-                report.attempted == page_size as usize && report.acked == report.attempted;
-            full_pages = if full_ack && full_pages + 1 < MAX_BURST_PAGES {
-                full_pages + 1
-            } else {
-                0
-            };
         } else {
             backoff = (backoff * 2).min(Duration::from_secs(30));
-            full_pages = 0;
         }
         tokio::select! {
             biased;

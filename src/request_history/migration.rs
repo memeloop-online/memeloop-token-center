@@ -669,6 +669,20 @@ pub async fn drain(
     Ok(())
 }
 
+const WORKER_PAGE_SIZE: i64 = 500;
+
+async fn wait_after_worker_page(page: usize, report: Option<&ExportReport>) -> usize {
+    // At most one immediate turn for the opposite end. Re-enter the normal
+    // worker loop so mode, target, ceiling and lease are checked afresh.
+    let next = super::delivery::next_burst_page(report, WORKER_PAGE_SIZE, page, 2);
+    if next == 0 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    } else {
+        tokio::task::yield_now().await;
+    }
+    next
+}
+
 pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bool>) {
     let client = match ClickHouse::from_env(state.http.clone()) {
         Ok(Some(client)) => Some(client),
@@ -686,6 +700,7 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
     let mut failure_buckets = BTreeMap::new();
     // Alternate attempts, not ACKs: a failing page must not pin both ends.
     let mut orders = [PageOrder::Newest, PageOrder::Oldest].into_iter().cycle();
+    let mut page = 0;
     loop {
         if *shutdown.borrow() {
             return;
@@ -693,25 +708,24 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = async {
-                if let Some(client) = &client {
+                let report = if let Some(client) = &client {
                     let result = match database.history_mode().await {
                         Ok(mode) if mode == "off" => Ok(ExportReport { attempted:0, acked:0 }),
-                        Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap()).await,
+                        Ok(_) => export_ordered(&database, &lease_database, client, WORKER_PAGE_SIZE, &[], orders.next().unwrap()).await,
                         Err(error) => Err(ExportFailure { stage:"mode",attempted:0,acked:Some(0),source:None,revision:None,error }),
                     };
-                    {
-                        match result {
-                            Ok(_) => {}
-                            Err(failure) => {
-                                let diagnostic = failure.error.safe_diagnostic();
-                                if let Some(occurrences) = failure_log_occurrences(&mut failure_buckets, failure.stage, &diagnostic, std::time::Instant::now()) {
-                                    tracing::warn!(stage=failure.stage, diagnostic=%diagnostic, batch_first_source=?failure.source, batch_first_revision=?failure.revision, occurrences, "request history export deferred; durable queue retained");
-                                }
+                    match result {
+                        Ok(report) => Some(report),
+                        Err(failure) => {
+                            let diagnostic = failure.error.safe_diagnostic();
+                            if let Some(occurrences) = failure_log_occurrences(&mut failure_buckets, failure.stage, &diagnostic, std::time::Instant::now()) {
+                                tracing::warn!(stage=failure.stage, diagnostic=%diagnostic, batch_first_source=?failure.source, batch_first_revision=?failure.revision, occurrences, "request history export deferred; durable queue retained");
                             }
+                            None
                         }
                     }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                } else { None };
+                page = wait_after_worker_page(page, report.as_ref()).await;
             } => {}
         }
     }
@@ -759,6 +773,33 @@ fn failure_log_occurrences(
 #[cfg(test)]
 mod export_diagnostic_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn history_worker_only_hands_off_one_fully_committed_page() {
+        let mut page = 0;
+        for (result, expected_page, wait_secs) in [
+            (Some((500, 500)), 1, 0),
+            (Some((500, 500)), 0, 1),
+            (Some((499, 499)), 0, 1),
+            (Some((500, 499)), 0, 1),
+            (Some((500, 0)), 0, 1),
+            (Some((0, 0)), 0, 1),
+            (Some((500, 500)), 1, 0),
+            (None, 0, 1),
+            (Some((500, 500)), 1, 0),
+        ] {
+            let report = result.map(|(attempted, acked)| ExportReport { attempted, acked });
+            let start = tokio::time::Instant::now();
+            page = wait_after_worker_page(page, report.as_ref()).await;
+            assert_eq!(page, expected_page);
+            if wait_secs == 0 {
+                assert!(start.elapsed().is_zero());
+            } else {
+                assert_eq!(start.elapsed().as_secs(), wait_secs);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn postgres_history_proof_guard_rejects_missing_and_below_floor_catalog() {
         let url = std::env::var("MTC_TEST_POSTGRES_URL")
