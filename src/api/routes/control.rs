@@ -187,8 +187,6 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
             get(get_plugin_service_data),
         )
         .route("/internal/v1/schemas", get(configuration_schemas))
-        .route("/internal/v1/oauth/cursor/start", post(start_cursor_oauth))
-        .route("/internal/v1/oauth/cursor/poll", post(poll_cursor_oauth))
         .route("/internal/v1/oauth/codex/start", post(start_codex_oauth))
         .route("/internal/v1/oauth/codex/poll", post(poll_codex_oauth))
         .route(
@@ -212,7 +210,7 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
         )
         .route(
             "/internal/v1/oauth/provider-adapter/poll",
-            post(poll_cursor_oauth),
+            post(poll_provider_adapter_oauth),
         )
         .route(
             "/internal/v1/plugins/{plugin_id}/background-actions/{account_id}",
@@ -676,8 +674,8 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
             post(import_native_kimi_oauth_cohort),
         )
         .route(
-            "/internal/v1/native-oauth-imports/cursor",
-            post(import_native_cursor_oauth),
+            "/internal/v1/native-oauth-imports/provider-adapter",
+            post(import_polling_oauth),
         )
         .route(
             "/internal/v1/integrations/memeloop-cloud/events",

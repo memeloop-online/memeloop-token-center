@@ -69,7 +69,7 @@ Components never see credentials. A `stream=true` declaration, cross-origin path
 
 ## OAuth declaration
 
-A Provider can declare `oauth_adapter` (`api_version: "oauth-adapter-v1"`, `flow_kind: "cursor_pkce"`, with `login_url`, `poll_url`, and `refresh_url`), which the core executes through the versioned PKCE protocol. It can also declare `authorization_code_pkce` for the generic authorization-code flow. In both cases, tokens enter only the core encrypted credential table; components and plugin KV never receive tokens.
+A provider can declare `oauth_adapter` with `api_version: "oauth-adapter-v1"` and `flow_kind: "polling_pkce"`. Declare `login_url`, `poll_url`, `refresh_url` and a `polling` recipe for the PKCE parameters, pending status, token fields, identity selectors, refresh exchange and opaque token lifetime. The host supplies no default endpoints or wire format. A verified Connect reader can additionally declare `source_import` for source-bound imports. Clients use the `provider-adapter` routes and the import contracts advertised by the host. For the authorization-code flow use `authorization_code_pkce`. Components and plugin KV never receive tokens.
 
 An OpenAI-compatible Provider can declare the versioned `openai_chat_v1` Responses bridge. A fixed Chat-only Provider sets `responses_via_chat_v1`; a Provider whose accounts may expose either transport also sets `responses_transport_configurable` and declares a closed `responses_transport` config field with `native_responses` and `chat_completions`. The account selection is the sole protocol signal, independent of host names and model names.
 

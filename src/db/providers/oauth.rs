@@ -643,7 +643,7 @@ impl Database {
         }
         if !matches!(
             input.oauth_driver.as_str(),
-            "cursor"
+            crate::oauth::LEGACY_READ_DRIVER
                 | "provider_adapter"
                 | "openai_codex_device"
                 | "github_copilot_device"
@@ -2070,6 +2070,10 @@ fn upstream_transport_proxy_request_hash(
 
 #[cfg(test)]
 mod tests {
+    mod polling_fixture {
+        include!("../../../tests/support/polling.rs");
+    }
+
     use std::{
         sync::{
             Arc,
@@ -3108,16 +3112,22 @@ mod tests {
                 .join(format!("{oauth_driver}-refresh-disconnect.db"))
                 .display()
         );
-        let state = AppState::initialize(Config::for_test(database_url))
+        let mut state = AppState::initialize(Config::for_test(database_url))
             .await
             .unwrap();
+        let driver = if oauth_driver == "provider_adapter" {
+            polling_fixture::register(&mut state, refresh_url.strip_suffix("/refresh").unwrap());
+            "fixture-polling"
+        } else {
+            "http-json"
+        };
         let account = state
             .db
             .create_upstream_account(
                 CreateUpstreamAccountInput {
                     tenant_external_id: "oauth-refresh-disconnect".into(),
                     name: format!("{oauth_driver}-refresh-disconnect"),
-                    driver: "http-json".into(),
+                    driver: driver.into(),
                     config: json!({
                         "base_url": "https://api.example.test",
                         "network_scope": "public"

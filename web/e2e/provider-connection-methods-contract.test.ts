@@ -48,7 +48,7 @@ test('OAuth-only providers are not shown as direct credential providers', () => 
 
 test('every interactive adapter receives the same optional account-proxy choice', () => {
   assert.equal(oauthCreationProxyMode(dualMethodProvider), 'optional');
-  for (const [id, flow] of [['cursor', 'cursor_pkce'], ['github-copilot', 'github_device_copilot']] as const) {
+  for (const [id, flow] of [['fixture-polling', 'polling_pkce'], ['github-copilot', 'github_device_copilot']] as const) {
     const provider = { ...dualMethodProvider, id, source: 'builtin', oauth_adapter: { ...dualMethodProvider.oauth_adapter!, flow_kind: flow } };
     assert.equal(oauthCreationProxyMode(provider), 'optional');
     assert.equal(oauthCreationProxyMode({ ...provider, source: 'plugin' }), 'optional');

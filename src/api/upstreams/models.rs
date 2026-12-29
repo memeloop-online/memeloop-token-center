@@ -893,20 +893,30 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Cursor's transport and public field fields stay in the host. Never
-    // enter the compatibility catalog for a native account.
-    if account.driver == crate::cursor_native::DRIVER {
-        let binding = state
+    // Never send a read-only account to the generic compatibility endpoint.
+    if state.providers.has_connect_reader(&account.driver)
+        || account.driver == crate::oauth::LEGACY_READ_DRIVER
+    {
+        let (package, rpc) = state
             .providers
-            .bound_model_catalog(&account.driver, &account.config)
+            .connect_reader(&account.driver, &account.config)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
-        let body = crate::cursor_native::unary(
+        let body = crate::connect_read::unary(
             state,
             credential,
-            crate::cursor_native::Method::UsableModels,
+            account,
+            crate::connect_read::Method::UsableModels,
         )
         .await?;
-        return cursor_catalog(&state.plugins, binding, &body, blocking).await;
+        return connect_catalog(
+            &state.plugins,
+            package,
+            &account.driver,
+            rpc,
+            &body,
+            blocking,
+        )
+        .await;
     }
     if let Some(provider) = state.providers.get(&account.driver)
         && provider.component_adapter.is_none()
@@ -1611,46 +1621,45 @@ async fn run_catalog_operation<T: Send + 'static>(
     }
 }
 
-async fn cursor_catalog(
+async fn connect_catalog(
     plugins: &crate::plugin::PluginRuntime,
-    binding: Option<&str>,
+    package: &str,
+    driver: &str,
+    rpc: &crate::plugin::upstream_read::ConnectRead,
     body: &[u8],
     blocking: Option<&crate::worker::BlockingTasks>,
 ) -> Result<(&'static str, Vec<DiscoveredUpstreamModel>), &'static str> {
-    let ids = crate::cursor_native::models::project_public_ids(body)?;
-    if let Some(package) = binding {
-        let plugins = plugins.clone();
-        let package = package.to_owned();
-        let models = run_catalog_operation(blocking, move || {
-            let order =
-                plugins.decode_model_catalog(&package, crate::cursor_native::DRIVER, &ids)?;
-            collect_cursor_public_catalog(ids, order)
-        })
-        .await??;
-        return Ok(("component", models));
-    }
-    let models = ids
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(cursor_public_model)
-        .collect();
-    Ok(("cursor_native", models))
+    let ids = crate::connect_read::models::project_public_ids(
+        body,
+        rpc.fields.models,
+        rpc.fields.model_id,
+    )?;
+    let plugins = plugins.clone();
+    let package = package.to_owned();
+    let driver = driver.to_owned();
+    let protocol = rpc.protocol.clone();
+    let models = run_catalog_operation(blocking, move || {
+        let order = plugins.decode_model_catalog(&package, &driver, &ids)?;
+        collect_public_catalog(ids, order, &protocol)
+    })
+    .await??;
+    Ok(("component", models))
 }
 
-fn cursor_public_model(model_id: String) -> DiscoveredUpstreamModel {
+fn public_catalog_model(model_id: String, protocol: &str) -> DiscoveredUpstreamModel {
     DiscoveredUpstreamModel {
         model_id,
-        protocol: "cursor_agent".into(),
+        protocol: protocol.into(),
         context_window: None,
         reservation_token_bound: None,
         reservation_bound_source: None,
     }
 }
 
-fn collect_cursor_public_catalog(
+fn collect_public_catalog(
     ids: Vec<String>,
     order: Vec<u32>,
+    protocol: &str,
 ) -> Result<Vec<DiscoveredUpstreamModel>, &'static str> {
     let mut remaining: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut models = Vec::with_capacity(order.len());
@@ -1663,7 +1672,7 @@ fn collect_cursor_public_catalog(
         {
             return Err("invalid_response");
         }
-        models.push(cursor_public_model(id.clone()));
+        models.push(public_catalog_model(id.clone(), protocol));
     }
     if !remaining.is_empty() {
         return Err("invalid_response");
@@ -1807,6 +1816,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the external Cursor component built by the example repository"]
     async fn cursor_catalog_external_component_fields() {
+        check_cursor_reader(false).await;
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    #[tokio::test]
+    #[ignore = "requires the Cursor quota component built by the example repository"]
+    async fn cursor_read_external_component_and_quota() {
+        check_cursor_reader(true).await;
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    async fn check_cursor_reader(with_quota: bool) {
         use crate::plugin::{
             application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
             lifecycle::{PluginGrant, manifest_digest},
@@ -1824,19 +1845,35 @@ mod tests {
         for name in ["plugin.json", "plugin.wasm"] {
             std::fs::copy(std::path::Path::new(&path).join(name), root.join(name)).unwrap();
         }
+        if !with_quota {
+            let path = root.join("plugin.json");
+            let original = std::fs::read(&path).unwrap();
+            let mut manifest: Value = serde_json::from_slice(&original).unwrap();
+            manifest["contributions"]["upstream_read"]["operations"] =
+                json!(["model_catalog", "period_usage"]);
+            std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).is_err());
+            std::fs::write(&path, original).unwrap();
+        }
         let digest = format!("sha256:{}", "a".repeat(64));
         std::fs::write(
             root.join(".mtc-oci-install.json"),
             serde_json::to_vec(&json!({
-                "format_version":1, "source":"ghcr.io/example/mtc-cursor-read", "digest":digest,
+                "format_version":1, "source":"ghcr.io/memeloop-online/mtc-cursor-read", "digest":digest,
                 "signature_policy":"cosign-public-key"
             }))
             .unwrap(),
         )
         .unwrap();
         let plugins = crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
-        let driver = crate::cursor_native::DRIVER;
-        let mut config = json!({"model_catalog_binding":{"package_id":"mtc-cursor-read","package_digest":digest}});
+        let driver = "cursor";
+        let unbound = json!({"base_url":"https://api2.cursor.sh","network_scope":"public","reservation_token_bounds":{}});
+        let mut config = unbound.clone();
+        config["model_catalog_binding"] =
+            json!({"package_id":"mtc-cursor-read","package_digest":digest});
+        assert!(!state.providers.is_public(driver));
+        assert!(plugins.provider_types().is_empty());
+        assert!(state.providers.connect_reader(driver, &unbound).is_err());
         assert!(
             state
                 .providers
@@ -1874,28 +1911,147 @@ mod tests {
             .await
             .unwrap();
         let snapshot = cold().request_snapshot().await.unwrap().unwrap();
-        let pinned = state.with_pinned_application_plugins(snapshot);
+        let pinned = state.clone().with_pinned_application_plugins(snapshot);
         let providers = &pinned.providers;
         let plugins = &pinned.plugins;
         assert!(providers.bound_model_catalog("other", &config).is_err());
-        let pin = providers.bound_model_catalog(driver, &config).unwrap();
+        let pin = providers
+            .bound_model_catalog(driver, &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin, "mtc-cursor-read");
+        assert_eq!(providers.is_public(driver), with_quota);
+        let fields = crate::plugin::upstream_read::Evidence {
+            period_end: None,
+            plan_end: Some(1_800_000_123_456),
+            amounts: vec![(2, 20), (5, 80)],
+            percentages: vec![(12, 0.0)],
+        };
+        if !with_quota {
+            assert!(providers.connect_reader(driver, &config).is_err());
+            assert!(plugins.decode_period_usage(pin, driver, &fields).is_err());
+            assert_eq!(
+                plugins.decode_model_catalog(pin, driver, &["z".into(), "a".into()]),
+                Ok(vec![1, 0])
+            );
+            return;
+        }
+        let (package, rpc) = providers.connect_reader(driver, &config).unwrap();
+        assert_eq!(package, pin);
+        let source = crate::oauth::PollingSource::resolve(providers, driver).unwrap();
+        assert_eq!(source.mapping.config, unbound);
+        let adapter = providers
+            .get(driver)
+            .unwrap()
+            .oauth_adapter
+            .as_ref()
+            .unwrap();
+        assert_eq!(source.refresh_url, adapter.refresh_url);
+        let wire = crate::oauth::PollingRecipe::bound(
+            providers,
+            driver,
+            &config,
+            driver,
+            &source.refresh_url,
+            Some(&adapter.poll_url),
+        )
+        .unwrap();
+        assert_eq!(wire, crate::oauth::PollingRecipe::fixture());
+        assert!(
+            crate::oauth::PollingRecipe::bound(
+                providers,
+                driver,
+                &config,
+                driver,
+                "https://changed.invalid/refresh",
+                None
+            )
+            .is_err()
+        );
+        let started = crate::oauth::start_polling_login(
+            &pinned.db,
+            crate::oauth::StartPollingLogin {
+                application_plugin_revision: pinned.application_plugin_revision(),
+                tenant_external_id: "polling-tenant".into(),
+                account_name: "existing".into(),
+                provider_driver: driver.into(),
+                provider_config: config.clone(),
+                endpoints: crate::oauth::PollingEndpoints {
+                    login_url: adapter.login_url.clone(),
+                    poll_url: adapter.poll_url.clone(),
+                    refresh_url: adapter.refresh_url.clone(),
+                },
+                oauth_driver: driver.into(),
+                proxy_url: None,
+                reauthorize: None,
+            },
+            None,
+            &wire,
+            unix_millis(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.driver, driver);
+        let login = url::Url::parse(&started.login_url).unwrap();
+        let query = login.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(query["mode"], "login");
+        assert_eq!(query["redirectTarget"], "cli");
+        assert!(query.contains_key("challenge") && query.contains_key("uuid"));
+        assert!(!query.contains_key("verifier"));
+        use base64::Engine as _;
+        let jwt = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let store = json!({
+            "accessToken":format!("{}.{}.fixture",jwt.encode(br#"{"alg":"RS256"}"#),jwt.encode(br#"{"sub":"existing","exp":42}"#)),
+            "refreshToken":"fixture-refresh-secret", "accountId":"untrusted-display-field"
+        });
+        let imported =
+            crate::oauth::credential_from_auth_store(&source.mapping, &store, None).unwrap();
+        assert_eq!(
+            crate::oauth::polling_account_id(&imported).unwrap(),
+            "existing"
+        );
+        assert_eq!(imported.expires_at(), Some(42_000));
+        super::super::polling_import::verify_source_upgrade(&state, &pinned, store).await;
+        assert_eq!(providers.connect_reader(driver, &unbound).unwrap().0, pin);
+        assert!(
+            providers
+                .connect_reader(driver, &json!({"base_url":"https://other.invalid"}))
+                .is_err()
+        );
+        let provider = providers.get(driver).unwrap();
+        crate::schema::validate_instance(&provider.config_schema, &unbound).unwrap();
+        crate::schema::validate_instance(&provider.config_schema, &config).unwrap();
+        let usage = plugins
+            .decode_period_usage(package, driver, &fields)
+            .unwrap();
+        assert_eq!(usage.reset_at, Some(1_800_000_123_456));
+        assert_eq!(usage.windows.len(), 2);
+        assert!(matches!(
+            usage.windows[0].basis,
+            crate::plugin::upstream_read::Source::Ratio((2, 5))
+        ));
+        assert!(matches!(
+            usage.windows[1].basis,
+            crate::plugin::upstream_read::Source::Reported(12)
+        ));
         let body = [
             10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
         ];
-        let ids = crate::cursor_native::models::project_public_ids(&body).unwrap();
-        let (source, models) = cursor_catalog(plugins, pin, &body, None).await.unwrap();
+        let ids = crate::connect_read::models::project_public_ids(
+            &body,
+            rpc.fields.models,
+            rpc.fields.model_id,
+        )
+        .unwrap();
+        let (source, models) = connect_catalog(plugins, package, driver, rpc, &body, None)
+            .await
+            .unwrap();
         assert_eq!(source, "component");
-        let (source, native) = cursor_catalog(plugins, None, &body, None).await.unwrap();
-        assert_eq!(source, "cursor_native");
-        assert!(
-            models
-                .iter()
-                .map(|m| &m.model_id)
-                .eq(native.iter().map(|m| &m.model_id))
-        );
+        assert!(models.iter().all(|model| model.protocol == "cursor_agent"));
         config["model_catalog_binding"]["package_digest"] =
             json!(format!("sha256:{}", "b".repeat(64)));
-        assert!(providers.bound_model_catalog(driver, &config).is_err());
+        assert!(providers.connect_reader(driver, &config).is_err());
         assert_eq!(
             models
                 .iter()
@@ -1904,7 +2060,7 @@ mod tests {
             ["a", "z"]
         );
         for invalid in [vec![0], vec![0, 1], vec![1, 0, 2], vec![99]] {
-            assert!(collect_cursor_public_catalog(ids.clone(), invalid).is_err());
+            assert!(collect_public_catalog(ids.clone(), invalid, &rpc.protocol).is_err());
         }
     }
 

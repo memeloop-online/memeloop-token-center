@@ -1,6 +1,6 @@
 use super::super::*;
 use super::accounts::{
-    default_provider_driver, validate_provider_config_schema, validate_provider_schema,
+    validate_provider_config_schema, validate_provider_schema,
     validate_upstream_destination_with_proxy,
 };
 use crate::oauth::authorization_code;
@@ -50,7 +50,8 @@ async fn reauthorization_target_from_public_config(
     oauth_driver: &str,
 ) -> Result<Option<OAuthReauthorizationTarget>, AppError> {
     let Some(account_id) = account_id else {
-        if provider_driver == crate::cursor_native::DRIVER
+        if (state.providers.has_connect_reader(provider_driver)
+            || provider_driver == crate::oauth::LEGACY_READ_DRIVER)
             && provider_config
                 .get(crate::plugin::upstream_read::CONFIG_KEY)
                 .is_some()
@@ -456,122 +457,6 @@ async fn codex_oauth_response(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::api) struct StartCursorOAuthRequest {
-    #[serde(default = "default_tenant")]
-    tenant_external_id: String,
-    account_name: String,
-    #[serde(default = "default_provider_driver")]
-    provider_driver: String,
-    provider_config: Value,
-    #[serde(default)]
-    endpoints: Option<CursorOAuthEndpoints>,
-    #[serde(default)]
-    upstream_account_id: Option<Uuid>,
-    #[serde(default)]
-    proxy_url: Option<String>,
-}
-
-pub(in crate::api) async fn start_cursor_oauth(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(mut body): Json<StartCursorOAuthRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    let service = require_service(&headers, &state, "oauth:write").await?;
-    let state = state.pin_application_plugins().await?;
-    require_service_tenant(&service, &body.tenant_external_id)?;
-    body.provider_driver =
-        crate::provider::canonicalize_provider_driver(&body.provider_driver).to_owned();
-    if body.upstream_account_id.is_some() && body.proxy_url.is_some() {
-        return Err(AppError::BadRequest(
-            "reauthorization cannot change the transport proxy; use the transport-proxy endpoint"
-                .into(),
-        ));
-    }
-    if let Some(proxy_url) = body.proxy_url.as_deref() {
-        require_global_service(&service)?;
-        crate::provider::validate_oauth_remote_dns_proxy_url(
-            proxy_url,
-            state.config.allow_oauth_loopback,
-        )?;
-    }
-    if !state.providers.is_public(&body.provider_driver) {
-        return Err(AppError::BadRequest(format!(
-            "unknown provider driver: {}",
-            body.provider_driver
-        )));
-    }
-    let reauthorize = reauthorization_target_from_public_config(
-        &state,
-        body.upstream_account_id,
-        &body.tenant_external_id,
-        &body.account_name,
-        &body.provider_driver,
-        &mut body.provider_config,
-        "cursor",
-    )
-    .await?;
-    let session_proxy_url = if let Some(target) = reauthorize.as_ref() {
-        state
-            .db
-            .upstream_oauth_reauthorization_proxy_snapshot(
-                target.account_id,
-                &body.tenant_external_id,
-                target.expected_updated_at,
-                target.expected_credential_generation,
-                "cursor",
-                state.config.key_pepper.as_bytes(),
-            )
-            .await?
-    } else {
-        body.proxy_url
-    };
-    if let Some(proxy_url) = session_proxy_url.as_deref() {
-        crate::provider::validate_oauth_remote_dns_proxy_url(
-            proxy_url,
-            state.config.allow_oauth_loopback,
-        )?;
-    }
-    validate_provider_config_schema(&state, &body.provider_driver, &body.provider_config)?;
-    validate_upstream_destination_with_proxy(
-        &body.provider_driver,
-        &body.provider_config,
-        session_proxy_url
-            .as_deref()
-            .map(|url| (url, OutboundScope::Private)),
-        &service,
-        &state,
-    )
-    .await?;
-    let endpoints = body.endpoints.unwrap_or_default();
-    if !state.config.allow_oauth_loopback && endpoints != CursorOAuthEndpoints::default() {
-        return Err(AppError::BadRequest(
-            "custom Cursor OAuth endpoints are disabled".into(),
-        ));
-    }
-    Ok(Json(
-        start_cursor_login(
-            &state.db,
-            StartCursorLogin {
-                application_plugin_revision: state.application_plugin_revision(),
-                tenant_external_id: body.tenant_external_id,
-                account_name: body.account_name,
-                provider_driver: body.provider_driver,
-                provider_config: body.provider_config,
-                endpoints,
-                oauth_driver: "cursor".to_owned(),
-                proxy_url: session_proxy_url,
-                reauthorize,
-            },
-            service.service_id,
-            state.config.key_pepper.as_bytes(),
-            unix_millis(),
-        )
-        .await?,
-    ))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(in crate::api) struct StartProviderAdapterOAuthRequest {
     #[serde(default = "default_tenant")]
     tenant_external_id: String,
@@ -610,20 +495,17 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
     let provider = state.providers.get(&body.provider_driver).ok_or_else(|| {
         AppError::BadRequest(format!("unknown provider driver: {}", body.provider_driver))
     })?;
-    let adapter = provider.oauth_adapter.as_ref().ok_or_else(|| {
-        AppError::BadRequest(format!(
-            "provider {} does not contribute an OAuth adapter",
-            body.provider_driver
-        ))
-    })?;
-    if adapter.api_version != "oauth-adapter-v1"
-        || adapter.flow_kind != crate::provider::OAuthFlowKind::CursorPkce
-    {
-        return Err(AppError::BadRequest(format!(
-            "provider {} uses an unsupported OAuth adapter contract",
-            body.provider_driver
-        )));
-    }
+    let adapter = provider
+        .oauth_adapter
+        .as_ref()
+        .ok_or_else(|| AppError::BadRequest("provider has no polling adapter".into()))?;
+    // The contributed provider is presented through the adapter endpoint,
+    // but existing polling accounts retain their durable identity lifecycle.
+    let lifecycle = if body.provider_driver == crate::oauth::LEGACY_READ_DRIVER {
+        crate::oauth::LEGACY_READ_DRIVER
+    } else {
+        "provider_adapter"
+    };
     let reauthorize = reauthorization_target_from_public_config(
         &state,
         body.upstream_account_id,
@@ -631,9 +513,17 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
         &body.account_name,
         &body.provider_driver,
         &mut body.provider_config,
-        "provider_adapter",
+        lifecycle,
     )
     .await?;
+    let recipe = crate::oauth::PollingRecipe::bound(
+        &state.providers,
+        &body.provider_driver,
+        &body.provider_config,
+        lifecycle,
+        &adapter.refresh_url,
+        Some(&adapter.poll_url),
+    )?;
     let (_, secret_patch) =
         super::config_secrets::split_for_storage(&provider.config_schema, &body.provider_config)?;
     crate::provider::validate_provider_adapter_secret_patch(&secret_patch)?;
@@ -645,13 +535,19 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
                 &body.tenant_external_id,
                 target.expected_updated_at,
                 target.expected_credential_generation,
-                "provider_adapter",
+                lifecycle,
                 state.config.key_pepper.as_bytes(),
             )
             .await?
     } else {
         body.proxy_url
     };
+    if let Some(proxy_url) = session_proxy_url.as_deref() {
+        crate::provider::validate_oauth_remote_dns_proxy_url(
+            proxy_url,
+            state.config.allow_oauth_loopback,
+        )?;
+    }
     validate_provider_config_schema(&state, &body.provider_driver, &body.provider_config)?;
     validate_upstream_destination_with_proxy(
         &body.provider_driver,
@@ -664,26 +560,27 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
     )
     .await?;
     Ok(Json(
-        start_cursor_login(
+        start_polling_login(
             &state.db,
-            StartCursorLogin {
+            StartPollingLogin {
                 application_plugin_revision: state.application_plugin_revision(),
                 tenant_external_id: body.tenant_external_id,
                 account_name: body.account_name,
                 provider_driver: body.provider_driver,
                 provider_config: body.provider_config,
-                endpoints: CursorOAuthEndpoints {
+                endpoints: PollingEndpoints {
                     login_url: adapter.login_url.clone(),
                     poll_url: adapter.poll_url.clone(),
                     refresh_url: adapter.refresh_url.clone(),
                 },
-                oauth_driver: "provider_adapter".to_owned(),
+                oauth_driver: lifecycle.to_owned(),
                 proxy_url: session_proxy_url,
                 reauthorize,
             },
             service.service_id,
-            state.config.key_pepper.as_bytes(),
+            &recipe,
             unix_millis(),
+            state.config.allow_oauth_loopback,
         )
         .await?,
     ))
@@ -691,35 +588,35 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::api) struct PollCursorOAuthRequest {
+pub(in crate::api) struct PollProviderAdapterOAuthRequest {
     session_token: String,
 }
 
-pub(in crate::api) async fn poll_cursor_oauth(
+pub(in crate::api) async fn poll_provider_adapter_oauth(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<PollCursorOAuthRequest>,
+    Json(body): Json<PollProviderAdapterOAuthRequest>,
 ) -> Result<Response, AppError> {
     let service = require_service(&headers, &state, "oauth:write").await?;
-    let revision = crate::oauth::cursor_login_application_revision(
+    let revision = crate::oauth::polling_login_application_revision(
         &body.session_token,
         state.config.key_pepper.as_bytes(),
         unix_millis(),
-        crate::oauth::CursorPollAuthority {
+        crate::oauth::PollAuthority {
             required_tenant: service.tenant_external_id.as_deref(),
             operator_service_id: service.service_id,
             allow_test_loopback: state.config.allow_oauth_loopback,
         },
     )?;
     let state = state.pin_oauth_application_revision(revision).await?;
-    match poll_cursor_login(
+    match poll_login(
         &state.db,
         &state.providers,
         &state.http,
         &body.session_token,
         state.config.key_pepper.as_bytes(),
         unix_millis(),
-        crate::oauth::CursorPollAuthority {
+        crate::oauth::PollAuthority {
             required_tenant: service.tenant_external_id.as_deref(),
             operator_service_id: service.service_id,
             allow_test_loopback: state.config.allow_oauth_loopback,
@@ -727,7 +624,7 @@ pub(in crate::api) async fn poll_cursor_oauth(
     )
     .await?
     {
-        CursorPollResult::Pending {
+        PollResult::Pending {
             retry_after_seconds,
         } => Ok((
             StatusCode::ACCEPTED,
@@ -737,7 +634,7 @@ pub(in crate::api) async fn poll_cursor_oauth(
             })),
         )
             .into_response()),
-        CursorPollResult::Consumed {
+        PollResult::Consumed {
             account_id,
             tenant_external_id,
         } => {
@@ -752,7 +649,7 @@ pub(in crate::api) async fn poll_cursor_oauth(
             )
                 .into_response())
         }
-        CursorPollResult::Ready { lease_owner, login } => {
+        PollResult::Ready { lease_owner, login } => {
             let mut ready = *login;
             require_service_tenant(&service, &ready.tenant_external_id)?;
             validate_provider_schema(
@@ -769,26 +666,21 @@ pub(in crate::api) async fn poll_cursor_oauth(
                 &state,
             )
             .await?;
-            if ready.oauth_driver == "provider_adapter" {
-                let provider = state.providers.get(&ready.provider_driver).ok_or_else(|| {
-                    AppError::BadRequest(format!(
-                        "unknown provider driver: {}",
-                        ready.provider_driver
-                    ))
-                })?;
-                let (public_config, secret_patch) = super::config_secrets::split_for_storage(
-                    &provider.config_schema,
-                    &ready.provider_config,
-                )?;
-                ready.credential = ready
-                    .credential
-                    .with_provider_adapter_secret_patch(&secret_patch)?;
-                ready.provider_config = public_config;
-            }
+            let provider = state.providers.get(&ready.provider_driver).ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "unknown provider driver: {}",
+                    ready.provider_driver
+                ))
+            })?;
+            (ready.provider_config, ready.credential) = polling_storage(
+                &provider.config_schema,
+                &ready.provider_config,
+                ready.credential,
+            )?;
             let reauthorizing = ready.reauthorize.is_some();
             let account = match ready.reauthorize {
                 Some(target) => {
-                    if ready.oauth_driver == "cursor" {
+                    if ready.oauth_driver == crate::oauth::LEGACY_READ_DRIVER {
                         let current = state
                             .db
                             .upstream_oauth_identity_credential(
@@ -796,11 +688,11 @@ pub(in crate::api) async fn poll_cursor_oauth(
                                 state.config.key_pepper.as_bytes(),
                             )
                             .await?;
-                        if crate::oauth::cursor_account_id(&current)?
-                            != crate::oauth::cursor_account_id(&ready.credential)?
+                        if crate::oauth::polling_account_id(&current)?
+                            != crate::oauth::polling_account_id(&ready.credential)?
                         {
                             return Err(AppError::Conflict(
-                                "reauthorization must use the same Cursor account".into(),
+                                "reauthorization must use the same provider account".into(),
                             ));
                         }
                     }
@@ -1185,7 +1077,15 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            (None, "cursor" | "provider_adapter") => {
+            (None, crate::oauth::LEGACY_READ_DRIVER | "provider_adapter") => {
+                let recipe = crate::oauth::PollingRecipe::bound(
+                    &state.providers,
+                    &account.driver,
+                    &account.config,
+                    &driver,
+                    &refresh_url,
+                    None,
+                )?;
                 let refresh_scope = if driver == "provider_adapter" {
                     crate::oauth::oauth_adapter_endpoint_scope(
                         &refresh_url,
@@ -1214,13 +1114,14 @@ async fn refresh_managed_upstream_oauth_impl(
                     )
                     .await?
                 };
-                refresh_cursor_credential(
+                refresh_polling_credential(
                     &refresh_http,
                     &refresh_url,
                     &credential,
                     unix_millis(),
                     refresh_scope,
                     &request_guard,
+                    &recipe,
                 )
                 .await?
             }
@@ -1390,24 +1291,72 @@ fn supports_oauth_refresh_proxy(driver: &str) -> bool {
             | crate::oauth::managed::kimi::PROVIDER_DRIVER
             | crate::oauth::authorization_code::FLOW
             | crate::oauth::copilot::OAUTH_DRIVER
-            | "cursor"
+            | crate::oauth::LEGACY_READ_DRIVER
             | "provider_adapter"
     )
+}
+
+fn polling_storage(
+    schema: &serde_json::Value,
+    config: &serde_json::Value,
+    credential: crate::provider::UpstreamCredential,
+) -> Result<(serde_json::Value, crate::provider::UpstreamCredential), AppError> {
+    let (public, patch) = super::config_secrets::split_for_storage(schema, config)?;
+    Ok((
+        public,
+        credential.with_provider_adapter_secret_patch(&patch)?,
+    ))
 }
 
 #[cfg(test)]
 mod oauth_proxy_tests {
     use super::supports_oauth_refresh_proxy;
 
+    #[test]
+    fn polling_storage_keeps_cursor_identity_and_separates_secrets() {
+        use serde_json::json;
+        let credential = crate::provider::UpstreamCredential::OAuth {
+            access_token: "synthetic".into(),
+            refresh_token: None,
+            expires_at: Some(i64::MAX),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            adapter_state: Some(json!({"schema":"cursor-oauth-v1","account_id":"original"})),
+            proxy_url: None,
+            proxy_network_scope: None,
+        };
+        let schema = json!({"type":"object","properties":{
+            "secret":{"type":"string","writeOnly":true},"label":{"type":"string"}
+        }});
+        let config = json!({"secret":"synthetic","label":"public"});
+        let (public, stored) = super::polling_storage(&schema, &config, credential).unwrap();
+        assert_eq!(public, json!({"label":"public"}));
+        assert_eq!(
+            crate::oauth::polling_account_id(&stored).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            stored.hydrate_provider_adapter_config(public).unwrap(),
+            config
+        );
+    }
+
     #[tokio::test]
+    #[ignore = "requires the external read-provider manifest built by CI"]
     async fn cursor_login_cannot_inject_or_replace_a_catalog_binding() {
         use super::*;
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
-        let (state, _directory) = crate::api::tests::test_state().await;
+        let (mut state, _directory) = crate::api::tests::test_state().await;
+        let package = std::env::var("MTC_CURSOR_READ_PACKAGE").unwrap();
+        let runtime = crate::plugin::PluginRuntime::load(Some(&package), state.db.clone()).unwrap();
+        state
+            .providers
+            .extend(runtime.manifests().remove(0).contributions.providers)
+            .unwrap();
         let key = state.config.key_pepper.as_bytes();
         let tenant = "catalog-tenant";
-        let driver = crate::cursor_native::DRIVER;
+        let driver = "cursor";
         let mut config = json!({
             "base_url": "https://api2.cursor.sh", "network_scope": "public",
             "reservation_token_bounds": {},
@@ -1435,7 +1384,7 @@ mod oauth_proxy_tests {
                     },
                     oauth_session_id: Some(Uuid::now_v7()),
                     oauth_driver: Some("cursor".into()),
-                    oauth_refresh_url: Some(crate::oauth::DEFAULT_CURSOR_REFRESH_URL.into()),
+                    oauth_refresh_url: Some("https://example.test/refresh".into()),
                 },
                 key,
             )
@@ -1456,7 +1405,10 @@ mod oauth_proxy_tests {
             .token;
         let router =
             crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
-        for endpoint in ["cursor", "provider-adapter"] {
+        for (endpoint, expected) in [
+            ("cursor", StatusCode::NOT_FOUND),
+            ("provider-adapter", StatusCode::BAD_REQUEST),
+        ] {
             let request = Request::post(format!("/internal/v1/oauth/{endpoint}/start"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1465,7 +1417,7 @@ mod oauth_proxy_tests {
                     "provider_config":config
                 }).to_string())).unwrap();
             let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), expected);
         }
         let original = config.clone();
         assert!(

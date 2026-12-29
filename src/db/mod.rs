@@ -264,9 +264,9 @@ pub use providers::{
     ModelPickerCatalogEvidence, ModelPickerConfigurationAvailability, ModelPickerFilter,
     ModelPickerHealthEvidence, ModelPickerItem, ModelPickerNamedIdentity,
     ModelPickerProviderIdentity, ModelPickerSelectionIdentity, ModelPickerSelectionKind,
-    ModelPickerSource, ModelPickerSourceCapabilities, NativeCursorImportInput,
-    NativeCursorImportResult, NativeOAuthImportAccountInput, NativeOAuthImportApproval,
-    NativeOAuthImportCohortResult, ReauthorizeUpstreamAccountInput, ReplaceModelCatalogResult,
+    ModelPickerSource, ModelPickerSourceCapabilities, NativeOAuthImportAccountInput,
+    NativeOAuthImportApproval, NativeOAuthImportCohortResult, PollingImportInput,
+    PollingImportResult, ReauthorizeUpstreamAccountInput, ReplaceModelCatalogResult,
     UpdateModelRouteInput, UpdateUpstreamAccountInput, UpstreamModelCatalogView, UpstreamModelView,
 };
 pub use requests::{

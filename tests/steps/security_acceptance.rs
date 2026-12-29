@@ -591,14 +591,14 @@ async fn every_service_scope_is_exact(world: &mut TokenCenterWorld) {
     let response = world
         .client
         .post(format!(
-            "{}/internal/v1/oauth/cursor/start",
+            "{}/internal/v1/oauth/provider-adapter/start",
             world.service_url
         ))
         .bearer_auth(&token)
         .json(&json!({
             "tenant_external_id": "scope-oauth-tenant",
             "account_name": "scope-oauth-account",
-            "provider_driver": "http-json",
+            "provider_driver": "fixture-polling",
             "provider_config": {
                 "base_url": world.mock.as_ref().expect("mock upstream").uri(),
                 "network_scope": "private"
@@ -738,14 +738,14 @@ async fn oauth_start_enforces_network_boundary(world: &mut TokenCenterWorld) {
         let response = world
             .client
             .post(format!(
-                "{}/internal/v1/oauth/cursor/start",
+                "{}/internal/v1/oauth/provider-adapter/start",
                 world.service_url
             ))
             .bearer_auth(&scoped)
             .json(&json!({
                 "tenant_external_id": "oauth-boundary-tenant",
                 "account_name": "blocked-private",
-                "provider_driver": "http-json",
+                "provider_driver": "fixture-polling",
                 "provider_config": config
             }))
             .send()
@@ -765,14 +765,14 @@ async fn oauth_start_enforces_network_boundary(world: &mut TokenCenterWorld) {
     let response = world
         .client
         .post(format!(
-            "{}/internal/v1/oauth/cursor/start",
+            "{}/internal/v1/oauth/provider-adapter/start",
             world.service_url
         ))
         .bearer_auth(&global)
         .json(&json!({
             "tenant_external_id": "oauth-boundary-tenant",
             "account_name": "allowed-private",
-            "provider_driver": "http-json",
+            "provider_driver": "fixture-polling",
             "provider_config": {
                 "base_url": "http://127.0.0.1:8080",
                 "network_scope": "private"

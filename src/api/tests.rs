@@ -61,6 +61,7 @@ async fn generic_declared_identity_reauthorization_start_preserves_client_and_ac
             id_pointer: "/account/id".into(),
             headers: Default::default(),
         }),
+        polling: None,
         authorization_code: Some(AuthorizationCodeContribution {
             client_default: Some(public_client),
             ..Default::default()
@@ -1842,7 +1843,7 @@ async fn retired_bridge_is_absent_and_native_codex_rejects_raw_credentials() {
     let retired_oauth = control
         .clone()
         .oneshot(
-            Request::post("/internal/v1/oauth/cursor/start")
+            Request::post("/internal/v1/oauth/provider-adapter/start")
                 .header(header::AUTHORIZATION, "Bearer test-service-token")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
@@ -2183,12 +2184,13 @@ async fn plugin_provider_can_contribute_an_oauth_adapter_route() {
             }),
             oauth_adapter: Some(crate::provider::OAuthAdapterContribution {
                 api_version: "oauth-adapter-v1".to_owned(),
-                flow_kind: crate::provider::OAuthFlowKind::CursorPkce,
+                flow_kind: crate::provider::OAuthFlowKind::PollingPkce,
                 login_url: "http://oauth-adapter.default.svc/login".to_owned(),
                 poll_url: "http://oauth-adapter.default.svc/poll".to_owned(),
                 refresh_url: "http://oauth-adapter.default.svc/refresh".to_owned(),
                 response_mode: None,
                 identity: None,
+                polling: Some(crate::oauth::PollingRecipe::fixture()),
                 authorization_code: None,
             }),
             component_adapter: None,

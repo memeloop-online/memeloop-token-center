@@ -347,6 +347,19 @@ impl UpstreamCredential {
         }
     }
 
+    pub(crate) fn provider_identity_state(&self) -> Result<Option<Value>, AppError> {
+        let mut state = self.adapter_state().cloned();
+        if self.provider_adapter_secret_patch()?.is_some()
+            && let Some(Value::Object(object)) = &mut state
+        {
+            object.remove(PROVIDER_ADAPTER_SECRET_PATCH_KEY);
+            if object.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(state)
+    }
+
     pub(crate) fn provider_adapter_secret_patch(&self) -> Result<Option<Value>, AppError> {
         let Some(state) = self.adapter_state() else {
             return Ok(None);
