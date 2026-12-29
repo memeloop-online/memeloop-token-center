@@ -57,7 +57,8 @@ async function verifySelfThread(page: import('playwright').Page) {
       const more = url.searchParams.has('before_id');
       const row = more ? older : latest;
       return route.fulfill({ json: {
-        requests: [{ ...row, session_context: { association: 'confirmed', session_id: row.session_id } }],
+        requests: [{ ...row, session_context: { association: 'confirmed', session_id: row.session_id,
+          captured: { thread_id: threadId, source: 'header:thread-id' } } }],
         next_cursor: more ? null : { before_id: row.request_id, before_created_at: row.created_at },
       } });
     }

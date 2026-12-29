@@ -97,7 +97,7 @@ export interface ThreadReader {
 }
 
 /** Both readers return the same descending keyset. Only operator rows include an identity. */
-function checkedThreadPage(page: RequestListResponse, before: RequestListCursor | undefined, limit: number,
+function checkedThreadPage(page: RequestListResponse, threadId: string, before: RequestListCursor | undefined, limit: number,
   operator: { tenant: string; keyId: string } | null): ThreadPage {
   const turns: ThreadTurn[] = [];
   if (!Array.isArray(page.requests) || page.requests.length > limit) throw new Error('Invalid thread page');
@@ -110,6 +110,11 @@ function checkedThreadPage(page: RequestListResponse, before: RequestListCursor 
     if (!sessionUuid.test(request_id) || !Number.isSafeInteger(created_at) || (boundary && (created_at > boundary.before_created_at
       || (created_at === boundary.before_created_at && request_id >= boundary.before_id)))) throw new Error('Invalid thread request');
     boundary = { before_id: request_id, before_created_at: created_at };
+    // A matching search value can also come from a compatibility or cache
+    // hint. Advance past such rows without treating them as Codex turns.
+    const captured = context?.captured?.thread_id;
+    if (captured && captured !== threadId) throw new Error('Invalid thread identity');
+    if (confirmedThreadId(request) !== threadId) continue;
     if (context?.association === 'confirmed' && context.session_id && sessionUuid.test(context.session_id)) {
       turns.push({ request_id, created_at, session_id: context.session_id, model: request.model });
     }
@@ -139,7 +144,7 @@ export function operatorThreadReader(credential: string, tenant: string, keyId: 
       const page = await api<RequestListResponse>('/internal/v1/requests/query', credential, {
         method: 'POST', signal, cache: 'no-store', body: JSON.stringify(body),
       });
-      return checkedThreadPage(page, before, body.limit, { tenant, keyId });
+      return checkedThreadPage(page, threadId, before, body.limit, { tenant, keyId });
     },
   };
 }
@@ -165,7 +170,7 @@ export function selfThreadReader(credential: string, keyId: string, tenant?: str
       }
       const page = await api<RequestListResponse>(`/self/v1/sessions/history?${params}`, credential,
         { signal, cache: 'no-store', redirect: 'error' });
-      return checkedThreadPage(page, before, limit, null);
+      return checkedThreadPage(page, threadId, before, limit, null);
     },
   };
 }

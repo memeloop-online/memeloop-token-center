@@ -30,6 +30,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
   const [draft, setDraft] = useState(focusSessionId ?? '');
   const [query, setQuery] = useState(focusSessionId ?? '');
   const [threadId, setThreadId] = useState<string>();
+  const [threadRevision, setThreadRevision] = useState(0);
   const [sessions, setSessions] = useState<LogicalSessionSummary[]>([]);
   const markers = useMemo(() => portalSessionMarkers(sessions), [sessions]);
   const listRegion = useRef<HTMLDivElement>(null);
@@ -143,7 +144,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
     focusDetail.current = false;
     detailRegion.current?.focus({ preventScroll: true });
     detailRegion.current?.scrollIntoView({ block: 'start' });
-  }, [selected, detailLoading, detail, detailError, threadId]);
+  }, [selected, detailLoading, detail, detailError, threadId, threadRevision]);
 
   async function selectSession(session: LogicalSessionSummary) {
     setThreadId(undefined);
@@ -245,6 +246,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
           closeSession();
           focusDetail.current = true;
           setThreadId(draft.trim());
+          setThreadRevision(n => n + 1);
         }}>{t('sessions.threadLookup')}</Button>}
         <Button type="button" disabled={!query && !draft && !threadId} onClick={() => { setThreadId(undefined); setDraft(''); setQuery(''); }}>{t('traffic.clearFilters')}</Button>
       </form>
@@ -260,7 +262,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, focus
         <div className="session-detail-region" ref={detailRegion} tabIndex={-1}>
           {threadId && <section className="session-detail" aria-label={t('sessions.thread')}>
             <Button appearance="secondary" onClick={returnToList}>{t('common.close')}</Button>
-            <SessionThreadHistory key={`${threadReader.keyId}:${threadId}`} reader={threadReader} threadId={threadId} />
+            <SessionThreadHistory key={`${threadReader.keyId}:${threadId}:${threadRevision}`} reader={threadReader} threadId={threadId} />
           </section>}
           {detailError && selected && <Notice action={<>
             {detailError.operation === 'earlier'

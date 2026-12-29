@@ -384,6 +384,10 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.getByText(/^You cannot access this conversation\./).waitFor();
     assert.equal(await total.count(), 0);
     assert.equal(await page.locator('.session-detail select option').count(), 0);
+    await page.getByRole('alert').filter({ hasText: 'You cannot access this conversation.' })
+      .getByRole('button', { name: 'Retry', exact: true }).click();
+    await total.waitFor();
+    await page.getByText(/^Requests listed: 1\./).waitFor();
     await readyDetail();
     await page.getByRole('button', { name: 'Back to originating request', exact: true }).click();
     await page.getByRole('dialog', { name: 'drilled-model', exact: true }).waitFor();
