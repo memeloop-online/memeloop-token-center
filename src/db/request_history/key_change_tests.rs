@@ -179,6 +179,7 @@ async fn fresh_credential_contract(db: &Database) {
     // transaction, while any relation locks from capture would still be held.
     sqlx::raw_sql(
         "CREATE FUNCTION check_fresh_credential() RETURNS trigger LANGUAGE plpgsql AS $$
+         DECLARE ledger record;
          BEGIN
            IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND
              (relation IN ('request_history_source_ids'::regclass,'request_records'::regclass,
@@ -188,13 +189,17 @@ async fn fresh_credential_contract(db: &Database) {
              OR COALESCE(current_setting('mtc.fresh_credential', true),'') <> '' THEN
              RAISE EXCEPTION 'fresh credential touched history or left a marker';
            END IF;
-           IF TG_TABLE_NAME='ledger_entries' AND (
-             EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
-                     AND relation='ledger_entries'::regclass AND mode='AccessShareLock')
-             OR NOT EXISTS (SELECT 1 FROM pg_stat_xact_user_tables WHERE relid='ledger_entries'::regclass
-                            AND seq_scan=0 AND idx_tup_fetch=0 AND n_tup_ins=1 AND n_tup_upd=0 AND n_tup_del=0)
-           ) THEN
-             RAISE EXCEPTION 'expected one ledger insert without reading prior entries';
+           IF TG_TABLE_NAME='ledger_entries' THEN
+             IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+                        AND relation='ledger_entries'::regclass AND mode='AccessShareLock') THEN
+               RAISE EXCEPTION 'unexpected ledger AccessShareLock';
+             END IF;
+             SELECT * INTO STRICT ledger FROM pg_stat_xact_user_tables WHERE relid='ledger_entries'::regclass;
+             IF (ledger.seq_scan=0 AND ledger.idx_tup_fetch=0 AND ledger.n_tup_ins=1
+                 AND ledger.n_tup_upd=0 AND ledger.n_tup_del=0) IS NOT TRUE THEN
+               RAISE EXCEPTION 'ledger seq_scan=% idx_scan=% idx_tup_fetch=% ins=% upd=% del=%',
+                 ledger.seq_scan,ledger.idx_scan,ledger.idx_tup_fetch,ledger.n_tup_ins,ledger.n_tup_upd,ledger.n_tup_del;
+             END IF;
            END IF;
            RETURN NULL;
          END $$;
@@ -236,6 +241,31 @@ async fn fresh_credential_contract(db: &Database) {
     }
 }
 
+// PostgreSQL 16's pg_stat_xact_* includes locally pending counters from earlier
+// transactions. Flush each fixture backend once, outside the measured operation.
+async fn isolate_ledger_counters(db: &Database) {
+    let mut held = Vec::new();
+    for _ in 0..db.pool.options().get_max_connections() {
+        let mut connection = db.pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_stat_force_next_flush()")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        let clean: bool = sqlx::query_scalar(
+            "SELECT seq_scan=0 AND idx_tup_fetch=0 AND n_tup_ins=0 AND n_tup_upd=0 AND n_tup_del=0
+             FROM pg_stat_xact_user_tables WHERE relid='ledger_entries'::regclass",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+        assert!(
+            clean,
+            "ledger counters were not isolated before measurement"
+        );
+        held.push(connection);
+    }
+}
+
 async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
     // Count the migrated default and current UTC partitions towards the total.
     // Day zero already contains the pre-upgrade events. Only seed older, disjoint days.
@@ -271,7 +301,7 @@ async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
         (
             "SELECT amount_micros FROM ledger_entries WHERE id='old-1'",
             0,
-            "expected one ledger insert without reading prior entries",
+            "unexpected ledger AccessShareLock",
         ),
     ] {
         let mut tx = db.pool.begin().await.unwrap();
@@ -302,6 +332,7 @@ async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
         initial_balance: Decimal::ONE,
         idempotency_key: Some("funded-create".into()),
     };
+    isolate_ledger_counters(db).await;
     let started = std::time::Instant::now();
     let issued = db
         .create_key_with_source(input(), &[], &[], pepper, "manual")
@@ -313,6 +344,7 @@ async fn funded_credential_cost(db: &Database, pepper: &[u8]) {
         .await
         .unwrap();
     assert!(issued.key_id == replay.key_id && issued.account_id == replay.account_id);
+    isolate_ledger_counters(db).await;
     let started = std::time::Instant::now();
     db.grant(issued.account_id, Decimal::ONE, "top-up", "funded-grant")
         .await
