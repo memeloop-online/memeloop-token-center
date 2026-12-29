@@ -266,15 +266,11 @@ impl Database {
             for thread in batch {
                 query = query.bind(thread.as_str());
             }
-            if let Some(end) = deadline {
-                // Reject duplicate thread work, but queue behind summaries in
-                // the same FIFO before checkout. Waiting consumes the original
-                // deadline and never holds the spare observation connection.
-                let _thread = self
-                    .pool
-                    .scoped_thread
-                    .try_lock()
-                    .map_err(|_| AppError::Overloaded)?;
+            if let Some((end, key)) = deadline.zip(key) {
+                // Only identical authorized reads compete for the same entry.
+                // Distinct threads and summaries wait in one FIFO before
+                // checkout, within the original deadline.
+                let _thread = self.pool.scoped_threads.enter(tenant, key, batch[0])?;
                 let _permit = tokio::time::timeout_at(end, self.pool.long_read.acquire())
                     .await
                     .map_err(|_| AppError::Overloaded)?
