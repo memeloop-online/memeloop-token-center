@@ -7,7 +7,7 @@ export type LiveReadUser = {
 };
 type Row = Record<string, any>;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const routes = ['requests', 'sessions', 'session', 'stats', 'owner', 'denied'] as const;
+const routes = ['requests', 'sessions', 'session', 'stats', 'semantic', 'contents', 'owner', 'denied'] as const;
 type Route = typeof routes[number];
 const width = 4;
 const now = () => performance.now();
@@ -23,11 +23,14 @@ function meter() {
       active--; count++; bytes += size; reused += Number(warm);
     },
     report(minimum: number, warmup: boolean) {
-      if (active || peak < 2 || routes.some(route =>
+      const missing = routes.find(route =>
         !warmup && (route === 'owner' || route === 'denied')
           ? samples.get(route)!.length !== 0
-          : samples.get(route)!.length < minimum))
+          : samples.get(route)!.length < minimum);
+      if (active || peak < 2 || missing) {
+        console.error(JSON.stringify({ live_reads_failure: 'coverage', route: missing ?? 'concurrency' }));
         throw new Error('incomplete live read coverage');
+      }
       const elapsed_ms = now() - started;
       const by_route = Object.fromEntries(Array.from(samples, ([route, times]) => {
         times.sort((a, b) => a - b);
@@ -40,7 +43,7 @@ function meter() {
 }
 
 function get(agent: Agent, port: number, key: string, path: string, signal: AbortSignal) {
-  return new Promise<{ status: number; data: Row; size: number; reused: boolean }>((resolve, reject) => {
+  return new Promise<{ status: number; data: Row | undefined; size: number; reused: boolean }>((resolve, reject) => {
     const req = request({
       host: '127.0.0.1', port, path: `/self/v1/${path}`, agent, signal, method: 'GET',
       headers: { authorization: `Bearer ${key}`, accept: 'application/json', 'accept-encoding': 'identity' },
@@ -54,12 +57,13 @@ function get(agent: Agent, port: number, key: string, path: string, signal: Abor
       });
       res.once('error', reject);
       res.once('end', () => {
-        if (!res.complete || !/^application\/json(?:;|$)/i.test(res.headers['content-type'] ?? '')) {
-          reject(new Error('invalid response')); return;
+        if (!res.complete) { reject(new Error('incomplete response')); return; }
+        let data: Row | undefined;
+        if (/^application\/json(?:;|$)/i.test(res.headers['content-type'] ?? '')) {
+          try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
+          catch { /* Retain only the HTTP status for malformed responses. */ }
         }
-        try {
-          resolve({ status: res.statusCode!, data: JSON.parse(Buffer.concat(chunks).toString()), size, reused: req.reusedSocket });
-        } catch { reject(new Error('invalid JSON')); }
+        resolve({ status: res.statusCode!, data, size, reused: req.reusedSocket });
       });
     });
     req.once('error', reject);
@@ -108,17 +112,25 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
       if (stopping || failure) return;
       metrics.begin();
       const start = now(), timeout = AbortSignal.timeout(5000);
-      let reason = 'transport';
+      let reason: 'transport' | 'decode' | 'status' | 'business' | 'timeout' = 'transport';
+      let status: number | undefined;
       try {
         const response = await get(agent, port, u.key, path, AbortSignal.any([cancel.signal, timeout]));
-        reason = `HTTP ${response.status}`;
-        if (response.status !== (route === 'denied' ? 404 : 200)) throw new Error();
-        reason = 'business response';
+        status = response.status;
+        reason = 'status';
+        if (status !== (route === 'denied' ? 404 : 200)) throw new Error();
+        reason = 'decode';
+        if (response.data === undefined) throw new Error();
+        reason = 'business';
         if (!valid(response.data)) throw new Error();
         metrics.record(route, now() - start, response.size, response.reused);
       } catch {
         // Never surface Node errors, URLs, parsed data or assertion diffs.
-        fail(new Error(`live reads ${route}: ${timeout.aborted ? 'timeout' : reason}`));
+        if (failure) return;
+        if (timeout.aborted) reason = 'timeout';
+        console.error(JSON.stringify({ live_reads_failure: reason, route, status,
+          phase: metrics === preflight ? 'preflight' : 'live' }));
+        fail(new Error(`live reads ${route}: ${reason}`));
       }
     }
     await check('requests', 'requests?limit=50', r => own(only(r)));
@@ -141,6 +153,28 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
         && bucket.name === model && bucket.requests === 1 && tokens(bucket)
         && Array.isArray(r.errors) && !r.errors.length;
     });
+    // Same authorized atom reader as verifyPublishedContents. This fixture has
+    // exactly one user/assistant pair; read the user atom on every pass.
+    const view = `sessions/${encodeURIComponent(u.sessionId!)}/requests/${u.requestId}/semantic-view`;
+    let cursor = '';
+    await check('semantic', view, r => {
+      const coverage = r.coverage;
+      if (r.status !== 'published' || typeof r.manifest_revision !== 'string' || !/^[1-9]\d*$/.test(r.manifest_revision)
+        || coverage.observed_terminal !== true || coverage.projection_state !== 'complete'
+        || !Array.isArray(coverage.gaps) || coverage.gaps.length || r.next_cursor != null
+        || !Array.isArray(r.instances) || r.instances.length !== 2) return false;
+      const [user, assistant] = r.instances;
+      if (user.role !== 'user' || assistant.role !== 'assistant'
+        || user.request_id !== u.requestId || assistant.request_id !== u.requestId
+        || typeof user.atom_cursor !== 'string' || !user.atom_cursor) return false;
+      cursor = user.atom_cursor;
+      return true;
+    });
+    if (failure || stopping) return;
+    await check('contents', `${view}?${new URLSearchParams({ atom_cursor: cursor })}`, atom =>
+      atom.role === 'user' && Array.isArray(atom.parts)
+      && atom.parts.every((p: Row, i: number) => p.part_index === i && p.kind === 'text' && typeof p.text === 'string')
+      && atom.parts.map((p: Row) => p.text).join('') === `synthetic image e2e ${u.nonce}`);
     if (metrics === preflight) {
       await check('owner', `requests/${u.requestId}`, r => own(r) && r.archive_complete === true);
       const other = lanes[(index + 1) % lanes.length]!;
