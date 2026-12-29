@@ -37,11 +37,12 @@ function readThread<T>(load: (signal: AbortSignal) => Promise<T>, accept: (value
 }
 
 /** The owner remounts on identity change. Only the selected request reads any message content. */
-export function SessionThreadHistory({ reader, threadId, origin, anchorTime, children }: {
+export function SessionThreadHistory({ reader, threadId, origin, anchorTime, unlinked, children }: {
   reader: ThreadReader;
   threadId: string;
   origin?: { sessionId: string; requestId: string };
   anchorTime?: number;
+  unlinked?: 'current' | 'other';
   children?: ReactNode;
 }) {
   const { locale, t } = useI18n();
@@ -95,10 +96,13 @@ export function SessionThreadHistory({ reader, threadId, origin, anchorTime, chi
         {usage.last_activity_at !== null && <div>{t('sessions.threadLatest', { time: new Date(usage.last_activity_at).toLocaleString(locale) })}</div>}
         {unknown > 0 && <div>{t('sessions.threadFailedUnknown', { count: number(unknown) })}</div>}
         {unknown > 0 && remaining > 0 && <div>{t('sessions.threadNotCounted', { count: number(remaining) })}</div>}
-        {usage.requests > 0 && (remaining > 0 || usage.last_activity_at === null
+        {!unlinked && usage.requests > 0 && (remaining > 0 || usage.last_activity_at === null
           || (anchorTime !== undefined && usage.last_activity_at < anchorTime))
           && <div className="notice warning">{t('sessions.threadPending')}</div>}
       </>}
+      {unlinked && <div className="notice warning" role="status">
+        {unlinked === 'current' && t('request.threadPending')} {t('sessions.threadPartial')}
+      </div>}
       <div className="muted">{t('sessions.threadScope')}</div>
       <div className="button-row">
         {failed && <Button appearance="secondary" onClick={retryUsage}>{t('sessions.threadRetryUsage')}</Button>}
@@ -148,8 +152,8 @@ function ThreadRequests({ reader, threadId, origin, usage, setDenied }: {
     || (!history.next && origin && !turns.some(turn => turn.request_id === origin.requestId)));
   return <>
     {history && <div role="status">
-      <div>{t(last || history.next || history.unavailable ? 'sessions.threadLoaded' : 'sessions.threadEmpty',
-        { count: formatNumber(turns.length, locale) })}</div>
+      {last ? <div>{t('sessions.threadLoaded', { count: formatNumber(turns.length, locale) })}</div>
+        : !history.next && <div>{t('sessions.threadEmpty')}</div>}
       {history.unavailable > 0 && <div>{t('sessions.threadUnlinked', { count: formatNumber(history.unavailable, locale) })}</div>}
       {missing && <div className="notice warning">{t('sessions.historyMismatch')}</div>}
     </div>}

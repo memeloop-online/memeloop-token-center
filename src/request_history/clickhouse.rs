@@ -241,9 +241,22 @@ impl ClickHouse {
         &self,
         query: BoundQuery,
     ) -> Result<Vec<Row>, HistoryError> {
+        let mut rows = Vec::new();
+        self.visit_rows(query, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(rows)
+    }
+
+    pub(super) async fn visit_rows<Row: DeserializeOwned>(
+        &self,
+        query: BoundQuery,
+        mut visit: impl FnMut(Row) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError> {
         let mut response = self.execute(query, None).await?;
         let mut pending = Vec::new();
-        let mut rows = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
@@ -254,7 +267,7 @@ impl ClickHouse {
             for (index, byte) in pending.iter().enumerate() {
                 if *byte == b'\n' {
                     if index > consumed {
-                        rows.push(serde_json::from_slice(&pending[consumed..index])?);
+                        visit(serde_json::from_slice(&pending[consumed..index])?)?;
                     }
                     consumed = index + 1;
                 }
@@ -262,9 +275,9 @@ impl ClickHouse {
             pending.drain(..consumed);
         }
         if !pending.is_empty() {
-            rows.push(serde_json::from_slice(&pending)?);
+            visit(serde_json::from_slice(&pending)?)?;
         }
-        Ok(rows)
+        Ok(())
     }
 
     pub async fn initialize(&self) -> Result<(), HistoryError> {

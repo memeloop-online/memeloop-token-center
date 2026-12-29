@@ -11,6 +11,16 @@ use crate::model::{
 
 pub const MAX_SESSION_SUMMARY_IDENTITIES: usize = 100;
 
+pub(super) fn session_identity_values(count: usize, first: usize) -> String {
+    (0..count)
+        .map(|index| {
+            let key = first + index * 2;
+            format!("(${key}, ${})", key + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LogicalSessionListFilter {
     pub limit: i64,
@@ -55,6 +65,10 @@ struct SessionAccumulator {
 // A statement-stable clock makes the live-owner index range searchable, even
 // on partitions containing many unfinished but abandoned requests.
 pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> String {
+    scoped_activity_sql(backend, body, None)
+}
+
+fn scoped_activity_sql(backend: DatabaseBackend, body: &str, requested: Option<&str>) -> String {
     let now = match backend {
         DatabaseBackend::PostgreSql => {
             "CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)"
@@ -65,14 +79,24 @@ pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> Stri
         DatabaseBackend::PostgreSql => POSTGRES_RECENT_ACTIVITY,
         DatabaseBackend::Sqlite => SQLITE_RECENT_ACTIVITY,
     };
+    // Restrict the materialized lease set before probing terminal receipts.
+    // The regular session list has no requested identity set.
+    let lease_scope = if requested.is_some() {
+        "AND (r.key_id, COALESCE(r.conversation_cluster_id, 'unlinked:' || r.key_id))
+             IN (SELECT key_id, session_id FROM requested)"
+    } else {
+        ""
+    };
+    let requested = requested.unwrap_or_default();
     format!(
-        r#"WITH leased_requests AS MATERIALIZED (
+        r#"WITH {requested}leased_requests AS MATERIALIZED (
             SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model,
                    r.id, r.reservation_id, r.status_code
               FROM request_records r
              WHERE r.tenant_id = $1
                AND r.completed_at IS NULL
                AND r.proxy_owner_expires_at > {now}
+               {lease_scope}
         ), live_requests AS MATERIALIZED (
             SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model
               FROM leased_requests r
@@ -630,7 +654,8 @@ impl Database {
                     scope,
                     &filter,
                     None,
-                    self.history_session_directory(tenant, &filter).await?,
+                    self.history_session_directory(tenant, &filter, None)
+                        .await?,
                 )
                 .await?);
         }
@@ -860,20 +885,17 @@ impl Database {
                     scope,
                     &filter,
                     Some(identities),
-                    self.history_session_directory(tenant, &filter).await?,
+                    self.history_session_directory(tenant, &filter, Some(identities))
+                        .await?,
                 )
                 .await?);
         }
-        let mut statement = "requested(key_id, session_id) AS (VALUES ".to_owned();
-        for index in 0..identities.len() {
-            if index > 0 {
-                statement.push_str(", ");
-            }
-            write!(statement, "(${}, ${})", index * 2 + 2, index * 2 + 3)
-                .map_err(|_| AppError::internal("session_analytics_session_summaries_1"))?;
-        }
-        statement.push_str(
-            r#"), completed AS (
+        let requested = format!(
+            "requested(key_id, session_id) AS (VALUES {}), ",
+            session_identity_values(identities.len(), 2)
+        );
+        let mut statement = String::from(
+            r#"completed AS (
                    SELECT totals.tenant_id, totals.key_id, totals.session_id,
                           MAX(totals.last_activity_at) AS last_activity_at,
                           CAST(SUM(totals.requests) AS BIGINT) AS requests,
@@ -978,9 +1000,10 @@ impl Database {
                    SELECT * FROM filterable
                )"#,
         );
-        let mut session_query = sqlx::query(sqlx::AssertSqlSafe(session_activity_sql(
+        let mut session_query = sqlx::query(sqlx::AssertSqlSafe(scoped_activity_sql(
             self.backend,
             &statement,
+            Some(&requested),
         )))
         .bind(tenant_id);
         for (key_id, session_id) in identities {

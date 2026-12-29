@@ -21,6 +21,7 @@ declare global {
     };
     sessionReads: unknown[];
     sessionBodyCalls: string[];
+    threadRefresh?: 'unlinked' | 'linked';
     terminalBatches: unknown[];
     requestNavigationMutations?: string[];
   }
@@ -81,15 +82,25 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
         }
         if (url.pathname === '/internal/v1/sessions/resolve') {
           window.sessionReads.push(JSON.parse(String(init?.body)));
+          if (window.threadRefresh === 'unlinked') return Response.json({ thread_usage: [] });
+          const linked = window.threadRefresh === 'linked';
           return Response.json({ thread_usage: [{ key_id: 'fixture-key', explicit_session_id: thread,
-            clusters: 2, observed_requests: 2, requests: 2, input_tokens: 100, output_tokens: 25,
+            clusters: 2, observed_requests: linked ? 3 : 2, requests: linked ? 3 : 2,
+            input_tokens: linked ? 112 : 100, output_tokens: linked ? 29 : 25,
             cached_input_tokens: 30, cache_write_tokens: 5, last_activity_at: 2_000 }] });
         }
         if (url.pathname === '/internal/v1/requests/query' && JSON.parse(String(init?.body)).ast.conditions.length) {
           const query = JSON.parse(String(init?.body));
           if (query.ast.conditions.some((c: { field: string }) => c.field === 'client_session_id')) {
             window.sessionReads.push(query);
+            const pendingId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+            if (window.threadRefresh === 'unlinked') return Response.json({ requests: [{
+              request_id: pendingId, created_at: 2_000,
+              credential_identity: { tenant_external_id: 'fixture-tenant', key_id: 'fixture-key' },
+              session_context: { association: 'unlinked', session_id: null, captured: { thread_id: thread, source: 'header:thread-id' } },
+            }], next_cursor: null });
             return Response.json({ requests: [
+              ...(window.threadRefresh === 'linked' ? [[pendingId, '11111111-1111-4111-8111-111111111111']] : []),
               ['cccccccc-cccc-4ccc-8ccc-cccccccccccc', '11111111-1111-4111-8111-111111111111'],
               ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '22222222-2222-4222-8222-222222222222'],
             ].map(([request_id, session_id]) => ({
@@ -151,8 +162,11 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     const threaded = page.locator('tbody tr').filter({ hasText: 'multi-segment' });
     assert.match(await threaded.locator('.request-session-identity').innerText(), /…56789AbC/);
     await threaded.getByRole('button', { name: '历史正文' }).click();
-    await history.getByText('整个客户端线程已结算词元：125', { exact: true }).waitFor();
+    // Both linked requests are counted and the latest timestamp matches.
+    // Neither proves this thread is complete: pending-link is not in those counts.
+    await history.getByText('线程已确认词元：125', { exact: true }).waitFor();
     await history.getByText('涉及 2 个 MTC 会话 · 已关联 2 笔 · 已统计 2 笔', { exact: true }).waitFor();
+    await history.getByText('未关联请求不计入，关联并结算后更新总量。', { exact: true }).waitFor();
     await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.sessionBodyCalls.at(-1)),
       '/internal/v1/sessions/11111111-1111-4111-8111-111111111111/requests/cccccccc-cccc-4ccc-8ccc-cccccccccccc/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant');
@@ -179,16 +193,39 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
       assert.equal(await cell.locator('button').count(), 0, id);
     }
     const beforePending = await page.evaluate(() => window.sessionBodyCalls.length);
-    const pending = page.locator('[data-request-id="pending-link"] .request-session-cell');
+    const pending = page.locator('[data-request-id="dddddddd-dddd-4ddd-8ddd-dddddddddddd"] .request-session-cell');
     assert.match(await pending.innerText(), /…56789AbC/);
     await pending.getByRole('button', { name: '查看整线程历史' }).click();
-    await history.getByText(/^当前请求待关联/).waitFor();
-    await history.getByText('整个客户端线程已结算词元：125', { exact: true }).waitFor();
+    const openedUnlinked = history.getByText('打开历史时，列表显示该请求尚未关联。 未关联请求不计入，关联并结算后更新总量。', { exact: true });
+    await openedUnlinked.waitFor();
+    await history.getByText('线程已确认词元：125', { exact: true }).waitFor();
+    await history.getByText('涉及 2 个 MTC 会话 · 已关联 2 笔 · 已统计 2 笔', { exact: true }).waitFor();
     await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
-    assert.deepEqual(new Set(await page.evaluate(() => window.sessionReads.slice(2))), new Set([resolve, index]));
+    const pendingReads = await page.evaluate(() => window.sessionReads.slice(2));
+    assert.equal(pendingReads.length, 2, 'one usage and one history read for the unlinked request');
+    assert.deepEqual(new Set(pendingReads), new Set([resolve, index]));
     assert.deepEqual(await page.evaluate(start => window.sessionBodyCalls.slice(start), beforePending), [
       '/internal/v1/sessions/11111111-1111-4111-8111-111111111111/requests/cccccccc-cccc-4ccc-8ccc-cccccccccccc/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant',
     ], 'only a confirmed history turn may supply a body; the pending request is not an origin');
+    await page.evaluate(() => { window.threadRefresh = 'unlinked'; });
+    await history.getByRole('button', { name: '刷新线程', exact: true }).click();
+    await history.getByText('未找到可确认属于此凭据和线程的用量记录。', { exact: true }).waitFor();
+    await history.getByText('此凭据下暂未找到该线程已关联的请求。', { exact: true }).waitFor();
+    assert.equal(await history.getByText(/^线程已确认词元：|^已加载 0 条请求/).count(), 0);
+    assert.equal(await page.evaluate(() => window.sessionBodyCalls.length), beforePending + 1);
+    assert.equal(await page.evaluate(() => window.sessionReads.length), 6);
+    // Only the thread is refreshed. The list still describes the opening snapshot.
+    await page.evaluate(() => { window.threadRefresh = 'linked'; });
+    await history.getByRole('button', { name: '刷新线程', exact: true }).click();
+    await history.getByText('线程已确认词元：141', { exact: true }).waitFor();
+    await history.getByText('涉及 2 个 MTC 会话 · 已关联 3 笔 · 已统计 3 笔', { exact: true }).waitFor();
+    await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
+    assert.equal(await openedUnlinked.isVisible(), true);
+    assert.equal(await history.getByText(/当前请求待关联|完整总量待更新/).count(), 0);
+    assert.deepEqual(await page.evaluate(start => window.sessionBodyCalls.slice(start), beforePending + 1), [
+      '/internal/v1/sessions/11111111-1111-4111-8111-111111111111/requests/dddddddd-dddd-4ddd-8ddd-dddddddddddd/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant',
+    ]);
+    assert.equal(await page.evaluate(() => window.sessionReads.length), 8);
     await history.getByRole('button', { name: '关闭', exact: true }).click();
     await row.locator('.table-action').click();
     await page.waitForFunction(() => window.requestNavigationFixture.detailHeld === true);

@@ -89,7 +89,7 @@ async function verifySelfThread(page: import('playwright').Page) {
   ]);
   await region.getByText(/^Requests listed: 1\./).waitFor();
   await region.getByText('The thread usage query timed out.', { exact: true }).waitFor();
-  assert.equal(await region.getByText(/^Metered tokens for the whole thread:/).count(), 0);
+  assert.equal(await region.getByText(/^Confirmed thread tokens:/).count(), 0);
   await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
   await region.getByText(/^Requests listed: 2\./).waitFor();
   const query = `?explicit_session_id=${threadId}&limit=100`;
@@ -105,7 +105,7 @@ async function verifySelfThread(page: import('playwright').Page) {
   await retryUsage.click();
   await region.getByText('Could not load thread usage.', { exact: true }).waitFor();
   await retryUsage.click();
-  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  await region.getByText('Confirmed thread tokens: 54', { exact: true }).waitFor();
   await region.getByText('2 MTC sessions · Linked: 3 · Counted: 1', { exact: true }).waitFor();
   await region.getByText('Failed requests with unknown usage: 1. Excluded from the total.', { exact: true }).waitFor();
   await region.getByText('Other requests not yet counted: 1.', { exact: true }).waitFor();
@@ -118,14 +118,14 @@ async function verifySelfThread(page: import('playwright').Page) {
   await refreshThread.click();
   await region.getByText('Failed requests with unknown usage: 2. Excluded from the total.', { exact: true }).waitFor();
   await region.getByText('Thread usage is unavailable. This does not mean zero usage.', { exact: true }).waitFor();
-  assert.equal(await region.getByText(/^Metered tokens for the whole thread:/).count(), 0);
+  assert.equal(await region.getByText(/^Confirmed thread tokens:/).count(), 0);
   assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(latest)),
     refreshThread.click(),
   ]);
   await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
-  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
+  await region.getByText('Confirmed thread tokens: 54', { exact: true }).waitFor();
   assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
   assert.equal(await region.getByText(/^History or usage may be incomplete/).count(), 0);
   await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();

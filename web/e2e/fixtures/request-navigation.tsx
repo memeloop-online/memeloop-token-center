@@ -108,7 +108,8 @@ window.requestNavigationFixture = {
         session_context: { ...confirmedContext, session_name: '跨段对话', session_id: '11111111-1111-4111-8111-111111111111',
           captured: { thread_id: '12345678-1234-4123-8123-123456789AbC', source: 'header:thread-id' } } },
       ...['pending-link', 'cache-only', 'unknown-source', 'contradiction'].map(model => ({
-        ...linked, request_id: model, model, session_context: { ...unlinkedContext, captured: {
+        ...linked, request_id: model === 'pending-link' ? 'dddddddd-dddd-4ddd-8ddd-dddddddddddd' : model,
+        model, session_context: { ...unlinkedContext, captured: {
           thread_id: '12345678-1234-4123-8123-123456789AbC',
           source: model === 'cache-only' ? 'body:prompt_cache_key' : model === 'unknown-source' ? null : 'body:metadata.thread_id',
           declared_id: model === 'contradiction' ? 'another-identity' : null,

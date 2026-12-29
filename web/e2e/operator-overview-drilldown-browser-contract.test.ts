@@ -341,7 +341,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     assert.equal(await page.locator('.session-detail select option').last().getAttribute('value'), 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
       'the opening request predates the loaded page, which only has a cache hint');
     await page.locator('.session-detail').getByText('12345678-1234-4123-8123-123456789AbC', { exact: true }).waitFor();
-    const total = page.getByText('Metered tokens for the whole thread: 176', { exact: true });
+    const total = page.getByText('Confirmed thread tokens: 176', { exact: true });
     await total.waitFor();
     await page.getByText('11 MTC sessions · Linked: 12 · Counted: 11', { exact: true }).waitFor();
     await page.getByText(/^Latest counted request created at /).waitFor();
