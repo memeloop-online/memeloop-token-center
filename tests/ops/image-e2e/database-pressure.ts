@@ -115,12 +115,13 @@ export function databasePressure(query: Query) {
       for (const tag of tags) result[tag] = (result[tag] ?? 0) + 1;
       return result;
     };
-    const waiting = locks.filter(tags => tags.length > 0);
-    const firstPeak = waiting.find(tags => tags.length === peak?.lock_waiters);
-    return { samples: locks.length, lock_samples: waiting.length, hidden_activity_samples: hiddenSamples,
+    const waiting = locks.length && !hiddenSamples ? locks.filter(tags => tags.length > 0) : null;
+    const firstPeak = waiting?.find(tags => tags.length === peak?.lock_waiters);
+    return { samples: locks.length, lock_samples: waiting?.length ?? null, hidden_activity_samples: hiddenSamples,
       lock_sample_basis: 'client_snapshots_including_boundaries',
-      lock_sample_fraction: locks.length && !hiddenSamples ? waiting.length / locks.length : null,
-      waiter_samples_by_work_hint_and_lock: counts(waiting.flat()),
+      lock_sample_fraction: waiting ? waiting.length / locks.length : null,
+      waiter_samples_by_work_hint_and_lock: waiting ? counts(waiting.flat()) : null,
+      peak: hiddenSamples ? null : peak ?? null,
       first_lock_peak_by_work_hint_and_lock: firstPeak ? counts(firstPeak) : null };
   }
 
@@ -157,7 +158,8 @@ export function databasePressure(query: Query) {
       if (!start || !phases.includes(checkpoint)) throw new Error('invalid PG pressure checkpoint');
       const { row, load, tags, hidden, at } = await read(boundarySql);
       evidence({ phase: 'wave_pg_pressure', from, checkpoint, ...lockEvidence(), elapsed_ms: Math.round(at - since),
-        begin: numbers(start, gauges), peak, end: load, counters_include_observer: true, counters_may_lag: true,
+        begin: start.hidden ? null : numbers(start, gauges), end: hidden ? null : load,
+        counters_include_observer: true, counters_may_lag: true,
         database_delta: delta(start, row, 'db_reset', database),
         cluster_io_delta: delta(start, row, 'io_reset', io),
         cluster_wal_delta: delta(start, row, 'wal_reset', wal) });
@@ -170,7 +172,7 @@ export function databasePressure(query: Query) {
     },
     failure() {
       // An interrupted psql stream cannot be reused to complete a snapshot.
-      evidence({ phase: 'wave_pg_pressure', from, checkpoint: 'failure', ...lockEvidence(), peak: peak ?? null,
+      evidence({ phase: 'wave_pg_pressure', from, checkpoint: 'failure', ...lockEvidence(),
         database_delta: null, cluster_io_delta: null, cluster_wal_delta: null });
     },
   };
