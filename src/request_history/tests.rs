@@ -250,6 +250,45 @@ async fn request_history_real_services_acceptance_readonly_reader() {
             .revision,
         2
     );
+    // A terminal-only revision already carries a fact. A later receipt can
+    // also be visible before its nonzero replacement fact is projected.
+    let thread = Uuid::new_v4().to_string();
+    let cluster = Uuid::new_v4();
+    snapshot.identity.request_id = Uuid::new_v4();
+    for (revision, state, completed, input, projected, count) in [
+        (1, "unknown", None, 0, 0, 0),
+        (2, "pending", None, 0, 0, 0),
+        (3, "applied", Some(2), 5, 0, 0),
+        (4, "applied", Some(2), 5, 5, 1),
+        (5, "applied", Some(2), 0, 0, 1),
+    ] {
+        snapshot.revision = revision;
+        snapshot.payload = Some(json!({
+            "session_context":{"session_id":cluster}, "input_tokens":input,
+            "completed_at":completed, "operational_terminal":{"financial_state":state},
+        }));
+        snapshot.read_model = json!({
+            "structure":{"session_id":thread},
+            "fact":{"settled_fact":true, "input_tokens":projected, "output_tokens":0, "cost_micros":0}
+        });
+        writer
+            .append(std::slice::from_ref(&snapshot))
+            .await
+            .unwrap();
+        let rows = reader
+            .thread_usage(
+                snapshot.identity.tenant_id,
+                Some(snapshot.identity.key_id),
+                &[&thread],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].observed_requests, 1);
+        assert_eq!(rows[0].requests, count);
+        assert_eq!(rows[0].input_tokens, projected);
+        assert_eq!(rows[0].last_activity_at, (count == 1).then_some(1));
+    }
     admin(format!("DROP USER {user}")).await;
 }
 

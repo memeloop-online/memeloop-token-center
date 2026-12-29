@@ -88,14 +88,14 @@ struct RequestRecordLocator {
 
 #[derive(Clone, Copy)]
 enum RequestListScope<'a> {
-    Key(Uuid),
+    Key(Uuid, Option<Uuid>),
     Tenant(&'a str),
     Global,
 }
 
 impl RequestListScope<'_> {
     fn includes_operator_identity(self) -> bool {
-        !matches!(self, Self::Key(_))
+        !matches!(self, Self::Key(..))
     }
 }
 
@@ -564,13 +564,24 @@ impl Database {
         key_id: Uuid,
         filter: RequestListFilter,
     ) -> Result<Vec<RequestView>, AppError> {
+        self.list_key_requests_filtered(key_id, None, filter).await
+    }
+
+    pub(crate) async fn list_key_requests_filtered(
+        &self,
+        key_id: Uuid,
+        tenant_id: Option<Uuid>,
+        filter: RequestListFilter,
+    ) -> Result<Vec<RequestView>, AppError> {
         validate_request_filter(&filter)?;
         if let Some(client) = self.history_reader().await? {
-            return self
-                .history_request_list(&client, self.history_key_scope(key_id).await?, &filter)
-                .await;
+            let scope = match tenant_id {
+                Some(tenant_id) => crate::request_history::HistoryScope::Key { tenant_id, key_id },
+                None => self.history_key_scope(key_id).await?,
+            };
+            return self.history_request_list(&client, scope, &filter).await;
         }
-        let query = build_request_list_query(RequestListScope::Key(key_id), &filter);
+        let query = build_request_list_query(RequestListScope::Key(key_id, tenant_id), &filter);
         self.fetch_request_list(query).await
     }
 
@@ -1361,7 +1372,7 @@ fn build_request_list_query_with_partition(
     push_identity_columns(&mut query, scope, "r");
     // A full native page establishes an inclusive lower bound for both
     // other sources. Keep all timestamp ties for the final ID ordering.
-    let recent_projection = (matches!(scope, RequestListScope::Key(_))
+    let recent_projection = (!scope.includes_operator_identity()
         && identity.is_none()
         && filter.from_created_at.is_none()
         && archive_branch_can_match(filter))
@@ -1553,7 +1564,7 @@ fn push_identity_filter_joins(
     // every historical request through identity, observation and spool joins first.
     push_operator_identity_joins(
         query,
-        RequestListScope::Key(Uuid::nil()),
+        RequestListScope::Key(Uuid::nil(), None),
         source_alias,
         filter,
     );
@@ -1597,11 +1608,17 @@ fn push_list_scope_filter(
     source_alias: &str,
 ) {
     match scope {
-        RequestListScope::Key(key_id) => {
+        RequestListScope::Key(key_id, tenant_id) => {
             query.push(" AND ");
             query.push(source_alias);
             query.push(".key_id = ");
             query.bind_text(key_id.to_string());
+            if let Some(tenant_id) = tenant_id {
+                query.push(" AND ");
+                query.push(source_alias);
+                query.push(".tenant_id = ");
+                query.bind_text(tenant_id.to_string());
+            }
         }
         RequestListScope::Tenant(tenant_external_id) => {
             query.push(" AND ");
@@ -1625,7 +1642,7 @@ fn push_request_record_filters(
     query.push(" AND r.created_at <= ");
     query.bind_i64(filter.to_created_at.unwrap_or(i64::MAX));
     push_keyset_cursor(query, "r", filter);
-    if !matches!(scope, RequestListScope::Key(_))
+    if scope.includes_operator_identity()
         && let Some(key_id) = filter.key_id
     {
         query.push(" AND r.key_id = ");
@@ -1690,7 +1707,7 @@ fn push_generation_job_filters(
     query.push(" AND g.created_at <= ");
     query.bind_i64(filter.to_created_at.unwrap_or(i64::MAX));
     push_keyset_cursor(query, "g", filter);
-    if !matches!(scope, RequestListScope::Key(_))
+    if scope.includes_operator_identity()
         && let Some(key_id) = filter.key_id
     {
         query.push(" AND g.key_id = ");
@@ -1753,7 +1770,7 @@ fn push_archive_request_filters(
     query.push(" AND u.source_started_at <= ");
     query.bind_i64(filter.to_created_at.unwrap_or(i64::MAX));
     push_archive_keyset_cursor(query, filter);
-    if !matches!(scope, RequestListScope::Key(_))
+    if scope.includes_operator_identity()
         && let Some(key_id) = filter.key_id
     {
         query.push(" AND u.key_id = ");

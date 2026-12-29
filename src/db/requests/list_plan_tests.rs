@@ -30,7 +30,7 @@ async fn postgres_operator_page_bounds_history_before_display_joins() {
     for scope in [
         RequestListScope::Global,
         RequestListScope::Tenant("default"),
-        RequestListScope::Key(Uuid::nil()),
+        RequestListScope::Key(Uuid::nil(), None),
     ] {
         let query = build_request_list_query(
             scope,
