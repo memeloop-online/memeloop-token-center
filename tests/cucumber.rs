@@ -304,19 +304,21 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     // precede the finished event. Verify durable completed references through
     // the authorized detail API rather than depending on event arrival order.
     let mut completed_reads = 0;
+    let mut phase = "starting";
     let mut pending = request_ids.to_vec();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         // During fault recovery a detail probe itself reads both object roots.
         // Observe their PUTs within the same deadline before checking the API.
         if let Some(recovery) = &world.recovery {
             for &id in request_ids {
-                recovery.proxy.wait_for_raw_puts(id).await;
+                recovery.proxy.wait_for_raw_puts(id, &mut phase).await;
             }
         }
         let mut delay = Duration::from_millis(10);
         while !pending.is_empty() {
             let mut remaining = Vec::new();
             for request_id in &pending {
+                phase = "detail request";
                 let response = world
                     .client
                     .get(format!(
@@ -328,6 +330,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
                     .await
                     .expect("proxy archive detail");
                 assert_eq!(response.status(), StatusCode::OK);
+                phase = "detail body";
                 let detail: Value = response.json().await.expect("proxy archive detail JSON");
                 completed_reads += 1;
                 if detail["archive_complete"] != true {
@@ -336,6 +339,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
             }
             pending = remaining;
             if !pending.is_empty() {
+                phase = "incomplete detail";
                 pause_archive_poll(&mut delay).await;
             }
         }
@@ -343,7 +347,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     .await;
     assert!(
         result.is_ok(),
-        "proxy originals reached durable completed references: pending={pending:?}, completed detail reads={completed_reads}, worker finished={}",
+        "proxy originals reached durable completed references: pending={pending:?}, phase={phase}, completed detail reads={completed_reads}, worker finished={}",
         world
             .worker_task
             .as_ref()
