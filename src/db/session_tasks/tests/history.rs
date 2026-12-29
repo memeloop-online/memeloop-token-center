@@ -153,6 +153,34 @@ async fn session_tasks_history_real_services_acceptance() {
     for timestamp in [1_772_944_200_000, 1_772_947_800_000, 1_773_030_600_000] {
         root_requests.push(native(db, &owner, Some(&root), timestamp, "USD").await);
     }
+    // Pair the title observation with the first request, then attach only
+    // metadata to the others. No request body is needed for settled usage.
+    sqlx::query(
+        "UPDATE conversation_observations SET request_id=$3 WHERE key_id=$1 AND cluster_id=$2",
+    )
+    .bind(owner.key_id.to_string())
+    .bind(root.session_id.to_string())
+    .bind(root_requests[0].to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_observations
+         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version)
+         SELECT id,conversation_cluster_id,id,key_id,$3,'{\"context_prefix_v1\":null,\"atom_count\":0}',created_at,2
+         FROM request_records WHERE key_id=$1 AND conversation_cluster_id=$2 AND id<>$4",
+    )
+    .bind(owner.key_id.to_string()).bind(root.session_id.to_string()).bind(thread.to_string())
+    .bind(root_requests[0].to_string())
+    .execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "UPDATE conversation_key_clusters SET request_count=3 WHERE key_id=$1 AND cluster_id=$2",
+    )
+    .bind(owner.key_id.to_string())
+    .bind(root.session_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
     native(db, &sibling_owner, Some(&child), 1_773_027_000_000, "EUR").await;
     native(db, &owner, Some(&unrelated), 1_773_027_000_000, "USD").await;
     native(db, &owner, None, 1_773_027_000_000, "USD").await;
@@ -168,6 +196,24 @@ async fn session_tasks_history_real_services_acceptance() {
         .bind(sibling_owner.principal_id.to_string()).bind(child.session_id.to_string())
         .bind(1_773_030_600_000_i64).execute(&db.pool).await.unwrap();
     let app = crate::api::router(state.clone());
+    let thread_usage = async || {
+        let (status, result) = post(
+            &app,
+            "/internal/v1/sessions/resolve",
+            &state.config.service_token,
+            json!({"tenant_external_id":tenant,"explicit_session_ids":[thread],"key_id":owner.key_id,"usage_only":true}),
+        ).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result
+    };
+    let settled = thread_usage().await;
+    assert_eq!(settled["thread_usage"][0]["observed_requests"], 3);
+    assert_eq!(
+        settled["thread_usage"][0]["last_activity_at"],
+        1_773_030_600_000_i64
+    );
+    assert_eq!(settled["thread_usage"][0]["requests"], 3);
+    assert_eq!(settled["thread_usage"][0]["input_tokens"], 30);
     let mut cases = Vec::new();
     for (scope, identities, include_subtrees) in [
         ("session", vec![root.clone()], false),
@@ -281,6 +327,7 @@ async fn session_tasks_history_real_services_acceptance() {
         json!(root.session_id)
     );
     assert_ne!(root.session_id, thread);
+    assert_eq!(thread_usage().await, settled);
     let self_request = json!({"identities":[root],"scope":"subtree"});
     let (status, own) = post(&app, "/self/v1/sessions/analyze", &token, self_request).await;
     assert_eq!(status, StatusCode::OK, "{own}");
@@ -329,6 +376,7 @@ async fn session_tasks_history_real_services_acceptance() {
         frozen, cases[0].1,
         "selected history reader must not fall back to CNPG facts"
     );
+    assert_eq!(thread_usage().await, settled);
     crate::request_history::migration::drain(db, &client, 2)
         .await
         .unwrap();
@@ -341,6 +389,10 @@ async fn session_tasks_history_real_services_acceptance() {
     .await;
     assert_eq!(status, StatusCode::OK, "{corrected}");
     assert_eq!(corrected["totals"]["input_tokens"], 10019);
+    assert_eq!(
+        thread_usage().await["thread_usage"][0]["input_tokens"],
+        10019
+    );
     db.close().await;
     drop(app);
     fixture.cleanup().await;

@@ -7,6 +7,28 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+#[derive(serde::Deserialize, Serialize)]
+pub(crate) struct ThreadUsage {
+    pub explicit_session_id: String,
+    pub key_id: Uuid,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub clusters: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub observed_requests: i64,
+    #[serde(deserialize_with = "super::clickhouse::nullable_integer")]
+    pub last_activity_at: Option<i64>,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub requests: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub input_tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub output_tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub cached_input_tokens: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub cache_write_tokens: i64,
+}
+
 #[derive(Default, Serialize)]
 struct TaskUsage {
     requests: i64,
@@ -42,6 +64,52 @@ impl TaskUsage {
 }
 
 impl ClickHouse {
+    pub(crate) async fn thread_usage(
+        &self,
+        tenant: Uuid,
+        key: Option<Uuid>,
+        threads: &[&String],
+    ) -> Result<Vec<ThreadUsage>, HistoryError> {
+        let mut sql = HistoryQuery {
+            scope: key.map_or(HistoryScope::Tenant(tenant), |key_id| HistoryScope::Key {
+                tenant_id: tenant,
+                key_id,
+            }),
+            from_created_at: None,
+            to_created_at: None,
+            cursor: None,
+            limit: 500,
+            predicates: vec![],
+        }
+        .latest()?;
+        let ids = threads
+            .iter()
+            .map(|id| sql.bind(id, "String"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Filter mutable membership after FINAL. Count only settled native
+        // facts, not their event copies, archive diagnostics or payload costs.
+        sql.sql = format!(
+            "SELECT explicit_session_id, key_id, uniqExact(session_id) AS clusters,
+                    count() AS observed_requests,
+                    if(countIf(settled)=0,NULL,maxIf(created_at,settled)) AS last_activity_at,
+                    countIf(settled) AS requests,
+                    sumIf(JSONExtractInt(fact,'input_tokens'),settled) AS input_tokens,
+                    sumIf(JSONExtractInt(fact,'output_tokens'),settled) AS output_tokens,
+                    sumIf(JSONExtractInt(fact,'cached_input_tokens'),settled) AS cached_input_tokens,
+                    sumIf(JSONExtractInt(fact,'cache_write_tokens'),settled) AS cache_write_tokens
+             FROM (
+                 SELECT key_id, session_id, created_at, JSONExtractString(snapshot,'read_model','structure','session_id') AS explicit_session_id,
+                        JSONExtractRaw(snapshot,'read_model','fact') AS fact,
+                        source='native' AND JSONExtractBool(fact,'settled_fact') AS settled
+                 FROM ({}) WHERE source IN ('native','archive') AND session_id IS NOT NULL
+             ) WHERE explicit_session_id IN ({ids})
+             GROUP BY explicit_session_id, key_id ORDER BY explicit_session_id, key_id FORMAT JSONEachRow",
+            sql.sql
+        );
+        self.rows(sql).await
+    }
+
     /// Input is the exact, already-authorized union produced by PR699. Empty
     /// selection stays empty. There is no credential-wide unlinked fallback.
     pub async fn session_task_activity(

@@ -159,6 +159,7 @@ impl Database {
         tenant: Uuid,
         key: Option<Uuid>,
         threads: &[String],
+        usage_only: bool,
     ) -> Result<Value, AppError> {
         if threads.is_empty()
             || threads
@@ -175,14 +176,29 @@ impl Database {
             .into_iter()
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
+        let mut usage = Vec::new();
+        let history = if usage_only {
+            self.history_reader().await?
+        } else {
+            None
+        };
         for batch in threads.chunks(100) {
+            if let Some(client) = &history {
+                usage.extend(client.thread_usage(tenant, key, batch).await?);
+                continue;
+            }
             let placeholders = (0..batch.len())
                 .map(|index| format!("${}", index + 3))
                 .collect::<Vec<_>>()
                 .join(",");
-            let statement = format!(
-                "WITH matched AS (SELECT DISTINCT o.key_id,o.cluster_id,o.explicit_session_id FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id JOIN conversation_key_clusters p ON p.key_id=o.key_id AND p.cluster_id=o.cluster_id WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.explicit_session_id IN ({placeholders})) SELECT m.*,t.title,t.title_source,t.revision,(SELECT o.session_name FROM conversation_observations o WHERE o.key_id=m.key_id AND o.cluster_id=m.cluster_id AND o.session_name IS NOT NULL AND TRIM(o.session_name)<>'' ORDER BY o.created_at DESC,o.id DESC LIMIT 1) AS observed_title FROM matched m LEFT JOIN session_generated_titles t ON t.tenant_id=$1 AND t.key_id=m.key_id AND t.session_id=m.cluster_id ORDER BY m.key_id,m.cluster_id,m.explicit_session_id"
-            );
+            let statement = if usage_only {
+                // Only numbered placeholders enter the SQL; client IDs stay bound.
+                include_str!("session_tasks/thread_usage.sql").replace("__threads__", &placeholders)
+            } else {
+                format!(
+                    "WITH matched AS (SELECT DISTINCT o.key_id,o.cluster_id,o.explicit_session_id FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id JOIN conversation_key_clusters p ON p.key_id=o.key_id AND p.cluster_id=o.cluster_id WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.explicit_session_id IN ({placeholders})) SELECT m.*,t.title,t.title_source,t.revision,(SELECT o.session_name FROM conversation_observations o WHERE o.key_id=m.key_id AND o.cluster_id=m.cluster_id AND o.session_name IS NOT NULL AND TRIM(o.session_name)<>'' ORDER BY o.created_at DESC,o.id DESC LIMIT 1) AS observed_title FROM matched m LEFT JOIN session_generated_titles t ON t.tenant_id=$1 AND t.key_id=m.key_id AND t.session_id=m.cluster_id ORDER BY m.key_id,m.cluster_id,m.explicit_session_id"
+                )
+            };
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(tenant.to_string())
                 .bind(key.map(|id| id.to_string()).unwrap_or_default());
@@ -190,6 +206,23 @@ impl Database {
                 query = query.bind(thread.as_str());
             }
             rows.extend(query.fetch_all(&self.pool).await?);
+        }
+        if usage_only {
+            for row in rows {
+                usage.push(crate::request_history::ThreadUsage {
+                    explicit_session_id: row.try_get("explicit_session_id")?,
+                    key_id: parse_uuid(row.try_get("key_id")?)?,
+                    clusters: row.try_get("clusters")?,
+                    observed_requests: row.try_get("observed_requests")?,
+                    last_activity_at: row.try_get("last_activity_at")?,
+                    requests: row.try_get("requests")?,
+                    input_tokens: row.try_get("input_tokens")?,
+                    output_tokens: row.try_get("output_tokens")?,
+                    cached_input_tokens: row.try_get("cached_input_tokens")?,
+                    cache_write_tokens: row.try_get("cache_write_tokens")?,
+                });
+            }
+            return Ok(json!({"sessions": [], "thread_usage": usage}));
         }
         let mut sessions = Vec::with_capacity(rows.len());
         for row in rows {

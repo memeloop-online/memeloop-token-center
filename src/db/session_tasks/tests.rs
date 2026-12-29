@@ -34,6 +34,94 @@ async fn fact(db: &Database, tenant: Uuid, identity: &SessionIdentity, created_a
 }
 
 #[tokio::test]
+async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache() {
+    let db = Database::connect_with_max("sqlite::memory:", 1)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let owner = key(&db, "thread-usage").await;
+    let sibling = key(&db, "thread-usage").await;
+    let foreign = key(&db, "foreign-thread-usage").await;
+    let thread = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let pure = session(&db, &owner, thread).await;
+    let mixed = session(&db, &owner, other).await;
+    session(&db, &sibling, thread).await;
+    session(&db, &foreign, thread).await;
+    // The cluster's representative ID belongs to another thread. The target
+    // has only metadata and a settled fact, with no body or request record.
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_observations
+         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version)
+         VALUES ($1,$2,$3,$4,$5,'{\"context_prefix_v1\":null,\"atom_count\":0}',2,2)",
+    )
+    .bind(Uuid::now_v7().to_string()).bind(mixed.session_id.to_string())
+    .bind(Uuid::now_v7().to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
+    .execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "UPDATE conversation_key_clusters SET request_count=2 WHERE key_id=$1 AND cluster_id=$2",
+    )
+    .bind(owner.key_id.to_string())
+    .bind(mixed.session_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,session_id,created_at,model,protocol,status_class,
+            error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,currency,cost_micros)
+         SELECT request_id,$1,key_id,cluster_id,created_at*8640000000,'model','openai','success','','','',17,
+            CASE WHEN explicit_session_id=$3 THEN 2435000000 ELSE 999 END,20,6,2,'USD',7
+         FROM conversation_observations WHERE key_id=$2",
+    )
+    .bind(owner.tenant_id.to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
+    .execute(&mut *tx).await.unwrap();
+    for id in [pure.session_id, mixed.session_id] {
+        crate::db::session_rollup::rebuild_request_session_rollup_in_transaction(
+            &mut tx,
+            &owner.tenant_id.to_string(),
+            &owner.key_id.to_string(),
+            &id.to_string(),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let ids = [thread.to_string(), thread.to_string()];
+    let all = db
+        .resolve_session_threads(owner.tenant_id, None, &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(all["thread_usage"].as_array().unwrap().len(), 2);
+    let pending = all["thread_usage"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key_id"] == json!(sibling.key_id))
+        .unwrap();
+    assert_eq!(pending["observed_requests"], 1);
+    assert_eq!(pending["requests"], 0);
+    assert_eq!(pending["last_activity_at"], Value::Null);
+    let result = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        result,
+        json!({"sessions":[],"thread_usage":[{
+            "key_id":owner.key_id,"explicit_session_id":thread,"clusters":2,"requests":2,
+            "observed_requests":2,"last_activity_at":17_280_000_000_i64,
+            "input_tokens":4_870_000_000_i64,"output_tokens":40,"cached_input_tokens":12,"cache_write_tokens":4
+        }]})
+    );
+    let hidden = db
+        .resolve_session_threads(owner.tenant_id, Some(foreign.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(hidden["thread_usage"], json!([]));
+}
+
+#[tokio::test]
 async fn exact_identity_name_cas_and_manual_priority() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::connect(&format!(
@@ -47,7 +135,7 @@ async fn exact_identity_name_cas_and_manual_priority() {
     let thread = Uuid::now_v7();
     let identity = session(&db, &key, thread).await;
     let resolved = db
-        .resolve_session_threads(key.tenant_id, None, &[thread.to_string()])
+        .resolve_session_threads(key.tenant_id, None, &[thread.to_string()], false)
         .await
         .unwrap();
     assert_eq!(
@@ -150,7 +238,7 @@ async fn exact_identity_name_cas_and_manual_priority() {
         0
     );
     assert_eq!(
-        db.resolve_session_threads(Uuid::now_v7(), None, &[thread.to_string()])
+        db.resolve_session_threads(Uuid::now_v7(), None, &[thread.to_string()], false)
             .await
             .unwrap()["sessions"],
         json!([])
@@ -310,7 +398,7 @@ async fn metadata_batches_exceed_one_hundred_and_retain_unresolved_parents() {
         threads.push(thread.to_string());
     }
     let resolved = db
-        .resolve_session_threads(owner.tenant_id, None, &threads)
+        .resolve_session_threads(owner.tenant_id, None, &threads, false)
         .await
         .unwrap();
     assert_eq!(resolved["sessions"].as_array().unwrap().len(), 101);
