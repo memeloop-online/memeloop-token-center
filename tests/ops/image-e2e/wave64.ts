@@ -137,6 +137,29 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
   evidence({ phase: 'pgss_since_warmup', checkpoint, top });
 }
 
+// The guarded join can change queryid or fall below the original top 15.
+// Aggregate both call sites by their common lock shape, after all wave checks.
+async function membershipProfile(pg: ReturnType<typeof observer>, side: string) {
+  assert(side === 'a' || side === 'b');
+  const [row] = await pg.query(`SELECT json_build_object(
+      'fingerprints',count(DISTINCT queryid),'calls',sum(calls),'plans',sum(plans),
+      'total_plan_ms',sum(total_plan_time),'total_exec_ms',sum(total_exec_time),
+      'guarded_calls',sum(CASE WHEN query LIKE '%r.created_at=$3 AND r.created_at >= % AND r.created_at <= %'
+        THEN calls ELSE 0 END))
+    FROM public.pg_stat_statements(true)
+    WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+      AND toplevel AND queryid IS NOT NULL AND calls>0
+      AND query LIKE '%FROM conversation_projection_outbox p%JOIN conversation_observations o%'
+      AND query LIKE '%JOIN conversation_unresolved_explicit_parents u%JOIN terminal_projection_outbox t%'
+      AND query LIKE '%JOIN request_records r%FOR UPDATE OF p,r,t%';`);
+  const keys = ['fingerprints', 'calls', 'plans', 'total_plan_ms', 'total_exec_ms', 'guarded_calls'];
+  assert(row && keys.every(key => Number.isFinite(row[key]) && row[key] >= 0) && row.calls > 0,
+    'missing membership profile');
+  evidence({ phase: 'pgss_membership', checkpoint: 'rechecked', side,
+    ...Object.fromEntries(keys.map(key => [key, row[key]])) });
+  assert.equal(row.guarded_calls, side === 'a' ? 0 : row.calls);
+}
+
 // Host cgroup v2 counters cover all processes in each fixture container.
 function resources() {
   const names = ['service', 'postgres', 'history', 'rustfs'];
@@ -394,6 +417,7 @@ export async function run64(waveSql: (ids: string[]) => string,
         during_background: atProjection - delivered });
       assert(delivered > 0 && atProjection > delivered, 'missing live reads during delivery or projection');
     }
+    if (profile && process.env.IMAGE_PGSS_SIDE) await membershipProfile(pg, process.env.IMAGE_PGSS_SIDE);
   } catch (error) {
     pressure.failure();
     // Even a non-200 or truncated stream can already own a durable receipt.
