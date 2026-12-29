@@ -56,7 +56,7 @@ runs:
         chmod 0755 memeloop-token-center
         echo "MTC_RELEASE_GATEWAY_BINARY=$PWD/memeloop-token-center" >> "$GITHUB_ENV"
     - shell: bash
-      if: runner.environment == 'self-hosted' && steps.gateway.outcome == 'success'
+      if: runner.environment == 'self-hosted' && steps.gateway.outcome == 'success' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
       continue-on-error: true
       env:
         XZ_SHA256: ${{ inputs.compressed-sha256 }}
