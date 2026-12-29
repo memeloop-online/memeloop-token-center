@@ -5218,9 +5218,14 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
         .await
         .unwrap();
     assert!(
-        !independent_body::try_lock_membership(&mut identity, fixture.request_id, None, at)
-            .await
-            .unwrap()
+        !independent_body::try_lock_membership(
+            &mut identity,
+            fixture.request_id,
+            independent_body::Membership::Identity,
+            at
+        )
+        .await
+        .unwrap()
     );
     sqlx::query("UPDATE terminal_projection_outbox SET projected_at=$2 WHERE request_id=$1")
         .bind(&request)
@@ -5231,9 +5236,14 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
     // Flip the low bit to stay within the same UTC day even at midnight.
     for (time, expected) in [(at ^ 1, false), (at, true)] {
         assert_eq!(
-            independent_body::try_lock_membership(&mut identity, fixture.request_id, None, time)
-                .await
-                .unwrap(),
+            independent_body::try_lock_membership(
+                &mut identity,
+                fixture.request_id,
+                independent_body::Membership::Identity,
+                time
+            )
+            .await
+            .unwrap(),
             expected
         );
     }
@@ -5249,7 +5259,7 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
         !independent_body::try_lock_membership(
             &mut identity,
             fixture.request_id,
-            None,
+            independent_body::Membership::Identity,
             at + 86_400_000
         )
         .await

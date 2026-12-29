@@ -307,18 +307,20 @@ async fn unprojected_thread(
     )
     .await
     .unwrap();
-    // native() writes the fact inline. Supply the worker's matching, already
-    // projected terminal so the normal identity publisher can move that fact.
+    // native() writes the fact inline. Match the facts-first worker receipt:
+    // account and statistics committed, ordered notification still pending.
     let session: String = sqlx::query_scalar(
         "INSERT INTO terminal_projection_outbox
          (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,model,protocol,
           status_code,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,
-          cached_input_tokens,cache_write_tokens,generation_units,billing_unit,service_tier,currency,
-          cost_micros,usage_basis,session_id,response_object,account_projected_at,projected_at,statistics_outcome)
+          cached_input_tokens,cache_write_tokens,cache_known_read_tokens,cache_known_input_tokens,
+          generation_units,billing_unit,service_tier,currency,
+          cost_micros,usage_basis,session_id,response_object,account_projected_at,statistics_outcome)
          SELECT r.id,r.reservation_id,r.tenant_id,r.key_id,$2,r.created_at,r.completed_at,r.model,r.protocol,
                 r.status_code,f.error_code,f.upstream_account_id,f.model_route_id,f.duration_ms,f.input_tokens,
-                f.output_tokens,f.cached_input_tokens,f.cache_write_tokens,0,'',f.service_tier,f.currency,
-                f.cost_micros,'provider_reported',f.session_id,r.response_object,r.completed_at,r.completed_at,'applied'
+                f.output_tokens,f.cached_input_tokens,f.cache_write_tokens,f.cache_known_read_tokens,
+                f.cache_known_input_tokens,f.generation_units,f.billing_unit,f.service_tier,f.currency,
+                f.cost_micros,'provider_reported',f.session_id,r.response_object,r.completed_at,'applied'
          FROM request_records r JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id
               AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
          WHERE r.id=$1 AND r.created_at=$3 AND r.conversation_cluster_id IS NULL RETURNING session_id",
@@ -392,6 +394,40 @@ async fn session_tasks_history_real_services_acceptance() {
             unprojected_thread(db, &owner, other_thread, later + 1).await,
         ),
     ];
+    // A UUID from a compatibility header is not a thread. A mismatched
+    // receipt is not an acknowledged fact, even when its flags look ready.
+    let first = pending[0].1.to_string();
+    let second = pending[1].1.to_string();
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=replace(hints_json,'header:thread-id','compatibility_session_header') WHERE request_id=$1")
+        .bind(&first).execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "UPDATE terminal_projection_outbox SET input_tokens=input_tokens+1 WHERE request_id=$1",
+    )
+    .bind(&second)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.update_declared_conversation_identity_pages(None, None, 2)
+        .await
+        .unwrap();
+    let untouched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_observations WHERE request_id IN ($1,$2)",
+    )
+    .bind(&first)
+    .bind(&second)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(untouched, 0);
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=replace(hints_json,'compatibility_session_header','header:thread-id') WHERE request_id=$1")
+        .bind(&first).execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "UPDATE terminal_projection_outbox SET input_tokens=input_tokens-1 WHERE request_id=$1",
+    )
+    .bind(&second)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     db.history_start().await.unwrap();
     let mut root_requests = Vec::new();
     for timestamp in [1_772_944_200_000, 1_772_947_800_000, 1_773_030_600_000] {
@@ -727,6 +763,27 @@ async fn session_tasks_history_real_services_acceptance() {
     db.update_declared_conversation_identity_pages(None, None, 2)
         .await
         .unwrap();
+    let moved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox t
+         JOIN request_stats_facts f ON f.request_id=t.request_id AND f.session_id=t.session_id
+         JOIN conversation_observations o ON o.request_id=t.request_id AND o.cluster_id=f.session_id
+         JOIN conversation_projection_outbox c ON c.request_id=t.request_id
+         WHERE t.request_id IN ($1,$2) AND t.projected_at IS NULL AND c.projected_at IS NULL
+           AND t.statistics_outcome='applied' AND o.leaf_node_hash IS NULL",
+    )
+    .bind(&first)
+    .bind(&second)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        moved, 2,
+        "identity must not acknowledge notification or body"
+    );
+    assert_eq!(
+        thread_usage().await["thread_usage"][0]["input_tokens"],
+        10019
+    );
     crate::request_history::migration::drain(db, &client, 2)
         .await
         .unwrap();
@@ -745,6 +802,31 @@ async fn session_tasks_history_real_services_acceptance() {
         assert_eq!(row["output_tokens"], count * 20);
         assert_eq!(row["last_activity_at"], last);
     }
+    // The original notification writer must still accept both receipts.
+    // Revisit the same page after ACK; neither history nor usage may double.
+    let publisher = Uuid::now_v7();
+    let claims = db
+        .claim_terminal_stats_write_tasks(publisher, 8)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 2);
+    for request in claims {
+        assert!(pending.iter().any(|(_, id)| *id == request));
+        assert!(
+            db.write_claimed_terminal_stats_task(publisher, request)
+                .await
+                .unwrap()
+        );
+    }
+    db.update_declared_conversation_identity_pages(None, None, 2)
+        .await
+        .unwrap();
+    crate::request_history::migration::drain(db, &client, 2)
+        .await
+        .unwrap();
+    assert_eq!(both_threads().await, linked);
+    db.history_switch(false).await.unwrap();
+    assert_eq!(both_threads().await, linked);
     state.observation_db.close().await;
     db.close().await;
     drop(app);
