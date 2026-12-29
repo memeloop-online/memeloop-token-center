@@ -163,6 +163,8 @@ pub enum AppError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("conflict: session dialogue is still being prepared")]
+    SessionDialoguePending,
     #[error("transport proxy configuration conflict: {0}")]
     ProxyGroupConflict(&'static str),
     #[error("invalid request: {0}")]
@@ -240,6 +242,7 @@ impl AppError {
             Self::LimitExceeded { .. } => "limit_exceeded",
             Self::NotFound => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::SessionDialoguePending => "session_dialogue_pending",
             Self::ProxyGroupConflict(code) => code,
             Self::BadRequest(_) | Self::CandidateIncompatible { .. } => "invalid_request",
             Self::CompactionProducerUnavailable => "compaction_producer_unavailable",
@@ -366,7 +369,9 @@ impl IntoResponse for AppError {
                 ErrorFacts::new().stage(reason.as_str()),
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", ErrorFacts::new()),
-            Self::Conflict(_) => (StatusCode::CONFLICT, "conflict", ErrorFacts::new()),
+            Self::Conflict(_) | Self::SessionDialoguePending => {
+                (StatusCode::CONFLICT, "conflict", ErrorFacts::new())
+            }
             Self::ProxyGroupConflict(group_code) => {
                 (StatusCode::CONFLICT, *group_code, ErrorFacts::new())
             }
@@ -444,6 +449,23 @@ impl IntoResponse for AppError {
             _ => {}
         }
         let mut response = match &self {
+            // Only an authorized observation with a pending body projection
+            // may advertise a retry. Missing/corrupt prefix nodes stay errors.
+            Self::SessionDialoguePending => (
+                status,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::RETRY_AFTER, "1"),
+                ],
+                Json(json!({"error": {
+                    "code": code,
+                    "message": "会话正文正在生成，请稍后重试。",
+                    "message_en": self.to_string(),
+                    "reason": self.diagnostic_category(),
+                    "retryable": true,
+                }})),
+            )
+                .into_response(),
             Self::LimitExceeded { reason, .. } => (
                 status,
                 Json(json!({"error": {
@@ -1885,6 +1907,19 @@ mod tests {
             assert_eq!(category, expected);
             assert!(!category.contains(CANARY));
         }
+    }
+
+    #[tokio::test]
+    async fn session_dialogue_pending_is_not_inferred_from_conflict_text() {
+        let response =
+            AppError::Conflict("session dialogue is still being prepared".into()).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "conflict");
+        assert!(body["error"].get("reason").is_none());
+        assert!(body["error"].get("retryable").is_none());
     }
 
     #[tokio::test]
