@@ -62,6 +62,58 @@ mod retention_tests;
 #[path = "qualified_source_tests.rs"]
 mod qualified_source_tests;
 
+async fn postgres_recent_claim_passes_a_gated_head(fixture: &Fixture) {
+    let db = &fixture.state.db;
+    // Same observation time throughout: only the request ID can break ties.
+    let id = |n: u128| Uuid::from_u128(0x1000 + n);
+    for n in 0..=10 {
+        seed_identity_page_task(fixture, id(n), None, n != 10).await;
+    }
+    let claim = async |turn| {
+        let batch = db
+            .claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn)
+            .await
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        batch[0].request_id
+    };
+    // Spend just one candidate on the blocked head, then lend to FIFO.
+    // Next recent turn must reach the ready neighbour, not borrow again.
+    assert_eq!(claim(1).await, id(0));
+    assert_eq!(claim(1).await, id(9));
+    assert_eq!(claim(0).await, id(1));
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=1 WHERE request_id=$1")
+        .bind(id(10).to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Count only visits to this lane. The first revisit spends its entire
+    // window on 11 and lends to FIFO; it cannot also scan down to 10.
+    assert_eq!(claim(1).await, id(8));
+    assert_eq!(claim(1).await, id(7));
+    seed_identity_page_task(fixture, id(11), None, false).await;
+    assert_eq!(claim(1).await, id(2));
+    // The sweep below 10 keeps progressing. Despite a new gated head on
+    // every turn, the second revisit must resume below 11, not lend to 3.
+    for (arrival, expected) in [(12, 6), (13, 5), (14, 4), (15, 10)] {
+        seed_identity_page_task(fixture, id(arrival), None, false).await;
+        assert_eq!(claim(1).await, id(expected));
+    }
+    assert_eq!(claim(0).await, id(3));
+    sqlx::query("DELETE FROM conversation_projection_outbox WHERE request_id BETWEEN $1 AND $2")
+        .bind(id(0).to_string())
+        .bind(id(15).to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM terminal_projection_outbox WHERE request_id BETWEEN $1 AND $2")
+        .bind(id(0).to_string())
+        .bind(id(15).to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
 async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
     let db = &fixture.state.db;
     let prefix = 2 * CLAIM_PAGE_MIN;
@@ -189,6 +241,7 @@ async fn fair_archive_queue_contract(database_url: String) {
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = NULL WHERE request_id = $1")
         .bind(fixture.request_id.to_string()).execute(&db.pool).await.unwrap();
     if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        postgres_recent_claim_passes_a_gated_head(&fixture).await;
         postgres_claim_revisits_under_continuous_arrivals(&fixture).await;
         postgres_claim_pages(&fixture).await;
     }

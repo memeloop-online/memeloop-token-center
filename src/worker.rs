@@ -11,7 +11,6 @@ use uuid::Uuid;
 use crate::{
     AppState, api, archive_reaper::ArchiveReaper, archive_staging::ArchiveStagingLeaseOwner,
     error::AppError, generation, metrics::BackgroundWriteKind,
-    proxy_lifecycle::pending_terminal::PendingProxySettlementRecoveryReport,
 };
 
 #[cfg(test)]
@@ -688,59 +687,15 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             }
         }
     );
-    let pending_settlement_recovery_scan =
-        Mutex::new(crate::db::PendingProxySettlementRecoveryScan::default());
-    periodic!(
-        "pending_proxy_settlement_recovery",
-        reaper_period,
-        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            let mut scan = pending_settlement_recovery_scan
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            let mut report = PendingProxySettlementRecoveryReport::default();
-            while !*shutdown.borrow() {
-                match state
-                    .pending_terminals
-                    .recover_pending_proxy_settlements_page(&state.db, 100, &mut scan)
-                    .await
-                {
-                    Ok(page) => {
-                        report.scanned += page.scanned;
-                        report.settled += page.settled;
-                        report.awaiting_evidence += page.awaiting_evidence;
-                        report.missing_receipt += page.missing_receipt;
-                        report.incompatible_receipt += page.incompatible_receipt;
-                        report.deferred += page.deferred;
-                    }
-                    Err(error) => {
-                        tracing::error!(
-                            error_category = error.diagnostic_category(),
-                            "worker failed to recover pending proxy settlements from durable operational terminals"
-                        );
-                        break;
-                    }
-                }
-                if !scan.has_more() {
-                    break;
-                }
-            }
-            *pending_settlement_recovery_scan
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = scan;
-            if report.scanned > 0 {
-                tracing::info!(
-                    scanned = report.scanned,
-                    settled = report.settled,
-                    awaiting_evidence = report.awaiting_evidence,
-                    missing_receipt = report.missing_receipt,
-                    incompatible_receipt = report.incompatible_receipt,
-                    deferred = report.deferred,
-                    "worker inspected pending proxy settlements from durable operational terminals"
-                );
-            }
-        }
-    );
+    let journal = state.pending_terminals.clone();
+    let settlement_db = state.db.clone();
+    let settlement_stop = role_shutdown.clone();
+    roles.spawn(async move {
+        journal
+            .run_settlement_recovery(&settlement_db, reaper_period, settlement_stop)
+            .await;
+        "pending_proxy_settlement_recovery"
+    });
     periodic!(
         "metered_usage_write",
         WRITE_INTERVAL,

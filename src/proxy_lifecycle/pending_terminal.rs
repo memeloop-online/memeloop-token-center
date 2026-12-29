@@ -1,7 +1,7 @@
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -606,6 +606,70 @@ struct Observation {
 }
 
 type ReceiptDiscovery = DiscoveryWindow<AWAITING_EVIDENCE_CAPACITY>;
+// A receipt is not a unique DB key. Index handoffs by receipt without
+// conflating requests or walking every waiter for each arriving probe.
+type RecoveryKey = (Uuid, Uuid);
+type RecoveryWaiters = BTreeMap<RecoveryKey, crate::db::PendingProxySettlementRecovery>;
+
+#[derive(Default)]
+struct RecoveryQueue {
+    waiting: RecoveryWaiters,
+    ready: VecDeque<RecoveryKey>,
+    queued: HashSet<RecoveryKey>,
+}
+
+impl RecoveryQueue {
+    fn schedule_inventory(&mut self) {
+        self.ready.extend(
+            self.waiting
+                .keys()
+                .copied()
+                .filter(|key| self.queued.insert(*key)),
+        );
+    }
+
+    fn schedule_handoffs(&mut self, ids: HashSet<Uuid>) {
+        for id in ids {
+            self.ready.extend(
+                self.waiting
+                    .range((id, Uuid::nil())..=(id, Uuid::max()))
+                    .map(|(key, _)| *key)
+                    .filter(|key| self.queued.insert(*key)),
+            );
+        }
+    }
+
+    async fn recheck_batch(
+        &mut self,
+        database: &Database,
+        report: &mut PendingProxySettlementRecoveryReport,
+    ) -> Result<Vec<crate::db::PendingProxySettlementRecovery>, crate::error::AppError> {
+        let batch: Vec<_> = self
+            .ready
+            .drain(..self.ready.len().min(RECOVERY_BATCH_SIZE))
+            .collect();
+        let expected: Vec<_> = batch
+            .iter()
+            .filter_map(|key| self.waiting.get(key))
+            .collect();
+        match database.recheck_pending_proxy_settlements(&expected).await {
+            Ok(confirmed) => {
+                report.scanned = expected.len() as u64;
+                for key in batch {
+                    self.queued.remove(&key);
+                    self.waiting.remove(&key);
+                }
+                Ok(confirmed)
+            }
+            Err(error) => {
+                // Keep the original authority, but do not let a broken batch
+                // repeatedly displace the unprocessed tail.
+                self.ready.extend(batch);
+                Err(error)
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct DiscoveryWindow<const CAPACITY: usize> {
@@ -618,11 +682,13 @@ struct DiscoveryWindow<const CAPACITY: usize> {
     skipped: Option<Uuid>,
     probe_generation: u64,
     probes: HashMap<Uuid, Probe>,
+    handoffs: HashSet<Uuid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Claimed,
+    DatabaseWaiting,
     // Local/orphan validation cannot adjudicate historical-only or
     // incompatible sources. Allow the DB owner one independent validation.
     DatabaseOnly,
@@ -638,6 +704,9 @@ impl<const CAPACITY: usize> DiscoveryWindow<CAPACITY> {
         }
         if generation != self.probe_generation {
             self.probes.clear();
+            // The complete new inventory wakes all DB waiters. Handoffs
+            // only confer permission within their original probe generation.
+            self.handoffs.clear();
             self.probe_generation = generation;
             self.priority = self.skipped.take();
         }
@@ -683,9 +752,12 @@ impl<const CAPACITY: usize> DiscoveryWindow<CAPACITY> {
             entry.seen = true;
         }
         if let Some(state) = self.probes.get_mut(&id) {
-            if path == ReceiptPath::Database && *state == Probe::DatabaseOnly {
-                *state = Probe::Claimed;
-                return true;
+            if path == ReceiptPath::Database {
+                if *state == Probe::DatabaseOnly {
+                    *state = Probe::Claimed;
+                    return true;
+                }
+                *state = Probe::DatabaseWaiting;
             }
             return false;
         }
@@ -744,6 +816,7 @@ pub(crate) struct Journal {
     database: Database,
     archive: Option<crate::archive::ArchiveStore>,
     receipt_namespaces: tokio::sync::watch::Sender<Option<ReceiptNamespaces>>,
+    db_handoff: Notify,
     receipt_discovery: Mutex<ReceiptDiscovery>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     awaiting_evidence: Mutex<AwaitingEvidence>,
@@ -777,6 +850,33 @@ pub(crate) struct PendingProxySettlementRecoveryReport {
     pub incompatible_receipt: u64,
     incompatible_by_reason: std::collections::BTreeMap<ReceiptMismatch, u64>,
     pub deferred: u64,
+    discovery_overflow: u64,
+}
+
+impl PendingProxySettlementRecoveryReport {
+    fn defer_source<const CAPACITY: usize>(
+        &mut self,
+        waiting: &mut RecoveryWaiters,
+        mut candidate: crate::db::PendingProxySettlementRecovery,
+        error: &crate::error::AppError,
+    ) {
+        self.deferred += 1;
+        if error.diagnostic_category() != "terminal_receipt_discovery_pending" {
+            return;
+        }
+        // No eviction: overflow remains eligible for the periodic DB cursor.
+        if waiting.len() >= CAPACITY {
+            self.discovery_overflow += 1;
+            return;
+        }
+        // Retain only the claim, receipt ID and digest. Refresh the mutable
+        // annotation from the database; no receipt bytes or contract JSON.
+        candidate.unknown_reason = None;
+        waiting.insert(
+            (candidate.receipt_id, candidate.claim.request_id),
+            candidate,
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1041,6 +1141,7 @@ impl Journal {
             database: database.clone(),
             archive,
             receipt_namespaces: tokio::sync::watch::channel(None).0,
+            db_handoff: Notify::new(),
             receipt_discovery: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             awaiting_evidence: Mutex::new(AwaitingEvidence::default()),
@@ -2651,6 +2752,25 @@ impl Journal {
         progressed
     }
 
+    fn defer_probe_to_database(&self, receipt_id: Uuid, generation: u64) {
+        let mut discovery = self
+            .receipt_discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if discovery.probe_generation != generation {
+            return;
+        }
+        let Some(state) = discovery.probes.get_mut(&receipt_id) else {
+            return;
+        };
+        let waiting = *state == Probe::DatabaseWaiting;
+        *state = Probe::DatabaseOnly;
+        if waiting {
+            discovery.handoffs.insert(receipt_id);
+            self.db_handoff.notify_one();
+        }
+    }
+
     /// A LIST hit is not settlement authority. Re-read the current key and
     /// reject divergent copies before the orphan path can race the DB page.
     async fn current_archive_snapshot(
@@ -2669,15 +2789,7 @@ impl Journal {
             .verified_archive_sources(archive, receipt_id, &inventory, path)
             .await?;
         let defer_to_database = || {
-            let mut discovery = self
-                .receipt_discovery
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if discovery.probe_generation == inventory.generation
-                && let Some(state) = discovery.probes.get_mut(&receipt_id)
-            {
-                *state = Probe::DatabaseOnly;
-            }
+            self.defer_probe_to_database(receipt_id, inventory.generation);
             crate::error::AppError::storage("terminal_receipt_replay_deferred")
         };
         let digest = archive
@@ -2974,29 +3086,148 @@ impl Journal {
         }
     }
 
+    /// Historical and legacy receipts require DB authority on both sides of a
+    /// complete LIST. Resume the same serial worker on discovery, not a second
+    /// writer or an extra LIST. Keep the periodic sweep for newly pending rows.
+    pub(crate) async fn run_settlement_recovery(
+        &self,
+        database: &Database,
+        period: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut ticks = tokio::time::interval(period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut inventory = self.receipt_namespaces.subscribe();
+        let mut handoff_delay = RETRY_INTERVAL;
+        let mut handoff_at = None;
+        let mut retry_at = tokio::time::Instant::now();
+        let mut queue = RecoveryQueue::default();
+        let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+        loop {
+            let periodic = tokio::select! {
+                biased;
+                _ = crate::worker::wait_for_shutdown(&mut shutdown) => return,
+                _ = ticks.tick() => true,
+                Ok(()) = inventory.changed() => {
+                    if self.complete_namespaces().is_ok() {
+                        queue.schedule_inventory();
+                        handoff_delay = RETRY_INTERVAL;
+                    }
+                    continue;
+                }
+                _ = self.db_handoff.notified(), if handoff_at.is_none() => {
+                    handoff_at = Some(tokio::time::Instant::now() + handoff_delay);
+                    continue;
+                }
+                _ = tokio::time::sleep_until(handoff_at.unwrap_or_else(tokio::time::Instant::now)), if handoff_at.is_some() => {
+                    handoff_at = None;
+                    let ids = std::mem::take(&mut self.receipt_discovery.lock()
+                        .unwrap_or_else(|e| e.into_inner()).handoffs);
+                    queue.schedule_handoffs(ids);
+                    handoff_delay = handoff_delay.saturating_mul(2).min(RECOVERY_MIN_INTERVAL);
+                    continue;
+                }
+                _ = tokio::time::sleep_until(retry_at), if !queue.ready.is_empty() => false,
+            };
+            let mut report = PendingProxySettlementRecoveryReport::default();
+            if periodic {
+                while !*shutdown.borrow() {
+                    if let Err(error) = self
+                        .recover_periodic_page(
+                            database,
+                            100,
+                            &mut scan,
+                            &mut queue.waiting,
+                            &mut report,
+                        )
+                        .await
+                    {
+                        tracing::error!(
+                            error_category = error.diagnostic_category(),
+                            "worker failed to recover pending proxy settlements from durable operational terminals"
+                        );
+                        break;
+                    }
+                    if !scan.has_more() {
+                        break;
+                    }
+                }
+                queue.ready.retain(|key| queue.waiting.contains_key(key));
+                queue.queued.retain(|key| queue.waiting.contains_key(key));
+            } else {
+                // Never borrow the periodic cursor or finish a pass here. Leave
+                // the rest queued and return to select between bounded batches.
+                let confirmed = match queue.recheck_batch(database, &mut report).await {
+                    Ok(confirmed) => confirmed,
+                    Err(error) => {
+                        tracing::error!(
+                            error_category = error.diagnostic_category(),
+                            "worker deferred exact terminal receipt recheck"
+                        );
+                        retry_at = tokio::time::Instant::now() + RECOVERY_MIN_INTERVAL;
+                        continue;
+                    }
+                };
+                self.recover_candidates(database, confirmed, &mut queue.waiting, &mut report)
+                    .await;
+            }
+            if report.scanned > 0 {
+                tracing::info!(
+                    scanned = report.scanned,
+                    settled = report.settled,
+                    awaiting_evidence = report.awaiting_evidence,
+                    missing_receipt = report.missing_receipt,
+                    incompatible_receipt = report.incompatible_receipt,
+                    reasons = ?report.incompatible_by_reason,
+                    deferred = report.deferred,
+                    discovery_pending = queue.waiting.len(),
+                    discovery_overflow_to_periodic = report.discovery_overflow,
+                    periodic,
+                    "worker inspected pending proxy settlements from durable operational terminals"
+                );
+            }
+        }
+    }
+
     /// Recover terminal settlements from durable database authority instead of
     /// discovering receipts only by a process-local directory or namespace.
     /// The cursor advances after at most `limit` pending rows and remains
     /// stable while rows are marked unknown.
-    pub(crate) async fn recover_pending_proxy_settlements_page(
+    async fn recover_periodic_page(
         &self,
         database: &Database,
         limit: i64,
         scan: &mut crate::db::PendingProxySettlementRecoveryScan,
-    ) -> Result<PendingProxySettlementRecoveryReport, crate::error::AppError> {
+        waiting: &mut RecoveryWaiters,
+        report: &mut PendingProxySettlementRecoveryReport,
+    ) -> Result<(), crate::error::AppError> {
         let page = database
             .pending_proxy_settlement_operational_recovery_page(limit, scan)
             .await?;
-        let mut report = PendingProxySettlementRecoveryReport {
-            scanned: page.scanned,
-            ..Default::default()
-        };
-        for candidate in page.candidates {
+        report.scanned += page.scanned;
+        self.recover_candidates(database, page.candidates, waiting, report)
+            .await;
+        if !scan.has_more() {
+            self.finish_receipt_pass(ReceiptPath::Database);
+        }
+        Ok(())
+    }
+
+    async fn recover_candidates(
+        &self,
+        database: &Database,
+        candidates: Vec<crate::db::PendingProxySettlementRecovery>,
+        waiting: &mut RecoveryWaiters,
+        report: &mut PendingProxySettlementRecoveryReport,
+    ) {
+        for candidate in candidates {
+            waiting.remove(&(candidate.receipt_id, candidate.claim.request_id));
             let (sources, mut copies) =
                 match self.recovery_receipt_sources(candidate.receipt_id).await {
                     Ok(sources) => sources,
-                    Err(_) => {
-                        report.deferred += 1;
+                    Err(error) => {
+                        report
+                            .defer_source::<AWAITING_EVIDENCE_CAPACITY>(waiting, candidate, &error);
                         continue;
                     }
                 };
@@ -3032,16 +3263,6 @@ impl Journal {
                 }
             }
         }
-        if !scan.has_more() {
-            self.finish_receipt_pass(ReceiptPath::Database);
-        }
-        if report.incompatible_receipt > 0 {
-            tracing::info!(
-                reasons = ?report.incompatible_by_reason,
-                "pending terminal recovery page retained incompatible evidence"
-            );
-        }
-        Ok(report)
     }
 
     async fn retire_acknowledged(&self, receipt_id: Uuid, copies: &ReceiptCopies) -> bool {

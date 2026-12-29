@@ -111,10 +111,34 @@ const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expi
 // not an exhaustive search: terminal statistics can lag the entire newest
 // prefix. Probe a lane-sized window before checking readiness, then lend
 // unused slots to the normal due-order pass. Only the outer query takes locks.
-const RECENT_WINDOW: &str = "SELECT request_id FROM conversation_projection_outbox
+const RECENT_PENDING: &str = "FROM conversation_projection_outbox
     WHERE projected_at IS NULL AND attempts = 0
-      AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807
-    ORDER BY observed_at DESC, request_id DESC LIMIT $4";
+      AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807";
+const RECENT_ORDER: &str = "observed_at DESC, request_id DESC";
+
+// A one-slot refill must not probe the same gated terminal on every turn.
+// Keep the original one-window budget, including when revisiting the head.
+fn recent_claim_page(resume: bool, revisit: bool, update: &str) -> String {
+    let seek = match (resume, revisit) {
+        (false, false) => "",
+        (true, false) => "AND (observed_at, request_id) < ($5, $6)",
+        (false, true) => "AND (observed_at, request_id) >= ($5, $6)",
+        (true, true) => {
+            "AND (observed_at, request_id) < ($5, $6)
+             AND (observed_at, request_id) >= ($7, $8)"
+        }
+    };
+    format!(
+        "WITH page AS MATERIALIZED (
+            SELECT observed_at, request_id {RECENT_PENDING} {seek}
+            ORDER BY {RECENT_ORDER} LIMIT $4
+         ), claimed AS ({update})
+         SELECT request_id, observed_at, NULL::bigint AS cursor_due FROM claimed
+         UNION ALL
+         (SELECT request_id, observed_at, observed_at AS cursor_due FROM page
+          ORDER BY {RECENT_ORDER} OFFSET ($4 - 1))"
+    )
+}
 
 // The only eligible non-primary rows have a permanent legacy lease. Its
 // sentinel is not a retry deadline. Keeping the clock in WHERE, not ORDER BY,
@@ -1219,8 +1243,9 @@ impl Database {
         for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
             let index = if !worker && index == 3 { 0 } else { index };
             let lane = predicates.get(index).map_or("1 = 1", String::as_str);
-            let order = if index == 3 {
-                "observed_at DESC, request_id DESC"
+            let recent = index == 3;
+            let order = if recent {
+                RECENT_ORDER
             } else if matches!(self.backend, DatabaseBackend::Sqlite) {
                 "CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
                       WHEN lease_expires_at <= $3 THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
@@ -1233,14 +1258,15 @@ impl Database {
             if budget == 0 {
                 continue;
             }
-            let paged = worker && index != 3 && matches!(self.backend, DatabaseBackend::PostgreSql);
-            let window = match (index, self.backend) {
-                (3, DatabaseBackend::PostgreSql) => {
-                    format!("AND request_id = ANY(ARRAY({RECENT_WINDOW}))")
-                }
-                (3, DatabaseBackend::Sqlite) => format!("AND request_id IN ({RECENT_WINDOW})"),
-                _ if paged => "AND request_id = ANY(ARRAY(SELECT request_id FROM page))".to_owned(),
-                _ => String::new(),
+            let paged = worker && matches!(self.backend, DatabaseBackend::PostgreSql);
+            let window = if paged {
+                "AND request_id = ANY(ARRAY(SELECT request_id FROM page))".to_owned()
+            } else if recent {
+                format!(
+                    "AND request_id IN (SELECT request_id {RECENT_PENDING} ORDER BY {RECENT_ORDER} LIMIT $4)"
+                )
+            } else {
+                String::new()
             };
             let statement = format!(
                 "UPDATE conversation_projection_outbox SET
@@ -1268,7 +1294,7 @@ impl Database {
                 ClaimScan::default()
             };
             let mut scan = previous.clone();
-            if scan.forward.is_some() {
+            if scan.forward.is_some() || (recent && scan.prefix_end.is_some()) {
                 scan.visits += 1;
             }
             let probe = scan.visits == CLAIM_REVISIT_INTERVAL;
@@ -1290,7 +1316,9 @@ impl Database {
                 } else {
                     &scan.forward
                 };
-                let statement = if paged {
+                let statement = if paged && recent {
+                    recent_claim_page(cursor.is_some(), revisit, &statement)
+                } else if paged {
                     due_claim_page(index, lane, cursor.is_some(), revisit, &statement)
                 } else {
                     statement.clone()
@@ -1301,15 +1329,17 @@ impl Database {
                     .bind(now)
                     .bind(remaining);
                 if paged {
-                    query = query.bind(budget.max(CLAIM_PAGE_MIN));
+                    if !recent {
+                        query = query.bind(budget.max(CLAIM_PAGE_MIN));
+                    }
                     for key in cursor
                         .iter()
                         .chain(scan.prefix_end.iter().filter(|_| revisit))
                     {
-                        query = query
-                            .bind(key.due)
-                            .bind(key.observed_at)
-                            .bind(&key.request_id);
+                        if !recent {
+                            query = query.bind(key.due);
+                        }
+                        query = query.bind(key.observed_at).bind(&key.request_id);
                     }
                 }
                 let before = rows.len();
@@ -1325,18 +1355,26 @@ impl Database {
                         rows.push(row);
                     }
                 }
-                // A full claim may leave eligible rows on this page. Only move
-                // past an exhausted page; a short page wraps back to the head.
                 remaining -= (rows.len() - before) as i64;
-                if !paged || remaining == 0 {
+                // A due page can outsize the claim. A recent revisit instead
+                // consumes exactly one window: advance past it even on a hit,
+                // so newer arrivals cannot continually displace its next row.
+                if !paged || (remaining == 0 && !(recent && revisit)) {
                     break;
                 }
                 if revisit {
+                    if recent && next == scan.prefix_end {
+                        next = None;
+                    }
                     scan.prefix_after = next;
                     if scan.prefix_after.is_none() {
                         scan.prefix_end = None;
                     }
-                } else if next.is_some() {
+                    if recent {
+                        break;
+                    }
+                } else if next.is_some() || (recent && scan.prefix_end.is_some()) {
+                    // Wrapping the forward scan must not discard a pending revisit.
                     scan.forward = next;
                 } else {
                     scan = ClaimScan::default();
