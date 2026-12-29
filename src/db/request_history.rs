@@ -113,16 +113,12 @@ impl Database {
         snapshots
             .into_iter()
             .map(|snapshot| {
-                let mut view: RequestView = serde_json::from_value(
+                serde_json::from_value(
                     snapshot
-                        .payload
+                        .into_list_payload(&scope)
                         .ok_or_else(|| AppError::internal("history_payload_missing"))?,
                 )
-                .map_err(|_| AppError::internal("history_payload_invalid"))?;
-                if matches!(scope, HistoryScope::Key { .. }) {
-                    view.credential_identity = None;
-                }
-                Ok(view)
+                .map_err(|_| AppError::internal("history_payload_invalid"))
             })
             .collect()
     }

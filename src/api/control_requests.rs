@@ -172,33 +172,35 @@ pub(super) async fn internal_requests(
 ) -> Result<impl IntoResponse, AppError> {
     let service = require_service(&headers, &state, "requests:read").await?;
     let tenant = management_tenant(&service, query.tenant_external_id.clone())?;
-    let filter = query.to_filter(true)?;
-    let limit = filter.limit as usize;
-    let paged = query.requests_page_requested();
+    let mut filter = query.to_filter(true)?;
     // The database fetches one bounded extra row only for clients that opted
     // into the envelope. Existing clients retain their exact requested array
     // length and wire format.
-    let mut query_filter = filter;
-    query_filter.lookahead = paged;
-    let scope = state.db.history_scope(tenant.as_deref()).await?;
-    if let Some(value) =
-        crate::request_history_api::list_if_enabled(&state.db, scope, &query_filter, paged).await?
-    {
-        return Ok(Json(value));
+    filter.lookahead = query.requests_page_requested();
+    operator_request_list(&state.db, tenant.as_deref(), &filter).await
+}
+
+async fn operator_request_list(
+    db: &crate::db::Database,
+    tenant: Option<&str>,
+    filter: &crate::db::RequestListFilter,
+) -> Result<Json<Value>, AppError> {
+    let paged = filter.lookahead;
+    if filter.limit < 1 || filter.limit.checked_add(i64::from(paged)).is_none() {
+        return Err(AppError::BadRequest("invalid request page size".into()));
     }
-    let values = match tenant {
-        Some(tenant) => {
-            state
-                .db
-                .list_all_requests_filtered(&tenant, query_filter)
-                .await?
-        }
-        None => state.db.list_global_requests_filtered(query_filter).await?,
-    };
+    // Select the backend once. Only ClickHouse needs the internal tenant UUID;
+    // each SQL source already applies the authorized external tenant scope.
+    if let Some(client) = db.history_reader().await? {
+        let scope = db.history_scope(tenant).await?;
+        let query = crate::request_history_api::query_from_request_filter(scope, filter)?;
+        return Ok(Json(client.list(&query).await?.into_api_response(paged)?));
+    }
+    let values = db.source_operator_request_list(tenant, filter).await?;
     if !paged {
-        return Ok(Json(serde_json::json!(values)));
+        return Ok(Json(json!(values)));
     }
-    Ok(Json(json!(request_page(values, limit))))
+    Ok(Json(json!(request_page(values, filter.limit as usize))))
 }
 
 pub(super) fn request_page(mut requests: Vec<RequestView>, limit: usize) -> RequestListResponse {
@@ -245,29 +247,15 @@ pub(super) async fn typed_internal_requests(
     let service = require_service(&headers, &state, "requests:read").await?;
     let tenant = management_tenant(&service, body.tenant_external_id)?;
     body.ast.validate()?;
-    let limit = body.limit as usize;
     let filter = crate::db::RequestListFilter {
-        limit: limit as i64,
+        limit: body.limit,
         lookahead: body.paged,
         before_created_at: body.before_created_at,
         before_id: body.before_id,
         typed_ast: Some(body.ast),
         ..crate::db::RequestListFilter::default()
     };
-    let scope = state.db.history_scope(tenant.as_deref()).await?;
-    if let Some(value) =
-        crate::request_history_api::list_if_enabled(&state.db, scope, &filter, body.paged).await?
-    {
-        return Ok(Json(value));
-    }
-    let values = match tenant {
-        Some(tenant) => state.db.list_all_requests_filtered(&tenant, filter).await?,
-        None => state.db.list_global_requests_filtered(filter).await?,
-    };
-    if !body.paged {
-        return Ok(Json(serde_json::json!(values)));
-    }
-    Ok(Json(json!(request_page(values, limit))))
+    operator_request_list(&state.db, tenant.as_deref(), &filter).await
 }
 
 #[derive(Debug, Deserialize)]

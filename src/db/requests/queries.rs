@@ -649,7 +649,17 @@ impl Database {
         &self,
         filter: &RequestListFilter,
     ) -> Result<Vec<RequestView>, AppError> {
-        self.fetch_request_list(build_request_list_query(RequestListScope::Global, filter))
+        self.source_operator_request_list(None, filter).await
+    }
+
+    pub(crate) async fn source_operator_request_list(
+        &self,
+        tenant: Option<&str>,
+        filter: &RequestListFilter,
+    ) -> Result<Vec<RequestView>, AppError> {
+        validate_request_filter(filter)?;
+        let scope = tenant.map_or(RequestListScope::Global, RequestListScope::Tenant);
+        self.fetch_request_list(build_request_list_query(scope, filter))
             .await
     }
 
@@ -1421,7 +1431,18 @@ fn build_request_list_query_with_partition(
         || filter.route_id.is_some()
         || filter.min_duration_ms.is_some()
         || filter.max_duration_ms.is_some()
-        || filter.typed_ast.is_some()
+        || filter.typed_ast.as_ref().is_some_and(|ast| {
+            ast.conditions.iter().any(|condition| {
+                matches!(
+                    condition.field,
+                    TypedFilterField::Status
+                        | TypedFilterField::ErrorCode
+                        | TypedFilterField::UpstreamAccountId
+                        | TypedFilterField::RouteId
+                        | TypedFilterField::DurationMs
+                )
+            })
+        })
     {
         query.push(" LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
     }
@@ -1464,7 +1485,10 @@ fn build_request_list_query_with_partition(
         query.push(" FROM (SELECT g.* FROM generation_jobs g");
         if filter.min_cost_micros.is_some()
             || filter.max_cost_micros.is_some()
-            || filter.typed_ast.is_some()
+            || filter
+                .typed_ast
+                .as_ref()
+                .is_some_and(|ast| ast.uses_field(TypedFilterField::CostMicros))
         {
             query.push(" LEFT JOIN generation_stats_facts facts ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id");
         }

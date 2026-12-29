@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn operator_typed_page_only_joins_filter_dependencies_before_limit() {
+    use crate::filter_ast::TypedFilterCondition;
+    let page = |ast| {
+        build_request_list_query(
+            RequestListScope::Tenant("scoped"),
+            &RequestListFilter {
+                limit: 100,
+                lookahead: true,
+                typed_ast: ast,
+                ..Default::default()
+            },
+        )
+    };
+    // The actual /requests POST always has an AST, even on the first page.
+    let empty = page(Some(TypedFilterAst::default()));
+    let plain = page(None);
+    assert_eq!(empty.statement, plain.statement);
+    assert_eq!(empty.binds, plain.binds);
+    assert_eq!(empty.binds.last(), Some(&RequestListBind::I64(101)));
+    for (field, value, terminal, cost) in [
+        (
+            TypedFilterField::SessionId,
+            TypedFilterValue::Text("session".into()),
+            false,
+            false,
+        ),
+        (
+            TypedFilterField::Status,
+            TypedFilterValue::Status("pending".into()),
+            true,
+            false,
+        ),
+        (
+            TypedFilterField::CostMicros,
+            TypedFilterValue::MoneyMicros(1),
+            false,
+            true,
+        ),
+    ] {
+        let ast = TypedFilterAst {
+            conditions: vec![TypedFilterCondition {
+                field,
+                value,
+                operator: TypedFilterOperator::Equals,
+                upper: None,
+            }],
+            ..Default::default()
+        };
+        ast.validate().unwrap();
+        let sql = page(Some(ast)).statement;
+        // One display join always remains after each bounded source.
+        assert_eq!(
+            sql.matches("JOIN proxy_operational_terminals op").count(),
+            1 + usize::from(terminal)
+        );
+        assert_eq!(
+            sql.matches("JOIN generation_stats_facts facts").count(),
+            1 + usize::from(cost)
+        );
+    }
+}
+
+#[test]
 fn operator_history_uses_stable_identity_after_credential_purge() {
     let query = build_request_list_query(
         RequestListScope::Global,

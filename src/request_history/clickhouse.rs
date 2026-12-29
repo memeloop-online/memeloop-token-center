@@ -19,6 +19,43 @@ pub(super) struct AppendBatch {
     pub(super) body: String,
 }
 
+impl HistorySnapshot {
+    /// List responses only, after read_snapshots verifies scope and hash. Old
+    /// exports may have lost the transient hints before freezing the payload,
+    /// but retain the observation selected by request, key and cluster.
+    pub(crate) fn into_list_payload(self, scope: &HistoryScope) -> Option<Value> {
+        let mut payload = self.payload?;
+        let context = &payload["session_context"];
+        let execution = &self.read_model["execution"];
+        let structure = &self.read_model["structure"];
+        if context.get("captured").is_none()
+            && context["association"] == "confirmed"
+            && context["session_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && context["semantics_source"] == "declared"
+            && matches!(self.identity.source.as_str(), "native" | "archive")
+            && payload["request_id"] == self.identity.request_id.to_string()
+            && payload["created_at"] == self.identity.created_at
+            && payload["credential_identity"]["key_id"] == self.identity.key_id.to_string()
+            && execution["source"] == "declared"
+            && structure["source"] == "client_protocol"
+            && let Some(id) = structure["session_id"].as_str()
+            && let Some(source) = execution["labels"]["mtc_session_identity_source"].as_str()
+            && let Some(captured) = crate::model::CapturedRequestSessionIdentity::from_observation(
+                id.to_owned(),
+                source.to_owned(),
+            )
+        {
+            payload["session_context"]["captured"] = serde_json::json!(captured);
+        }
+        if matches!(scope, HistoryScope::Key { .. }) {
+            payload["credential_identity"] = Value::Null;
+        }
+        Some(payload)
+    }
+}
+
 // JSONEachRow may quote 64-bit integers. Parse only declared integer fields;
 // numeric-looking identities and snapshot strings must remain byte-for-byte intact.
 #[derive(Deserialize)]
@@ -532,13 +569,7 @@ impl ClickHouse {
         };
         let requests = snapshots
             .into_iter()
-            .filter_map(|snapshot| snapshot.payload)
-            .map(|mut payload| {
-                if matches!(query.scope, HistoryScope::Key { .. }) {
-                    payload["credential_identity"] = Value::Null;
-                }
-                payload
-            })
+            .filter_map(|snapshot| snapshot.into_list_payload(&query.scope))
             .collect();
         Ok(HistoryPage {
             requests,

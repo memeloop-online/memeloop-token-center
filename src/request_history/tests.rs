@@ -390,6 +390,64 @@ async fn request_history_real_services_acceptance_readonly_reader() {
 }
 
 #[test]
+fn legacy_list_restores_only_the_scoped_declared_thread() {
+    let mut snapshot = batchable_snapshot(3, 0);
+    let tenant = HistoryScope::Tenant(snapshot.identity.tenant_id);
+    let key = HistoryScope::Key {
+        tenant_id: snapshot.identity.tenant_id,
+        key_id: snapshot.identity.key_id,
+    };
+    let thread = Uuid::new_v4();
+    snapshot.payload = Some(json!({
+        "request_id": snapshot.identity.request_id, "created_at": snapshot.identity.created_at,
+        "credential_identity": {"key_id": snapshot.identity.key_id},
+        "session_context": {"association":"confirmed", "session_id":Uuid::new_v4(), "semantics_source":"declared"}
+    }));
+    snapshot.read_model = json!({
+        "structure":{"source":"client_protocol","session_id":thread},
+        "execution":{"source":"declared","labels":{"mtc_session_identity_source":"header:thread-id","mtc_client_session_id":"private"}},
+    });
+    let row = snapshot.clone().into_list_payload(&tenant).unwrap();
+    let own = snapshot.clone().into_list_payload(&key).unwrap();
+    assert_eq!(row["session_context"], own["session_context"]);
+    assert_eq!(
+        row["session_context"]["captured"]["thread_id"],
+        thread.to_string()
+    );
+    assert_eq!(
+        row["session_context"]["captured"]["source"],
+        "header:thread-id"
+    );
+    assert!(!row.to_string().contains("private"));
+    assert!(row["credential_identity"].is_object());
+    assert!(own["credential_identity"].is_null());
+
+    for (path, value) in [
+        ("/request_id", json!(Uuid::new_v4())),
+        ("/created_at", json!(4)),
+        ("/credential_identity/key_id", json!(Uuid::new_v4())),
+        ("/session_context/association", json!("unlinked")),
+    ] {
+        let mut other = snapshot.clone();
+        *other.payload.as_mut().unwrap().pointer_mut(path).unwrap() = value;
+        assert_eq!(other.clone().into_list_payload(&tenant), other.payload);
+    }
+    let mut captured = snapshot.clone();
+    captured.payload.as_mut().unwrap()["session_context"]["captured"] =
+        json!({"source":"compatibility_session_header"});
+    assert_eq!(
+        captured.clone().into_list_payload(&tenant),
+        captured.payload
+    );
+    snapshot.read_model["execution"]["labels"]["mtc_session_identity_source"] =
+        json!("body:prompt_cache_key");
+    assert_eq!(
+        snapshot.clone().into_list_payload(&tenant),
+        snapshot.payload
+    );
+}
+
+#[test]
 fn client_session_filter_reads_request_metadata_and_keeps_tenant_scope() {
     let tenant_id = Uuid::new_v4();
     let query = HistoryQuery {
@@ -437,6 +495,8 @@ fn latest_state_filters_follow_version_replacement_and_bind_values() {
     };
     let sql = query.list_sql().unwrap();
     assert!(sql.sql.contains("FINAL PREWHERE tenant_id"));
+    assert!(sql.sql.contains("AND source != 'event') WHERE deleted = 0"));
+    assert!(!query.latest().unwrap().sql.contains("source != 'event'"));
     assert!(sql.sql.contains(") WHERE deleted = 0 AND (model ="));
     assert!(!sql.sql.contains("OR 1=1"));
     assert!(sql.parameters.iter().any(|(_, value)| value == "x' OR 1=1"));
