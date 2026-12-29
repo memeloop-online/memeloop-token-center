@@ -255,7 +255,17 @@ impl ClickHouse {
         query: BoundQuery,
         mut visit: impl FnMut(Row) -> Result<(), HistoryError>,
     ) -> Result<(), HistoryError> {
+        let exact = query.sql.contains("ifNull(session_id, concat('unlinked:'");
         let mut response = self.execute(query, None).await?;
+        if let Some(summary) = response.headers().get("X-ClickHouse-Summary")
+            && let Ok(report) = serde_json::from_slice::<serde_json::Value>(summary.as_bytes())
+        {
+            eprintln!(
+                "SUMMARY_CH exact={} read_rows={} read_bytes={} result_rows={}",
+                exact, report["read_rows"], report["read_bytes"], report["result_rows"]
+            );
+        }
+        let mut delivered = 0_usize;
         let mut pending = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -268,6 +278,7 @@ impl ClickHouse {
                 if *byte == b'\n' {
                     if index > consumed {
                         visit(serde_json::from_slice(&pending[consumed..index])?)?;
+                        delivered += 1;
                     }
                     consumed = index + 1;
                 }
@@ -276,7 +287,9 @@ impl ClickHouse {
         }
         if !pending.is_empty() {
             visit(serde_json::from_slice(&pending)?)?;
+            delivered += 1;
         }
+        eprintln!("SUMMARY_CH_WIRE exact={exact} delivered={delivered}");
         Ok(())
     }
 

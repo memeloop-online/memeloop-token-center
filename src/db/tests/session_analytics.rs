@@ -1064,7 +1064,19 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
             .unwrap()
             .is_empty()
     );
+    Box::pin(summary_probe::verify(
+        &state,
+        &pool,
+        &key,
+        &all_ids,
+        &format!("session-cap-pg-{unique}"),
+        base,
+    ))
+    .await;
 }
+
+#[path = "summary_probe.rs"]
+mod summary_probe;
 
 async fn insert_history(
     pool: &AnyPool,

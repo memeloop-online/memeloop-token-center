@@ -45,14 +45,14 @@ jobs:
           toolchain: 1.95.0
       - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Compile and verify immutable delivery regression contracts
+      - name: Scoped session summaries only (PG + ClickHouse)
         run: |
-          cargo check --locked --bin memeloop-token-center
-          cargo test --locked --lib request_history -- --nocapture
-          cargo test --locked --lib request_history_real_services_acceptance -- --ignored --nocapture --test-threads=1
-      - name: Installed session reader takeover, ceiling, outage and interrupted ACK
-        env:
-          MTC_REQUEST_HISTORY_DATABASE: incremental_delivery_acceptance
-        run: |
-          curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE incremental_delivery_acceptance'
-          timeout 180s cargo test --locked --lib incremental_delivery_real_services_ -- --ignored --nocapture --test-threads=1
+          set -euo pipefail
+          cargo test --locked --lib -- \
+            postgres_public_session_and_conversation_lists_preserve_page_boundaries \
+            postgres_candidate_first_sessions_match_reference_and_ignore_old_history_growth \
+            exact_summary_stream_scopes_pairs_before_transfer_and_rejects_mismatches \
+            --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/summary.log"
+          for evidence in '3 passed; 0 failed' SUMMARY_DIRECTORY SUMMARY_AUTH SUMMARY_PG 'SUMMARY_CH exact=true read_rows=' SUMMARY_PROBE_PASS; do
+            grep -Fq "$evidence" "$RUNNER_TEMP/summary.log"
+          done

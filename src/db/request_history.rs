@@ -204,8 +204,8 @@ impl Database {
                 super::session_analytics::session_identity_values(ids.len(), 3)
             )
         });
-        let scoped = |sql: &'static str| {
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("{sql}{restriction}")))
+        let scoped = |sql: &'static str, prefix: &'static str| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("{prefix}{sql}{restriction}")))
                 .bind(tenant_id.to_string())
                 .bind(key_id.clone());
             for (key, session) in identities.unwrap_or_default() {
@@ -213,15 +213,32 @@ impl Database {
             }
             query
         };
-        let mut stream = scoped(
+        let directory_sql =
             "SELECT p.key_id,p.cluster_id,p.updated_at,COALESCE(k.alias,'__retired_credential__') AS key_alias,title.title
              FROM conversation_key_clusters p JOIN conversation_clusters c ON c.id=p.cluster_id
              LEFT JOIN key_records k ON k.id=p.key_id AND k.tenant_id=c.tenant_id
              LEFT JOIN session_generated_titles title ON title.tenant_id=c.tenant_id AND title.key_id=p.key_id AND title.session_id=p.cluster_id
              WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2)
-             AND NOT EXISTS (SELECT 1 FROM key_records wrong WHERE wrong.id=p.key_id AND wrong.tenant_id<>c.tenant_id)",
-        )
-        .fetch(&self.pool);
+             AND NOT EXISTS (SELECT 1 FROM key_records wrong WHERE wrong.id=p.key_id AND wrong.tenant_id<>c.tenant_id)";
+        if filter.key_id.is_none() {
+            let plan = scoped(directory_sql, "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) ")
+                .fetch_all(&self.pool)
+                .await?;
+            for (i, row) in plan.iter().enumerate() {
+                let line: String = row.try_get(0)?;
+                if i == 0
+                    || i == 1 && line.contains("Buffers:")
+                    || line.contains(" on conversation_key_clusters p ")
+                {
+                    eprintln!(
+                        "SUMMARY_PG pairs={} {}",
+                        identities.map_or(0, |v| v.len()),
+                        line.trim()
+                    );
+                }
+            }
+        }
+        let mut stream = scoped(directory_sql, "").fetch(&self.pool);
         let mut directory = Vec::new();
         while let Some(row) = stream.try_next().await? {
             directory.push(crate::request_history::SessionDirectory {
@@ -248,6 +265,7 @@ impl Database {
             "SELECT p.key_id,p.cluster_id,p.session_name FROM conversation_observations p
              JOIN conversation_clusters c ON c.id=p.cluster_id
              WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2) AND p.session_name IS NOT NULL",
+            "",
         )
         .fetch(&self.pool);
         while let Some(row) = names.try_next().await? {
