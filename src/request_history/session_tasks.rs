@@ -82,13 +82,10 @@ impl ClickHouse {
             predicates: vec![],
         }
         .latest()?;
-        let ids = threads
-            .iter()
-            .map(|id| sql.bind(id, "String"))
-            .collect::<Vec<_>>()
-            .join(",");
-        // Filter mutable membership after FINAL. Count only settled native
-        // facts, not their event copies, archive diagnostics or payload costs.
+        // One bound set for the entire request, not a FINAL scan per SQL batch.
+        let ids = sql.bind(serde_json::to_string(threads)?, "String");
+        // Membership and accounting can both change between revisions. A
+        // projected operational failure alone can already have a zero fact.
         sql.sql = format!(
             "SELECT explicit_session_id, key_id, uniqExact(session_id) AS clusters,
                     count() AS observed_requests,
@@ -101,9 +98,17 @@ impl ClickHouse {
              FROM (
                  SELECT key_id, session_id, created_at, JSONExtractString(snapshot,'read_model','structure','session_id') AS explicit_session_id,
                         JSONExtractRaw(snapshot,'read_model','fact') AS fact,
-                        source='native' AND JSONExtractBool(fact,'settled_fact') AS settled
-                 FROM ({}) WHERE source IN ('native','archive') AND session_id IS NOT NULL
-             ) WHERE explicit_session_id IN ({ids})
+                        source='native' AND JSONExtractBool(fact,'settled_fact')
+                        AND JSONExtract(snapshot,'payload','completed_at','Nullable(Int64)') IS NOT NULL
+                        AND (settlement_state='applied' OR JSONExtractRaw(snapshot,'payload','operational_terminal') IN ('','null'))
+                        AND NOT (
+                            (ifNull(h.input_tokens,0)>0 OR ifNull(h.output_tokens,0)>0 OR ifNull(h.filter_cost_micros,0)>0)
+                            AND JSONExtractInt(fact,'input_tokens')=0 AND JSONExtractInt(fact,'output_tokens')=0
+                            AND JSONExtractInt(fact,'cost_micros')=0
+                        )
+                        AS settled
+                 FROM ({}) AS h WHERE source IN ('native','archive') AND session_id IS NOT NULL
+             ) WHERE explicit_session_id IN (SELECT arrayJoin(JSONExtract({ids},'Array(String)')))
              GROUP BY explicit_session_id, key_id ORDER BY explicit_session_id, key_id FORMAT JSONEachRow",
             sql.sql
         );

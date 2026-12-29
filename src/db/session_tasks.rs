@@ -175,18 +175,12 @@ impl Database {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        if usage_only && let Some(client) = self.history_reader().await? {
+            let usage = client.thread_usage(tenant, key, &threads).await?;
+            return Ok(json!({"sessions": [], "thread_usage": usage}));
+        }
         let mut rows = Vec::new();
-        let mut usage = Vec::new();
-        let history = if usage_only {
-            self.history_reader().await?
-        } else {
-            None
-        };
         for batch in threads.chunks(100) {
-            if let Some(client) = &history {
-                usage.extend(client.thread_usage(tenant, key, batch).await?);
-                continue;
-            }
             let placeholders = (0..batch.len())
                 .map(|index| format!("${}", index + 3))
                 .collect::<Vec<_>>()
@@ -208,6 +202,7 @@ impl Database {
             rows.extend(query.fetch_all(&self.pool).await?);
         }
         if usage_only {
+            let mut usage = Vec::with_capacity(rows.len());
             for row in rows {
                 usage.push(crate::request_history::ThreadUsage {
                     explicit_session_id: row.try_get("explicit_session_id")?,

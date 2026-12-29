@@ -77,15 +77,28 @@ async fn native(
 }
 
 async fn post(app: &axum::Router, path: &str, token: &str, body: Value) -> (StatusCode, Value) {
+    send(app, path, token, Some(body)).await
+}
+
+async fn get(app: &axum::Router, path: &str, token: &str) -> (StatusCode, Value) {
+    send(app, path, token, None).await
+}
+
+async fn send(
+    app: &axum::Router,
+    path: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
             Request::builder()
-                .method("POST")
+                .method(if body.is_some() { "POST" } else { "GET" })
                 .uri(path)
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
+                .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
                 .unwrap(),
         )
         .await
@@ -97,6 +110,165 @@ async fn post(app: &axum::Router, path: &str, token: &str, body: Value) -> (Stat
     let value = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
     (status, value)
+}
+
+const SELF_RESOLVE: &str = "/self/v1/sessions/resolve";
+
+#[tokio::test]
+async fn self_thread_scope_and_cursor_never_expand_to_a_shared_cluster_or_another_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = crate::AppState::initialize(crate::config::Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("threads.db").display()
+    )))
+    .await
+    .unwrap();
+    let db = &state.db;
+    let (owner, token) = credential(&state, "own").await;
+    let (sibling, other_token) = credential(&state, "own").await;
+    let (foreign, foreign_token) = credential(&state, "foreign").await;
+    let thread = Uuid::now_v7();
+    let mixed = session(db, &owner, Uuid::now_v7()).await;
+    let pure = session(db, &owner, thread).await;
+    let extra = native(db, &owner, Some(&mixed), 10, "USD").await;
+    sqlx::query("INSERT INTO conversation_observations
+        (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version)
+        SELECT $1,cluster_id,$1,key_id,$2,atom_hashes_json,10,2 FROM conversation_observations
+        WHERE key_id=$3 AND cluster_id=$4")
+        .bind(extra.to_string()).bind(thread.to_string()).bind(owner.key_id.to_string())
+        .bind(mixed.session_id.to_string()).execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "UPDATE conversation_key_clusters SET request_count=2 WHERE key_id=$1 AND cluster_id=$2",
+    )
+    .bind(owner.key_id.to_string())
+    .bind(mixed.session_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut expected = vec![extra];
+    for (actor, cluster, at) in [
+        (&owner, mixed.clone(), 20),
+        (&owner, pure.clone(), 10),
+        (&sibling, session(db, &sibling, thread).await, 30),
+        (&foreign, session(db, &foreign, thread).await, 40),
+    ] {
+        let id = native(db, actor, Some(&cluster), at, "USD").await;
+        sqlx::query("UPDATE conversation_observations SET request_id=$3 WHERE key_id=$1 AND cluster_id=$2 AND request_id<>$4")
+            .bind(actor.key_id.to_string()).bind(cluster.session_id.to_string()).bind(id.to_string()).bind(extra.to_string())
+            .execute(&db.pool).await.unwrap();
+        if cluster == pure {
+            expected.push(id);
+        }
+    }
+    let app = crate::api::router(state.clone());
+    let body = json!({"explicit_session_ids":[thread,thread]});
+    let (status, result) = post(&app, SELF_RESOLVE, &token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["sessions"], json!([]));
+    assert_eq!(result["thread_usage"].as_array().unwrap().len(), 1);
+    let row = &result["thread_usage"][0];
+    assert_eq!(row["key_id"], json!(owner.key_id));
+    assert_eq!(row["observed_requests"], 2);
+    assert_eq!(row["requests"], 2);
+    assert_eq!(row["input_tokens"], 20);
+
+    let history = format!("/self/v1/sessions/history?explicit_session_id={thread}");
+    let path = format!("{history}&limit=1");
+    let mut page = path.clone();
+    expected.sort();
+    for id in expected.into_iter().rev() {
+        let (status, result) = get(&app, &page, &token).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["requests"].as_array().unwrap().len(), 1);
+        let request = &result["requests"][0];
+        assert_eq!(request["request_id"], json!(id));
+        assert_eq!(
+            request["session_context"]["session_id"],
+            json!(if id == extra {
+                mixed.session_id
+            } else {
+                pure.session_id
+            })
+        );
+        assert!(request["credential_identity"].is_null());
+        assert!(request.get("request_body").is_none());
+        if page == path {
+            assert_eq!(
+                result["next_cursor"],
+                json!({"before_created_at":10,"before_id":id})
+            );
+            page = format!("{path}&before_created_at=10&before_id={id}");
+        } else {
+            assert!(result["next_cursor"].is_null());
+        }
+    }
+    for other in [&other_token, &foreign_token] {
+        let (status, result) = post(&app, SELF_RESOLVE, other, body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["thread_usage"][0]["requests"], 1);
+        let content = format!(
+            "/self/v1/sessions/{}/requests/{extra}/dialogue",
+            mixed.session_id
+        );
+        assert_eq!(get(&app, &content, other).await.0, StatusCode::NOT_FOUND);
+    }
+    for name in ["tenant_external_id", "tenant_id", "key_id"] {
+        let mut spoofed = body.clone();
+        spoofed[name] = json!(sibling.key_id);
+        assert!(
+            post(&app, SELF_RESOLVE, &token, spoofed)
+                .await
+                .0
+                .is_client_error()
+        );
+        assert_eq!(
+            get(&app, &format!("{path}&{name}={}", sibling.key_id), &token)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        post(
+            &app,
+            "/self/v1/sessions/resolve?key_id=x",
+            &token,
+            body.clone()
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(
+            &app,
+            SELF_RESOLVE,
+            &token,
+            json!({"explicit_session_ids":[]})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    for suffix in [
+        "&before_created_at=10",
+        &format!("&before_id={extra}"),
+        "&limit=0",
+        "&limit=101",
+    ] {
+        assert_eq!(
+            get(&app, &format!("{history}{suffix}"), &token).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        get(&app, &path, "invalid").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(&app, SELF_RESOLVE, "invalid", body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[tokio::test]
@@ -214,6 +386,40 @@ async fn session_tasks_history_real_services_acceptance() {
     );
     assert_eq!(settled["thread_usage"][0]["requests"], 3);
     assert_eq!(settled["thread_usage"][0]["input_tokens"], 30);
+    let check_self = async || {
+        let (status, result) = post(
+            &app,
+            SELF_RESOLVE,
+            &token,
+            json!({"explicit_session_ids":[thread]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result, settled);
+        let path = format!("/self/v1/sessions/history?explicit_session_id={thread}&limit=2");
+        let (status, page) = get(&app, &path, &token).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page["requests"][0]["request_id"], json!(root_requests[2]));
+        assert!(page["requests"][0]["credential_identity"].is_null());
+        assert_eq!(
+            page["next_cursor"],
+            json!({"before_created_at":1_772_947_800_000_i64,"before_id":root_requests[1]})
+        );
+        let (status, tail) = get(
+            &app,
+            &format!(
+                "{path}&before_created_at=1772947800000&before_id={}",
+                root_requests[1]
+            ),
+            &token,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{tail}");
+        assert_eq!(tail["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["requests"][0]["request_id"], json!(root_requests[0]));
+        assert!(tail["next_cursor"].is_null());
+    };
+    check_self().await;
     let mut cases = Vec::new();
     for (scope, identities, include_subtrees) in [
         ("session", vec![root.clone()], false),
@@ -328,6 +534,18 @@ async fn session_tasks_history_real_services_acceptance() {
     );
     assert_ne!(root.session_id, thread);
     assert_eq!(thread_usage().await, settled);
+    check_self().await;
+    let mut ids = (0..999).map(|_| Uuid::now_v7()).collect::<Vec<_>>();
+    ids.push(thread);
+    let (status, result) = post(
+        &app,
+        SELF_RESOLVE,
+        &token,
+        json!({"explicit_session_ids":ids}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result, settled);
     let self_request = json!({"identities":[root],"scope":"subtree"});
     let (status, own) = post(&app, "/self/v1/sessions/analyze", &token, self_request).await;
     assert_eq!(status, StatusCode::OK, "{own}");
@@ -393,6 +611,7 @@ async fn session_tasks_history_real_services_acceptance() {
         thread_usage().await["thread_usage"][0]["input_tokens"],
         10019
     );
+    state.observation_db.close().await;
     db.close().await;
     drop(app);
     fixture.cleanup().await;

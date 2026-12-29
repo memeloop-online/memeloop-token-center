@@ -85,6 +85,45 @@ async fn correction_contract(
     }
     let request_id = fixture.claim.request_id;
     let receipt_id = Uuid::now_v7();
+    // Keep unlinked cases and exercise an already-linked zero placeholder
+    // through the same real receipt replay and statistics replacement.
+    let thread = (project_first && !unknown_first).then(|| Uuid::now_v7().to_string());
+    if let Some(id) = &thread {
+        fixture
+            .database
+            .record_conversation_observation(
+                &fixture.key,
+                request_id,
+                &serde_json::json!({}),
+                &crate::conversation::ConversationHints {
+                    session_id: Some(id.clone()),
+                    ..Default::default()
+                },
+                Some("Codex"),
+            )
+            .await
+            .unwrap();
+    }
+    let check_usage = async |count: i64| {
+        if let Some(id) = &thread {
+            let usage = fixture
+                .database
+                .resolve_session_threads(
+                    fixture.key.tenant_id,
+                    Some(fixture.key.key_id),
+                    std::slice::from_ref(id),
+                    true,
+                )
+                .await
+                .unwrap();
+            let row = &usage["thread_usage"][0];
+            assert_eq!(row["observed_requests"], 1);
+            assert_eq!(row["requests"], count);
+            assert_eq!(row["input_tokens"], count * 5);
+            assert_eq!(row["output_tokens"], count * 7);
+            assert_eq!(row["last_activity_at"].is_null(), count == 0);
+        }
+    };
     let status = match (metered, unknown_first, project_first) {
         (false, false, false) => 413,
         (false, false, true) => 429,
@@ -134,6 +173,7 @@ async fn correction_contract(
     let stale_owner = Uuid::now_v7();
     if project_first {
         drain_terminal(&fixture).await;
+        check_usage(0).await;
         let stats = fixture
             .database
             .stats_filtered(fixture.key.key_id, stats_window())
@@ -176,6 +216,7 @@ async fn correction_contract(
     }
     fixture.finish(receipt_id).await.unwrap();
     fixture.finish(receipt_id).await.unwrap();
+    check_usage(0).await;
     let awaiting_stats = fixture
         .database
         .stats_filtered(fixture.key.key_id, stats_window())
@@ -209,6 +250,7 @@ async fn correction_contract(
             .unwrap()
     );
     drain_terminal(&fixture).await;
+    check_usage(1).await;
     fixture.record(receipt_id, &terminal).await.unwrap();
     assert!(
         fixture

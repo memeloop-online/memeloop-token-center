@@ -1,12 +1,18 @@
 use super::{authenticate_downstream, management_tenant, require_service};
 use crate::{
     AppState,
+    db::RequestListFilter,
     db::session_tasks::{SessionIdentity, SessionNameUpdate},
     error::AppError,
+    filter_ast::{
+        TypedFilterAst, TypedFilterCondition, TypedFilterField, TypedFilterOperator,
+        TypedFilterValue,
+    },
+    model::RequestListResponse,
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, RawQuery, State},
     http::HeaderMap,
 };
 use serde::Deserialize;
@@ -120,6 +126,90 @@ pub(super) async fn resolve(
             )
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelfResolveRequest {
+    explicit_session_ids: Vec<String>,
+}
+
+pub(super) async fn self_resolve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    Json(request): Json<SelfResolveRequest>,
+) -> Result<Json<Value>, AppError> {
+    let key = authenticate_downstream(&headers, &state).await?;
+    if query.is_some_and(|query| !query.is_empty()) {
+        return Err(AppError::BadRequest("unexpected query parameters".into()));
+    }
+    Ok(Json(
+        state
+            .observation_db
+            .resolve_session_threads(
+                key.tenant_id,
+                Some(key.key_id),
+                &request.explicit_session_ids,
+                true,
+            )
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelfHistoryQuery {
+    explicit_session_id: String,
+    #[serde(default = "super::default_limit")]
+    limit: i64,
+    before_created_at: Option<i64>,
+    before_id: Option<Uuid>,
+}
+
+pub(super) async fn self_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SelfHistoryQuery>,
+) -> Result<Json<RequestListResponse>, AppError> {
+    let key = authenticate_downstream(&headers, &state).await?;
+    if Uuid::parse_str(&query.explicit_session_id).is_err() || !(1..=100).contains(&query.limit) {
+        return Err(AppError::BadRequest(
+            "expected a thread UUID and limit from 1 to 100".into(),
+        ));
+    }
+    if query.before_created_at.is_some() != query.before_id.is_some()
+        || query.before_created_at.is_some_and(|at| at < 0)
+        || query.before_id.is_some_and(|id| id.is_nil())
+    {
+        return Err(AppError::BadRequest(
+            "expected both a nonnegative before_created_at and a non-nil before_id".into(),
+        ));
+    }
+    let filter = RequestListFilter {
+        limit: query.limit,
+        lookahead: true,
+        before_created_at: query.before_created_at,
+        before_id: query.before_id,
+        typed_ast: Some(TypedFilterAst {
+            conditions: vec![TypedFilterCondition {
+                field: TypedFilterField::ClientSessionId,
+                operator: TypedFilterOperator::Equals,
+                value: TypedFilterValue::Text(query.explicit_session_id),
+                upper: None,
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let requests = state
+        .observation_db
+        .list_key_requests_filtered(key.key_id, Some(key.tenant_id), filter)
+        .await?;
+    Ok(Json(super::control_requests::request_page(
+        requests,
+        query.limit as usize,
+    )))
 }
 
 pub(super) async fn analyze(
