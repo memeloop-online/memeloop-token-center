@@ -4,6 +4,7 @@ on:
 permissions:
   contents: read
   actions: read
+  pull-requests: read
 jobs:
   same-host-ab:
     if: github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'workflow_dispatch'
@@ -54,17 +55,21 @@ jobs:
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
-          # The nested PR follows its live branch. Only accept an advance if
-          # the pinned producer head is still in its ancestry.
-          live=$(gh api "$repo/actions/runs/$INPUT_RUN" |
+          # The run's pull_requests list can be empty after merge. Independently
+          # bind the exact original branch and PR, and the landed tree for A.
+          branch=$(gh api "$repo/actions/runs/$INPUT_RUN" |
             jq -er 'select(.id == (env.INPUT_RUN|tonumber) and .event == "pull_request" and .run_attempt == 1
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_sha == env.HEAD_SHA) | .pull_requests[]
-              | select(.number == (env.PR|tonumber) and .base.ref == "master") | .head.sha')
-          [[ "$live" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$live" != "$HEAD_SHA" ]]; then
-            gh api "$repo/compare/$HEAD_SHA...$live?per_page=1" |
-              jq -e '.status == "ahead" and .merge_base_commit.sha == env.HEAD_SHA'
+              and .head_sha == env.HEAD_SHA) | .head_branch')
+          pr=$(gh api "$repo/pulls/$PR")
+          jq -e --arg branch "$branch" '.number == (env.PR|tonumber) and .base.ref == "master"
+            and .head.ref == $branch and .head.sha == env.HEAD_SHA
+            and .head.repo.full_name == env.GITHUB_REPOSITORY' <<<"$pr"
+          if [[ "$PR" == 1819 ]]; then
+            export MERGED=f2d2893f92047b606cb588075bec5df2c13c8b6c
+            jq -e '.merged and .merge_commit_sha == env.MERGED and .base.sha == env.BASE_SHA' <<<"$pr"
+            gh api "$repo/git/commits/$MERGED" |
+              jq -e '.sha == env.MERGED and .tree.sha == env.TREE and [.parents[].sha] == [env.BASE_SHA, env.HEAD_SHA]'
           fi
           gh api "$repo/git/commits/$INPUT_SHA" |
             jq -e '.sha == env.INPUT_SHA and .tree.sha == env.TREE and [.parents[].sha] == [env.BASE_SHA, env.HEAD_SHA]'
