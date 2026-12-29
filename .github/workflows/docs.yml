@@ -25,39 +25,11 @@ concurrency:
 jobs:
   build:
     name: Build documentation site
-    # Keep untrusted builds and the separate Pages deployment on hosted runners.
-    runs-on: >-
-      ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
-          github.triggering_actor == github.actor &&
-          ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
-          'k3s-staging-runner' || 'ubuntu-latest' }}
+    # The preview needs neither the cluster build cache nor the full repository.
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Verify isolated workspace before checkout
-        if: runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
-          test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-          shopt -s nullglob dotglob
-          entries=("$GITHUB_WORKSPACE"/*)
-          test "${#entries[@]}" -eq 0
-
-      # Docs need files, not Git history. Fetch the exact merge snapshot in one transfer
-      # instead of opening a second Git session for sparse checkout's lazy blobs.
-      - name: Download documentation sources on the isolated runner
-        if: runner.environment == 'self-hosted'
-        run: |
-          set -euo pipefail
-          snapshot="$RUNNER_TEMP/docs-source.tar.gz"
-          curl --fail --silent --show-error --retry 2 --retry-all-errors --max-time 120 \
-            "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" -o "$snapshot"
-          tar -xzf "$snapshot" --strip-components=1
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: runner.environment != 'self-hosted'
         with:
           persist-credentials: false
           # Cone mode includes web/package*.json alongside the browser scripts.
@@ -66,14 +38,10 @@ jobs:
             openapi
             web/scripts
             .github/actions/prepare-chromium
-            .github/actions/restore-npm
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
-      - uses: ./.github/actions/restore-npm
-        timeout-minutes: 2
-        continue-on-error: true
 
       - name: Derive GitHub Pages base path
         id: pages
@@ -95,23 +63,20 @@ jobs:
         run: npm run --prefix docs build
 
       - name: Install documentation browser dependencies
-        if: runner.environment == 'self-hosted'
         working-directory: web
         run: npm ci --no-audit
 
       - uses: ./.github/actions/prepare-chromium
-        if: runner.environment == 'self-hosted'
         timeout-minutes: 15
 
       - name: Exercise the local documentation preview in Chromium
-        if: runner.environment == 'self-hosted'
         working-directory: web
         env:
           DOCS_BASE: ${{ steps.pages.outputs.base }}
         run: node ../docs/scripts/browser.mjs
 
       - name: Retain documentation browser evidence
-        if: always() && runner.environment == 'self-hosted'
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: docs-browser
