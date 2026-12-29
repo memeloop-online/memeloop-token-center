@@ -405,6 +405,10 @@ export function monitor(old: Map<string, Row>, at: number, source?: Awaited<Retu
   const finished = new Map<string, number>();
   const last = new Map<string, string>();
   const bodies = bodyMeter(source);
+  // Track only states actually observed in the existing snapshots. A request
+  // can appear in both sets; neither count is a cursor rollback count.
+  const missingStats = new Set<string>(), awaitingNotice = new Set<string>();
+  const missingAgain = new Set<string>(), noticeAgain = new Set<string>();
   type Observation = {
     attempts: number; since: number; headFactOnce: boolean;
     ackHead?: { ticks: number; since: number };
@@ -434,6 +438,25 @@ export function monitor(old: Map<string, Row>, at: number, source?: Awaited<Retu
         const projected = batch.filter(r => r.terminal && r.body).length;
         bothInProgress &&= projected > 0 && projected < batch.length;
         const waiting = batch.filter(r => r.pending);
+        for (const r of waiting) {
+          if (!r.account) continue;
+          if (r.no_fact) {
+            missingStats.add(r.id);
+            if (r.attempts > 1) missingAgain.add(r.id);
+          } else if (r.fact) {
+            awaitingNotice.add(r.id);
+            if (r.attempts > 1) noticeAgain.add(r.id);
+          }
+        }
+        if (checkpoint === 'end_of_drain') {
+          const count = (ids: Set<string>) => batch.filter(r => ids.has(r.id)).length;
+          const claims = batch.map(r => Number(r.attempts));
+          evidence({ phase: 'worker_observed_pending', group, observed: batch.length,
+            before_fact: count(missingStats), before_fact_retry: count(missingAgain),
+            after_fact: count(awaitingNotice), after_fact_retry: count(noticeAgain),
+            terminal_attempts: claims.reduce((sum, n) => sum + n, 0),
+            max_attempts: claims.length ? Math.max(...claims) : null });
+        }
         // A fresh owner can claim an expired lease. Visible predicates do not
         // prove the row was unlocked, or that the worker scanned this page.
         const open = waiting.filter(r => r.recent && !r.locator_missing && !r.finish_gate && !r.archive_gate
