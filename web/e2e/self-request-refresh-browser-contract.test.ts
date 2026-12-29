@@ -22,7 +22,10 @@ const request = (request_id: string, created_at: number, model = request_id) => 
   request_id, created_at, completed_at: created_at + 1, protocol: 'openai', model, status_code: 200, duration_ms: 1,
   input_tokens: 1, output_tokens: 1, cost: '0', error_code: null, currency: 'USD', archive_state: 'complete', usage_basis: 'provider_reported',
 });
-const firstPage = Array.from({ length: 50 }, (_, index) => request(`second-${String(index).padStart(2, '0')}`, 1_000 - index));
+const firstPage = Array.from({ length: 50 }, (_, index) => ({
+  ...request(`second-${String(index).padStart(2, '0')}`, 1_000 - index),
+  ...(index === 0 ? { session_context: { association: 'confirmed', session_id: 'self-linked', session_name: 'Linked' } } : {}),
+}));
 
 function deferredRoute() {
   let resolve!: (route: Route) => void;
@@ -162,6 +165,8 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
   let historyRefresh = false;
   await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
+    const sessionReads: string[] = [];
+    await page.route('**/internal/**', route => { sessionReads.push('unexpected operator read'); return route.abort(); });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.route('**/self/v1/**', async route => {
       const url = new URL(route.request().url());
@@ -170,6 +175,11 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       if (url.pathname.endsWith('/key')) return route.fulfill({ json: first ? key('First credential', 1) : key('Second credential', 2) });
       if (url.pathname.endsWith('/stats')) return route.fulfill({ json: stats(first ? 'key-first credential' : 'key-second credential') });
       if (url.pathname.endsWith('/sessions')) return route.fulfill({ json: { generated_at: 1, sessions: [], next_cursor: null } });
+      if (url.pathname.endsWith('/semantic-view')) {
+        sessionReads.push(authorization === 'Bearer second' ? url.pathname + url.search : 'wrong credential');
+        return route.fulfill({ json: { status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+          coverage: { observed_terminal: false, projection_state: 'pending', gaps: [], omissions: [] } } });
+      }
       if (!url.pathname.endsWith('/requests')) return route.fulfill({ json: [] });
       if (first) { heldFirstRequest = route; return; }
       listReads += 1;
@@ -213,6 +223,12 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await cadence.press('Home');
     assert.equal(await cadence.inputValue(), '0');
     await waitForCadenceText('Manual');
+    assert.deepEqual(sessionReads, []);
+    await page.getByRole('button', { name: 'Conversation history', exact: true }).click();
+    const contextDrawer = page.getByRole('dialog', { name: 'Conversation history' });
+    await contextDrawer.getByText('The semantic record is not fully published.', { exact: true }).waitFor();
+    assert.deepEqual(sessionReads, ['/self/v1/sessions/self-linked/requests/second-00/semantic-view']);
+    await contextDrawer.getByRole('button', { name: 'Close', exact: true }).click();
     await cadence.press('ArrowRight');
     assert.equal(await cadence.inputValue(), '1');
 
