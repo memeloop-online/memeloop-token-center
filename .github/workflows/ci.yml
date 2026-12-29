@@ -320,7 +320,7 @@ jobs:
   web-browser:
     needs: changes
     if: needs.changes.outputs.browser_contracts == 'true'
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       BROWSER_EVIDENCE_ARTIFACT: browser-contracts-${{ github.sha }}
@@ -328,39 +328,10 @@ jobs:
       run:
         working-directory: web
     steps:
-      - id: source-digest
-        if: runner.environment == 'self-hosted'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: ci-pack-digest-${{ github.sha }}
-          path: ${{ runner.temp }}/ci-source-digest
-      - id: source-internal
-        if: steps.source-digest.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: .
-        run: ${{ env.TRY_INTERNAL_SOURCE }}
-      - id: source-download
-        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
-        continue-on-error: true
-        timeout-minutes: 8
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ci-source-${{ github.sha }}
-          path: ${{ runner.temp }}/ci-source
-      - id: source-restore
-        env:
-          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
-        if: steps.source-download.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: .
-        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
         with:
+          # Keep the parent boundary for screenshot provenance, without the full source pack.
+          fetch-depth: 2
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
@@ -371,10 +342,6 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
       - run: ${{ env.INSTALL_WEB }}
-      - uses: ./.github/actions/local-debian-tools
-        if: runner.environment == 'self-hosted'
-        with:
-          profile: browser
       - uses: ./.github/actions/prepare-chromium
         timeout-minutes: 15
       - name: Run browser-backed web contracts
