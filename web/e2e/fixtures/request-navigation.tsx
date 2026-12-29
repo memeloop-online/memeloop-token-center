@@ -104,6 +104,16 @@ window.requestNavigationFixture = {
       { ...terminal, request_id: 'other-key', model: 'other', credential_identity: { ...owner, key_id: 'second-key' } },
       { ...linked, request_id: 'foreign', model: 'foreign', credential_identity: { ...owner, tenant_external_id: 'elsewhere' } },
       { ...linked, request_id: 'missing', model: 'missing', session_context: null },
+      { ...linked, request_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', model: 'multi-segment',
+        session_context: { ...confirmedContext, session_name: '跨段对话', session_id: '11111111-1111-4111-8111-111111111111',
+          captured: { thread_id: '12345678-1234-4123-8123-123456789AbC', source: 'header:thread-id' } } },
+      ...['pending-link', 'cache-only', 'unknown-source', 'contradiction'].map(model => ({
+        ...linked, request_id: model, model, session_context: { ...unlinkedContext, captured: {
+          thread_id: '12345678-1234-4123-8123-123456789AbC',
+          source: model === 'cache-only' ? 'body:prompt_cache_key' : model === 'unknown-source' ? null : 'body:metadata.thread_id',
+          declared_id: model === 'contradiction' ? 'another-identity' : null,
+        } },
+      })),
     ] : [restRow], next_cursor: null }));
   },
   releaseDetail() {

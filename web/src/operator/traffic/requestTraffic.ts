@@ -1,6 +1,7 @@
 import type { RequestEvent, RequestListCursor, RequestListResponse, RequestView, TypedFilterAst } from '../../types.js';
 import { recordedInFlightStage, requestOutcome } from '../../requestStatusPresentation.js';
 import { nonCachedRequestInput, requestDisplayedCost, requestUsageIsActual } from '../../requestTablePresentation.js';
+import { confirmedThreadId } from '../../sessionThreadIdentity.js';
 
 export const emptyTypedFilterAst: TypedFilterAst = { logical_operator: 'and', conditions: [] };
 
@@ -219,23 +220,40 @@ function mergeArchiveState(previous: RequestView['archive_state'], event: Pick<R
   return incoming;
 }
 
-export function mergeSessionContext(previous: RequestView['session_context'], event: Pick<RequestEvent, 'session_context'>) {
-  const incoming = event.session_context;
+function mergeSessionContext(row: RequestView | undefined, next: RequestView) {
+  const previous = row?.session_context;
+  const incoming = next.session_context;
+  if (!row || !previous || !incoming) return previous ?? incoming;
+  const owner = row.credential_identity;
+  const sameRequest = row.request_id === next.request_id && row.created_at === next.created_at
+    && owner?.key_id && owner.tenant_external_id && owner.key_id === next.credential_identity?.key_id
+    && owner.tenant_external_id === next.credential_identity.tenant_external_id;
+  const captured = previous.captured;
+  const conflict = sameRequest && captured?.thread_id && incoming.captured?.thread_id
+    && captured.thread_id !== incoming.captured.thread_id;
+  const addThread = sameRequest && !captured?.declared_id && !captured?.source && incoming.captured?.source
+    && (!captured?.thread_id || captured.thread_id === incoming.captured?.thread_id)
+    && confirmedThreadId(next);
+  const evidence = conflict ? { captured: null } : addThread ? { captured: incoming.captured } : {};
   // Confirmation is a one-way ownership update. An older started or
   // unlinked event retained in the live map must not undo a newer REST
   // snapshot; a confirmed live update may still advance an unlinked row.
   if (previous?.association === 'confirmed') {
-    if (incoming?.association !== 'confirmed' || incoming.session_id !== previous.session_id) return previous;
+    if (incoming.association !== 'confirmed' || !previous.session_id || incoming.session_id !== previous.session_id) return previous;
     return {
       ...previous,
+      ...evidence,
       session_name: previous.session_name ?? incoming.session_name,
       task_kind: previous.task_kind ?? incoming.task_kind,
       agent_id: previous.agent_id ?? incoming.agent_id,
       semantics_source: previous.semantics_source ?? incoming.semantics_source,
     };
   }
-  if (incoming?.association === 'confirmed') return incoming;
-  return previous ?? incoming;
+  if (incoming.association === 'confirmed') {
+    if (conflict) return { ...incoming, captured: null };
+    return sameRequest && !incoming.captured && confirmedThreadId(row) ? { ...incoming, captured } : incoming;
+  }
+  return previous.session_id == null && incoming.session_id == null ? { ...previous, ...evidence } : previous;
 }
 
 function preservesOperationalReceipt(incoming: Pick<RequestView, 'operational_terminal'>, previous?: RequestView): boolean {
@@ -264,7 +282,7 @@ export function mergeRequestObservations<T extends RequestView>(incoming: T, pre
     && typeof incomingEgress.observed_at === 'number' && typeof previousEgress.observed_at === 'number'
     && incomingEgress.observed_at < previousEgress.observed_at
     ? previousEgress : incomingEgress ?? previousEgress;
-  const session = mergeSessionContext(previous?.session_context, incoming);
+  const session = mergeSessionContext(previous, incoming);
   const request = { ...incoming };
   const sparseLegacyTerminal = !authority.operational_terminal && previous?.status_code != null && authority.status_code == null;
   if (previous && (preservesOperationalReceipt(authority, previous) || sparseLegacyTerminal)) {
@@ -282,6 +300,9 @@ export function mergeRequestObservations<T extends RequestView>(incoming: T, pre
 }
 
 export function requestViewFromEvent(event: RequestEvent, previous?: RequestView): RequestView | undefined {
+  const owner = previous?.credential_identity;
+  if ((owner && (event.key_id !== owner.key_id || (event.credential_identity && event.credential_identity.tenant_external_id !== owner.tenant_external_id)))
+    || (event.credential_identity && event.credential_identity.key_id !== event.key_id)) return previous;
   // A terminal event's time is not its receipt time. Retained legacy events
   // without a request record must wait for history rather than invent a date.
   const createdAt = event.created_at ?? previous?.created_at
@@ -308,7 +329,7 @@ export function requestViewFromEvent(event: RequestEvent, previous?: RequestView
     error_code: event.error_code,
     terminal_cause_code: observedValue(event.terminal_cause_code, previous?.terminal_cause_code, authoritative) ?? null,
     archive_state: mergeArchiveState(previous?.archive_state, event),
-    session_context: mergeSessionContext(previous?.session_context, event),
+    session_context: event.session_context,
   };
   const eventStage = event.in_flight_stage;
   const normalizedStage = eventStage == null ? eventStage : recordedInFlightStage(event) ?? undefined;

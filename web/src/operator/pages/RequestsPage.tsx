@@ -21,7 +21,6 @@ import { TypedFilterBuilder } from '../TypedFilterBuilder';
 import { RequestWorkspaceTabs } from '../RequestWorkspaceTabs';
 import { RequestRefreshControl } from '../traffic/RequestRefreshControl';
 import { mergeBatchedRequestPage } from '../traffic/requestRefresh';
-import { useRequestSessionUsage } from '../traffic/requestSessionUsage';
 import { RequestOverflowReconciliation } from '../traffic/requestOverflowReconciliation';
 import {
   emptyTypedFilterAst, mergeRefreshedRequestPage, mergeRequestObservations, requestViewFromEvent,
@@ -52,7 +51,6 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   const { t } = useI18n();
   const diagnosticLabels = { requestId: t('request.correlationId'), streamInterrupted: t('request.streamInterrupted') };
   const [requests, setRequests] = useState<RequestView[]>([]);
-  const sessionUsage = useRequestSessionUsage(token, tenant);
   const [successfulRead, setSuccessfulRead] = useState<{ token: string; tenant: string; filters: TypedFilterAst; at: number }>();
   const [snapshotRevision, setSnapshotRevision] = useState(0);
   const [upstreams, setUpstreams] = useState<UpstreamAccount[]>([]);
@@ -161,7 +159,6 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
       const current = requestsRef.current;
       const page = mergeBatchedRequestPage(mergeRefreshedRequestPage(current, next, current.length > 100), new Map(liveEventsRef.current), next.next_cursor !== null, loadedHistoryIds.current);
       setRequests(page.requests); setHasOlder(page.hasOlder);
-      sessionUsage.loadPage(page.requests, false);
       setSuccessfulRead({ ...currentScope, at: Date.now() });
       setSnapshotRevision(value => value + 1);
       succeeded = true;
@@ -228,7 +225,6 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
           : observed);
         setHasOlder(next.next_cursor !== null);
       }
-      sessionUsage.loadPage(next.requests, older || loadedHistoryIds.current.size > 0);
       setSnapshotRevision(value => value + 1);
       if (!older) setSuccessfulRead({ ...currentScope, at: Date.now() });
     } catch (reason) {
@@ -514,7 +510,6 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     {upstreamDenied && <div className="notice warning" role="status">{t('request.upstreamCatalogDenied')}</div>}
     {streamError && <Notice>{t('request.streamSource')}: {streamError}</Notice>}
     <RequestsPanel requests={requests} upstreams={upstreams} filters={filters} loading={loading} hasOlder={hasOlder} streamState={streamState} token={token} tenant={tenant} filteredResultsStale={filteredResultsStale} requestRefresh={requestRefresh} refreshPaused={userPaused} onToggleRefreshPaused={() => setUserPaused((value) => !value)} historyLoaded={loadedHistoryIds.current.size > 0}
-      sessionTotal={sessionUsage.total}
       lastSuccessfulRead={successfulRead?.token === token && successfulRead.tenant === tenant && successfulRead.filters === filters ? successfulRead.at : undefined}
       onApply={(next) => { if (onApplyFilters) { onApplyFilters(next); return; } setFilters(next); scope.current = { token, tenant, filters: next }; void load(next); }}
       onClear={() => { if (onApplyFilters) { onApplyFilters(emptyTypedFilterAst); return; } setFilters(emptyTypedFilterAst); scope.current = { token, tenant, filters: emptyTypedFilterAst }; void load(emptyTypedFilterAst); }}
@@ -523,8 +518,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   </PageLoadingRegion>;
 }
 
-function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, streamState, token, tenant, sessionTotal, filteredResultsStale, onApply, onClear, onLoadOlder, onRefreshFilteredResults, onReturnToLatest, onSelect, onOpenSessions, onOpenSession, onOpenGenerations, requestRefresh, refreshPaused = false, onToggleRefreshPaused, historyLoaded, lastSuccessfulRead }: {
-  sessionTotal: ReturnType<typeof useRequestSessionUsage>['total'];
+function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, streamState, token, tenant, filteredResultsStale, onApply, onClear, onLoadOlder, onRefreshFilteredResults, onReturnToLatest, onSelect, onOpenSessions, onOpenSession, onOpenGenerations, requestRefresh, refreshPaused = false, onToggleRefreshPaused, historyLoaded, lastSuccessfulRead }: {
   requests: RequestView[];
   upstreams: UpstreamAccount[];
   filters: TypedFilterAst;
@@ -581,7 +575,7 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
     </section>}
     {requests.length > 0 && <p className="request-metrics-scope">{locale === 'zh-CN' ? '统计范围是当前已加载的请求。背景图按接收时间展示这些记录。' : 'These figures cover the requests loaded on this page. Background charts group them by reception time.'}</p>}
     <LoadingProgress active={loading && requests.length > 0} label={t('common.loading')} />
-    {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} sessionAccess={{ token, tenant, total: sessionTotal }} upstreamNames={new Map(upstreams.map((account) => [account.id, account.name]))} onSelect={(request) => void onSelect(request)} onOpenSession={onOpenSession} />}
+    {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} sessionAccess={{ token, tenant }} upstreamNames={new Map(upstreams.map((account) => [account.id, account.name]))} onSelect={(request) => void onSelect(request)} onOpenSession={onOpenSession} />}
     {hasOlder && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('traffic.loadOlder')}</Button></div>}
   </article>;
 }

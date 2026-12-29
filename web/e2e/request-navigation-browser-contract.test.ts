@@ -19,7 +19,7 @@ declare global {
       releaseQuery: (sessionCases?: boolean) => void;
       releaseDetail: () => void;
     };
-    sessionBatchCalls: unknown[];
+    sessionReads: unknown[];
     sessionBodyCalls: string[];
     terminalBatches: unknown[];
     requestNavigationMutations?: string[];
@@ -69,26 +69,41 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
 
     await page.evaluate(() => {
       const original = window.fetch;
-      window.sessionBatchCalls = [];
+      window.sessionReads = [];
       window.sessionBodyCalls = [];
       window.terminalBatches = [];
       window.fetch = async (input, init) => {
         const url = new URL(String(input), location.origin);
+        const thread = '12345678-1234-4123-8123-123456789AbC';
+        if (url.pathname === '/internal/v1/sessions/summaries') {
+          window.sessionReads.push('unexpected summaries');
+          return Response.json({}, { status: 500 });
+        }
+        if (url.pathname === '/internal/v1/sessions/resolve') {
+          window.sessionReads.push(JSON.parse(String(init?.body)));
+          return Response.json({ thread_usage: [{ key_id: 'fixture-key', explicit_session_id: thread,
+            clusters: 2, observed_requests: 2, requests: 2, input_tokens: 100, output_tokens: 25,
+            cached_input_tokens: 30, cache_write_tokens: 5, last_activity_at: 2_000 }] });
+        }
         if (url.pathname === '/internal/v1/requests/query' && JSON.parse(String(init?.body)).ast.conditions.length) {
-          window.terminalBatches.push(JSON.parse(String(init?.body)).ast.conditions);
+          const query = JSON.parse(String(init?.body));
+          if (query.ast.conditions.some((c: { field: string }) => c.field === 'client_session_id')) {
+            window.sessionReads.push(query);
+            return Response.json({ requests: [
+              ['cccccccc-cccc-4ccc-8ccc-cccccccccccc', '11111111-1111-4111-8111-111111111111'],
+              ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '22222222-2222-4222-8222-222222222222'],
+            ].map(([request_id, session_id]) => ({
+              request_id, created_at: 2_000, credential_identity: { tenant_external_id: 'fixture-tenant', key_id: 'fixture-key' },
+              session_context: { association: 'confirmed', session_id, captured: { thread_id: thread, source: 'header:thread-id' } },
+            })), next_cursor: null });
+          }
+          window.terminalBatches.push(query.ast.conditions);
           return Response.json({ requests: ['other-key', 'repeated'].map(request_id => ({
             request_id, created_at: 2_000, operational_terminal: { completed_at: 2_800, stage: null, financial_state: 'applied' },
-            session_context: { session_id: 'session-alpha', association: 'confirmed', session_name: `updated-${request_id}` },
+            credential_identity: { tenant_external_id: 'fixture-tenant', key_id: request_id === 'repeated' ? 'fixture-key' : 'second-key' },
+            session_context: { session_id: 'session-alpha', association: 'confirmed', session_name: `updated-${request_id}`,
+              captured: { thread_id: thread, source: request_id === 'repeated' ? 'body:thread_id' : 'body:prompt_cache_key' } },
           })), next_cursor: null });
-        }
-        if (url.pathname === '/internal/v1/sessions/summaries') {
-          window.sessionBatchCalls.push(JSON.parse(String(init?.body)));
-          await new Promise(resolve => window.addEventListener('release-summary', resolve, { once: true }));
-          const usage = { session_id: 'session-alpha', unlinked: false, requests: 4, input_tokens: 100, output_tokens: 25,
-            archived_only_input_tokens: 300, archived_only_output_tokens: 50 };
-          return Response.json({ generated_at: 3_000, sessions: [
-            { ...usage, key_id: 'second-key', input_tokens: 200 }, { ...usage, key_id: 'fixture-key' },
-          ] });
         }
         if (url.pathname.endsWith('/semantic-view')) {
           window.sessionBodyCalls.push(url.pathname + url.search);
@@ -104,11 +119,7 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     await row.locator('.request-session-cell').filter({ hasText: '深夜调研会话' }).waitFor();
     assert.equal(await row.locator('.request-session-unlinked').count(), 0);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.queryCalls), 1);
-    assert.deepEqual(await page.evaluate(() => window.sessionBatchCalls), [{
-      tenant_external_id: 'fixture-tenant', identities: [
-        { key_id: 'fixture-key', session_id: 'session-alpha' }, { key_id: 'second-key', session_id: 'session-alpha' },
-      ],
-    }]);
+    assert.deepEqual(await page.evaluate(() => window.sessionReads), [], 'first paint does not request any session summary or thread');
     assert.equal(await page.locator('[data-request-id="foreign"] .request-session-cell button, [data-request-id="missing"] .request-session-cell button').count(), 0);
     assert.deepEqual(await page.evaluate(() => window.sessionBodyCalls), []);
     await row.getByRole('button', { name: '历史正文' }).click();
@@ -119,10 +130,7 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     ]);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
     await history.getByRole('button', { name: '关闭', exact: true }).click();
-    await page.evaluate(() => window.dispatchEvent(new Event('release-summary')));
-    await row.getByText(/会话已计量 125 Token/).waitFor();
-    await page.locator('[data-request-id="repeated"] .request-session-total').filter({ hasText: '125 Token' }).waitFor();
-    await page.locator('[data-request-id="other-key"] .request-session-total').filter({ hasText: '225 Token' }).waitFor();
+    await page.locator('[data-request-id="repeated"] .request-session-identity').filter({ hasText: 'session-alpha' }).waitFor();
     await page.evaluate(() => window.dispatchEvent(new Event('terminal-burst')));
     for (const id of ['other-key', 'repeated']) {
       await page.locator(`[data-request-id="${id}"] .request-session-cell`).filter({ hasText: `updated-${id}` }).waitFor();
@@ -131,8 +139,52 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
       field: 'created_at', operator: 'between', value: { type: 'timestamp', value: 2_000 }, upper: { type: 'timestamp', value: 2_000 },
     }]]);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
-    assert.equal(await page.evaluate(() => window.sessionBatchCalls.length), 1);
+    assert.deepEqual(await page.evaluate(() => window.sessionReads), [], 'terminal updates do not launch summaries or thread reads');
+    await page.locator('[data-request-id="repeated"] .request-session-identity').filter({ hasText: '客户端线程 · …56789AbC' }).waitFor();
+    await page.locator('[data-request-id="other-key"] .request-session-identity').filter({ hasText: '逻辑会话 · session-alpha' }).waitFor();
 
+    const threaded = page.locator('tbody tr').filter({ hasText: 'multi-segment' });
+    assert.match(await threaded.locator('.request-session-identity').innerText(), /…56789AbC/);
+    await threaded.getByRole('button', { name: '历史正文' }).click();
+    await history.getByText('整个客户端线程已结算词元：125', { exact: true }).waitFor();
+    await history.getByText('涉及 2 个 MTC 会话 · 已关联 2 笔 · 已统计 2 笔', { exact: true }).waitFor();
+    await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.sessionBodyCalls.at(-1)),
+      '/internal/v1/sessions/11111111-1111-4111-8111-111111111111/requests/cccccccc-cccc-4ccc-8ccc-cccccccccccc/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant');
+    const thread = '12345678-1234-4123-8123-123456789AbC';
+    const resolve = { tenant_external_id: 'fixture-tenant', key_id: 'fixture-key', explicit_session_ids: [thread], usage_only: true };
+    assert.deepEqual(await page.evaluate(() => window.sessionReads), [resolve]);
+    await history.getByRole('button', { name: '查看整线程历史' }).click();
+    await history.getByRole('button', { name: '上一条请求' }).click();
+    await page.waitForFunction(() => window.sessionBodyCalls.at(-1)?.includes('/requests/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/'));
+    assert.equal(await page.evaluate(() => window.sessionBodyCalls.at(-1)),
+      '/internal/v1/sessions/22222222-2222-4222-8222-222222222222/requests/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant');
+    const index = {
+      tenant_external_id: 'fixture-tenant', limit: 100, paged: true, ast: { logical_operator: 'and', conditions: [
+        { field: 'key_id', operator: 'equals', value: { type: 'uuid', value: 'fixture-key' } },
+        { field: 'client_session_id', operator: 'equals', value: { type: 'text', value: thread } },
+      ] },
+    };
+    assert.deepEqual(await page.evaluate(() => window.sessionReads), [resolve, index]);
+    await history.getByRole('button', { name: '关闭', exact: true }).click();
+
+    for (const id of ['cache-only', 'unknown-source', 'contradiction']) {
+      const cell = page.locator(`[data-request-id="${id}"] .request-session-cell`);
+      await cell.waitFor();
+      assert.equal(await cell.locator('button').count(), 0, id);
+    }
+    const beforePending = await page.evaluate(() => window.sessionBodyCalls.length);
+    const pending = page.locator('[data-request-id="pending-link"] .request-session-cell');
+    assert.match(await pending.innerText(), /…56789AbC/);
+    await pending.getByRole('button', { name: '查看整线程历史' }).click();
+    await history.getByText(/^当前请求待关联/).waitFor();
+    await history.getByText('整个客户端线程已结算词元：125', { exact: true }).waitFor();
+    await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
+    assert.deepEqual(new Set(await page.evaluate(() => window.sessionReads.slice(2))), new Set([resolve, index]));
+    assert.deepEqual(await page.evaluate(start => window.sessionBodyCalls.slice(start), beforePending), [
+      '/internal/v1/sessions/11111111-1111-4111-8111-111111111111/requests/cccccccc-cccc-4ccc-8ccc-cccccccccccc/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant',
+    ], 'only a confirmed history turn may supply a body; the pending request is not an origin');
+    await history.getByRole('button', { name: '关闭', exact: true }).click();
     await row.locator('.table-action').click();
     await page.waitForFunction(() => window.requestNavigationFixture.detailHeld === true);
     const heldCellText = await row.locator('.request-session-cell').textContent() ?? '';
