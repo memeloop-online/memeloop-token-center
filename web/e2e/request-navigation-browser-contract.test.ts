@@ -16,9 +16,12 @@ declare global {
       detailHeld: boolean;
       streamOpen: boolean;
       emit: (kind: 'started' | 'finished') => void;
-      releaseQuery: () => void;
+      releaseQuery: (sessionCases?: boolean) => void;
       releaseDetail: () => void;
     };
+    sessionBatchCalls: unknown[];
+    sessionBodyCalls: string[];
+    terminalBatches: unknown[];
     requestNavigationMutations?: string[];
   }
 }
@@ -64,12 +67,71 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     assert.equal(await page.getByText('model-live', { exact: true }).count(), 0);
     assert.equal(await page.locator('.request-page-surface .mtc-loading-state').count(), 1);
 
-    await page.evaluate(() => window.requestNavigationFixture.releaseQuery());
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.sessionBatchCalls = [];
+      window.sessionBodyCalls = [];
+      window.terminalBatches = [];
+      window.fetch = async (input, init) => {
+        const url = new URL(String(input), location.origin);
+        if (url.pathname === '/internal/v1/requests/query' && JSON.parse(String(init?.body)).ast.conditions.length) {
+          window.terminalBatches.push(JSON.parse(String(init?.body)).ast.conditions);
+          return Response.json({ requests: ['other-key', 'repeated'].map(request_id => ({
+            request_id, created_at: 2_000, operational_terminal: { completed_at: 2_800, stage: null, financial_state: 'applied' },
+            session_context: { session_id: 'session-alpha', association: 'confirmed', session_name: `updated-${request_id}` },
+          })), next_cursor: null });
+        }
+        if (url.pathname === '/internal/v1/sessions/summaries') {
+          window.sessionBatchCalls.push(JSON.parse(String(init?.body)));
+          await new Promise(resolve => window.addEventListener('release-summary', resolve, { once: true }));
+          const usage = { session_id: 'session-alpha', unlinked: false, requests: 4, input_tokens: 100, output_tokens: 25,
+            archived_only_input_tokens: 300, archived_only_output_tokens: 50 };
+          return Response.json({ generated_at: 3_000, sessions: [
+            { ...usage, key_id: 'second-key', input_tokens: 200 }, { ...usage, key_id: 'fixture-key' },
+          ] });
+        }
+        if (url.pathname.endsWith('/semantic-view')) {
+          window.sessionBodyCalls.push(url.pathname + url.search);
+          return Response.json({ status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+            coverage: { observed_terminal: false, projection_state: 'pending', gaps: [], omissions: [] } });
+        }
+        return original(input, init);
+      };
+      window.requestNavigationFixture.releaseQuery(true);
+    });
     const row = page.locator('tbody tr').filter({ hasText: 'model-live' });
     await row.waitFor();
     await row.locator('.request-session-cell').filter({ hasText: '深夜调研会话' }).waitFor();
     assert.equal(await row.locator('.request-session-unlinked').count(), 0);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.queryCalls), 1);
+    assert.deepEqual(await page.evaluate(() => window.sessionBatchCalls), [{
+      tenant_external_id: 'fixture-tenant', identities: [
+        { key_id: 'fixture-key', session_id: 'session-alpha' }, { key_id: 'second-key', session_id: 'session-alpha' },
+      ],
+    }]);
+    assert.equal(await page.locator('[data-request-id="foreign"] .request-session-cell button, [data-request-id="missing"] .request-session-cell button').count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.sessionBodyCalls), []);
+    await row.getByRole('button', { name: '历史正文' }).click();
+    const history = page.getByRole('dialog', { name: '历史正文' });
+    await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.sessionBodyCalls), [
+      '/internal/v1/sessions/session-alpha/requests/request-live/semantic-view?key_id=fixture-key&tenant_external_id=fixture-tenant',
+    ]);
+    assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
+    await history.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.evaluate(() => window.dispatchEvent(new Event('release-summary')));
+    await row.getByText(/会话已计量 125 Token/).waitFor();
+    await page.locator('[data-request-id="repeated"] .request-session-total').filter({ hasText: '125 Token' }).waitFor();
+    await page.locator('[data-request-id="other-key"] .request-session-total').filter({ hasText: '225 Token' }).waitFor();
+    await page.evaluate(() => window.dispatchEvent(new Event('terminal-burst')));
+    for (const id of ['other-key', 'repeated']) {
+      await page.locator(`[data-request-id="${id}"] .request-session-cell`).filter({ hasText: `updated-${id}` }).waitFor();
+    }
+    assert.deepEqual(await page.evaluate(() => window.terminalBatches), [[{
+      field: 'created_at', operator: 'between', value: { type: 'timestamp', value: 2_000 }, upper: { type: 'timestamp', value: 2_000 },
+    }]]);
+    assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
+    assert.equal(await page.evaluate(() => window.sessionBatchCalls.length), 1);
 
     await row.locator('.table-action').click();
     await page.waitForFunction(() => window.requestNavigationFixture.detailHeld === true);
