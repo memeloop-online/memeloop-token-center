@@ -44,6 +44,18 @@ use super::super::session_rollup::{
 };
 use archive_retry::ConversationContentError;
 
+async fn conversation_terminal_times(
+    tx: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+) -> Result<Option<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
+    )
+    .bind(request_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 #[derive(Default)]
 pub(crate) struct ArchiveWriters {
     locks: archive_retry::ArchiveWriters,
@@ -2439,33 +2451,26 @@ impl Database {
             };
             let mut transaction = self.begin_write_transaction().await?;
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
-        if independent {
-            if !independent_body::try_lock(&mut transaction, request_id, lease_owner).await? {
-                return Err(ConversationContentError::RequiresRebuild);
+        let (now, terminal_created_at) = if independent {
+            let created_at = independent_body::try_lock(&mut transaction, request_id, lease_owner)
+                .await?.ok_or(ConversationContentError::RequiresRebuild)?;
+            (unix_millis(), Some(created_at))
+        } else {
+            if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+                return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
             }
-        } else if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
-            return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
-        }
-        let now = unix_millis();
-        let terminal = sqlx::query(
-            "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
-        )
-        .bind(request_id.to_string())
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(terminal) = terminal.as_ref()
-            && terminal
-                .try_get::<Option<i64>, _>("projected_at")?
-                .is_none()
-        {
-            // Release ownership after rollback so the next worker can retry
-            // as soon as the terminal statistics write commits.
-            return Ok(ArchiveWriteOutcome::Deferred("terminal_pending"));
-        }
-        if let Some(terminal) = terminal.as_ref()
+            let now = unix_millis();
+            let terminal = conversation_terminal_times(&mut transaction, request_id).await?;
+            match terminal {
+                Some((_, None)) => return Ok(ArchiveWriteOutcome::Deferred("terminal_pending")),
+                Some((created_at, Some(_))) => (now, Some(created_at)),
+                None => (now, None),
+            }
+        };
+        if let Some(created_at) = terminal_created_at
             && super::terminal_stats_write::statistics_pruned_in_transaction(
                 &mut transaction,
-                terminal.try_get("created_at")?,
+                created_at,
             )
             .await?
         {
@@ -2698,9 +2703,12 @@ impl Database {
                 (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
             )
         };
+        // Only a successful independent membership lock proves the native
+        // row still exists. A terminal timestamp alone is not that proof.
+        let locked_native_at = if independent { terminal_created_at } else { None };
         emit_conversation_projected_event_in_transaction(
             &mut transaction,
-            request_id,
+            (request_id, locked_native_at),
             tenant_id,
             key_id,
             started_marker,
@@ -3935,7 +3943,7 @@ async fn finish_session_delta(
 
 pub(super) async fn emit_conversation_projected_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
-    request_id: Uuid,
+    (request_id, locked_native_at): (Uuid, Option<i64>),
     tenant_id: Uuid,
     key_id: Uuid,
     started_marker: bool,
@@ -3964,33 +3972,17 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         event_id: Uuid::nil().to_string(),
         event_at: unix_millis(),
     };
-    let draft_row = sqlx::query(
-        r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(r.tenant_id AS TEXT) AS tenant_id, CAST(r.key_id AS TEXT) AS key_id, CAST(r.id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('projected' AS TEXT) AS event_kind, CAST(r.protocol AS TEXT) AS protocol, CAST(r.model AS TEXT) AS model, CAST(COALESCE(o.status_code, r.status_code) AS BIGINT) AS status_code, CAST(COALESCE(o.duration_ms, r.duration_ms) AS BIGINT) AS duration_ms, CAST(r.input_tokens AS BIGINT) AS input_tokens, CAST(r.output_tokens AS BIGINT) AS output_tokens, CAST(r.cost_micros AS BIGINT) AS cost_micros, CAST(CASE WHEN o.request_id IS NOT NULL THEN o.error_code ELSE r.error_code END AS TEXT) AS error_code
-             FROM request_records r
-             LEFT JOIN proxy_operational_terminals o
-               ON o.request_id = r.id AND o.request_created_at = r.created_at
-              AND o.tenant_id = r.tenant_id AND o.key_id = r.key_id
-              AND o.reservation_id = r.reservation_id
-            WHERE r.id = $3 AND r.tenant_id = $4 AND r.key_id = $5
-              AND (r.completed_at IS NOT NULL OR o.request_id IS NOT NULL)
-            UNION ALL SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(request_id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('projected' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(NULLIF(error_code, '') AS TEXT) AS error_code
-             FROM terminal_projection_outbox
-            WHERE request_id = $3 AND tenant_id = $4 AND key_id = $5
-              AND NOT EXISTS (SELECT 1 FROM request_records WHERE id = $3)"#,
+    let draft = projected_event_draft(
+        transaction,
+        &draft_cursor,
+        &request_id,
+        &tenant_id,
+        &key_id,
+        locked_native_at,
     )
-    .bind(&draft_cursor.event_id)
-    .bind(draft_cursor.event_at)
-    .bind(&request_id)
-    .bind(tenant_id)
-    .bind(key_id)
-    .fetch_optional(&mut **transaction)
     .await?;
-    let prepared = match draft_row.as_ref() {
-        Some(row) => Some(
-            crate::db::history_immutable_outbox::EventDraft::from_row(row)?
-                .prepare(transaction)
-                .await?,
-        ),
+    let prepared = match draft {
+        Some(draft) => Some(draft.prepare(transaction).await?),
         None => None,
     };
     // Keep the hot unlinked row out of receipt, history and event preparation.
@@ -4026,6 +4018,51 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     }
 
     Ok(ArchiveWriteOutcome::Projected)
+}
+
+async fn projected_event_draft(
+    transaction: &mut Transaction<'_, Any>,
+    cursor: &crate::db::RequestEventCursor,
+    request_id: &str,
+    tenant_id: &str,
+    key_id: &str,
+    locked_native_at: Option<i64>,
+) -> Result<Option<crate::db::history_immutable_outbox::EventDraft>, AppError> {
+    const NATIVE: &str = r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(r.tenant_id AS TEXT) AS tenant_id, CAST(r.key_id AS TEXT) AS key_id, CAST(r.id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('projected' AS TEXT) AS event_kind, CAST(r.protocol AS TEXT) AS protocol, CAST(r.model AS TEXT) AS model, CAST(COALESCE(o.status_code, r.status_code) AS BIGINT) AS status_code, CAST(COALESCE(o.duration_ms, r.duration_ms) AS BIGINT) AS duration_ms, CAST(r.input_tokens AS BIGINT) AS input_tokens, CAST(r.output_tokens AS BIGINT) AS output_tokens, CAST(r.cost_micros AS BIGINT) AS cost_micros, CAST(CASE WHEN o.request_id IS NOT NULL THEN o.error_code ELSE r.error_code END AS TEXT) AS error_code
+             FROM request_records r
+             LEFT JOIN proxy_operational_terminals o
+               ON o.request_id = r.id AND o.request_created_at = r.created_at
+              AND o.tenant_id = r.tenant_id AND o.key_id = r.key_id
+              AND o.reservation_id = r.reservation_id
+            WHERE r.id = $3 AND r.tenant_id = $4 AND r.key_id = $5
+              AND (r.completed_at IS NOT NULL OR o.request_id IS NOT NULL)"#;
+    const FALLBACK: &str = r#"
+            UNION ALL SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(request_id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('projected' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(NULLIF(error_code, '') AS TEXT) AS error_code
+             FROM terminal_projection_outbox
+            WHERE request_id = $3 AND tenant_id = $4 AND key_id = $5
+              AND NOT EXISTS (SELECT 1 FROM request_records WHERE id = $3)"#;
+    // FOR UPDATE OF p,r,t makes the fallback's NOT EXISTS false until commit.
+    // Other writers must still check *all* days before using a retained terminal.
+    let sql = match locked_native_at {
+        Some(at) => format!(
+            "{NATIVE} AND r.created_at = $6{}",
+            Database::native_day_guard(at)
+        ),
+        None => format!("{NATIVE}{FALLBACK}"),
+    };
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(&cursor.event_id)
+        .bind(cursor.event_at)
+        .bind(request_id)
+        .bind(tenant_id)
+        .bind(key_id);
+    if let Some(at) = locked_native_at {
+        query = query.bind(at);
+    }
+    let row = query.fetch_optional(&mut **transaction).await?;
+    row.as_ref()
+        .map(crate::db::history_immutable_outbox::EventDraft::from_row)
+        .transpose()
 }
 
 fn ordered_references<'a>(references: &[Option<&'a str>]) -> Vec<&'a str> {
