@@ -267,12 +267,17 @@ impl Database {
                 query = query.bind(thread.as_str());
             }
             if let Some(end) = deadline {
-                // Acquire before polling the executor, not after checkout. Dropping
-                // the direct read on expiry/disconnect closes its original socket.
-                let _permit = self
+                // Reject duplicate thread work, but queue behind summaries in
+                // the same FIFO before checkout. Waiting consumes the original
+                // deadline and never holds the spare observation connection.
+                let _thread = self
                     .pool
-                    .long_read
-                    .try_acquire()
+                    .scoped_thread
+                    .try_lock()
+                    .map_err(|_| AppError::Overloaded)?;
+                let _permit = tokio::time::timeout_at(end, self.pool.long_read.acquire())
+                    .await
+                    .map_err(|_| AppError::Overloaded)?
                     .map_err(|_| AppError::Overloaded)?;
                 rows.extend(
                     tokio::time::timeout_at(end, query.fetch_all(&self.pool))

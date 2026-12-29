@@ -235,6 +235,9 @@ pub(crate) struct RequestPool {
     // Scoped thread totals and native window summaries share one slot.
     // Reserve the other observation slot for ordinary reads.
     pub(super) long_read: Arc<tokio::sync::Semaphore>,
+    // Only one scoped thread total may queue or run. Its competitors fail
+    // fast without taking a place ahead of a waiting summary.
+    pub(super) scoped_thread: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl fmt::Debug for RequestPool {
@@ -260,6 +263,7 @@ impl From<SqlxPool> for RequestPool {
             group_reads: Default::default(),
             dispatch_reads: Default::default(),
             long_read: Arc::new(tokio::sync::Semaphore::new(1)),
+            scoped_thread: Default::default(),
         }
     }
 }

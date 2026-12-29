@@ -1,12 +1,12 @@
 use super::*;
 use tokio::time::{Duration, sleep, timeout};
 
-async fn blocked_reader(blocker: &mut Transaction<'_, Any>) -> i32 {
+async fn blocked_reader(blocker: &mut Transaction<'_, Any>, table: &str) -> i32 {
     loop {
         if let Some(pid) = sqlx::query_scalar(
             "SELECT pid FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
-             AND relation='conversation_observations'::regclass AND NOT granted",
-        ).fetch_optional(&mut **blocker).await.unwrap() {
+             AND relation=$1::text::regclass AND NOT granted",
+        ).bind(table).fetch_optional(&mut **blocker).await.unwrap() {
             return pid;
         }
         sleep(Duration::from_millis(10)).await;
@@ -90,7 +90,7 @@ async fn checkout_and_execution_share_one_budget(
         }
         advance_deadline(2500).await;
         first.finish();
-        let _ = blocked_reader(&mut blocker).await;
+        let _ = blocked_reader(&mut blocker, "conversation_observations").await;
         assert_eq!(reader.pool.long_read.available_permits(), 0);
         advance_deadline(2100).await;
     };
@@ -106,6 +106,58 @@ async fn checkout_and_execution_share_one_budget(
     assert_eq!(reader.pool.long_read.available_permits(), 1);
     second.finish();
     blocker.rollback().await.unwrap();
+}
+
+async fn thread_behind_summary(state: &crate::AppState, owner: &AuthenticatedKey, thread: Uuid) {
+    let reader = &state.observation_db;
+    let mut blocker = state.db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE request_egress_attempts IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut first = std::pin::pin!(reader.request_egress_summary(0, 1));
+    tokio::select! {
+        _ = &mut first => panic!("egress must wait for the table lock"),
+        _ = blocked_reader(&mut blocker, "request_egress_attempts") => {}
+    }
+    let ids = [thread.to_string()];
+    let read = || reader.resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true);
+    let queued = || async {
+        while reader.pool.scoped_thread.try_lock().is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    // A thread can time out while waiting, without cancelling the summary
+    // or keeping a place in the queue ahead of its successor.
+    let (expired, ()) = tokio::join!(read(), async {
+        queued().await;
+        advance_deadline(4501).await;
+    });
+    assert!(matches!(expired, Err(AppError::Overloaded)));
+    let mut waiting = std::pin::pin!(read());
+    tokio::select! {
+        _ = &mut waiting => panic!("a summary must not reject the first thread"),
+        _ = queued() => {}
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(1), read()).await.unwrap(),
+        Err(AppError::Overloaded)
+    ));
+    let filter = crate::db::StatsFilter {
+        from_created_at: Some(0),
+        to_created_at: Some(1),
+        ..Default::default()
+    };
+    let mut later = std::pin::pin!(reader.model_request_counts(None, &filter));
+    assert!(futures_util::poll!(later.as_mut()).is_pending());
+    blocker.rollback().await.unwrap();
+    first.await.unwrap();
+    // Do not poll the new summary again until the older thread completes:
+    // if the summary jumped the queue, it would hold the sole permit here.
+    let usage = waiting.await.unwrap();
+    assert_eq!(usage["thread_usage"][0]["observed_requests"], 1);
+    later.await.unwrap();
+    assert_eq!(reader.pool.long_read.available_permits(), 1);
 }
 
 #[tokio::test]
@@ -134,6 +186,12 @@ async fn postgres_thread_usage_shared_deadline_and_real_http_cancellation() {
     assert_eq!(actual["thread_usage"][0]["observed_requests"], 1);
     saturated_reads(&state, &token, owner.key_id, thread).await;
     checkout_and_execution_share_one_budget(&state, &token, thread).await;
+    timeout(
+        Duration::from_secs(10),
+        thread_behind_summary(&state, &owner, thread),
+    )
+    .await
+    .expect("scoped thread must progress before the later summary");
     for reset in [true, false] {
         let mut blocker = db.pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE conversation_observations IN ACCESS EXCLUSIVE MODE")
@@ -157,9 +215,12 @@ async fn postgres_thread_usage_shared_deadline_and_real_http_cancellation() {
             .unwrap();
         let (response, mut stream) = client.send_request(request, false).unwrap();
         stream.send_data(scope.to_string().into(), true).unwrap();
-        let pid = timeout(Duration::from_secs(3), blocked_reader(&mut blocker))
-            .await
-            .unwrap();
+        let pid = timeout(
+            Duration::from_secs(3),
+            blocked_reader(&mut blocker, "conversation_observations"),
+        )
+        .await
+        .unwrap();
         assert_eq!(reader.pool.long_read.available_permits(), 0);
         let rejected = timeout(
             Duration::from_secs(1),
