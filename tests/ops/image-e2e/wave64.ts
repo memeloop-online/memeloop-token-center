@@ -137,41 +137,64 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
   evidence({ phase: 'pgss_since_warmup', checkpoint, top });
 }
 
-// Only the disposable 25.8 server sees the four synthetic key IDs. Match
-// HistoryQuery::list_sql after parameter expansion, not every reader-role
-// query: delivery checks metadata and retirement reads physical identities.
-function liveHistoryPages(keys: string[], begin: number, end: number, minimum: number) {
-  assert(process.env.GITHUB_ACTIONS === 'true' && process.env.RUNNER_ENVIRONMENT === 'github-hosted');
-  assert(keys.length === 4 && new Set(keys).size === 4 &&
-    keys.every(k => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(k)));
+// session_summaries uses tenant scope + an outer key predicate, 500 + lookahead.
+// Requests use 51; detail and key-scoped statistics use 101. A continuation
+// must carry this lane's sole request ID as the second half of its cursor.
+function liveHistoryPages(keys: string[], ids: string[], begin: number, end: number,
+  sessions: number, side: 'a' | 'b') {
+  const unknown = { available: false, list_pattern_verified: false, read_reduction: 'not_accepted' };
+  if (process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted'
+    || keys.length !== 4 || ids.length !== 4 || new Set([...keys, ...ids]).size !== 8
+    || ![...keys, ...ids].every(k => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(k))
+    || end <= begin || !Number.isSafeInteger(sessions) || sessions < 4) return unknown;
   // No log flush during measurement. The native observer is not HTTP and
   // logging is disabled for its own statements. Only integer totals leave CH.
   const input = `SYSTEM FLUSH LOGS;
+    SELECT sum(inserts), sum(metadata), sum(other), sum(pages), sum(empty_pages),
+           sum(opened), sum(closed), sum(firsts), sum(followups), sum(empty_followups),
+           countIf(firsts > 0), countIf(firsts != followups)
+    FROM (
     WITH query_kind = 'Select' AS reading,
          position(query, 'request_history_v1') > 0 AS history,
          multiSearchFirstIndex(query, [${keys.map(k => `'${k}'`).join(',')}]) AS lane,
+         multiSearchFirstIndex(query, [${ids.map(id => `'${id}'`).join(',')}]) AS cursor_lane,
          reading AND history AND lane > 0 AND startsWith(query, 'SELECT snapshot, snapshot_hash FROM ')
-           AND position(query, 'ORDER BY created_at DESC') > 0
-           AS scoped,
+           AND position(query, 'ORDER BY created_at DESC') > 0 AS scoped,
+         scoped AND position(query, 'deleted') > 0 AND position(query, 'key_id') > position(query, 'deleted')
+           AND match(query, ' LIMIT (.*[^0-9])?501([^0-9]|$)') AS listing,
+         position(query, ' < ') > 0 AS seek,
          type = 'QueryFinish' AS finished
-    SELECT uniqExactIf(lane, scoped AND finished),
-           countIf(scoped AND type = 'QueryStart'), countIf(scoped AND finished),
-           countIf(scoped AND finished AND result_rows = 0),
-           countIf(finished AND query_kind = 'Insert' AND history),
-           countIf(finished AND reading AND (has(tables, 'system.tables') OR has(tables, 'system.columns'))),
-           countIf(finished AND reading AND has(tables, 'default.request_history_v1') AND NOT scoped)
+    SELECT countIf(listing AND type = 'QueryStart') AS opened,
+           countIf(listing AND finished) AS closed,
+           countIf(listing AND finished AND NOT seek AND cursor_lane = 0 AND result_rows = 1) AS firsts,
+           countIf(listing AND finished AND seek AND cursor_lane = lane) AS followups,
+           countIf(listing AND finished AND seek AND cursor_lane = lane AND result_rows = 0) AS empty_followups,
+           countIf(scoped AND finished) AS pages,
+           countIf(scoped AND finished AND result_rows = 0) AS empty_pages,
+           countIf(finished AND query_kind = 'Insert' AND history) AS inserts,
+           countIf(finished AND reading AND (has(tables, 'system.tables') OR has(tables, 'system.columns'))) AS metadata,
+           countIf(finished AND reading AND has(tables, 'default.request_history_v1') AND NOT scoped) AS other
     FROM system.query_log
     WHERE is_initial_query = 1 AND interface = 2
       AND toUnixTimestamp64Milli(query_start_time_microseconds) BETWEEN ${begin} AND ${end}
+    GROUP BY lane)
     FORMAT TabSeparated;`;
   const result = spawnSync('docker', ['exec', '-i', 'image-e2e-history', 'clickhouse-client',
     '--multiquery', '--log_queries=0'], { input, encoding: 'utf8', timeout: 10_000, maxBuffer: 4096,
     stdio: ['pipe', 'pipe', 'ignore'] });
   const text = result.stdout?.trim();
-  if (result.status !== 0 || !text || !/^\d+(?:\t\d+){6}$/.test(text)) return { available: false };
-  const [lanes, starts, selects, empty, inserts, metadata, other] = text.split('\t').map(Number);
-  if (lanes !== keys.length || !selects || starts !== selects || selects < minimum) return { available: false };
-  return { available: true, user_page_selects: selects, empty_pages: empty,
+  if (result.status !== 0 || !text || !/^\d+(?:\t\d+){11}$/.test(text)) return unknown;
+  const totals = text.split('\t').map(Number);
+  if (!totals.every(Number.isSafeInteger)) return unknown;
+  const [inserts, metadata, other, selects, empty, opened, closed, firsts, next, emptyNext, lanes, unpaired] = totals;
+  const expectedNext = side === 'a' ? sessions : 0;
+  const available = lanes === keys.length && opened === closed;
+  const verified = available && firsts === sessions && next === expectedNext && emptyNext === next
+    && closed === sessions + expectedNext && (side !== 'a' || unpaired === 0);
+  return { available, list_pattern_verified: verified,
+    read_reduction: verified ? (side === 'a' ? 'baseline_verified' : 'candidate_verified') : 'not_accepted',
+    list_starts: opened, list_finishes: closed, list_single_row_firsts: firsts, list_continuations: next,
+    list_empty_continuations: emptyNext, user_page_selects: selects, empty_pages: empty,
     delivery_inserts: inserts, metadata_selects: metadata, other_history_selects: other };
 }
 
@@ -438,9 +461,10 @@ export async function run64(waveSql: (ids: string[]) => string,
       const side = process.env.IMAGE_READ_SIDE;
       if (side === 'a' || side === 'b') {
         const { by_route, count } = report.live;
-        const minimum = by_route.requests!.count + by_route.sessions!.count;
-        const totals = liveHistoryPages(readers.map(r => r.keyId), liveBegin, liveEnd, minimum);
-        evidence({ phase: 'wave_live_history', side, live_gets: count, ...totals });
+        const sessions = by_route.sessions!.count;
+        const totals = liveHistoryPages(readers.map(r => r.keyId), readers.map(r => r.requestId),
+          liveBegin, liveEnd, sessions, side);
+        evidence({ phase: 'wave_live_history', side, live_gets: count, session_list_gets: sessions, ...totals });
       }
     }
   } catch (error) {
