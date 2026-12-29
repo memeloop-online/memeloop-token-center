@@ -120,17 +120,23 @@ async fn optional_native_envelope(
     identity: &AnyRow,
 ) -> Result<Option<(crate::request_history::HistoryIdentity, Value)>, AppError> {
     let revision: i64 = identity.try_get("revision")?;
-    // The revision owns this typed timestamp. Prune before generic plans take
-    // locks on unrelated leaves, without caching a statement per timestamp.
     let created_at: i64 = identity.try_get("created_at")?;
-    let Some(request) =
-        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at={created_at}")))
-            .persistent(false)
-            .bind(request_id)
-            .bind(identity.try_get::<String, _>("tenant_id")?)
-            .bind(identity.try_get::<String, _>("key_id")?)
-            .fetch_optional(&mut **transaction)
-            .await? else {
+    let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+    let mut sql = String::from(
+        "SELECT r.* FROM request_records r WHERE r.id=$1 AND r.tenant_id=$2 AND r.key_id=$3 AND r.created_at=$4",
+    );
+    if postgres {
+        sql.push_str(&Database::native_day_guard(created_at));
+    }
+    let Some(request) = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .persistent(postgres)
+        .bind(request_id)
+        .bind(identity.try_get::<String, _>("tenant_id")?)
+        .bind(identity.try_get::<String, _>("key_id")?)
+        .bind(created_at)
+        .fetch_optional(&mut **transaction)
+        .await?
+    else {
         return Ok(None);
     };
     let terminal = sqlx::query("SELECT * FROM terminal_projection_outbox WHERE request_id=$1")
@@ -931,11 +937,25 @@ pub(super) fn decode_captured_envelope(
             "immutable history envelope version or source",
         ));
     }
-    let captured: HistoryIdentity = serde_json::from_value(envelope.clone())?;
+    // Borrow the five identity fields without copying originals or the read model.
+    let captured: HistoryIdentity = serde::Deserialize::deserialize(&envelope)?;
     if captured != *identity || envelope["revision"].as_i64() != Some(revision) {
         return Err(HistoryError::Invalid("immutable history envelope revision"));
     }
     Ok(envelope)
+}
+
+fn delivery_views(
+    envelope: &Value,
+) -> Result<(crate::model::RequestArchiveRefs, crate::model::RequestView), serde_json::Error> {
+    let mut archive: crate::model::RequestArchiveRefs =
+        serde::Deserialize::deserialize(&envelope["read_model"]["archive"])?;
+    let canonical: crate::model::RequestView =
+        serde::Deserialize::deserialize(&envelope["payload"])?;
+    // Resolution may enrich the private view. Keep the decoded public view
+    // independent so only the existing supplier-error rule can change it.
+    archive.view = canonical.clone();
+    Ok((archive, canonical))
 }
 
 impl Database {
@@ -999,18 +1019,18 @@ impl Database {
         summaries: &SummaryBatch,
     ) -> Result<crate::request_history::HistorySnapshot, crate::request_history::HistoryError> {
         use crate::request_history::{HistoryError, HistorySnapshot};
-        let mut payload: Option<Value> = serde_json::from_value(envelope["payload"].clone())?;
-        let mut read_model = envelope["read_model"].clone();
+        let event = identity.source == "event";
+        let mut payload =
+            (event && !envelope["payload"].is_null()).then(|| envelope["payload"].clone());
+        let mut read_model = if event {
+            Value::Null // Rebuilt below from the resolved event and its original.
+        } else {
+            envelope["read_model"].clone()
+        };
         let statistics: Option<crate::request_history::HistoryStatistics> =
-            serde_json::from_value(envelope["statistics"].clone())?;
-        if identity.source != "event" && payload.is_some() {
-            let mut archive: crate::model::RequestArchiveRefs =
-                serde_json::from_value(read_model["archive"].clone())?;
-            archive.view = serde_json::from_value(
-                payload
-                    .clone()
-                    .ok_or(HistoryError::Invalid("immutable native payload"))?,
-            )?;
+            serde::Deserialize::deserialize(&envelope["statistics"])?;
+        if !event && !envelope["payload"].is_null() {
+            let (archive, mut canonical) = delivery_views(envelope)?;
             // A successful frozen pair already carries both raw roots. Resolve
             // only committed retirement metadata, as on historical reads.
             let mut archive = if archive
@@ -1033,8 +1053,6 @@ impl Database {
             // enriches private archive refs, not the SQL canonical
             // archive_state. Public list enrichment adds only a
             // supplier summary for errors.
-            let mut canonical: crate::model::RequestView =
-                serde_json::from_value(payload.clone().ok_or(HistoryError::Mismatch)?)?;
             if identity.source == "native"
                 && canonical.status_code.is_some_and(|status| status >= 400)
             {
@@ -1061,7 +1079,7 @@ impl Database {
                 payload["supplier_error"] = serde_json::to_value(summary)?;
             }
         }
-        if identity.source == "event" {
+        if event {
             read_model = crate::request_history::event_original::read_model(
                 &identity,
                 payload.as_ref().unwrap_or(&Value::Null),
@@ -1749,6 +1767,21 @@ mod tests {
             "filter_cost_micros": null,
         })
         .to_string()
+    }
+
+    #[test]
+    fn borrowed_capture_identity_checks_the_outer_revision_and_scope() {
+        let id = test_history_identity("event", 7);
+        let mut envelope: Value = serde_json::from_str(&test_capture_envelope(&id, 9)).unwrap();
+        let other = HistoryIdentity {
+            key_id: Uuid::now_v7(),
+            ..id.clone()
+        };
+        envelope["originals"] = serde_json::json!({"event": other});
+        let frozen = envelope.to_string();
+        assert_eq!(decode_captured_envelope(&frozen, &id, 9).unwrap(), envelope);
+        assert!(decode_captured_envelope(&frozen, &other, 9).is_err());
+        assert!(decode_captured_envelope(&frozen, &id, 7).is_err());
     }
 
     fn test_delivery(

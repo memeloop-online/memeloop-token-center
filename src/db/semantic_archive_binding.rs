@@ -362,13 +362,17 @@ impl Database {
         let Some(response) = sources.response else {
             return Ok(None);
         };
-        let Some(row) = sqlx::query(
-            "SELECT l.key_id,l.created_at,r.request_object,r.response_object,h.head_revision,h.acknowledged_hash FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id JOIN request_history_identities h ON h.source='native' AND h.request_id=l.id AND h.created_at=l.created_at AND h.tenant_id=l.tenant_id AND h.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2 AND h.head_revision=h.acknowledged_revision AND h.head_revision>0",
+        let mut connection = self.acquire_request_connection("executor_acquire").await?;
+        connection.query_phase(false);
+        let row = historical_retirement_row(
+            &mut connection,
+            self.backend,
+            &request_id.to_string(),
+            &tenant_id.to_string(),
         )
-        .bind(request_id.to_string())
-        .bind(tenant_id.to_string())
-        .fetch_optional(&self.pool)
-        .await? else { return Ok(None) };
+        .await?;
+        connection.finish();
+        let Some(row) = row else { return Ok(None) };
         let request_locator: Option<String> = row.try_get("request_object")?;
         let response_locator: Option<String> = row.try_get("response_object")?;
         if request_locator.as_deref() != Some(sources.request.object_locator.as_str())
@@ -1341,4 +1345,107 @@ impl Database {
         })
         .transpose()
     }
+}
+
+async fn historical_retirement_row(
+    connection: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    request_id: &str,
+    tenant_id: &str,
+) -> Result<Option<sqlx::any::AnyRow>, sqlx::Error> {
+    // The timestamp is only a planning hint. Recheck the locator, both
+    // pointers and the acknowledged native head in one statement snapshot.
+    let partition = super::requests::request_partition(&mut *connection, backend, request_id)
+        .await?
+        .qualified();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT l.key_id,l.created_at,r.request_object,r.response_object,h.head_revision,h.acknowledged_hash
+         FROM request_record_locators l
+         JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id
+         JOIN request_history_identities h ON h.source='native' AND h.request_id=l.id AND h.created_at=l.created_at AND h.tenant_id=l.tenant_id AND h.key_id=l.key_id
+         WHERE l.id=$1 AND l.tenant_id=$2 AND h.head_revision=h.acknowledged_revision AND h.head_revision>0{partition}"
+    )))
+    .persistent(matches!(backend, DatabaseBackend::Sqlite))
+    .bind(request_id)
+    .bind(tenant_id)
+    .fetch_optional(connection)
+    .await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn postgres_historical_retirement_prunes_unrelated_request_partitions() {
+    use sqlx::Connection as _;
+
+    sqlx::any::install_default_drivers();
+    let url =
+        std::env::var("MTC_TEST_POSTGRES_URL").expect("retirement pruning requires PostgreSQL");
+    let mut conn = sqlx::AnyConnection::connect(&url).await.unwrap();
+    // Commit fixture DDL before observing the production read's relation locks.
+    sqlx::raw_sql(
+        "CREATE TEMP TABLE request_record_locators (id TEXT PRIMARY KEY, tenant_id TEXT, key_id TEXT, created_at BIGINT);
+         CREATE TEMP TABLE request_records (id TEXT, tenant_id TEXT, key_id TEXT, created_at BIGINT,
+             request_object TEXT, response_object TEXT) PARTITION BY RANGE (created_at);
+         CREATE TEMP TABLE retirement_target PARTITION OF request_records FOR VALUES FROM (100) TO (200);
+         CREATE TEMP TABLE retirement_other PARTITION OF request_records DEFAULT;
+         CREATE INDEX ON request_records (id);
+         CREATE TEMP TABLE request_history_identities (source TEXT, request_id TEXT, tenant_id TEXT, key_id TEXT,
+             created_at BIGINT, head_revision BIGINT, acknowledged_revision BIGINT, acknowledged_hash TEXT);
+         INSERT INTO request_record_locators VALUES ('r','t','k',123);
+         INSERT INTO request_records VALUES ('r','t','k',123,'req','res'), ('r','t','k',456,'other','other');
+         INSERT INTO request_history_identities VALUES ('native','r','t','k',123,2,2,'ack')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let read = async |conn: &mut sqlx::AnyConnection| {
+        historical_retirement_row(conn, DatabaseBackend::PostgreSql, "r", "t")
+            .await
+            .unwrap()
+    };
+    let row = read(&mut tx).await.unwrap();
+    assert_eq!(row.get::<i64, _>("created_at"), 123);
+    assert_eq!(row.get::<String, _>("request_object"), "req");
+    assert_eq!(row.get::<String, _>("response_object"), "res");
+    assert_eq!(row.get::<i64, _>("head_revision"), 2);
+    assert_eq!(row.get::<String, _>("acknowledged_hash"), "ack");
+    let locks: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+         WHERE l.pid=pg_backend_pid() AND l.granted AND c.relnamespace=pg_my_temp_schema()",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert!(locks.iter().any(|name| name == "retirement_target"));
+    assert!(
+        !locks
+            .iter()
+            .any(|name| name.starts_with("retirement_other"))
+    );
+
+    assert!(
+        historical_retirement_row(&mut tx, DatabaseBackend::PostgreSql, "r", "wrong")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for change in [
+        "UPDATE request_history_identities SET acknowledged_revision=1",
+        "UPDATE request_history_identities SET head_revision=0, acknowledged_revision=0",
+        "UPDATE request_history_identities SET head_revision=2, acknowledged_revision=2, key_id='other'",
+        "UPDATE request_history_identities SET key_id='k', source='archive'",
+        "UPDATE request_history_identities SET source='native', created_at=124",
+        "UPDATE request_record_locators SET created_at=124",
+        "UPDATE request_history_identities SET created_at=123",
+        "DELETE FROM request_record_locators",
+    ] {
+        sqlx::query(change).execute(&mut *tx).await.unwrap();
+        assert!(read(&mut tx).await.is_none(), "{change}");
+    }
+    tx.rollback().await.unwrap();
 }
