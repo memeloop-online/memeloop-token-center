@@ -328,7 +328,11 @@
         },
         "archiveObjectS3": { "$ref": "#/definitions/archiveStore" },
         "archiveStagingS3": { "$ref": "#/definitions/archiveStore" },
-        "archiveResponseWriteRulesSecret": { "$ref": "#/definitions/secretKeyRef" },
+        "archiveHistoricalObjectS3": { "$ref": "#/definitions/archiveStore" },
+        "archiveResponseWriteRulesSecret": {
+          "allOf": [{ "$ref": "#/definitions/secretKeyRef" }],
+          "description": "Reference to the application-validated placement JSON. frozen_reader requires a fenced read-only primary, a distinct read-only staging store and both write defaults bound to archiveObjectS3."
+        },
         "s3": {
           "type": "object",
           "additionalProperties": false,

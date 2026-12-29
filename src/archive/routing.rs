@@ -189,7 +189,7 @@ impl ArchiveStore {
     pub(super) fn staging_writer(&self) -> Option<&BoundObjectBackend> {
         self.staging_objects
             .as_ref()
-            .filter(|_| self.write_rules.staging_rollout != StagingRollout::Reader)
+            .filter(|_| self.write_rules.writes_cache())
     }
 
     fn staging_backend(&self, identity: &str) -> Result<&BoundObjectBackend, AppError> {
@@ -298,6 +298,9 @@ enum StagingRollout {
     Standard,
     Reader,
     Writer,
+    // After an external legacy write fence: overlay bare reads, retain cache
+    // read access, and place new staging and CAS on the same durable backend.
+    FrozenReader,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -340,8 +343,18 @@ impl Default for ArchiveWriteRules {
     }
 }
 impl ArchiveWriteRules {
+    fn writes_cache(&self) -> bool {
+        matches!(
+            self.staging_rollout,
+            StagingRollout::Standard | StagingRollout::Writer
+        )
+    }
+
     pub(super) fn staging_only(&self) -> bool {
-        self.staging_rollout != StagingRollout::Standard
+        matches!(
+            self.staging_rollout,
+            StagingRollout::Reader | StagingRollout::Writer
+        )
     }
 
     pub(super) fn validate_cleanup_backend(
@@ -374,21 +387,26 @@ impl ArchiveWriteRules {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
         }
         let distinct = staging.is_some() && staging != identity;
-        if rules.staging_only() && !distinct {
+        if rules.staging_rollout != StagingRollout::Standard && !distinct {
             return Err(AppError::storage("archive_write_rules_invalid"));
         }
         let default_cas = rules.defaults.cas_backend_identity.as_deref();
         let default_staging = rules.defaults.staging_backend_identity.as_deref();
-        let target = match rules.staging_rollout {
-            StagingRollout::Reader => identity,
-            _ => staging,
+        let target = if rules.writes_cache() {
+            staging
+        } else {
+            identity
         };
+        let same_durable = default_cas.is_some() && default_staging == default_cas;
+        if rules.staging_rollout == StagingRollout::FrozenReader
+            && (!same_durable || rules.historical_staging_cleanup_identity.is_some())
+        {
+            return Err(AppError::storage("archive_write_rules_invalid"));
+        }
         // Only the reader bridge may pin roots to the unfrozen legacy store.
         // Staged promotion inherits the attempt's identity, not the CAS default.
         if rules.defaults.legacy_root_writes
-            && (rules.staging_rollout != StagingRollout::Reader
-                || default_cas.is_none()
-                || default_staging != default_cas)
+            && (rules.staging_rollout != StagingRollout::Reader || !same_durable)
         {
             return Err(AppError::storage("archive_write_rules_invalid"));
         }

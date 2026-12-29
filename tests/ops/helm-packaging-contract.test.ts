@@ -197,7 +197,7 @@ const roleEnv = (documents: any[], role: string) => {
 test('conversation projector is opt-in with only private probes, bounded scratch and explicit dependency egress', () => {
   const baseline = renderProjector();
   assert.equal(renderProjector('--set', `roles.${projector}.enabled=false`), baseline);
-  assert.doesNotMatch(baseline, /conversation-projector|MTC_ARCHIVE_(OBJECT_S3|STAGING_S3|RESPONSE_WRITE_RULES)/);
+  assert.doesNotMatch(baseline, /conversation-projector|MTC_ARCHIVE_(OBJECT_S3|STAGING_S3|HISTORICAL_OBJECT_S3|RESPONSE_WRITE_RULES)/);
   const manifest = renderProjector(...enableProjector, ...runtimeFlags,
     '--values', join(chart, 'values-rustfs-test.yaml'),
     '--set', 'config.outboundProxy.url=http://example.invalid:8080',
@@ -263,6 +263,7 @@ test('projector uses the reader and a minimal environment; archive bindings are 
       reader: credential('reader'), writer: credential('writer') }),
     ...setJson('config.archiveObjectS3', archiveStore('objects')),
     ...setJson('config.archiveStagingS3', archiveStore('staging')),
+    ...setJson('config.archiveHistoricalObjectS3', archiveStore('historical')),
     ...setJson('config.archiveResponseWriteRulesSecret', rulesRef),
     '--set', 'config.terminalProjectionEnabled=true', '--set', 'config.projectionBatchLimit=13',
     '--set', 'config.conversationProjectionConcurrency=7', '--set', 'config.databaseMaxConnections=12',
@@ -276,7 +277,7 @@ test('projector uses the reader and a minimal environment; archive bindings are 
     assert.deepEqual([env.MTC_DATABASE_MAX_CONNECTIONS.value, env.MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS.value,
       env.MTC_PROJECTION_BATCH_LIMIT.value, env.MTC_CONVERSATION_PROJECTION_CONCURRENCY.value],
       role === projector ? ['5', '3', '9', '2'] : ['12', '6', '13', '7']);
-    for (const [kind, bucket] of [['OBJECT', 'objects'], ['STAGING', 'staging']] as const) {
+    for (const [kind, bucket] of [['OBJECT', 'objects'], ['STAGING', 'staging'], ['HISTORICAL_OBJECT', 'historical']] as const) {
       const prefix = `MTC_ARCHIVE_${kind}_S3`;
       assert.equal(env[`${prefix}_ENDPOINT`].value, `https://${bucket}.example.invalid`);
       assert.equal(env[`${prefix}_BUCKET`].value, bucket);
@@ -295,7 +296,7 @@ test('projector uses the reader and a minimal environment; archive bindings are 
     'MTC_CONVERSATION_PROJECTION_CONCURRENCY', 'MTC_RAW_BODY_BACKUP_ENABLED', 'MTC_ARCHIVE_BACKEND',
     'MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED', 'MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED', 'MTC_ARCHIVE_RESPONSE_WRITE_RULES',
     'MTC_S3_CONNECT_TIMEOUT_MILLIS', 'MTC_S3_REQUEST_TIMEOUT_MILLIS', 'MTC_S3_READINESS_DEADLINE_MILLIS',
-    ...['S3', 'ARCHIVE_OBJECT_S3', 'ARCHIVE_STAGING_S3'].flatMap(prefix =>
+    ...['S3', 'ARCHIVE_OBJECT_S3', 'ARCHIVE_STAGING_S3', 'ARCHIVE_HISTORICAL_OBJECT_S3'].flatMap(prefix =>
       ['ENDPOINT', 'REGION', 'ALLOW_HTTP', 'BUCKET', 'ACCESS_KEY', 'SECRET_KEY'].map(field => `MTC_${prefix}_${field}`)),
     'MTC_REQUEST_HISTORY_URL', 'MTC_REQUEST_HISTORY_DATABASE', 'MTC_REQUEST_HISTORY_READER_USER', 'MTC_REQUEST_HISTORY_READER_PASSWORD',
   ].sort());
@@ -336,12 +337,16 @@ test('projector selectors, role overrides and split archive bindings fail closed
     setJson('config.archiveObjectS3', { endpoint: 'https://objects.example.invalid' }),
     setJson('config.archiveObjectS3', { ...archiveStore('objects'), endpoint: 'http://objects.example.invalid' }),
     setJson('config.archiveObjectS3', { ...archiveStore('objects'), credentialsSecret: { name: 'incomplete' } }),
+    setJson('config.archiveHistoricalObjectS3', { ...archiveStore('historical'), credentialsSecret: { name: 'incomplete' } }),
+    setJson('config.archiveResponseWriteRulesSecret', { ...rulesRef, staging_rollout: 'frozen_reader' }),
   ]) assert.throws(() => renderProjector(...invalid), invalid.join(' '));
   assert.throws(() => renderProjector(...staging), /requires config.archiveResponseWriteRulesSecret/);
   assert.throws(() => renderProjector(...staging, ...rules, ...setJson('config.archiveObjectS3',
     { ...archiveStore('staging'), endpoint: 'https://staging.example.invalid/' })), /distinct endpoint\/bucket/);
   assert.throws(() => renderProjector(...staging, ...rules, '--set', 'config.s3.bucket=staging',
     '--set', 'config.s3.endpoint=https://staging.example.invalid'), /distinct endpoint\/bucket/);
+  assert.throws(() => renderProjector(...staging, ...rules, ...setJson('config.archiveHistoricalObjectS3',
+    { ...archiveStore('staging'), region: 'other' })), /distinct endpoint\/bucket/);
 });
 
 interface RuntimeDeployment {
