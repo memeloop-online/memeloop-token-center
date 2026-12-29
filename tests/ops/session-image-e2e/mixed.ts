@@ -1,0 +1,321 @@
+// Manual loopback experiment. No real upstream, no retries of inference requests.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MockState, streamChatSse } from '../../load/benchmark-memory.ts';
+import { evidence, expectedContents, HttpFailure, keyPolicy, object, prepareImageFixture, segment,
+  verifyImageReadback, verifyStream } from '../image-e2e/image-contract.ts';
+
+assert.equal(process.env.GITHUB_ACTIONS, 'true');
+assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
+const width = 8;
+type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
+type Turn = {
+  ordinal: number; question: string; reply?: string; id?: string; session?: string;
+  http?: number; usageMs?: number; bodyMs?: number; formal?: boolean; pending: number;
+};
+type Thread = {
+  label: string; thread: string; fixture: Fixture; sibling: string; turns: Turn[];
+  input?: number; output?: number; pages?: number; isolated?: boolean; errors: number;
+};
+const threads: Thread[] = [];
+const hits = new Map<string, number>();
+const state = new MockState();
+let overlapping = Promise.withResolvers<void>();
+let upstream = 0, completed = 0, errors = 0;
+const mock = createServer((req, res) => {
+  if (req.method !== 'POST' || req.url !== '/scenario/normal/v1/chat/completions') {
+    res.writeHead(404); res.end(); return;
+  }
+  upstream++;
+  res.once('finish', () => { completed++; });
+  void (async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { messages, stream } = object(Buffer.concat(chunks));
+    const question = messages[0].content;
+    hits.set(question, (hits.get(question) ?? 0) + 1);
+    const turn = threads.flatMap(t => t.turns).find(t => t.question === question);
+    assert(turn && stream);
+    // Equal-length SSE metadata, distinct payload lengths for all 32 replies.
+    // Keep each stream open after the first chunk to measure overlapping reads.
+    const send = streamChatSse(req, res, state, 4096 + turn.ordinal, 4096, 750,
+      state.streamStartBarrier, `chatcmpl-${randomUUID()}`);
+    if (state.activeStreams === width) overlapping.resolve();
+    await send;
+  })().catch(() => { errors++; res.destroy(); });
+});
+
+async function check(t: Thread, step: string, work: () => Promise<void>) {
+  try { await work(); }
+  catch (err) {
+    t.errors++; errors++;
+    evidence({ phase: 'mixed_failure', label: t.label, step,
+      status: err instanceof HttpFailure ? err.status : null,
+      timeout: err instanceof Error && err.name === 'TimeoutError',
+      frame: err instanceof Error ? err.stack?.match(/(?:mixed|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : null });
+  }
+}
+async function get(t: Thread, path: string, token = t.fixture.key) {
+  return object((await t.fixture.http.request(path, 'GET', undefined, token)).raw);
+}
+async function resolve(t: Thread, token = t.fixture.key, id = t.thread) {
+  return object((await t.fixture.http.request('/self/v1/sessions/resolve', 'POST',
+    { explicit_session_ids: [id] }, token)).raw);
+}
+function history(t: Thread, cursor?: Record<string, string>, token = t.fixture.key, id = t.thread) {
+  const params = new URLSearchParams({ explicit_session_id: id, limit: '1', ...cursor });
+  return get(t, `/self/v1/sessions/history?${params}`, token);
+}
+function base(turn: Turn) {
+  assert(turn.session && turn.id);
+  return `/self/v1/sessions/${segment(turn.session)}/requests/${turn.id}`;
+}
+function exactUsage(t: Thread, rows: any[], round: number) {
+  assert.equal(rows.length, 1);
+  const [row] = rows;
+  assert.equal(row.key_id, t.fixture.issued.key_id);
+  assert.equal(row.explicit_session_id, t.thread);
+  assert.equal(row.observed_requests, round);
+  assert.equal(row.requests, round);
+  assert.equal(row.failed_unknown_requests, 0);
+  assert.equal(row.input_tokens, 2 * round);
+  assert.equal(row.output_tokens, round);
+  t.input = row.input_tokens; t.output = row.output_tokens;
+}
+
+async function contents(t: Thread, turn: Turn) {
+  const path = base(turn);
+  const dialogue = await get(t, `${path}/dialogue`);
+  assert.equal(dialogue.request_id, turn.id);
+  assert.equal(dialogue.session_id, turn.session);
+  if (dialogue.turns.length === 0) return false; // no canonical leaf yet
+  assert(dialogue.turns.some((item: any) => item.role === 'user' &&
+    item.parts.some((part: any) => part.text === turn.question)));
+  let ctx = await get(t, `${path}/context`);
+  for (let n = 1; n < 60 && ['pending', 'running'].includes(ctx.response?.state); n++) {
+    turn.pending++;
+    await delay(1000);
+    ctx = await get(t, `${path}/context?response_only=true`);
+  }
+  assert.equal(ctx.response?.state, 'ready');
+  assert.equal(ctx.request_id, turn.id);
+  assert.equal(ctx.session_id, turn.session);
+  assert.equal(ctx.response.text, turn.reply);
+  return true;
+}
+
+async function usageLatency(t: Thread, turn: Turn, round: number, eof: number) {
+  do {
+    const { thread_usage: rows } = await resolve(t);
+    if (rows.length && rows[0].requests >= round) {
+      exactUsage(t, rows, round);
+      turn.usageMs = Math.round(performance.now() - eof);
+      return;
+    }
+    await delay(250);
+  } while (performance.now() - eof < 60_000);
+  assert.fail('usage');
+}
+async function bodyLatency(t: Thread, turn: Turn, eof: number) {
+  do {
+    const [row] = (await history(t)).requests;
+    if (row?.request_id === turn.id && row.session_context?.association === 'confirmed') {
+      turn.session = row.session_context.session_id;
+      try {
+        if (await contents(t, turn)) {
+          turn.bodyMs = Math.round(performance.now() - eof);
+          return;
+        }
+        turn.pending++;
+      } catch (err) {
+        if (!(err instanceof HttpFailure && (err.status === 404 ||
+          (err.status === 409 && err.reason === 'archive_pending')))) throw err;
+        turn.pending++;
+      }
+    }
+    await delay(250);
+  } while (performance.now() - eof < 60_000);
+  assert.fail('body');
+}
+
+async function send(t: Thread, round: number) {
+  const ordinal = 2 * threads.indexOf(t) + round;
+  const turn: Turn = { ordinal, question: `Synthetic ${t.label} round ${round}: return fixture ${ordinal}`, pending: 0 };
+  t.turns.push(turn);
+  const messages = [{ role: 'user', content: turn.question }];
+  const requestWire = JSON.stringify({ ...JSON.parse(t.fixture.requestWire), messages });
+  const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', {
+    method: 'POST', redirect: 'error', body: requestWire, signal: AbortSignal.timeout(60_000),
+    headers: { authorization: `Bearer ${t.fixture.key}`, 'thread-id': t.thread,
+      'content-type': 'application/json', 'accept-encoding': 'identity' },
+  });
+  turn.http = response.status;
+  turn.id = response.headers.get('x-mtc-request-id') ?? undefined;
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const eof = performance.now();
+  if (!response.ok) throw new HttpFailure(response.status);
+  assert.equal(response.status, 200);
+  assert(turn.id && /^[0-9a-f-]{36}$/.test(turn.id));
+  verifyStream(bytes);
+  const sent = { ...t.fixture, messages, requestWire };
+  turn.reply = expectedContents(sent, bytes)[1]!.text;
+  assert.equal(bytes.length, 4096 + ordinal);
+  await Promise.all([
+    check(t, `usage${round}`, () => usageLatency(t, turn, round, eof)),
+    check(t, `body${round}`, () => bodyLatency(t, turn, eof)),
+  ]);
+  const formal = await verifyImageReadback(sent, { linkedSession: true, verifyPublished: true }, turn.id, bytes);
+  assert.equal(formal.sessionId, turn.session);
+  turn.formal = true;
+}
+
+async function pages(t: Thread) {
+  const first = await history(t);
+  assert.equal(first.requests.length, 1);
+  assert.equal(first.next_cursor?.before_id, first.requests[0].request_id);
+  assert.equal(first.next_cursor?.before_created_at, first.requests[0].created_at);
+  const second = await history(t, first.next_cursor);
+  assert.equal(second.requests.length, 1);
+  assert.equal(second.next_cursor, null);
+  for (const [i, row] of [first.requests[0], second.requests[0]].entries()) {
+    const turn = t.turns[1 - i]!;
+    assert.equal(row.request_id, turn.id);
+    assert.equal(row.session_context.association, 'confirmed');
+    assert.equal(row.session_context.session_id, turn.session);
+  }
+  t.pages = 2;
+}
+
+async function isolation(t: Thread) {
+  for (const [key, id] of [[t.sibling, t.thread], [t.fixture.key, randomUUID()]] as const) {
+    const missing = await resolve(t, key, id);
+    assert.deepEqual(missing.sessions, []);
+    assert.deepEqual(missing.thread_usage, []);
+    const empty = await history(t, undefined, key, id);
+    assert.deepEqual(empty.requests, []);
+    assert.equal(empty.next_cursor, null);
+  }
+  for (const turn of t.turns) {
+    for (const suffix of ['dialogue', 'context']) {
+      await assert.rejects(get(t, `${base(turn)}/${suffix}`, t.sibling),
+        (err: unknown) => err instanceof HttpFailure && err.status === 404);
+    }
+  }
+  t.isolated = true;
+}
+
+async function wave(group: Thread[], round: number, old: Thread[]) {
+  state.resetStreamPeak();
+  const barrier = state.armStreamStartBarrier(width, 30_000);
+  overlapping = Promise.withResolvers<void>();
+  const before = upstream;
+  const clients = Promise.all(group.map(t => check(t, `send${round}`, () => send(t, round))));
+  let launched = 0, usageDuring = 0, pagesDuring = 0, bodiesDuring = 0;
+  if (old.length) {
+    await Promise.race([overlapping.promise, clients]);
+    await Promise.all(old.map(t => check(t, `history${round}`, async () => {
+      if (state.activeStreams === width) launched++;
+      await Promise.all([
+        resolve(t).then(result => {
+          exactUsage(t, result.thread_usage, 2);
+          if (state.activeStreams) usageDuring++;
+        }),
+        pages(t).then(() => { if (state.activeStreams) pagesDuring++; }),
+        contents(t, t.turns[round - 1]!).then(ok => {
+          assert(ok);
+          if (state.activeStreams) bodiesDuring++;
+        }),
+      ]);
+    })));
+  }
+  await clients;
+  const gate = barrier.evidence();
+  const ok = gate.released && !gate.failure && gate.admitted === width && state.peakStreams === width &&
+    upstream - before === width && (!old.length || (launched === width && usageDuring > 0 && pagesDuring > 0 && bodiesDuring > 0));
+  if (!ok) errors++;
+  evidence({ phase: 'mixed_wave', group: old.length ? 'N' : 'H', round, peak: state.peakStreams,
+    gate, launched, usageDuring, pagesDuring, bodiesDuring, upstream: upstream - before, ok: Boolean(ok) });
+}
+
+function billing() {
+  // Single read-only snapshot over the disposable database. Include any extra
+  // records and any orphan usage entries instead of filtering by successful IDs.
+  const sql = `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
+    SELECT json_build_object(
+      'records',json_agg(json_build_object('id',r.id,'key',r.key_id,'reservation',u.id,
+        'ok',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=2
+          AND r.status_code=200 AND r.completed_at IS NOT NULL AND r.cost_micros=u.actual_micros
+          AND f.input_tokens=2 AND f.output_tokens=1 AND f.cost_micros=u.actual_micros
+          AND f.currency='USD' AND l.amount_micros=-2 AND l.currency='USD'
+          AND l.key_id=u.key_id AND l.account_id=u.account_id
+          AND l.idempotency_key='metered-usage:'||u.id,
+        'amount',-l.amount_micros)),
+      'debits',(SELECT count(*) FROM ledger_entries WHERE kind='usage'),
+      'settled',(SELECT count(*) FROM usage_reservations WHERE status='settled'))
+    FROM request_records r
+    LEFT JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
+    LEFT JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id
+      AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
+    LEFT JOIN ledger_entries l ON l.source=u.id AND l.kind='usage'; ROLLBACK;`;
+  const read = spawnSync('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+    '-U', 'token_center', '-d', 'token_center_test', '-c', sql], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(read.status, 0);
+  return JSON.parse(read.stdout);
+}
+
+function report() {
+  const { records, debits, settled } = billing();
+  const rows: any[] = records ?? [];
+  for (const t of threads) {
+    const paid = rows.filter(r => t.turns.some(turn => turn.id === r.id));
+    const calls = t.turns.map(turn => hits.get(turn.question) ?? 0);
+    const ok = !t.errors && t.turns.length === 2 && t.isolated === true && t.pages === 2 &&
+      t.input === 4 && t.output === 2 && paid.length === 2 && calls.every(n => n === 1) &&
+      t.turns.every(turn => turn.formal && turn.usageMs != null && turn.bodyMs != null &&
+        paid.some(r => r.id === turn.id && r.key === t.fixture.issued.key_id && r.ok === true));
+    if (!ok) errors++;
+    evidence({ phase: 'mixed_session', label: t.label, ok, input: t.input, output: t.output, pages: t.pages,
+      isolated: t.isolated, upstream: calls, debits: paid.filter(r => r.amount != null).length,
+      usd_micros: paid.reduce((n, r) => n + (r.amount ?? 0), 0),
+      turns: t.turns.map(({ http, usageMs, bodyMs, formal, pending }) => ({ http, usageMs, bodyMs, formal, pending })) });
+  }
+  const turns = threads.flatMap(t => t.turns);
+  const accepted = !errors && debits === 32 && settled === 32 && rows.length === 32 &&
+    new Set(rows.map(r => r.reservation)).size === 32 && new Set(turns.map(t => t.id)).size === 32 &&
+    new Set(turns.map(t => t.reply)).size === 32 && hits.size === 32 && upstream === 32 && completed === 32;
+  evidence({ phase: 'mixed_summary', accepted, upstream, completed, debits, settled, errors,
+    questions: hits.size, replies: new Set(turns.map(t => t.reply).filter(Boolean)).size,
+    formal: turns.filter(t => t.formal).length, http200: turns.filter(t => t.http === 200).length });
+  assert(accepted);
+}
+
+await new Promise<void>(resolve => mock.listen(18082, '127.0.0.1', resolve));
+try {
+  const lanes = await Promise.all(Array.from({ length: width }, async () => {
+    const fixture = await prepareImageFixture();
+    const owner = `image-e2e-${fixture.nonce}`;
+    const sibling = (await fixture.http.post('/internal/v1/keys', {
+      tenant_external_id: owner, principal_external_id: owner, alias: 'other thread key',
+      currency: 'USD', initial_balance: '100', route_ids: [], policy: keyPolicy,
+    })).key;
+    assert(typeof sibling === 'string' && sibling && sibling !== fixture.key);
+    return { fixture, sibling };
+  }));
+  assert.equal(new Set(lanes.map(l => l.fixture.issued.key_id)).size, width);
+  for (const prefix of ['H', 'N']) lanes.forEach((lane, i) => {
+    threads.push({ ...lane, thread: randomUUID(), label: `${prefix}${i + 1}`, turns: [], errors: 0 });
+  });
+  const old = threads.slice(0, width), fresh = threads.slice(width);
+  for (const round of [1, 2]) await wave(old, round, []);
+  for (const round of [1, 2]) await wave(fresh, round, old);
+  await Promise.all(threads.map(t => check(t, 'final', async () => {
+    await Promise.all([pages(t), resolve(t).then(r => exactUsage(t, r.thread_usage, 2)), isolation(t)]);
+  })));
+  report();
+} finally {
+  mock.close();
+  mock.closeAllConnections();
+}
