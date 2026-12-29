@@ -1016,11 +1016,11 @@ jobs:
               done
             fi
             printf 'nextest filterset: %s\n' "$filter"
-            # Reuse the suite's PostgreSQL and target directory. The normal
-            # lifecycle cases run in nextest; export-lock runs in rust.
-            cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
-              postgres_fair_terminal_claims postgres_event_partition_locks_
             run_suite() {
+              # Overlap the initial build with a cold gateway fetch. The background
+              # caller captures status with ||, so propagate PG failures explicitly.
+              cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
+                postgres_fair_terminal_claims postgres_event_partition_locks_ || return $?
               cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
             }
             if [[ "$WARM_GATEWAY" != true ]]; then

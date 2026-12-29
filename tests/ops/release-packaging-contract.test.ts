@@ -341,7 +341,9 @@ test('only the long ARC suite overlaps a confirmed cold gateway with mandatory n
   inOrder(probe!.run!, ['"$revision" == "$GITHUB_SHA"', 'ci-storage.sh get gateway.xz', '[[ $? == 22 ]]', 'error: 404', 'echo "cold=true"']);
   assert.equal(tests?.id, 'locked-tests');
   assert.equal(tests?.env?.WARM_GATEWAY, '${{ steps.gateway-probe.outputs.cold }}');
-  inOrder(tests!.run!, ['cargo nextest run', 'if [[ "$WARM_GATEWAY" != true ]]', 'run_suite', 'else',
+  inOrder(tests!.run!, ['run_suite() {', 'cargo test --locked --all-features --lib -- --ignored --test-threads=1',
+    'postgres_fair_terminal_claims postgres_event_partition_locks_ || return $?',
+    'cargo nextest run', 'if [[ "$WARM_GATEWAY" != true ]]', 'run_suite', 'else',
     'run_suite || status=$?', 'mv "$suite/status.tmp" "$suite/status"', 'echo "pid=$!"', 'echo "dir=$suite"']);
   assert.equal(tests?.['continue-on-error'], undefined);
   assert.equal(download?.uses, 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c');
