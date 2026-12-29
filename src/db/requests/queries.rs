@@ -758,13 +758,13 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
         attempts: &[crate::db::egress::RequestEgressAttempt],
-    ) -> Result<(Option<RequestView>, RequestArchiveRefs), AppError> {
+    ) -> Result<(Option<RequestView>, RequestArchiveRefs, bool), AppError> {
         if transaction.as_mut().backend_name() != "PostgreSQL" {
             let payload =
                 Self::history_view_with_attempts(transaction, identity, Some(attempts)).await?;
-            let archive =
+            let (archive, failed_unknown) =
                 Self::history_native_archive_in_transaction(transaction, identity).await?;
-            return Ok((payload, archive));
+            return Ok((payload, archive, failed_unknown));
         }
         let row =
             Self::history_native_row(transaction, identity, NativeArchiveScope::PostgresCapture)
@@ -778,16 +778,18 @@ impl Database {
             payload
         });
         view.credential_identity = None;
-        Ok((payload, archive_refs_with_view(row, view)?))
+        let failed_unknown = row.try_get::<i64, _>("failed_unknown")? == 1;
+        Ok((payload, archive_refs_with_view(row, view)?, failed_unknown))
     }
 
     /// Preserve the exact owner and raw SQL locators before object-store enrichment.
     pub(crate) async fn history_native_archive_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
-    ) -> Result<RequestArchiveRefs, AppError> {
+    ) -> Result<(RequestArchiveRefs, bool), AppError> {
         let row = Self::history_native_row(transaction, identity, NativeArchiveScope::Key).await?;
-        request_archive_refs_from_row(row)
+        let failed_unknown = row.try_get::<i64, _>("failed_unknown")? == 1;
+        Ok((request_archive_refs_from_row(row)?, failed_unknown))
     }
 
     // Only supplement the exact, bound identity. Constant day limits prune
@@ -843,14 +845,15 @@ impl Database {
     ) -> Result<RequestArchiveRefs, AppError> {
         self.source_request_archive_refs_inner(key_id, request_id, true)
             .await
+            .map(|(archive, _)| archive)
     }
 
-    async fn source_request_archive_refs_inner(
+    pub(in crate::db) async fn source_request_archive_refs_inner(
         &self,
         key_id: Uuid,
         request_id: Uuid,
         resolve_native: bool,
-    ) -> Result<RequestArchiveRefs, AppError> {
+    ) -> Result<(RequestArchiveRefs, bool), AppError> {
         let request_id = request_id.to_string();
         let locator = self.request_record_locator(&request_id).await?;
         if let Some(locator) = locator.filter(|locator| locator.key_id == key_id.to_string()) {
@@ -863,12 +866,14 @@ impl Database {
             .fetch_optional(&self.pool)
             .await?
             .ok_or(AppError::internal("queries_site_1"))?;
+            let failed_unknown = row.try_get::<i64, _>("failed_unknown")? == 1;
             let refs = request_archive_refs_from_row(row)?;
             if resolve_native {
                 self.resolve_raw_archive_roots(parse_uuid(locator.tenant_id)?, refs)
                     .await
+                    .map(|refs| (refs, failed_unknown))
             } else {
-                Ok(refs)
+                Ok((refs, failed_unknown))
             }
         } else if !resolve_native {
             Err(AppError::NotFound)
@@ -884,6 +889,7 @@ impl Database {
                 }
                 Err(error) => Err(error),
             }
+            .map(|refs| (refs, false))
         }
     }
 
@@ -1285,6 +1291,14 @@ fn native_archive_sql(scope: NativeArchiveScope) -> String {
     let mut query = PortableRequestListQuery::new(NATIVE_VIEW_SQL);
     query.push(OBSERVED_IDENTITY);
     query.push(NATIVE_ARCHIVE_LOCATORS);
+    // Capture the exact reason from the existing owner-scoped joins. The
+    // public financial_state = unknown also covers unrelated reasons.
+    if matches!(
+        scope,
+        NativeArchiveScope::Key | NativeArchiveScope::PostgresCapture
+    ) {
+        query.push(", CAST(CASE WHEN financial.state = 'pending' AND financial.unknown_reason = 'authoritative_usage_unavailable' AND op.status_code >= 400 AND op.account_id = financial.account_id THEN 1 ELSE 0 END AS BIGINT) AS failed_unknown");
+    }
     match scope {
         NativeArchiveScope::Key => query.push(", CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id"),
         NativeArchiveScope::Global | NativeArchiveScope::Tenant => query.push(", t.external_id AS tenant_external_id, r.key_id AS credential_key_id, k.alias AS key_alias, p.external_id AS principal_external_id"),

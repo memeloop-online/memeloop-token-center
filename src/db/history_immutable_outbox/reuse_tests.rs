@@ -74,7 +74,7 @@ async fn original_native_envelope(
     };
     let payload =
         Database::history_original_view_in_transaction(transaction, &history_identity).await?;
-    let archive =
+    let (archive, failed_unknown) =
         Database::history_native_archive_in_transaction(transaction, &history_identity).await?;
     let payload_json = serde_json::to_value(&payload)
         .map_err(|_| AppError::storage("history_envelope_serialization"))?;
@@ -120,7 +120,10 @@ async fn original_native_envelope(
         } else {
             None
         };
-    let read_model = serde_json::json!({"archive":archive,"fact":fact,"upstream_name":upstream_name,"execution":execution,"structure":structure,"egress_attempts":egress,"transport_diagnostics":transport});
+    let mut read_model = serde_json::json!({"archive":archive,"fact":fact,"upstream_name":upstream_name,"execution":execution,"structure":structure,"egress_attempts":egress,"transport_diagnostics":transport});
+    if failed_unknown {
+        read_model["failed_unknown"] = Value::Bool(true);
+    }
     let envelope = serde_json::json!({
         "version": 1, "source": "native", "revision": revision,
         "tenant_id": tenant, "key_id": key, "request_id": request_id,

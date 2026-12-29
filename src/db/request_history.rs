@@ -1532,8 +1532,8 @@ impl Database {
             None
         };
         let mut read_model = if let Some(payload) = &payload {
-            let mut archive = self
-                .source_request_archive_refs(identity.key_id, identity.request_id)
+            let (mut archive, failed_unknown) = self
+                .source_request_archive_refs_inner(identity.key_id, identity.request_id, true)
                 .await?;
             archive.view = serde_json::from_value(payload.clone())?;
             let fact = HistoryRead::Pool(&self.pool)
@@ -1571,7 +1571,11 @@ impl Database {
                 } else {
                     None
                 };
-                serde_json::json!({"archive": archive, "fact": fact, "upstream_name": upstream_name, "execution": execution, "structure": structure, "egress_attempts":egress_attempts, "transport_diagnostics":transport_diagnostics})
+                let mut model = serde_json::json!({"archive": archive, "fact": fact, "upstream_name": upstream_name, "execution": execution, "structure": structure, "egress_attempts":egress_attempts, "transport_diagnostics":transport_diagnostics});
+                if failed_unknown && identity.source == "native" {
+                    model["failed_unknown"] = Value::Bool(true);
+                }
+                model
             }
         } else {
             Value::Null

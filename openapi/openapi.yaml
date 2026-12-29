@@ -9016,12 +9016,13 @@ components:
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["explicit_session_id", "key_id", "clusters", "observed_requests", "last_activity_at", "requests", "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens"],
+            "required": ["explicit_session_id", "key_id", "clusters", "observed_requests", "failed_unknown_requests", "last_activity_at", "requests", "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens"],
             "properties": {
               "explicit_session_id": { "type": "string", "format": "uuid" },
               "key_id": { "type": "string", "format": "uuid" },
               "clusters": { "type": "integer", "format": "int64" },
               "observed_requests": { "type": "integer", "format": "int64" },
+              "failed_unknown_requests": { "type": "integer", "format": "int64", "description": "Observed native requests outside requests with terminal HTTP status >= 400 and explicit evidence that authoritative usage is unavailable. Older snapshots without that evidence remain unclassified." },
               "last_activity_at": { "type": ["integer", "null"], "format": "int64", "description": "Latest counted request creation time in Unix milliseconds, not a delivery watermark." },
               "requests": { "type": "integer", "format": "int64" },
               "input_tokens": { "type": "integer", "format": "int64" },
