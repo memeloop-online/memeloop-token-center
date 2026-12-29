@@ -1554,6 +1554,23 @@ impl Journal {
             .contains_key(&request_id)
     }
 
+    // Capture before submission moves the claim into a receipt. Share only
+    // the request's write turn, never its ACK cells or settlement authority.
+    pub(crate) fn response_write_turn(
+        &self,
+        identity: crate::db::ArchiveSpoolIdentity,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        self.claims
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&identity.request_id)
+            .filter(|entry| {
+                entry.claim.tenant_id == identity.tenant_id
+                    && entry.claim.reservation_id == identity.reservation_id
+            })
+            .map(|entry| entry.writes.owner.clone())
+    }
+
     fn take_claim_state(&self, request_id: Uuid) -> Option<ClaimState> {
         self.claims
             .lock()
@@ -3945,12 +3962,32 @@ mod tests {
             },
             false,
         );
+        let identity = crate::db::ArchiveSpoolIdentity {
+            request_id: snapshot.request_id,
+            tenant_id: snapshot.tenant_id,
+            reservation_id: snapshot.reservation.id,
+        };
+        let response_turn = journal.response_write_turn(identity).unwrap();
+        for wrong in [
+            crate::db::ArchiveSpoolIdentity {
+                tenant_id: Uuid::now_v7(),
+                ..identity
+            },
+            crate::db::ArchiveSpoolIdentity {
+                reservation_id: Uuid::now_v7(),
+                ..identity
+            },
+        ] {
+            assert!(journal.response_write_turn(wrong).is_none());
+        }
         let _held = journal.hold_operational_for_test().await;
         let _finance = journal.hold_writer_for_test().await;
         let id = journal.submit_with_preparation(snapshot, (), None, async { None });
+        assert!(journal.response_write_turn(identity).is_none());
         {
             let mut pending = journal.pending.lock().unwrap();
             let entry = pending.get_mut(&id).unwrap();
+            assert!(Arc::ptr_eq(&entry.writes.owner, &response_turn));
             entry.conversation_pending = false;
             entry.preparation = None;
             entry.published_revision = Some(entry.snapshot_revision);

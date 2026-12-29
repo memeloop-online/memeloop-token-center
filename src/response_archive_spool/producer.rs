@@ -492,6 +492,7 @@ impl Drop for ResponseArchiveWriter {
 struct CapturedResponse {
     source: Arc<crate::gateway_body::carrier::BodyCarrier>,
     staging: crate::archive_staging::ArchiveStagingKey,
+    write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 struct CaptureChunk {
@@ -958,6 +959,7 @@ impl ResponseArchiveProducer {
         staging: crate::archive_staging::ArchiveStagingKey,
     ) {
         let activity = state.persistence.register_archive();
+        let write_turn = state.pending_terminals.response_write_turn(identity);
         let mut state = state.clone();
         state.db = state.persistence_db.clone();
         state.db.refresh_closed_persistence_pool();
@@ -975,7 +977,11 @@ impl ResponseArchiveProducer {
                 let result = publish_captured_response(
                     state.clone(),
                     identity,
-                    CapturedResponse { source, staging },
+                    CapturedResponse {
+                        source,
+                        staging,
+                        write_turn,
+                    },
                     memory,
                     CaptureTarget::Response,
                 )
@@ -1051,6 +1057,10 @@ impl ResponseArchiveProducer {
         let capture_owner = Arc::new(());
         let source_owner = capture_owner.clone();
         let capture_state = state.clone();
+        let write_turn = match target {
+            CaptureTarget::Response => state.pending_terminals.response_write_turn(identity),
+            CaptureTarget::DiscardedAttempt(_) => None,
+        };
         let capture_progress = progress_receiver.clone();
         let capture_active = active.clone();
         let source_activity = state.persistence.register_archive();
@@ -1074,7 +1084,7 @@ impl ResponseArchiveProducer {
                 .with_background_spill(capture_state.persistence.clone())
                 .with_response_spill_groups();
                 let result = tokio::select! {
-                    result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key }),
+                    result = crate::gateway_body::carrier::BodyCarrier::capture_owned(carrier_capture_stream(source_receiver), capture) => result.map(|source| CapturedResponse { source, staging: key, write_turn }),
                     () = async {
                         capture_abandoned(capture_progress, capture_active.clone()).await;
                         if capture_drain_accepted.load(Ordering::Acquire) {
@@ -1879,7 +1889,7 @@ async fn publish_captured_response(
     state.db.refresh_closed_persistence_pool();
     if let Err(error) = state
         .db
-        .bind_raw_capture(identity.tenant_id, identity.request_id, "response", &object)
+        .bind_published_response(identity, &object, captured.write_turn.as_deref())
         .await
     {
         // The immutable root is already the durable authority. The body

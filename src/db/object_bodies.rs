@@ -457,7 +457,26 @@ impl Database {
         object: &crate::archive::CasArchiveObject,
     ) -> Result<bool, AppError> {
         Ok(self
-            .bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
+            .bind_raw_capture_inner(tenant_id, request_id, side, object, None, None)
+            .await?
+            .is_bound())
+    }
+
+    pub(crate) async fn bind_published_response(
+        &self,
+        identity: ArchiveSpoolIdentity,
+        object: &crate::archive::CasArchiveObject,
+        turn: Option<&tokio::sync::Mutex<()>>,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .bind_raw_capture_inner(
+                identity.tenant_id,
+                identity.request_id,
+                "response",
+                object,
+                None,
+                turn,
+            )
             .await?
             .is_bound())
     }
@@ -470,17 +489,18 @@ impl Database {
         object: &crate::archive::CasArchiveObject,
         owner: Uuid,
     ) -> Result<RawBinding, AppError> {
-        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, Some(owner))
+        self.bind_raw_capture_inner(tenant_id, request_id, side, object, Some(owner), None)
             .await
     }
 
-    async fn bind_raw_capture_with_archive_owner(
+    async fn bind_raw_capture_inner(
         &self,
         tenant_id: Uuid,
         request_id: Uuid,
         side: &str,
         object: &crate::archive::CasArchiveObject,
         owner: Option<Uuid>,
+        turn: Option<&tokio::sync::Mutex<()>>,
     ) -> Result<RawBinding, AppError> {
         let archive = self.body_archive()?;
         let (effective, published) = match archive
@@ -604,7 +624,29 @@ impl Database {
         } else {
             "response_object"
         };
-        let mut transaction = self.begin_write_transaction().await?;
+        // The terminal writer for this request may already hold its PG row.
+        // Wait outside the pool; do not pin the terminal behind a cold checkout
+        // either. If it won the turn during checkout, return the unused slot
+        // before waiting again. No SQL transaction or object I/O spans the wait.
+        let (_turn, checkout) = if let Some(turn) = turn
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
+        {
+            loop {
+                if turn.try_lock().is_err() {
+                    #[cfg(test)]
+                    Self::wait_raw_archive_gate_for_test(request_id).await;
+                    drop(turn.lock().await);
+                }
+                let connection =
+                    Box::pin(self.acquire_request_connection("write_transaction")).await?;
+                if let Ok(guard) = turn.try_lock() {
+                    break (Some(guard), Some(self.completed_read(connection)));
+                }
+            }
+        } else {
+            (None, None)
+        };
+        let mut transaction = self.begin_write_transaction_with(checkout).await?;
         if let Some(owner) = owner {
             // Gateway settlement can hold the request before waking the outbox.
             // Yield both locks to the existing retry path instead of waiting in

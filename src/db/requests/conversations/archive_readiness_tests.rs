@@ -2195,6 +2195,94 @@ async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
 }
 
 #[tokio::test]
+async fn postgres_original_response_waits_outside_sql_without_a_conversation_retry() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new(url, false).await;
+        let state = &fixture.state;
+        let id = fixture.identity;
+        let journal = &state.pending_terminals;
+        let pool = &state.db.pool;
+        let removed = sqlx::query("DELETE FROM conversation_projection_outbox WHERE request_id=$1")
+            .bind(id.request_id.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        journal.register_claim(
+            crate::db::PendingProxySettlementClaim {
+                request_id: id.request_id,
+                tenant_id: id.tenant_id,
+                reservation_id: id.reservation_id,
+                key_id: fixture.key.key_id,
+                account_id: fixture.key.account_id,
+                owner_token: Uuid::now_v7(),
+                fence: Uuid::now_v7(),
+                contract_digest: String::new(),
+                input_token_ceiling: 10,
+                output_token_ceiling: 10,
+                requested_service_tier: "default".into(),
+            },
+            true,
+        );
+        let turn = journal.response_write_turn(id).unwrap();
+        let mut producer = response_archive_spool::ResponseArchiveProducer::begin_original(state, id)
+            .await
+            .unwrap();
+        // Submission removes the claim before the background writer binds.
+        journal.take_claim(id.request_id).unwrap();
+        assert!(journal.response_write_turn(id).is_none());
+        let operational = turn.lock().await;
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(id.request_id.to_string())
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let active = state.persistence_db.pool.active_transactions();
+        let gate = Database::gate_coverage_read_for_test(id.request_id);
+        let [_, (_, answer)] = archive_bodies();
+        assert!(producer.append_with_backpressure(answer).await);
+        let sealed = producer.seal().unwrap();
+        let budget = std::time::Duration::from_secs(5);
+        tokio::time::timeout(budget, gate.0.notified())
+            .await
+            .expect("publisher must reach the occupied terminal turn before opening a transaction");
+        assert_eq!(state.persistence_db.pool.active_transactions(), active);
+        let root = state
+            .archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "response")
+            .await
+            .unwrap()
+            .unwrap();
+        gate.1.notify_one();
+        writer.commit().await.unwrap();
+        drop(operational);
+        tokio::time::timeout(budget, sealed.wait()).await.unwrap();
+        let version = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT xmin::text FROM request_records WHERE id=$1 AND response_object=$2
+                   AND NOT EXISTS (SELECT 1 FROM conversation_projection_outbox WHERE request_id=$1)",
+            )
+            .bind(id.request_id.to_string())
+            .bind(&root.object_locator)
+            .fetch_one(pool)
+        };
+        let before = version().await.unwrap();
+        assert!(
+            tokio::time::timeout(
+                budget,
+                state.db.bind_published_response(id, &root, Some(&turn)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+        );
+        assert_eq!(version().await.unwrap(), before);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rewriting() {
     run_postgres(None, |url| async move {
         let fixture = Fixture::new(url, true).await;
