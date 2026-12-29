@@ -222,12 +222,12 @@ jobs:
       A_RUN: '52422519687'
       A_ID: '18104307553'
       A_DIGEST: 'sha256:30837ba368439d561ac602889cc5ddff491b4c05b3bad02f641c212654622810'
-      # B: bounded history continuation and borrowed decoding.
+      # B: day-scoped point reads and borrowed decoding, ordinary polling.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 'b6ae7a6d80c5ded10a40a0322319dc7dfcfd2501'
-      INPUT_RUN: '52423422355'
-      INPUT_ID: '18104348479'
-      INPUT_DIGEST: 'sha256:53ff1d210aa87aef1b71fbee8983e0005c562e46a447c029cf3d41c152abad60'
+      INPUT_SHA: '25b19b1152259500436971606a438bed289c89ba'
+      INPUT_RUN: '52427132742'
+      INPUT_ID: '18107075111'
+      INPUT_DIGEST: 'sha256:f84c17f302e5fe25f08d4c5f44bd0a824b13ec55be3e5f9f4cc3076361126e1f'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
@@ -253,8 +253,8 @@ jobs:
           case "$INPUT_RUN" in
             52422519687)
               export PR=1819 JOB=162161721243 HEAD_SHA=f5101d5c58b1b27a1e368760194655de7b5e489c TREE=3b629339a67f4e3c6e9da3d7030622a12559dc00 ;;
-            52423422355)
-              export PR=1825 JOB=162164862461 HEAD_SHA=e036fd8ea376b1ca64b3bab9cb2008d261e994a4 TREE=49e46e892aab93460b10198fa9e9b9cb1616cd2e ;;
+            52427132742)
+              export PR=1822 JOB=162177318159 HEAD_SHA=002132ad7af73aafaa12b88d9f4e413024ee16ba TREE=58f0729c508c11ff5a47b2d7c8b0525558353ebe ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
