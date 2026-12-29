@@ -10,6 +10,7 @@ type Scope = { accountId: string; tenant: string; token: string; provider: strin
 type Cycle = {
   upstream_account_id: string; window_id: string; period_seconds: number;
   reset_at: number; observed_at: number; remaining_fraction: number | null;
+  weekly_discontinuity?: 'overlap' | 'gap' | null;
   first_observation?: {
     observed_at: number; remaining_fraction: number;
     weekly: { id: string; reset_at: number; remaining_fraction: number }[];
@@ -76,7 +77,9 @@ function HistoryPage({ accountId, tenant, token, provider, to }: Scope & { to: n
     <div className="upstream-quota-windows">{result.map(row =>
       <section className="upstream-quota-window" key={`${row.window_id}:${row.reset_at}`}>
         <b>{name(row.window_id, row.period_seconds)}</b>
-        <p>{t('quota.resetAt', { time: new Date(row.reset_at).toLocaleString(locale) })}</p>
+        <p>{t('quota.historyEnd', { time: new Date(row.reset_at).toLocaleString(locale) })}</p>
+        {row.weekly_discontinuity === 'overlap' && <p>{t('quota.historyOverlap')}</p>}
+        {row.weekly_discontinuity === 'gap' && <p>{t('quota.historyGap')}</p>}
         <p>{t('quota.historyFirst', { time: row.first_observation
           ? new Date(row.first_observation.observed_at).toLocaleString(locale) : unknown })}</p>
         {row.first_observation && <p>{t('quota.historyFirstBalance', {
