@@ -414,7 +414,7 @@ export function RequestTable({
                 {sessionAccess && keyId && displayId && <>
                   <small className="request-session-identity">
                     {t(threadId ? 'sessions.thread' : 'sessions.logicalSession')} · <DetailTooltip content={displayId}>
-                      <code tabIndex={0}>{displayId.length > 12 ? `…${displayId.slice(-8)}` : displayId}</code>
+                      <code tabIndex={0} title={displayId}>{displayId.length > 12 ? `…${displayId.slice(-8)}` : displayId}</code>
                     </DetailTooltip>
                   </small>
                   <button type="button" className="table-link request-session-history" onClick={() => setHistory({ scope,

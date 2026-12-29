@@ -229,12 +229,12 @@ function mergeSessionContext(row: RequestView | undefined, next: RequestView) {
     && owner?.key_id && owner.tenant_external_id && owner.key_id === next.credential_identity?.key_id
     && owner.tenant_external_id === next.credential_identity.tenant_external_id;
   const captured = previous.captured;
-  const conflict = sameRequest && captured?.thread_id && incoming.captured?.thread_id
-    && captured.thread_id !== incoming.captured.thread_id;
-  const addThread = sameRequest && !captured?.declared_id && !captured?.source && incoming.captured?.source
+  const conflict = previous.threadConflict || incoming.threadConflict || (sameRequest && captured?.thread_id
+    && incoming.captured?.thread_id && captured.thread_id !== incoming.captured.thread_id);
+  const addThread = !conflict && sameRequest && !captured?.declared_id && !captured?.source && incoming.captured?.source
     && (!captured?.thread_id || captured.thread_id === incoming.captured?.thread_id)
     && confirmedThreadId(next);
-  const evidence = conflict ? { captured: null } : addThread ? { captured: incoming.captured } : {};
+  const evidence = conflict ? { threadConflict: true as const, captured: null } : addThread ? { captured: incoming.captured } : {};
   // Confirmation is a one-way ownership update. An older started or
   // unlinked event retained in the live map must not undo a newer REST
   // snapshot; a confirmed live update may still advance an unlinked row.
@@ -250,7 +250,7 @@ function mergeSessionContext(row: RequestView | undefined, next: RequestView) {
     };
   }
   if (incoming.association === 'confirmed') {
-    if (conflict) return { ...incoming, captured: null };
+    if (conflict) return { ...incoming, ...evidence };
     return sameRequest && !incoming.captured && confirmedThreadId(row) ? { ...incoming, captured } : incoming;
   }
   return previous.session_id == null && incoming.session_id == null ? { ...previous, ...evidence } : previous;

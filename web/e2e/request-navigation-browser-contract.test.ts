@@ -130,7 +130,12 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     ]);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
     await history.getByRole('button', { name: '关闭', exact: true }).click();
-    await page.locator('[data-request-id="repeated"] .request-session-identity').filter({ hasText: 'session-alpha' }).waitFor();
+    const expectLogicalSession = async (id: string) => {
+      const identity = page.locator(`[data-request-id="${id}"] .request-session-identity`);
+      await identity.filter({ hasText: '逻辑会话 · …on-alpha' }).waitFor();
+      assert.equal(await identity.locator('code').getAttribute('title'), 'session-alpha');
+    };
+    await expectLogicalSession('repeated');
     await page.evaluate(() => window.dispatchEvent(new Event('terminal-burst')));
     for (const id of ['other-key', 'repeated']) {
       await page.locator(`[data-request-id="${id}"] .request-session-cell`).filter({ hasText: `updated-${id}` }).waitFor();
@@ -141,7 +146,7 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
     assert.deepEqual(await page.evaluate(() => window.sessionReads), [], 'terminal updates do not launch summaries or thread reads');
     await page.locator('[data-request-id="repeated"] .request-session-identity').filter({ hasText: '客户端线程 · …56789AbC' }).waitFor();
-    await page.locator('[data-request-id="other-key"] .request-session-identity').filter({ hasText: '逻辑会话 · session-alpha' }).waitFor();
+    await expectLogicalSession('other-key');
 
     const threaded = page.locator('tbody tr').filter({ hasText: 'multi-segment' });
     assert.match(await threaded.locator('.request-session-identity').innerText(), /…56789AbC/);

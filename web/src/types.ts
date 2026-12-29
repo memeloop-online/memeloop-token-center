@@ -124,6 +124,8 @@ export interface FilterAssistantSettings { model_route_id: string; billing_key_i
 export interface FilterAssistantPlan { model_route_id: string; ast: TypedFilterAst }
 
 export interface RequestSessionContext {
+  /** Local merge state only. A conflict is not an absent projection that a later replay may fill. */
+  threadConflict?: true;
   /** Client declarations are searchable evidence, never a logical-session link. */
   captured?: {
     thread_id: string | null;

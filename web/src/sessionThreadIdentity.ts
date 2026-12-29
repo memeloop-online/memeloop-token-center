@@ -5,6 +5,7 @@ const threadSources = new Set(['header:thread-id', 'body:client_metadata.thread_
 
 /** Same source allowlist as captured_identity. UUID-shaped cache and compatibility hints are not threads. */
 export function confirmedThreadId(request: Pick<RequestView, 'session_context'> & Pick<ConversationRequest, 'structure' | 'execution'>, linkedId?: string) {
+  if (request.session_context?.threadConflict) return;
   const captured = request.session_context?.captured;
   const source = request.execution?.labels?.mtc_session_identity_source;
   if (captured?.thread_id && captured.declared_id) return;
