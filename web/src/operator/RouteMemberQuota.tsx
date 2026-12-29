@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import { Button, Select } from '../design-system';
+import { formatPercent } from '../format';
 import { useI18n } from '../i18n';
 import type { ModelRouteView, UpstreamAccount } from '../types';
 import type { ComboboxOption } from './MultiCombobox';
 import { useQuotaWindowLabel } from './QuotaSummary';
 import { routeAccountModel } from './sharedRouteAccounts';
-import { quotaObservationState, quotaWindowExhausted, restrictedQuotaScopes, type UpstreamQuotaSnapshot } from './upstreamQuota';
+import { memberQuotaScopes, quotaObservationState, type UpstreamQuotaSnapshot } from './upstreamQuota';
 import { useQuotaClock } from './useQuotaClock';
 import { useUpstreamQuotaReads } from './useUpstreamQuotaReads';
 
@@ -86,14 +87,16 @@ function MemberEvidence({ snapshot, member }: { snapshot: UpstreamQuotaSnapshot;
     ? t('groups.route.checkLater', { time: time(hint) })
     : decision?.state === 'recoverable' && decision.reason === 'supplier_reset_unknown' && decision.dispatch_eligible
       ? t('groups.route.resetUnknown') : null;
-  const scopes = restrictedQuotaScopes(snapshot, now);
+  const scopes = memberQuotaScopes(snapshot, now);
   return <>
     {restriction || (!scopes.length && t('groups.route.quotaUnknown'))}
-    {scopes.map(windows => <span key={windows[0].id}>
-      {t(windows.some(quotaWindowExhausted) ? 'quota.limitReached' : 'groups.route.quotaRestricted')} · {windows.map(window => {
+    {scopes.map(({ windows, restriction: reason }) => <span key={windows[0].window.id}>
+      {reason && `${t(reason)} · `}{windows.map(({ window, usedPercent, hasBalance }) => {
+        const usage = usedPercent !== null ? t('quota.usedPercentValue', { percent: formatPercent(usedPercent / 100, locale) })
+          : hasBalance ? t('groups.route.balanceReported') : null;
         const reset = window.reset_at === null || !Number.isFinite(new Date(window.reset_at).getTime()) ? t('quota.resetTimeUnknown')
           : t(window.reset_is_estimated ? 'quota.estimatedResetAt' : 'quota.resetAt', { time: time(window.reset_at) });
-        return `${label(snapshot.provider, window)}: ${reset}`;
+        return [label(snapshot.provider, window), usage, reset].filter(Boolean).join(' · ');
       }).join(' · ')}
     </span>)}
   </>;

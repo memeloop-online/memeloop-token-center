@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { quotaCreditPresentation, restrictedQuotaScopes } from '../src/operator/upstreamQuota.js';
+import { memberQuotaScopes, quotaCreditPresentation } from '../src/operator/upstreamQuota.js';
 import { formatCountdown } from '../src/format.js';
 import { UPSTREAM_QUOTA_BATCH_TIMEOUT_MILLIS, UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, quotaEffectiveSnapshot, quotaHighestUsageWindow, quotaSummaryWindow, quotaObservationState, quotaRefreshDiagnostic, quotaRemaining, quotaResetCreditExpiry, quotaSummaryPresentation, quotaUnitMessage, quotaUsedPercent, quotaWindowExhausted, quotaWindowPresentation, upstreamQuotaBatchPath, upstreamQuotaPath, type UpstreamQuotaSnapshot } from '../src/operator/upstreamQuota.js';
 
@@ -34,10 +34,27 @@ test('a Codex denial is scoped, never inferred from percentages or carried acros
   };
   const weekly = { ...primary, id: 'code:secondary_window', used_percent: 100, reset_at: 5_000 };
   const review = { ...primary, id: 'code_review:primary_window', limit_reached: null, reset_at: null };
-  const unknown = { ...weekly, id: 'extra:primary_window', allowed: null, limit_reached: null };
-  const snapshot = { provider: 'openai-codex', windows: [primary, weekly, review, unknown] };
-  assert.deepEqual(restrictedQuotaScopes(snapshot, 1_500), [[primary, weekly], [review]]);
-  assert.deepEqual(restrictedQuotaScopes(snapshot, 2_000), [[review]]);
+  const percentOnly = { ...weekly, id: 'extra:primary_window', allowed: null, limit_reached: null };
+  const snapshot = { provider: 'openai-codex', windows: [primary, weekly, review, percentOnly] };
+  const describe = (now: number) => memberQuotaScopes(snapshot, now).map(({ restriction, windows }) =>
+    [restriction, windows.map(item => item.usedPercent)]);
+  assert.deepEqual(describe(1_500), [['quota.limitReached', [20, 100]], ['groups.route.quotaRestricted', [20]], [null, [100]]]);
+  assert.deepEqual(describe(2_000), [[null, [100]], ['groups.route.quotaRestricted', [20]], [null, [100]]]);
+});
+
+test('member usage keeps zero, amount ratios and positive balances distinct from unknown quota', () => {
+  const base = {
+    id: 'unknown', label: 'Daily', used_percent: null, used: null, remaining: null, limit: null, unit: null,
+    reset_at: null, period_seconds: 86_400, source: 'provider', reset_is_estimated: false, allowed: null, limit_reached: null,
+  };
+  const windows = [
+    base, { ...base, id: 'zero', used_percent: 0 }, { ...base, id: 'amount', used: 3, limit: 8 },
+    { ...base, id: 'balance', remaining: 10 }, { ...base, id: 'no-total', used: 3, limit: 0 },
+  ];
+  assert.deepEqual(memberQuotaScopes({ provider: 'example', windows }, 1_500).map(scope => {
+    const [{ window, usedPercent, hasBalance }] = scope.windows;
+    return [window.id, usedPercent, hasBalance, scope.restriction];
+  }), [['zero', 0, false, null], ['amount', 37.5, false, null], ['balance', null, true, null]]);
 });
 
 test('unknown windows stay unknown and exact usage is not rounded or capped by the summary', () => {

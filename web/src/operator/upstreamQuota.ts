@@ -170,9 +170,9 @@ export function quotaWindowExhausted(window: UpstreamQuotaSnapshot['windows'][nu
     || (window.used_percent !== null && Number.isFinite(window.used_percent) && window.used_percent >= 100);
 }
 
-/** Codex repeats a single scope's denial on both windows. Neither reset proves
- * the model will recover, and once a boundary passes we need new evidence. */
-export function restrictedQuotaScopes(snapshot: Pick<UpstreamQuotaSnapshot, 'provider' | 'windows'>, now: number) {
+/** Codex repeats a scope's denial on both windows. A reset invalidates the
+ * shared denial, but not a different window's still-current usage. */
+export function memberQuotaScopes(snapshot: Pick<UpstreamQuotaSnapshot, 'provider' | 'windows'>, now: number) {
   const scopes = new Map<string, UpstreamQuotaSnapshot['windows']>();
   for (const window of snapshot.windows) {
     const scope = snapshot.provider === 'openai-codex' ? window.id.replace(/:(primary|secondary)_window$/, '') : window.id;
@@ -180,9 +180,20 @@ export function restrictedQuotaScopes(snapshot: Pick<UpstreamQuotaSnapshot, 'pro
     windows.push(window);
     scopes.set(scope, windows);
   }
-  return [...scopes.values()].filter(windows =>
-    windows.some(window => quotaWindowExhausted(window) || window.allowed === false)
-    && windows.every(window => window.reset_at === null || window.reset_at > now));
+  return [...scopes.values()].flatMap(scope => {
+    const current = scope.filter(window => window.reset_at === null || window.reset_at > now);
+    const restriction = current.length !== scope.length ? null
+      : scope.some(quotaWindowExhausted) ? 'quota.limitReached'
+      : scope.some(window => window.allowed === false) ? 'groups.route.quotaRestricted' : null;
+    const windows = current.flatMap(window => {
+      const percent = quotaUsedPercent(window) ?? (window.used !== null && window.limit !== null && window.limit > 0
+        ? window.used / window.limit * 100 : null);
+      const usedPercent = percent !== null && Number.isFinite(percent) && percent >= 0 ? percent : null;
+      const hasBalance = window.remaining !== null && Number.isFinite(window.remaining) && window.remaining > 0;
+      return restriction || usedPercent !== null || hasBalance ? [{ window, usedPercent, hasBalance }] : [];
+    });
+    return windows.length ? [{ restriction, windows }] : [];
+  });
 }
 
 type KimiWindowKind = 'total' | 'calendar_month' | 'weekly' | 'other';

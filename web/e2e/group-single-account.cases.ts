@@ -185,7 +185,7 @@ export async function inspectMemberQuota(context: TestContext, { browser, fixtur
       const request = route.request();
       const url = new URL(request.url());
       reads.push(`${request.method()} ${url.pathname}${url.search}`);
-      if (reads.length === 3) return route.fulfill({ status: 403, json: { error: { code: 'forbidden' } } });
+      if (reads.length === 4) return route.fulfill({ status: 403, json: { error: { code: 'forbidden' } } });
       return route.fulfill({ json: {
         contract_version: 'upstream_quota_v1', upstream_account_id: 'first', tenant_external_id: 'alpha', provider: 'example',
         status: 'ready', freshness: 'fresh', stale: false, observed_at: Date.now(), stale_after: Date.now() + 60_000,
@@ -194,7 +194,8 @@ export async function inspectMemberQuota(context: TestContext, { browser, fixtur
           { ...timed, transport_revision: 1 }, ...(reads.length === 1 ? [timed] : []),
         ],
         windows: [{ id: 'daily', label: 'Daily', period_seconds: 86_400, reset_is_estimated: false,
-          limit_reached: true, reset_at: reads.length === 1 ? reset : Date.now() - 1_000 }],
+          limit_reached: reads.length === 1, limit: 80, remaining: reads.length === 1 ? 0 : 50,
+          reset_at: reads.length === 3 ? Date.now() - 1_000 : reset }],
       } });
     });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'zh-CN'));
@@ -213,15 +214,21 @@ export async function inspectMemberQuota(context: TestContext, { browser, fixtur
     const status = panel.locator('.route-member-quota [role="status"]');
     await status.filter({ hasText: '已达额度上限' }).waitFor();
     const evidence = await status.innerText();
+    assert.match(evidence, /已用 100%/);
     assert.match(evidence, /建议复查：北京时间 .* 0?3:00:00.*本地时间 .* 19:00:00/);
     assert.match(evidence, /重置于 北京时间 .* 0?2:00:00.*本地时间 .* 18:00:00/);
     assert.equal(await save.isEnabled(), true);
+    await view.click();
+    await status.filter({ hasText: '已用 37.5%' }).waitFor();
+    const partial = await status.innerText();
+    assert.match(partial, /重置于 北京时间 .* 0?2:00:00.*本地时间 .* 18:00:00/);
+    assert.doesNotMatch(partial, /已达额度上限|尚不能确认|受限|可调用/);
     await view.click();
     await status.filter({ hasText: '尚不能确认当前额度限制。' }).waitFor();
     assert.equal(await status.innerText(), '尚不能确认当前额度限制。');
     await view.click();
     await status.filter({ hasText: '无权读取' }).waitFor();
-    assert.deepEqual(reads, Array(3).fill('GET /internal/v1/upstreams/first/quota?tenant_external_id=alpha&trigger=manual'));
+    assert.deepEqual(reads, Array(4).fill('GET /internal/v1/upstreams/first/quota?tenant_external_id=alpha&trigger=manual'));
     assert.deepEqual(writes, []);
     await save.click();
     await panel.getByText('组成员已保存', { exact: true }).waitFor();
