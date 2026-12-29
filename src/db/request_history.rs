@@ -31,6 +31,7 @@ enum DependencyCapture {
     Located,
     DistinctRequests,
     ChangedEgressAndProjectedKeys,
+    FreshCredentialInserts,
 }
 
 struct CaptureDefinition {
@@ -262,7 +263,7 @@ impl Database {
             generation_receipt_guard,
             distinct_terminal_ids,
             if terminal_lease_guard {
-                DependencyCapture::ChangedEgressAndProjectedKeys
+                DependencyCapture::FreshCredentialInserts
             } else {
                 DependencyCapture::Located
             },
@@ -277,6 +278,13 @@ impl Database {
         distinct_terminal_ids: bool,
         dependencies: DependencyCapture,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        // Keep every other function byte-identical to the preceding catalog.
+        let fresh_credentials = matches!(dependencies, DependencyCapture::FreshCredentialInserts);
+        let dependencies = if fresh_credentials {
+            DependencyCapture::ChangedEgressAndProjectedKeys
+        } else {
+            dependencies
+        };
         let sources = [
             ("request_events", Some(("event", "event_id", "event_at"))),
             ("request_records", Some(("native", "id", "created_at"))),
@@ -475,7 +483,13 @@ impl Database {
                     );
                 // History joins keys by ID and tenant, then reads alias and principal.
                 // Check values, not SET targets: policy edits may repeat the same alias.
-                let change_guard = if key_update {
+                let change_guard = if fresh_credentials
+                    && current_pg
+                    && event == "INSERT"
+                    && matches!(table, "tenants" | "principals" | "key_records")
+                {
+                    "IF pg_catalog.current_setting('mtc.fresh_credential', true) = (TG_TABLE_NAME::text || ':' || NEW.id) THEN PERFORM pg_catalog.set_config('mtc.fresh_credential', '', true); RETURN NULL; END IF; "
+                } else if key_update {
                     "IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.tenant_id IS NOT DISTINCT FROM NEW.tenant_id AND OLD.principal_id IS NOT DISTINCT FROM NEW.principal_id AND OLD.alias IS NOT DISTINCT FROM NEW.alias THEN RETURN NULL; END IF; "
                 } else if current_pg && table == "tenants" && event == "UPDATE" {
                     "IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF; "

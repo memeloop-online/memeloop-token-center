@@ -11,6 +11,25 @@ pub(super) async fn resolve_tenant_id(
     now: i64,
     create: bool,
 ) -> Result<String, AppError> {
+    resolve_tenant(tx, external, now, create, false).await
+}
+
+pub(super) async fn resolve_credential_tenant_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    external: &str,
+    now: i64,
+    create: bool,
+) -> Result<String, AppError> {
+    resolve_tenant(tx, external, now, create, true).await
+}
+
+async fn resolve_tenant(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    external: &str,
+    now: i64,
+    create: bool,
+    credential: bool,
+) -> Result<String, AppError> {
     // KEY SHARE protects the identity while allowing session metadata edits.
     let lookup = if tx.as_mut().backend_name() == "PostgreSQL" {
         "SELECT id FROM tenants WHERE external_id=$1 FOR KEY SHARE"
@@ -27,8 +46,13 @@ pub(super) async fn resolve_tenant_id(
     if !create {
         return Err(AppError::NotFound);
     }
+    let id = if credential {
+        Database::fresh_credential_id(tx, "tenants").await?
+    } else {
+        Uuid::now_v7()
+    };
     sqlx::query("INSERT INTO tenants (id, external_id, created_at) VALUES ($1,$2,$3) ON CONFLICT(external_id) DO NOTHING")
-        .bind(Uuid::now_v7().to_string()).bind(external).bind(now).execute(&mut **tx).await?;
+        .bind(id.to_string()).bind(external).bind(now).execute(&mut **tx).await?;
     Ok(sqlx::query_scalar(lookup)
         .bind(external)
         .fetch_one(&mut **tx)

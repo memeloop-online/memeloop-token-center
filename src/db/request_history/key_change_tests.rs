@@ -124,12 +124,18 @@ async fn key_capture_contract(db: &Database) {
              DELETE FROM request_history_export;",
         ).execute(&db.pool).await.unwrap();
         let revision = db.history_revision().await.unwrap();
+        // A fresh ID must not exempt other rows even in the same INSERT.
+        let mut tx = db.pool.begin().await.unwrap();
+        let fresh = Database::fresh_credential_id(&mut tx, "key_records")
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,status,credential_generation,created_at,updated_at)
              VALUES ('key','tenant','p','restored','restored','USD','{}','active',1,5,5),
                     ('late-key','tenant','q','late','late','USD','{}','active',1,5,5),
-                    ('fresh','tenant','q','fresh','fresh','USD','{}','active',1,5,5)",
-        ).execute(&db.pool).await.unwrap();
+                    ($1,'tenant','q','fresh','fresh','USD','{}','active',1,5,5)",
+        ).bind(fresh.to_string()).execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
         let captured: Vec<String> = sqlx::query_scalar(
             "SELECT source || ':' || request_id || ':' || key_id FROM request_history_export ORDER BY request_id",
         ).fetch_all(&db.pool).await.unwrap();
@@ -143,7 +149,77 @@ async fn key_capture_contract(db: &Database) {
         );
         // A second event pass would overwrite the same rows but advance the sequence.
         assert_eq!(db.history_revision().await.unwrap() - revision, 3);
+        fresh_credential_contract(db).await;
     }
+}
+
+async fn fresh_credential_contract(db: &Database) {
+    // Upgrade the immediate predecessor as well as the older double-pass
+    // catalog above. A fresh key has no history, so row counts alone cannot
+    // distinguish a full scan from a skipped dependency lookup.
+    let previous = db
+        .history_capture_catalog(
+            true,
+            true,
+            true,
+            true,
+            DependencyCapture::ChangedEgressAndProjectedKeys,
+        )
+        .unwrap();
+    for definition in previous.into_iter().filter(|d| {
+        d.event == "INSERT" && matches!(d.table, "tenants" | "principals" | "key_records")
+    }) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(definition.sql))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    db.migrate().await.unwrap();
+    // Both public paths insert the credential after its key in the same
+    // transaction, while any relation locks from capture would still be held.
+    sqlx::raw_sql(
+        "CREATE FUNCTION check_fresh_credential() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() AND relation IN
+             ('request_history_source_ids'::regclass,'request_records'::regclass,'request_events'::regclass))
+             OR COALESCE(current_setting('mtc.fresh_credential', true),'') <> '' THEN
+             RAISE EXCEPTION 'fresh credential touched history or left a marker';
+           END IF;
+           RETURN NULL;
+         END $$;
+         CREATE TRIGGER check_fresh_credential AFTER INSERT ON key_credentials
+         FOR EACH ROW EXECUTE FUNCTION check_fresh_credential();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let pepper = b"fresh-credential-test-pepper";
+    let issued = db
+        .create_key(
+            CreateKeyInput {
+                tenant_external_id: "fresh-tenant".into(),
+                principal_external_id: "fresh-principal".into(),
+                alias: "fresh".into(),
+                currency: "USD".into(),
+                policy: KeyPolicy::default(),
+                initial_balance: Decimal::ZERO,
+                idempotency_key: None,
+            },
+            pepper,
+        )
+        .await
+        .unwrap();
+    let cloud = db
+        .ensure_cloud_credential(
+            "fresh-tenant",
+            "fresh-principal",
+            "USD",
+            "memeloop-cloud-principal:fresh",
+            pepper,
+        )
+        .await
+        .unwrap();
+    assert_ne!(issued.key_id, cloud.key_id);
 }
 
 #[tokio::test]
