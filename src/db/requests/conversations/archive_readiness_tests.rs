@@ -260,7 +260,8 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
     tx.commit().await.unwrap();
 
     let setup = &fixture.state.db.pool;
-    let [fresh, retry, gated, rebuild, later] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
+    let [fresh, borrowed, retry, gated, rebuild] =
+        [1, 2, 3, 4, 5].map(|n| Uuid::from_u128((CLAIM_PAGE_MIN + n) as u128));
     for id in [fresh, retry, gated, rebuild] {
         seed_identity_page_task(fixture, id, None, id != gated).await;
     }
@@ -306,7 +307,23 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
         assert_eq!(batch.len(), 1);
         batch[0].request_id
     };
-    assert_eq!(claimed().await, fresh);
+    // One full page of held rows precedes both FIFO and overflow. The
+    // isolated polls must each persist the full page edge, not just one ID.
+    sqlx::query(
+        "INSERT INTO conversation_projection_outbox
+            (request_id, tenant_id, key_id, principal_id, request_json, hints_json,
+             observed_at, attempts, lease_owner, lease_expires_at)
+         SELECT lpad(to_hex(i), 32, '0')::uuid::text, tenant_id, key_id, principal_id,
+                request_json, hints_json, observed_at, 0, 'held', 9223372036854775807
+         FROM conversation_projection_outbox CROSS JOIN generate_series(1::bigint, $1) i
+         WHERE request_id=$2",
+    )
+    .bind(CLAIM_PAGE_MIN)
+    .bind(fresh.to_string())
+    .execute(setup)
+    .await
+    .unwrap();
+    assert!(poll().await.unwrap().is_empty()); // FIFO
     cancelled().await;
     assert_eq!(claimed().await, rebuild);
     assert!(poll().await.unwrap().is_empty()); // gated recent
@@ -318,22 +335,28 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
             .request_id,
         gated.to_string()
     );
+    assert!(poll().await.unwrap().is_empty()); // overflow
+    cancelled().await; // normal batch rolls back again, including fresh
+    assert_eq!(claimed().await, fresh);
+    cancelled().await;
+    assert!(poll().await.unwrap().is_empty()); // rebuild already leased
+    assert!(poll().await.unwrap().is_empty()); // recent
+    seed_identity_page_task(fixture, borrowed, None, true).await;
+    assert_eq!(claimed().await, borrowed); // overflow, retry fault still active
     sqlx::query("DROP TRIGGER slow_retry ON conversation_projection_outbox")
         .execute(setup)
         .await
         .unwrap();
-    assert_eq!(claimed().await, retry); // overflow after removing the fault
     // The isolation sweep ends: resume the normal multi-lane budget.
     sqlx::query("UPDATE terminal_projection_outbox SET projected_at=1 WHERE request_id=$1")
         .bind(gated.to_string())
         .execute(setup)
         .await
         .unwrap();
-    seed_identity_page_task(fixture, later, None, true).await;
     let batch = poll().await.unwrap();
     assert_eq!(batch.len(), 2);
     assert_eq!(batch[0].request_id, gated);
-    assert_eq!(batch[1].request_id, later);
+    assert_eq!(batch[1].request_id, retry);
     let restored: String = sqlx::query_scalar("SHOW statement_timeout")
         .fetch_one(&db.pool)
         .await
@@ -347,8 +370,8 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {table} WHERE request_id BETWEEN $1 AND $2"
         )))
-        .bind(fresh.to_string())
-        .bind(later.to_string())
+        .bind(Uuid::from_u128(1).to_string())
+        .bind(rebuild.to_string())
         .execute(setup)
         .await
         .unwrap();

@@ -1356,11 +1356,9 @@ impl Database {
                     .bind(remaining);
                 if paged {
                     if !recent {
-                        query = query.bind(if isolated.is_some() {
-                            budget
-                        } else {
-                            budget.max(CLAIM_PAGE_MIN)
-                        });
+                        // Isolation limits leases, not how far a healthy lane
+                        // can advance past an ineligible prefix in one poll.
+                        query = query.bind(budget.max(CLAIM_PAGE_MIN));
                     }
                     for key in cursor
                         .iter()
