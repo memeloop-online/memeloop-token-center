@@ -330,6 +330,22 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
     assert_eq!(payload["archive_state"], "capturing");
     assert_eq!(archive["archive_state"], "gap");
 
+    // The archive and list views intentionally differ in this real capture.
+    // Compare both with the old owned JSON decode, including private fields.
+    let (mut resolved, canonical) = delivery_views(&actual).unwrap();
+    let mut expected: crate::model::RequestArchiveRefs =
+        serde_json::from_value(actual["read_model"]["archive"].clone()).unwrap();
+    expected.view = serde_json::from_value(payload.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&resolved).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert!(resolved.view.egress.take().is_some());
+    assert_eq!(
+        serde_json::to_vec(&canonical).unwrap(),
+        serde_json::to_vec(&expected.view).unwrap()
+    );
+
     // Make the request distinguishable from the fact. The facts-first ACK
     // must not expose the latter as history statistics until publication.
     sqlx::query(
