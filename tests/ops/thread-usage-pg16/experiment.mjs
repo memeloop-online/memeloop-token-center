@@ -149,7 +149,7 @@ const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', tim
 assert.equal(docker('inspect', '--format', '{{.Config.Image}}', container), 'postgres:16-alpine');
 assert.equal(docker('port', container), '');
 async function coldStart() {
-  assert.equal(docker('restart', '--time', '30', container), container);
+  assert.equal(docker('restart', '--timeout', '30', container), container);
   for (let i = 0; i < 60; i++) {
     try {
       execFileSync('docker', ['exec', container, 'pg_isready', '-q', '-U', 'postgres',
