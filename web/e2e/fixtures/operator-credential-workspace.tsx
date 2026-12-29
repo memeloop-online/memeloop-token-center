@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 
 import { registerOperatorSessionWrites, setOperatorSessionWrites } from '../../src/api';
 import { I18nProvider, useI18n } from '../../src/i18n';
+import { ServiceStatusNotice } from '../../src/app/ServiceStatusNotice';
 import { MtcFluentProvider } from '../../src/design-system';
 import { CredentialsPage, ServiceCredentialsPage } from '../../src/operator/pages/ManagementPages';
 import keyCreateSchema from '../../../schemas/key-create.schema.json';
@@ -51,6 +52,7 @@ declare global {
 }
 
 const parameters = new URLSearchParams(location.search);
+const lastFailureAt = Math.floor(Date.now() / 1000) - 1;
 const scenario = (parameters.get('scenario') ?? 'all-tenants') as Scenario;
 const initialTenant = scenario === 'all-tenants' ? '' : scenario === 'client-lifecycle' ? 'default' : 'tenant-a';
 const deletedClientIds = new Set<string>();
@@ -224,6 +226,10 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
   const call = `${url.pathname}${url.search}`;
   const method = init?.method ?? 'GET';
+  if (parameters.has('write-history') && call === '/ui-assets/service-status') {
+    return json({ status: 'ready', checks: { database: 'ok', database_write: 'unknown' },
+      last_database_error: { code: 'database_unavailable', observed_at: lastFailureAt } });
+  }
   window.credentialFixture.calls.push(call);
   window.credentialFixture.requests.push({
     method,
@@ -399,7 +405,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         }
         if (window.clientCreateKeys.length === 2) return json({ key_id: 'key-created' }, 201);
       }
-      return json({ key_id: 'key-created', key: 'mtc_fixture_created' });
+      return json({ key_id: 'key-created', key: 'mtc_fixture_created' }, 201);
     }
     if (url.pathname === '/internal/v1/keys/key-form/policy' && method === 'PUT') {
       if (parameters.has('fail-client-policy')) return json({ error: { message: 'fixture client policy failed' } }, 503);
@@ -527,6 +533,7 @@ function Fixture() {
   const [tenant, setTenant] = useState(initialTenant);
   const { locale, setLocale } = useI18n();
   if (scenario === 'client-form') return <main style={{ maxWidth: 960, margin: '0 auto', padding: 12 }}>
+    {parameters.has('write-history') && <ServiceStatusNotice />}
     <button data-change-locale type="button" onClick={() => setLocale(locale === 'en' ? 'zh-CN' : 'en')}>Switch language</button>
     {parameters.has('switch-tenant') && <button type="button" onClick={() => setTenant((current) => current === 'tenant-a' ? 'tenant-b' : 'tenant-a')}>Switch tenant</button>}
     {parameters.has('switch-tenant') && <span>Tenant {tenant}</span>}

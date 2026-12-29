@@ -471,6 +471,7 @@ impl Database {
         let policy_json = serde_json::to_string(&input.policy)
             .map_err(|_| AppError::internal("keys_create_key_with_source_1"))?;
         let initial_balance_micros = decimal_to_micros(input.initial_balance)?;
+        let write_started = std::time::Instant::now();
         let mut tx = self.begin_write_transaction().await?;
 
         if let Some(idempotency_key) = idempotency_key {
@@ -571,7 +572,7 @@ impl Database {
         let issued_key_ciphertext = idempotency_key
             .map(|_| encode_json(&issued_key))
             .transpose()?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO key_records (id, tenant_id, principal_id, account_id, alias, currency, policy_json, status, credential_generation, provisioning_idempotency_key, provisioning_request_hash, issued_key_ciphertext, created_at, updated_at, creation_source) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', 1, $8, $9, $10, $11, $12, $13)",
         )
         .bind(key_id.to_string())
@@ -632,6 +633,10 @@ impl Database {
         }
 
         tx.commit().await?;
+        // The idempotent read above also commits, but never reaches this point.
+        if inserted.rows_affected() == 1 {
+            self.observe_committed_write(write_started);
+        }
         Ok(issued_key)
     }
     pub async fn update_key_policy(
@@ -1738,10 +1743,25 @@ mod tests {
             idempotency_key: Some("registration-event-1".to_owned()),
         };
 
+        // Fail after the key row is inserted but before its grant can commit.
+        sqlx::query("CREATE TRIGGER fail_initial_grant BEFORE INSERT ON ledger_entries BEGIN SELECT RAISE(ABORT,'grant fault'); END")
+            .execute(&database.pool).await.unwrap();
+        assert!(
+            database
+                .create_key(request("primary"), pepper)
+                .await
+                .is_err()
+        );
+        assert!(database.last_confirmed_write().is_none());
+        sqlx::query("DROP TRIGGER fail_initial_grant")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let first = database
             .create_key(request("primary"), pepper)
             .await
             .unwrap();
+        let confirmed = database.last_confirmed_write().unwrap();
         let replay = database
             .create_key(request("primary"), pepper)
             .await
@@ -1753,6 +1773,17 @@ mod tests {
             database.create_key(request("different"), pepper).await,
             Err(AppError::BadRequest(_))
         ));
+        assert_eq!(database.last_confirmed_write(), Some(confirmed));
+        // Neither a late notification for the old write nor a successful
+        // idempotent replay proves recovery after a failed readiness probe.
+        database.invalidate_write_evidence();
+        database.observe_committed_write(confirmed);
+        let replay = database
+            .create_key(request("primary"), pepper)
+            .await
+            .unwrap();
+        assert_eq!(replay.key_id, first.key_id);
+        assert!(database.last_confirmed_write().is_none());
 
         let count: i64 = sqlx::query("SELECT COUNT(*) AS count FROM key_records")
             .fetch_one(&database.pool)
@@ -1788,6 +1819,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(other_tenant.key_id, first.key_id);
+        assert!(database.last_confirmed_write().is_some());
     }
 
     #[tokio::test]

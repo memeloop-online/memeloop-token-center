@@ -168,6 +168,11 @@ paths:
         Contains fixed public diagnostics only; does not authorize data access or forwarding.
         last_database_error is the last failure observed in this process, with Unix seconds.
         Read readiness does not establish that database writes have recovered.
+        checks.database_write is recently_verified only when reads are ready and this
+        serving pool confirmed a real write started within the last five minutes and
+        after the last observed database failure or failed database readiness check
+        (including a timeout). Evidence applies only to this response, not to other
+        replicas or the next write. Missing or unknown is not a write failure.
         Deploy the chart's static-only web Service/routing to retain this path when
         Kubernetes withdraws the API Service's unready endpoints.
       security: []
@@ -9793,6 +9798,10 @@ components:
           properties:
             application: { type: string, enum: [initializing, failed] }
             database: { type: string, enum: [ok, failed, unknown] }
+            database_write:
+              type: string
+              enum: [recently_verified, unknown]
+              description: Passive evidence on service-status only. This endpoint does not issue a database write probe.
             database_schema:
               type: object
               additionalProperties: false

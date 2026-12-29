@@ -79,17 +79,23 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
         },
         "error": {"code": code, "message": message},
     });
-    let unavailable = move || {
-        let body = body.clone();
-        async move {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(body),
-            )
-                .into_response()
+    let unavailable = |body: Value| {
+        move || {
+            let body = body.clone();
+            async move {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(body),
+                )
+                    .into_response()
+            }
         }
     };
+    let mut status = body.clone();
+    status["checks"]["database_write"] = json!("unknown");
+    let service_status = unavailable(status);
+    let unavailable = unavailable(body);
     let index = {
         let root = root.clone();
         move || super::web::index_at(root.clone())
@@ -106,7 +112,7 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
         .route("/healthz", get(deprecated_health))
         .route("/startupz", get(unavailable.clone()))
         .route("/readyz", get(unavailable.clone()))
-        .route("/ui-assets/service-status", get(unavailable.clone()))
+        .route("/ui-assets/service-status", get(service_status))
         .route("/ui-assets/{*path}", get(asset))
         .fallback(unavailable);
     if role.serves_control() {
@@ -130,10 +136,35 @@ async fn static_asset(root: PathBuf, path: String, headers: HeaderMap) -> Respon
 /// Public, fixed health metadata through the already routed asset prefix.
 /// The existing readiness cache coalesces probes; this adds no write probe.
 pub(super) async fn service_status(State(state): State<AppState>) -> Response {
+    let serve = state.db.clone();
     let (status, mut body) = super::health::readiness_snapshot(state).await;
-    body["last_database_error"] =
-        crate::error::DatabaseFailure::last_observed().unwrap_or(Value::Null);
+    let write = serve.last_confirmed_write();
+    let incident = crate::error::DatabaseFailure::last_observed();
+    add_write_evidence(&mut body, write, incident, Instant::now());
     (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+fn add_write_evidence(
+    body: &mut Value,
+    write: Option<Instant>,
+    incident: Option<(Instant, Value)>,
+    now: Instant,
+) {
+    let verified = body["checks"]["database"] == "ok"
+        && write.is_some_and(|start| {
+            incident
+                .as_ref()
+                .is_none_or(|(failure, _)| start > *failure)
+                && now
+                    .checked_duration_since(start)
+                    .is_some_and(|age| age < Duration::from_secs(300))
+        });
+    body["checks"]["database_write"] = json!(if verified {
+        "recently_verified"
+    } else {
+        "unknown"
+    });
+    body["last_database_error"] = incident.map_or(Value::Null, |(_, public)| public);
 }
 
 #[cfg(test)]
@@ -210,6 +241,11 @@ mod tests {
                 let body = to_bytes(response.into_body(), 8192).await.unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(body["error"]["code"], "database_storage_full");
+                if path == "/ui-assets/service-status" {
+                    assert_eq!(body["checks"]["database_write"], "unknown");
+                } else {
+                    assert!(body["checks"].get("database_write").is_none());
+                }
                 assert!(!body.to_string().contains("invalid-private-credential"));
             }
             for path in [
@@ -229,6 +265,100 @@ mod tests {
                 StatusCode::NOT_FOUND
             );
         }
+    }
+
+    #[test]
+    fn write_evidence_requires_a_recent_commit_after_the_incident() {
+        let before = Instant::now();
+        let failure = before + Duration::from_millis(1);
+        let write = failure + Duration::from_millis(1);
+        let history = json!({"code":"database_storage_full","observed_at":1});
+        for (read, start, now, expected) in [
+            ("ok", None, write, "unknown"),
+            ("ok", Some(before), write, "unknown"),
+            ("ok", Some(failure), write, "unknown"),
+            ("ok", Some(write), failure, "unknown"),
+            ("ok", Some(write), write, "recently_verified"),
+            ("failed", Some(write), write, "unknown"),
+            (
+                "ok",
+                Some(write),
+                write + Duration::from_secs(300),
+                "unknown",
+            ),
+        ] {
+            let mut body = json!({"checks":{"database":read}});
+            add_write_evidence(&mut body, start, Some((failure, history.clone())), now);
+            assert_eq!(body["checks"]["database_write"], expected);
+            assert_eq!(body["last_database_error"], history);
+        }
+    }
+
+    #[tokio::test]
+    async fn service_status_observes_local_committed_rows_without_writing() {
+        use sqlx::Connection as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("status.db").display()
+        );
+        let state =
+            AppState::initialize_for_maintenance(crate::config::Config::for_test(url.clone()))
+                .await
+                .unwrap();
+        let db = state.db.clone();
+        let other = crate::db::Database::connect_with_max(&url, 1)
+            .await
+            .unwrap();
+        let mut observer = sqlx::AnyConnection::connect(&url).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER skip_session BEFORE INSERT ON operator_browser_sessions
+             WHEN NEW.token_hash='ignored' BEGIN SELECT RAISE(IGNORE); END",
+        )
+        .execute(&mut observer)
+        .await
+        .unwrap();
+        let app = super::super::router_for_role(state, RuntimeRole::Control);
+        let status = async || {
+            let response = call(&app, "GET", "/ui-assets/service-status").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        other
+            .save_operator_session("other", "{}", i64::MAX)
+            .await
+            .unwrap();
+        db.save_operator_session("ignored", "{}", i64::MAX)
+            .await
+            .unwrap();
+        assert!(db.last_confirmed_write().is_none());
+        let before: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut observer)
+            .await
+            .unwrap();
+        assert_eq!(status().await["checks"]["database_write"], "unknown");
+        assert_eq!(status().await["checks"]["database_write"], "unknown");
+        let after: i64 = sqlx::query_scalar("PRAGMA data_version")
+            .fetch_one(&mut observer)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        db.save_operator_session("saved", "{}", i64::MAX)
+            .await
+            .unwrap();
+        let committed = db.last_confirmed_write().unwrap();
+        assert!(
+            db.save_operator_session("saved", "{}", i64::MAX)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.last_confirmed_write(), Some(committed));
+        assert_eq!(
+            status().await["checks"]["database_write"],
+            "recently_verified"
+        );
     }
 
     #[tokio::test]

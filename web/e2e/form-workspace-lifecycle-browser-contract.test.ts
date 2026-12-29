@@ -76,7 +76,8 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
     }
     // Credential fixture intercepts every API call in memory. Fail one create,
     // then return a synthetic one-time credential; no production write exists.
-    await page.goto(`${origin}/e2e/fixtures/operator-credential-workspace.html?scenario=client-form`);
+    const clientForm = `${origin}/e2e/fixtures/operator-credential-workspace.html?scenario=client-form`;
+    await page.goto(clientForm);
     const credential = page.locator('.credential-compact-row').first();
     await credential.waitFor();
     const credentialArtifacts = `${root}/e2e-artifacts/ui-system/credentials`;
@@ -95,6 +96,10 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
       await page.screenshot({ path: `${credentialArtifacts}/credential-list-${theme}-${width}.png`, fullPage: true });
     }
+    await page.goto(`${clientForm}&write-history`);
+    const writeHistory = page.getByText(/最近一次数据库故障/);
+    await writeHistory.waitFor();
+    await credential.waitFor();
     await page.locator('[data-workspace-toggle]').click();
     await page.locator('#root_alias').fill('研发自动化');
     await page.evaluate(() => {
@@ -106,9 +111,11 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
     });
     const submit = page.locator('.create-journey button[type="submit"]');
     await submit.click(); await page.locator('.create-journey [role="alert"]').waitFor();
+    assert.equal(await writeHistory.isVisible(), true);
     assert.equal(await page.locator('#root_alias').inputValue(), '研发自动化');
     assert.equal(await submit.evaluate(element => document.activeElement === element), true);
     await submit.click(); await page.locator('.credential-secret-priority').waitFor();
+    assert.equal(await writeHistory.isVisible(), true, '201 may replay an existing key and cannot clear database history');
     assert.equal(await page.locator('.create-journey').getAttribute('data-open'), 'false');
     assert.equal(await page.locator('.credential-secret-priority').evaluate(element => document.activeElement === element), true);
     // Closing and failed creation preserve a direct-provider draft. Only a

@@ -116,10 +116,13 @@ async fn forwarding_admission_snapshot_commits_and_failures_roll_back_for_both_m
             upstream_account_id: None,
             model_route_id: None,
         };
+        let admission_started = std::time::Instant::now();
         let reservation = database
             .start_proxy_forwarding_request(input(request_id), Some("selected-upstream-model"))
             .await
             .unwrap();
+        let confirmed = database.last_confirmed_write().unwrap();
+        assert!(confirmed >= admission_started);
         let snapshot: (String, i64, i64) = sqlx::query_as(
             "SELECT r.upstream_model, r.created_at, l.created_at
              FROM request_records r JOIN request_record_locators l ON l.id = r.id
@@ -204,6 +207,7 @@ async fn forwarding_admission_snapshot_commits_and_failures_roll_back_for_both_m
                 })
             ));
             assert_eq!(forwarding_admission_state(&database, &key).await, admitted);
+            assert_eq!(database.last_confirmed_write(), Some(confirmed));
             assert_admission_snapshot_fault_schema(&database, mode, name, true).await;
         }
         let mut healthy_probe = database.begin_write_transaction().await.unwrap();

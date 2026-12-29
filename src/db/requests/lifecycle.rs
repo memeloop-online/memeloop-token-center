@@ -945,6 +945,7 @@ impl Database {
         output_token_limit: Option<i64>,
         owner: AdmissionOwner<'_>,
     ) -> Result<StartedProxyRequest, AppError> {
+        let write_started = std::time::Instant::now();
         let mut dispatch = None;
         let (initialize_owner, checkout) = match owner {
             AdmissionOwner::Unowned => (false, None),
@@ -1268,6 +1269,7 @@ impl Database {
                     app
                 }
             })?;
+        self.observe_committed_write(write_started);
         tracing::debug!(phase="request_admission", request_id=%input.request_id, stage="commit_known", outcome="committed", "request admission committed");
         if let Some(reservation) = budget_reservation.as_ref() {
             reservation.release().await;
