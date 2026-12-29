@@ -642,6 +642,9 @@ impl Database {
                 if let Ok(guard) = turn.try_lock() {
                     break (Some(guard), Some(self.completed_read(connection)));
                 }
+                // No statement was sent. A bare drop would detach the PG
+                // socket as if an executing query had been cancelled.
+                connection.finish();
             }
         } else {
             (None, None)

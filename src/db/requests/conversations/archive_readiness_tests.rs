@@ -2196,8 +2196,20 @@ async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
 
 #[tokio::test]
 async fn postgres_original_response_waits_outside_sql_without_a_conversation_retry() {
+    use std::sync::atomic::Ordering::Relaxed;
+
     run_postgres(None, |url| async move {
-        let fixture = Fixture::new(url, false).await;
+        let mut fixture = Fixture::new(url, false).await;
+        // Give only this publisher one slot so the terminal can win the
+        // turn while an actual checkout is pending.
+        let auxiliary = &mut fixture.state.persistence_db;
+        auxiliary.pool = auxiliary
+            .pool
+            .options()
+            .clone()
+            .max_connections(1)
+            .connect_lazy_with(auxiliary.pool.connect_options().as_ref().clone())
+            .into();
         let state = &fixture.state;
         let id = fixture.identity;
         let journal = &state.pending_terminals;
@@ -2208,29 +2220,12 @@ async fn postgres_original_response_waits_outside_sql_without_a_conversation_ret
             .await
             .unwrap();
         assert_eq!(removed.rows_affected(), 1);
-        journal.register_claim(
-            crate::db::PendingProxySettlementClaim {
-                request_id: id.request_id,
-                tenant_id: id.tenant_id,
-                reservation_id: id.reservation_id,
-                key_id: fixture.key.key_id,
-                account_id: fixture.key.account_id,
-                owner_token: Uuid::now_v7(),
-                fence: Uuid::now_v7(),
-                contract_digest: String::new(),
-                input_token_ceiling: 10,
-                output_token_ceiling: 10,
-                requested_service_tier: "default".into(),
-            },
-            true,
-        );
-        let turn = journal.response_write_turn(id).unwrap();
-        let mut producer = response_archive_spool::ResponseArchiveProducer::begin_original(state, id)
-            .await
-            .unwrap();
-        // Submission removes the claim before the background writer binds.
+        let turn = journal.register_response_turn_for_test(id, fixture.key.key_id, fixture.key.account_id);
+        let admission = response_archive_spool::ResponseArchiveProducer::admit_original(state, id);
+        // Submission removes the claim before even the first admission poll.
         journal.take_claim(id.request_id).unwrap();
         assert!(journal.response_write_turn(id).is_none());
+        let mut producer = admission.await.unwrap();
         let operational = turn.lock().await;
         let mut writer = pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
@@ -2254,10 +2249,37 @@ async fn postgres_original_response_waits_outside_sql_without_a_conversation_ret
             .await
             .unwrap()
             .unwrap();
-        gate.1.notify_one();
+        let publisher = &state.persistence_db.pool;
+        let diagnostics = publisher.diagnostics();
+        assert_eq!(diagnostics.direct_owned.load(Relaxed), 0);
+        let detached = diagnostics.cancel_detached.load(Relaxed);
+        let slot = tokio::time::timeout(budget, publisher.acquire()).await.unwrap().unwrap();
+        let returned = diagnostics.return_requested.load(Relaxed);
+        let retry = Database::gate_coverage_read_for_test(id.request_id);
         writer.commit().await.unwrap();
         drop(operational);
+        gate.1.notify_one();
+        tokio::time::timeout(budget, async {
+            while diagnostics.snapshot().0 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("publisher must queue without holding the terminal turn");
+        let finance = turn.try_lock().expect("checkout must not block settlement");
+        slot.finish();
+        tokio::time::timeout(budget, retry.0.notified())
+            .await
+            .expect("publisher must return the unused checkout before waiting again");
+        assert_eq!(publisher.active_transactions(), 0);
+        assert_eq!(diagnostics.direct_owned.load(Relaxed), 0);
+        assert_eq!(diagnostics.cancel_detached.load(Relaxed), detached);
+        assert_eq!(diagnostics.return_requested.load(Relaxed), returned + 2);
+        drop(finance);
+        retry.1.notify_one();
         tokio::time::timeout(budget, sealed.wait()).await.unwrap();
+        assert_eq!(diagnostics.direct_owned.load(Relaxed), 0);
+        assert_eq!(diagnostics.cancel_detached.load(Relaxed), detached);
         let version = || {
             sqlx::query_scalar::<_, String>(
                 "SELECT xmin::text FROM request_records WHERE id=$1 AND response_object=$2
@@ -2268,15 +2290,31 @@ async fn postgres_original_response_waits_outside_sql_without_a_conversation_ret
             .fetch_one(pool)
         };
         let before = version().await.unwrap();
-        assert!(
-            tokio::time::timeout(
-                budget,
-                state.db.bind_published_response(id, &root, Some(&turn)),
-            )
+        // Reverse the order: keep the publisher's matching-pointer SELECT
+        // waiting on an independent row lock. A later local terminal must
+        // wait for the publisher, not join the PG row queue.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(id.request_id.to_string())
+            .fetch_one(&mut *blocker)
             .await
-            .unwrap()
-            .unwrap()
-        );
+            .unwrap();
+        let (replayed, ()) = tokio::time::timeout(budget, async {
+            tokio::join!(
+                state.persistence_db.bind_published_response(id, &root, Some(&turn)),
+                async {
+                    while publisher.active_transactions() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    assert!(turn.try_lock().is_err());
+                    blocker.commit().await.unwrap();
+                }
+            )
+        })
+        .await
+        .expect("publisher must release its turn after the row lock clears");
+        assert!(replayed.unwrap());
+        assert!(turn.try_lock().is_ok());
         assert_eq!(version().await.unwrap(), before);
     })
     .await;

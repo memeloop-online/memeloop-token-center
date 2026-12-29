@@ -1756,6 +1756,32 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) fn register_response_turn_for_test(
+        &self,
+        id: crate::db::ArchiveSpoolIdentity,
+        key_id: Uuid,
+        account_id: Uuid,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.register_claim(
+            crate::db::PendingProxySettlementClaim {
+                request_id: id.request_id,
+                tenant_id: id.tenant_id,
+                reservation_id: id.reservation_id,
+                key_id,
+                account_id,
+                owner_token: Uuid::now_v7(),
+                fence: Uuid::now_v7(),
+                contract_digest: String::new(),
+                input_token_ceiling: 10,
+                output_token_ceiling: 10,
+                requested_service_tier: "default".into(),
+            },
+            true,
+        );
+        self.response_write_turn(id).unwrap()
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_writer_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.writer_gate.clone().acquire_owned().await.unwrap()
     }

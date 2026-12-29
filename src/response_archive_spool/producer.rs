@@ -801,6 +801,17 @@ pub(crate) enum CaptureTarget {
 }
 
 impl CaptureTarget {
+    pub(crate) fn write_turn(
+        self,
+        state: &AppState,
+        identity: ArchiveSpoolIdentity,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        match self {
+            Self::Response => state.pending_terminals.response_write_turn(identity),
+            Self::DiscardedAttempt(_) => None,
+        }
+    }
+
     /// Reconcile a lost publication acknowledgement. A carrier owner record or
     /// a staging PUT alone cannot transfer the original to a restarted worker.
     async fn confirmed_original(
@@ -925,7 +936,13 @@ impl ResponseArchiveProducer {
         identity: ArchiveSpoolIdentity,
         target: CaptureTarget,
     ) -> impl std::future::Future<Output = Option<Self>> + Send + 'static {
-        Self::admit_target_with_scope(state, identity, target, None)
+        Self::admit_target_with_scope(
+            state,
+            identity,
+            target,
+            None,
+            target.write_turn(state, identity),
+        )
     }
 
     pub(crate) fn admit_target_with_scope(
@@ -933,6 +950,7 @@ impl ResponseArchiveProducer {
         identity: ArchiveSpoolIdentity,
         target: CaptureTarget,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
+        write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) -> impl std::future::Future<Output = Option<Self>> + Send + 'static {
         let scope = scope.filter(|scope| scope.belongs_to(identity.tenant_id));
         let state = state.clone();
@@ -944,7 +962,8 @@ impl ResponseArchiveProducer {
         async move {
             // Capture takes real RAM/object ownership independently of upload
             // admission. The writer retains it until the CAS/root acknowledgement.
-            let producer = Self::begin_admitted(&state, identity, None, None, target, scope);
+            let producer =
+                Self::begin_admitted(&state, identity, None, None, target, scope, write_turn);
             admission.disarm();
             Some(producer)
         }
@@ -957,9 +976,9 @@ impl ResponseArchiveProducer {
         identity: ArchiveSpoolIdentity,
         source: Arc<crate::gateway_body::carrier::BodyCarrier>,
         staging: crate::archive_staging::ArchiveStagingKey,
+        write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) {
         let activity = state.persistence.register_archive();
-        let write_turn = state.pending_terminals.response_write_turn(identity);
         let mut state = state.clone();
         state.db = state.persistence_db.clone();
         state.db.refresh_closed_persistence_pool();
@@ -1027,6 +1046,7 @@ impl ResponseArchiveProducer {
             Some(archive_permit),
             CaptureTarget::Response,
             None,
+            state.pending_terminals.response_write_turn(identity),
         ))
     }
 
@@ -1037,6 +1057,7 @@ impl ResponseArchiveProducer {
         archive_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         target: CaptureTarget,
         scope: Option<crate::archive::TrustedArchiveWriteScope>,
+        write_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     ) -> Self {
         // Register before spawn so shutdown/drain cannot overtake an accepted
         // writer after admission has handed off its own activity guard.
@@ -1057,10 +1078,6 @@ impl ResponseArchiveProducer {
         let capture_owner = Arc::new(());
         let source_owner = capture_owner.clone();
         let capture_state = state.clone();
-        let write_turn = match target {
-            CaptureTarget::Response => state.pending_terminals.response_write_turn(identity),
-            CaptureTarget::DiscardedAttempt(_) => None,
-        };
         let capture_progress = progress_receiver.clone();
         let capture_active = active.clone();
         let source_activity = state.persistence.register_archive();
