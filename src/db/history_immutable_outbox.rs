@@ -144,6 +144,14 @@ async fn optional_native_envelope(
         .map(original_row)
         .transpose()?
         .unwrap_or(Value::Null);
+    // Check delivery state before stripping it from the immutable original.
+    // Both lookups used the same request ID; also require the full owner tuple.
+    let facts_first = terminal_original["statistics_outcome"] == "applied"
+        && terminal_original.get("projected_at") == Some(&Value::Null)
+        && terminal_original["account_projected_at"].is_i64()
+        && ["tenant_id", "key_id", "created_at", "reservation_id"]
+            .into_iter()
+            .all(|name| terminal_original[name] == originals["request"][name]);
     if let Some(fields) = terminal_original.as_object_mut() {
         for delivery_field in [
             "lease_owner",
@@ -196,15 +204,23 @@ async fn optional_native_envelope(
     };
     let egress =
         Database::history_egress_from_rows(history_identity.request_id, &captured_rows["egress"])?;
-    let payload =
-        Database::history_view_with_attempts(transaction, &history_identity, Some(&egress)).await?;
-    let archive =
-        Database::history_native_archive_in_transaction(transaction, &history_identity).await?;
+    let (payload, archive) =
+        Database::history_native_views_in_transaction(transaction, &history_identity, &egress)
+            .await?;
     let payload_json = serde_json::to_value(&payload)
         .map_err(|_| AppError::storage("history_envelope_serialization"))?;
-    let statistics =
+    // A facts-first ACK still excludes this fact from history statistics until
+    // projected. The revision already contains the exact scoped request row;
+    // use its fallback rather than probing an ineligible fact and rereading it.
+    let statistics = if facts_first {
+        Some(Database::native_request_statistics(
+            &request,
+            &payload_json,
+        )?)
+    } else {
         Database::history_statistics_in_transaction(transaction, &history_identity, &payload_json)
-            .await?;
+            .await?
+    };
     let fact =
         Database::captured_native_analysis_fact(&history_identity, &captured_rows["statistics"])?;
     let transport = Database::history_transport_from_rows(&captured_rows["transport"])?;

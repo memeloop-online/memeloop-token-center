@@ -376,11 +376,13 @@ mod tests {
             }
         }
         // Exercise INSERT and conflict-update RETURNING for both directions.
-        for (protocol, direction, expected) in [
-            ("openai", 1_i64, None),
-            ("openai", -1, None),
-            ("audio-transcription", 1, Some(7_i64)),
-            ("audio-transcription", -1, Some(0)),
+        for (protocol, sessions, direction, expected) in [
+            ("openai", false, 1_i64, None),
+            ("openai", false, -1, None),
+            ("audio-transcription", false, 1, Some(7_i64)),
+            ("audio-transcription", false, -1, Some(0)),
+            ("audio-transcription", true, 1, Some(7)),
+            ("audio-transcription", true, -1, Some(0)),
         ] {
             sqlx::query(
                 "UPDATE request_stats_facts SET protocol = $1, generation_units = 7 WHERE request_id = $2",
@@ -390,9 +392,29 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
-            super::super::write_metered_request_fact_in_transaction(&mut tx, &id, false, direction)
-                .await
-                .unwrap();
+            super::super::write_metered_request_fact_in_transaction(
+                &mut tx, &id, sessions, direction,
+            )
+            .await
+            .unwrap();
+            let rollups: Vec<(i64, i64, i64)> = sqlx::query_as(
+                "SELECT requests, input_tokens, cost_micros FROM session_usage_totals WHERE key_id = $1
+                 UNION ALL SELECT requests, input_tokens, cost_micros FROM session_usage_hourly WHERE key_id = $1
+                 UNION ALL SELECT requests, input_tokens, cost_micros FROM session_usage_daily WHERE key_id = $1
+                 UNION ALL SELECT requests, input_tokens, cost_micros FROM usage_analysis_hourly WHERE key_id = $1 AND protocol = $2
+                 UNION ALL SELECT requests, input_tokens, cost_micros FROM usage_analysis_daily WHERE key_id = $1 AND protocol = $2",
+            )
+            .bind(&id)
+            .bind(protocol)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            let row = if direction == 1 {
+                (1_i64, 12_i64, 8_i64)
+            } else {
+                (0, 0, 0)
+            };
+            assert_eq!(rollups, vec![row; if sessions { 5 } else { 2 }]);
             for table in [
                 "generation_usage_dimensions_hourly",
                 "generation_usage_dimensions_daily",

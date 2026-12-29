@@ -65,6 +65,28 @@ async fn event_capture_parity(db: &Database) {
         sqlx::query("INSERT INTO request_history_export(revision,source,request_id,tenant_id,key_id,created_at) VALUES($1,'event',$2,$3,$4,42)").bind(revision).bind(event.to_string()).bind(identity.tenant_id.to_string()).bind(key.to_string()).execute(&db.pool).await.unwrap();
         let mut tx = db.pool.begin().await.unwrap();
         let old = old_event_envelope(&mut tx, &identity, revision).await;
+        if !old["originals"]["event"].is_null() {
+            let mut draft: EventDraft =
+                serde_json::from_value(old["originals"]["event"].clone()).unwrap();
+            let (payload, source) = Database::history_draft_event_in_transaction(&mut tx, &draft)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(payload).unwrap(),
+                old["payload"],
+                "{kind}"
+            );
+            assert_eq!(old["archive_identity"]["source"], source, "{kind}");
+            if kind == "generation" {
+                draft.tenant_id = Uuid::now_v7().to_string();
+                let (foreign, source) =
+                    Database::history_draft_event_in_transaction(&mut tx, &draft)
+                        .await
+                        .unwrap();
+                assert_eq!(source, "native");
+                assert_eq!(foreign.unwrap().created_at, None);
+            }
+        }
         capture_event_envelope_in_transaction(&mut tx, &identity, revision)
             .await
             .unwrap();

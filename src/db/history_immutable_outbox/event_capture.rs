@@ -159,10 +159,8 @@ impl EventDraft {
                 capture: None,
             });
         }
-        let payload = Database::history_draft_event_in_transaction(tx, &self).await?;
-        let generation: i64 = sqlx::query_scalar("SELECT CAST(CASE WHEN EXISTS(SELECT 1 FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3) THEN 1 ELSE 0 END AS BIGINT)")
-            .bind(&self.request_id).bind(&self.tenant_id).bind(&self.key_id).fetch_one(&mut **tx).await?;
-        let archive_identity = serde_json::json!({"tenant_id":self.tenant_id,"request_id":self.request_id,"source":if generation==1 {"generation"} else {"native"}});
+        let (payload, source) = Database::history_draft_event_in_transaction(tx, &self).await?;
+        let archive_identity = serde_json::json!({"tenant_id":self.tenant_id,"request_id":self.request_id,"source":source});
         Ok(PreparedEventCapture {
             draft: self,
             capture: Some((
