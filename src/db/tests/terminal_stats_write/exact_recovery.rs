@@ -1,6 +1,7 @@
 use super::*;
 use crate::db::{TerminalRecoveryIdentity, test_support::PostgresTestDatabase};
 
+mod cursor_busy;
 mod finished;
 mod native_points;
 mod reviewed_body;
