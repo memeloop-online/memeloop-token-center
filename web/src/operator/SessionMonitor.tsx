@@ -176,7 +176,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     ? { ...emptySessionFilters, q: focus.sessionId, keyId: focus.keyId ?? '' }
     : emptySessionFilters, [focus?.revision, focus?.sessionId, focus?.keyId]);
   const [draft, setDraft] = useState<SessionFilters>(focusedFilters);
-  const [lookup, setLookup] = useState<{ scope: string; threadId: string; keyId: string }>();
+  const [lookup, setLookup] = useState<{ scope: string; threadId: string; keyId: string; revision: number }>();
   const lookupReader = useMemo(() => lookup && lookup.scope === scopeKey
     ? operatorThreadReader(token, tenant, lookup.keyId) : undefined, [lookup, scopeKey, tenant, token]);
   const [filters, setFilters] = useState<SessionFilters>(focusedFilters);
@@ -891,14 +891,14 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       <div className="filter-actions"><button type="submit" disabled={loading}>{t('traffic.applyFilters')}</button><button type="button" className="secondary" disabled={loading || !Object.values(filters).some(Boolean)} onClick={() => { setDraft(emptySessionFilters); setFilters(emptySessionFilters); }}>{t('traffic.clearFilters')}</button></div>
     </form>
     {sessionIdentityUuid.test(draft.q.trim()) && (sessionIdentityUuid.test(draft.keyId)
-      ? <Button appearance="secondary" disabled={!hasScope} onClick={() => setLookup({
-          scope: scopeKey, threadId: draft.q.trim().toLowerCase(), keyId: draft.keyId,
-        })}>{t('sessions.threadLookup')}</Button>
+      ? <Button appearance="secondary" disabled={!hasScope} onClick={() => setLookup(previous => ({
+          scope: scopeKey, threadId: draft.q.trim(), keyId: draft.keyId, revision: (previous?.revision ?? 0) + 1,
+        }))}>{t('sessions.threadLookup')}</Button>
       : <p className="muted">{t('sessions.threadKey')}</p>)}
-    {lookup && lookupReader && lookup.keyId === draft.keyId && lookup.threadId === draft.q.trim().toLowerCase() &&
+    {lookup && lookupReader && lookup.keyId === draft.keyId && lookup.threadId === draft.q.trim() &&
       <section className="session-detail" aria-label={t('sessions.thread')}>
         <Button appearance="secondary" onClick={() => setLookup(undefined)}>{t('common.close')}</Button>
-        <SessionThreadHistory key={`${lookup.keyId}:${lookup.threadId}`} reader={lookupReader} threadId={lookup.threadId} />
+        <SessionThreadHistory key={lookup.revision} reader={lookupReader} threadId={lookup.threadId} />
       </section>}
     {!listUnavailable && <>
     <p className="muted session-result-count">{loading && !visibleSessions.length ? t('common.loading') : t('sessions.serverFiltered', { count: visibleSessions.length })}{listScope === scopeKey && generatedAt > 0 && <> · {t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}</>}</p>

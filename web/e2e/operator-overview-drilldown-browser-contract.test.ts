@@ -351,6 +351,33 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.waitForFunction(() => window.overviewDrilldownFixture.calls.some(call =>
       call.includes('/sessions/bbbbbbbb-bbbb-4bbb-8bbb-000000000010/requests/aaaaaaaa-aaaa-4aaa-8aaa-000000000011/semantic-view?')
       && call.includes('key_id=5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650') && call.includes('tenant_external_id=drilldown-tenant')));
+    // The fixture handles fetch in-page. Fail only the two continuation reads,
+    // leaving the surrounding request drawer and its original query untouched.
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      const statuses = [503, 403];
+      window.fetch = async (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+        if (path === '/internal/v1/requests/query' && typeof init?.body === 'string'
+          && JSON.parse(init.body).before_id && statuses.length) {
+          const status = statuses.shift()!;
+          if (!statuses.length) window.fetch = fetch;
+          return Response.json({ error: { message: 'History unavailable' } }, { status });
+        }
+        return fetch(input, init);
+      };
+    });
+    await page.getByRole('button', { name: 'Refresh thread', exact: true }).click();
+    await page.getByText(/^Requests listed: 1\./).waitFor();
+    await total.waitFor();
+    await page.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
+    await page.getByText(/^Could not read this thread\./).waitFor();
+    assert.equal(await total.isVisible(), true);
+    assert.equal(await page.locator('.session-detail select option').count(), 1);
+    await page.locator('.session-detail .load-more').getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.getByText(/^You cannot access this conversation\./).waitFor();
+    assert.equal(await total.count(), 0);
+    assert.equal(await page.locator('.session-detail select option').count(), 0);
     await readyDetail();
     await page.getByRole('button', { name: 'Back to originating request', exact: true }).click();
     await page.getByRole('dialog', { name: 'drilled-model', exact: true }).waitFor();

@@ -1,9 +1,14 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { ApiError } from './api.js';
 import { Button } from './design-system';
 import { formatNumber } from './format.js';
 import { useI18n } from './i18n.js';
 import { SemanticSessionPanel } from './SemanticSessionPanel.js';
 import { threadTokens, type ThreadPage, type ThreadReader, type ThreadUsage } from './sessionThread.js';
+
+function lostAccess(reason: unknown) {
+  return reason instanceof ApiError && (reason.status === 401 || reason.status === 403);
+}
 
 /** The owner remounts on identity change. Only the selected request reads any message content. */
 export function SessionThreadHistory({ reader, threadId, origin, anchorTime, children }: {
@@ -18,15 +23,31 @@ export function SessionThreadHistory({ reader, threadId, origin, anchorTime, chi
   const [open, setOpen] = useState(!children);
   const [revision, setRevision] = useState(0);
   const [usage, setUsage] = useState<ThreadUsage | null>();
+  const [denied, setDenied] = useState(false);
 
   useEffect(() => {
+    if (denied) return;
     const controller = new AbortController();
     setUsage(undefined);
     void reader.usage(threadId, controller.signal).then(value => {
       if (!controller.signal.aborted) setUsage(value ?? null);
-    }).catch(() => { if (!controller.signal.aborted) setUsage(null); });
+    }).catch(reason => {
+      if (controller.signal.aborted) return;
+      setUsage(null);
+      if (lostAccess(reason)) setDenied(true);
+    });
     return () => controller.abort();
-  }, [reader, threadId, revision]);
+  }, [reader, threadId, revision, denied]);
+
+  const refresh = () => {
+    setUsage(undefined);
+    setDenied(false);
+    setRevision(n => n + 1);
+  };
+  if (denied) return <div role="alert">
+    {t('sessions.threadDenied')}
+    <Button appearance="secondary" onClick={refresh}>{t('common.retry')}</Button>
+  </div>;
 
   const total = usage && threadTokens(usage);
   return <>
@@ -50,18 +71,19 @@ export function SessionThreadHistory({ reader, threadId, origin, anchorTime, chi
         {children && <Button appearance="secondary" onClick={() => setOpen(!open)}>
           {t(open ? 'sessions.threadHide' : 'sessions.threadShow')}
         </Button>}
-        <Button appearance="secondary" onClick={() => setRevision(n => n + 1)}>{t('sessions.threadRefresh')}</Button>
+        <Button appearance="secondary" onClick={refresh}>{t('sessions.threadRefresh')}</Button>
       </div>
     </div>
-    {open ? <ThreadRequests key={revision} reader={reader} threadId={threadId} usage={usage} origin={origin} /> : children}
+    {open ? <ThreadRequests key={revision} reader={reader} threadId={threadId} usage={usage} origin={origin} setDenied={setDenied} /> : children}
   </>;
 }
 
-function ThreadRequests({ reader, threadId, origin, usage }: {
+function ThreadRequests({ reader, threadId, origin, usage, setDenied }: {
   reader: ThreadReader;
   threadId: string;
   origin?: { sessionId: string; requestId: string };
   usage?: ThreadUsage | null;
+  setDenied: (denied: boolean) => void;
 }) {
   const { t, locale } = useI18n();
   const [history, setHistory] = useState<ThreadPage>();
@@ -79,11 +101,14 @@ function ThreadRequests({ reader, threadId, origin, usage }: {
       }
       setLoading(false);
       setHistory({ ...page, turns, unavailable: page.unavailable + (history?.unavailable ?? 0) });
-    }).catch(() => {
-      if (!controller.signal.aborted) { setFailed(true); setLoading(false); }
+    }).catch(reason => {
+      if (controller.signal.aborted) return;
+      if (lostAccess(reason)) { setDenied(true); return; }
+      setFailed(true);
+      setLoading(false);
     });
     return () => controller.abort();
-  }, [loading, reader, threadId, history, origin?.sessionId, origin?.requestId]);
+  }, [loading, reader, threadId, history, origin?.sessionId, origin?.requestId, setDenied]);
 
   const turns = history?.turns ?? [];
   const last = turns.at(-1);
