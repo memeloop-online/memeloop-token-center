@@ -11,9 +11,10 @@ const { E2E_PG_PASSWORD: pg, E2E_S3_PASSWORD: s3, E2E_KEY_PEPPER: pepper, E2E_SE
 assert(pg && s3 && service && pepper && /^[a-f0-9]{40}$/.test(pg));
 const old = '9d5ff3ef94e7d86ab1823f2f82f3965380d50539';
 const next = process.env.JOINED_BINARY === 'true' ? '90fe8a36ccf21299a7d78acb172b98071154d52b'
-  : process.env.PR_BINARY === 'true' ? '2540fb6105241cfd0ac983544741d52dd4ea784e' : 'b4c5702e2b3a798fc7e2c19c19f201f1085f6a3e';
+  : process.env.PR_BINARY === 'true' ? '30d99b6e1ded7f207051a1c965c624cf98abb58f' : 'b4c5702e2b3a798fc7e2c19c19f201f1085f6a3e';
 const registry = 'ghcr.io/memeloop-online/memeloop-token-center@sha256:';
-const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084 };
+const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084, 'gateway-incident-surge': 18085 };
+const forward = process.env.PR_BINARY === 'true' && process.env.JOINED_BINARY !== 'true';
 type Role = keyof typeof ports;
 type ProcessRole = Role | 'history';
 const drainFirst = process.env.IMAGE_DRAIN_FIRST === 'true';
@@ -151,7 +152,7 @@ async function probe(role: Role) {
   }
 }
 
-function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history') {
+function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history', detachMigration = false) {
   const env: NodeJS.ProcessEnv = {
     MTC_DATABASE_URL: `postgres://mtc_fixture:${pg}@127.0.0.1:5432/token_center_test`,
     MTC_SERVICE_TOKEN: service, MTC_KEY_PEPPER: pepper, MTC_ALLOW_OAUTH_LOOPBACK: 'true',
@@ -176,9 +177,12 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history')
     MTC_DATABASE_MAX_CONNECTIONS: '4', MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS: '2',
     MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1', MTC_PROJECTION_BATCH_LIMIT: '4',
   });
-  const args = role === 'migrate' ? ['--rm'] : ['-d', '--name', name(role)];
+  if (forward && bridge && role === 'migrate') env.MTC_DATABASE_MAX_CONNECTIONS = '2';
+  const args = role === 'migrate' ? (detachMigration ? ['-d', '--name', 'image-e2e-migrate'] : ['--rm'])
+    : ['-d', '--name', name(role)];
   const command = role === 'migrate' ? ['migrate'] : role === 'history'
-    ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16'] : ['serve', '--role', role];
+    ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16']
+    : ['serve', '--role', role === 'gateway-incident-surge' ? 'gateway' : role];
   // Control checks that the directory exists and is empty before opening
   // journals. A fresh anonymous disk volume models its private emptyDir.
   if (bridge && role === 'control') args.push('--mount', 'type=volume,dst=/tmp/spool,volume-nocopy');
@@ -222,6 +226,7 @@ function schema(generation: 177 | 178) {
     ('terminal_pending_fact_order_idx','terminal_projection_outbox'),
     ('terminal_projection_session_idx','terminal_projection_outbox'),
     ('conversation_semantic_retirement_due_idx','conversation_projection_outbox'),
+    ${forward ? "('conversation_semantic_coverage_order_idx','conversation_projection_outbox')," : ''}
     ('archive_staging_eligible_cleanup_idx','archive_staging_attempts'),
     ('archive_staging_writing_owner_idx','archive_staging_attempts'))
     SELECT json_build_object(
@@ -240,7 +245,7 @@ function schema(generation: 177 | 178) {
   const upgraded = generation === 178;
   assert(row.generation === generation && row.base.at(-1).name === 'model_route_context_window');
   assert(/^[a-f0-9]{64}$/.test(row.started) && row.quota === upgraded && row.relation === upgraded);
-  assert(row.present === (upgraded ? 5 : 0) && row.ready === row.present && row.building === 0);
+  assert(row.present === (upgraded ? (forward ? 6 : 5) : 0) && row.ready === row.present && row.building === 0);
   evidence({ phase, generation, indexes_ready: row.ready, quota: row.quota });
   return { prefix: sha256(JSON.stringify([row.base, row.started])), indexes: sha256(JSON.stringify([row.upgrade, row.definitions])) };
 }
@@ -248,16 +253,15 @@ function schema(generation: 177 | 178) {
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const barrier = `SELECT pid FROM pg_locks JOIN pg_stat_activity USING(pid)
   WHERE application_name='handoff-gate' AND relation='ledger_entries'::regclass AND mode='ShareLock' AND granted`;
-async function holdBilling() {
-  // Key creation (including its grant) has finished. Only the synthetic usage insert must wait.
-  const gate = spawn('docker', ['exec', '-i', '-e', 'PGAPPNAME=handoff-gate', ...psql], {
+async function holdGate(app: string, begin: string, marker: string) {
+  const gate = spawn('docker', ['exec', '-i', '-e', `PGAPPNAME=${app}`, ...psql], {
     stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: process.env.PATH },
   });
   const closed = new Promise(resolve => gate.once('close', resolve));
   gate.stdin.on('error', () => { /* checked by close status and pg_locks */ });
-  gate.stdin.write("BEGIN; SET LOCAL idle_in_transaction_session_timeout='150s'; SET LOCAL lock_timeout='5s'; LOCK TABLE ledger_entries IN SHARE MODE;\n");
+  gate.stdin.write(`${begin}\n`);
   try {
-    await until(10, () => /^\d+$/.test(sql(barrier)));
+    await until(10, () => /^\d+$/.test(sql(marker)));
   } catch (error) {
     gate.stdin.end();
     throw error;
@@ -265,8 +269,14 @@ async function holdBilling() {
   return async () => {
     gate.stdin.end('ROLLBACK;\n');
     assert.equal(await closed, 0);
-    assert.equal(sql(barrier), '');
+    assert.equal(sql(marker), '');
   };
+}
+
+function holdBilling() {
+  // Key creation (including its grant) has finished. Only the synthetic usage insert must wait.
+  return holdGate('handoff-gate',
+    "BEGIN; SET LOCAL idle_in_transaction_session_timeout='150s'; SET LOCAL lock_timeout='5s'; LOCK TABLE ledger_entries IN SHARE MODE;", barrier);
 }
 
 const claimDigest = `md5(jsonb_build_array(p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,
@@ -472,6 +482,40 @@ async function prepare(oldImage: string, candidate: string) {
   return { base, prior };
 }
 
+// Keep a synthetic 177 snapshot across the ledger commit, not a table lock on
+// the outbox. Only release it after proving who is blocking this specific CIC.
+async function migrateAcrossSnapshot(candidate: string) {
+  assert(drainFirst && running.size === 0);
+  const marker = `SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+    AND application_name='handoff-177' AND state='idle in transaction' AND backend_xmin IS NOT NULL`;
+  const release = await holdGate('handoff-177', `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+    SET LOCAL idle_in_transaction_session_timeout='60s';
+    SELECT 1/((max(version)=177)::int) FROM schema_migrations;`, marker);
+  const start = performance.now();
+  try {
+    launch(candidate, true, 'migrate', true);
+    await until(30, () => {
+      assert.equal(docker(['inspect', '--format', '{{.Image}} {{.State.Status}}', 'image-e2e-migrate']), `${candidate} running`);
+      return sql(`SELECT EXISTS(SELECT FROM pg_stat_progress_create_index c
+        JOIN pg_index i ON i.indexrelid=c.index_relid JOIN pg_stat_activity a ON a.pid=c.pid
+        WHERE c.datname=current_database() AND a.usename='mtc_fixture'
+          AND c.relid='terminal_projection_outbox'::regclass
+          AND c.index_relid=to_regclass('terminal_pending_fact_order_idx')
+          AND c.phase='waiting for old snapshots' AND i.indisready AND NOT i.indisvalid
+          AND (${marker})=ANY(pg_blocking_pids(c.pid))
+          AND EXISTS(SELECT FROM schema_migrations WHERE version=178 AND name='upstream_quota_history'))`) === 't';
+    });
+    evidence({ phase, snapshot: 177, committed: 178, cic_blocked_by_snapshot: true,
+      observed_ms: Math.round(performance.now() - start) });
+  } finally {
+    await release();
+  }
+  const remaining = Math.floor(180_000 - (performance.now() - start));
+  assert(remaining > 0);
+  assert.equal(docker(['wait', 'image-e2e-migrate'], {}, remaining), '0');
+  evidence({ phase, resumed_same_migrator: true, exit_code: 0 });
+}
+
 async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
   let release: Awaited<ReturnType<typeof holdBilling>> | undefined;
   phase = 'gate-after-grant';
@@ -489,7 +533,8 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       release = undefined;
       phase = 'migrate-178';
       assert.deepEqual(schema(177), base);
-      launch(candidate, true, 'migrate');
+      if (forward) await migrateAcrossSnapshot(candidate);
+      else launch(candidate, true, 'migrate');
       const upgraded = schema(178);
       assert.equal(upgraded.prefix, base.prefix);
       launch(candidate, true, 'migrate');
@@ -532,6 +577,7 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       launch(candidate, true, 'history');
       await start(candidate, true, 'conversation-projector');
       await start(candidate, true, 'control');
+      if (forward) await start(candidate, true, 'gateway-incident-surge');
       await start(candidate, true, 'gateway');
       assert.deepEqual(settled(id, key), recovered);
     },
@@ -539,6 +585,7 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
 }
 
 async function main() {
+  assert(forward && drainFirst && next === process.env.INPUT_SHA);
   evidence({ phase, plan, old, next });
   const oldImage = image(registry + 'b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d', old);
   const candidate = image(process.env.PR_BINARY === 'true' ? 'reader-control:verified'
@@ -595,8 +642,20 @@ async function main() {
   assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage'`), '4');
   assert.equal(sql(`SELECT count(*) FROM pending_proxy_settlements WHERE state='pending'`), '0');
   assert.equal(storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/').length, 0);
+  if (forward) {
+    phase = 'final-readiness';
+    checkProcesses();
+    assert.equal(running.get('history'), candidate);
+    for (const role of Object.keys(ports) as Role[]) {
+      assert.equal(running.get(role), candidate);
+      const status = await probe(role);
+      evidence({ phase, role, ...status });
+      assert.equal(status.category, 'ready');
+    }
+    checkProcesses();
+  }
   assert.equal(schema(178).prefix, base.prefix);
-  evidence({ phase: 'accepted', plan, old, next, upgrade: '177->178', indexes: 5, recovered: 1,
+  evidence({ phase: 'accepted', plan, old, next, upgrade: '177->178', indexes: forward ? 6 : 5, recovered: 1,
     streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0 });
 }
 

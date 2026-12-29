@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: '163→165 digest, reader-177-178 (mixed), reader-178-drained, reader-178-drained-pr1821 (CI test only), or reader-178-joined (pressure candidate)'
+        description: 'reader-178-drained-pr1839: isolated 177→178 with a held snapshot; CI test only'
         required: true
         type: string
 permissions:
@@ -11,16 +11,18 @@ permissions:
   actions: read
 jobs:
   exact-image-e2e:
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/forward-177-178-1839-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      READER: ${{ contains(fromJSON('["reader-177-178","reader-178-drained","reader-178-drained-pr1821","reader-178-joined"]'), inputs.image) }}
-      PR_BINARY: ${{ inputs.image == 'reader-178-drained-pr1821' || inputs.image == 'reader-178-joined' }}
-      JOINED_BINARY: ${{ inputs.image == 'reader-178-joined' }}
-      INPUT_SHA: ${{ inputs.image == 'reader-178-joined' && '90fe8a36ccf21299a7d78acb172b98071154d52b' || '2540fb6105241cfd0ac983544741d52dd4ea784e' }}
-      INPUT_HEAD: 6a1db48f006b108fabc64903dc5e5353c31bc73f
-      INPUT_RUN: ${{ inputs.image == 'reader-178-joined' && '52399947383' || '52402334758' }}
-      INPUT_ID: '18094139629'
+      READER: 'true'
+      PR_BINARY: 'true'
+      JOINED_BINARY: 'false'
+      INPUT_SHA: 30d99b6e1ded7f207051a1c965c624cf98abb58f
+      INPUT_HEAD: a868de0d282592bb622cf7dcbf440be285ebfcc0
+      INPUT_BASE: 9d0c6441e89f623bb1846b0536cc098f08a1c535
+      INPUT_TREE: f7ab1bf86a6969e3e35e15dac64dccdd7e594872
+      INPUT_RUN: '52563830956'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -28,44 +30,38 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify the exact dispatch, job and retained pressure input
-        id: joined
-        if: env.JOINED_BINARY == 'true'
+      - name: Verify the successful same-repository PR run, signed merge tree and hosted producer
+        id: producer
         env:
           GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ inputs.image }}
         run: |
           set -euo pipefail
+          test "$PLAN" = reader-178-drained-pr1839
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
+            .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
+            [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1
-              and .path == ".github/workflows/image-e2e-contract.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_branch == "experiment/joined-archive-settlement-1228" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162085560813" |
-            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .name == "exact-image-e2e" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts" |
-            jq -er '[.artifacts[] | select(.name == ("combined-test-input-" + env.INPUT_SHA))]
-              | if length == 1 and .[0].expired == false and .[0].workflow_run.id == (env.INPUT_RUN|tonumber)
-                and .[0].workflow_run.head_sha == env.INPUT_SHA
-                and .[0].digest == "sha256:753b9acfdbd339e140c93b5e9b3cb5332239de97d7d085209031667b3a417fc4"
-                and .[0].id == 18093123819 then "artifact_id=\(.[0].id)" else error("isolated input not verified") end' >> "$GITHUB_OUTPUT"
-      - name: Verify the optional compatibility control, not a release
-        if: env.PR_BINARY == 'true' && env.JOINED_BINARY != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.head_sha == env.INPUT_HEAD and .event == "pull_request" and .run_attempt == 1
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD
+              and .event == "pull_request" and .run_attempt == 1 and .conclusion == "success"
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .pull_requests[0].number == 1821 and .pull_requests[0].base.sha == "6072922856c1e9b911e4c006275521e53870ec66"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162093667889" |
-            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .name == "memory-binary" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
-            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("memory-binary-" + env.INPUT_SHA)
-              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_HEAD
-              and .digest == "sha256:b73b3124f693989e96babf3405ff099514a4cc235c0734fbe3c414d4366caf15"'
+              and .head_branch == "perf/archive-copy-batch" and .head_repository.id == 1332761055
+              and any(.pull_requests[]; .number == 1839 and .base.sha == env.INPUT_BASE and .head.sha == env.INPUT_HEAD)'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162638025636" |
+            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_HEAD
+              and .name == "memory-binary" and .labels == ["ubuntu-latest"] and .conclusion == "success"
+              and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts?name=memory-binary-$INPUT_SHA" |
+            jq -er 'select(.total_count == 1 and (.artifacts|length)==1) | .artifacts[0]
+              | select(.expired==false and .name==("memory-binary-"+env.INPUT_SHA)
+                and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
+                and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
+                and (.digest|test("^sha256:[0-9a-f]{64}$")) and .size_in_bytes>0)
+              | "artifact_id=\(.id)\nartifact_digest=\(.digest)"' | tee -a "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         if: env.PR_BINARY == 'true'
         with:
-          artifact-ids: ${{ steps.joined.outputs.artifact_id || env.INPUT_ID }}
+          artifact-ids: ${{ steps.producer.outputs.artifact_id }}
           merge-multiple: true
           digest-mismatch: error
           run-id: ${{ env.INPUT_RUN }}
@@ -143,7 +139,7 @@ jobs:
         if: env.READER == 'true'
         env:
           IMAGE_READER_HANDOFF: 'true'
-          IMAGE_DRAIN_FIRST: ${{ inputs.image == 'reader-178-drained' || inputs.image == 'reader-178-drained-pr1821' || inputs.image == 'reader-178-joined' }}
+          IMAGE_DRAIN_FIRST: 'true'
         run: node tests/ops/image-e2e/reader-handoff.ts
       - name: Migrate using the currently deployed image
         if: env.READER != 'true'
