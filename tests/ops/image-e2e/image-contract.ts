@@ -119,6 +119,12 @@ export async function prepareImageFixture(options: ImageOptions = {}) {
   return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
 }
 
+export function verifySingleDispatch(content: string) {
+  const marker = sha256(content);
+  const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
+}
+
 export async function runImageContract(options: ImageOptions = {}) {
   const fixture = await prepareImageFixture(options);
   const { nonce, session, key, requestWire } = fixture;
@@ -134,9 +140,7 @@ export async function runImageContract(options: ImageOptions = {}) {
     const count = Number(decode((await fault.request('/__test__/count')).raw)); assert(Number.isSafeInteger(count) && count > 0, 'fault mode did not encounter an object PUT');
     await fault.request('/__test__/normal'); evidence({ fault_mode: mode, intercepted_puts: count });
   }
-  const marker = sha256(`synthetic image e2e ${nonce}`);
-  const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
+  verifySingleDispatch(`synthetic image e2e ${nonce}`);
   options.captured?.(requestId);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
   return verifyImageReadback(fixture, options, requestId, body);
@@ -163,7 +167,7 @@ async function matchingSession(fixture: Fixture, options: ImageOptions, requestI
   return { matched, sessionStatus };
 }
 
-function expectedContents(fixture: Fixture, body: Buffer) {
+export function expectedContents(fixture: Fixture, body: Buffer) {
   const expected = fixture.messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
   const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
   expected.push({ role: 'assistant', text: assistant });
