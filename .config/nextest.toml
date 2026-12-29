@@ -30,10 +30,15 @@ threads-required = 4
 # real SQLite files, including the concurrent writers inside each fixture.
 # Source admission, forwarding and independent cancellation have 2–3s
 # budgets even with a saturated archive queue or concurrent file writes.
+# Keep the 3s unknown-receipt and 5s original-writer recovery checks clear
+# of unrelated fixture I/O, without serializing the writers inside each case.
 # Keep these before the broader memory_admission and SQLite overrides (first match).
 [[profile.default.overrides]]
 filter = '''
 test(=api::auth::http1_rejection_tests::http1_declared_oversize_rejects_headers_only_with_and_without_expect)
+or test(=api::proxy::tests::chat_sse_usage::recovery::oversized_chat_event_errors_downstream_and_cannot_recover_into_done)
+or test(=api::proxy::tests::chat_sse_usage::recovery::responses_done_then_trailing_partial_is_rejected_with_unknown_responsibility)
+or test(=api::proxy::tests::streaming_text_delivery_does_not_wait_for_an_unavailable_archive_worker)
 or test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
 or test(=api::proxy::tests::lifecycle_duration::sustained_stream_past_twenty_minutes_completes_or_cancels_and_settles_once)
 or test(=worker::oauth_role_tests::oauth_rejection_delivery_crosses_gateway_control_and_worker_process_roles)
