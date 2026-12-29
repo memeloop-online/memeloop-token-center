@@ -21,8 +21,9 @@ type Thread = {
   input?: number; output?: number; pages?: number; isolated?: boolean; errors: number;
 };
 const threads: Thread[] = [];
-// Observe rather than reinterpret a 409. The original client and all checks
-// below still receive the original response; no body, IDs or URL are logged.
+let readyConflicts = 0;
+// Keep the same client and on-wire error contract. Only a typed, retryable
+// conflict from the exact dialogue GET can trigger a bounded re-read.
 const originalFetch = globalThis.fetch;
 globalThis.fetch = async (input, init) => {
   const result = await originalFetch(input, init);
@@ -32,14 +33,17 @@ globalThis.fetch = async (input, init) => {
     const thread = threads.find(t => t.turns.some(turn => turn.id === match?.[1]));
     const turn = thread?.turns.find(t => t.id === match?.[1]);
     const detail = (await result.clone().json().catch(() => null))?.error;
-    const kind = detail?.code === 'conflict' && detail.message_en === 'conflict: session dialogue is still being prepared'
-      ? 'dialogue_projection_pending'
-      : detail?.code === 'archive_content_unavailable' && detail.reason === 'archive_pending'
-        ? 'archive_pending'
-        : detail?.message_en === 'conflict: retained context path is incomplete or inconsistent'
-          ? 'context_gap' : 'other';
+    const pending = turn?.session && match?.[2] === 'dialogue' && init?.method === 'GET' &&
+      path === `${base(turn)}/dialogue` && detail?.code === 'conflict' &&
+      detail.reason === 'session_dialogue_pending' && detail.retryable === true &&
+      result.headers.get('retry-after') === '1' && result.headers.get('cache-control') === 'private, no-store';
     evidence({ phase: 'mixed_conflict', label: thread?.label, ordinal: turn?.ordinal,
-      historyConfirmed: Boolean(turn?.session), endpoint: match?.[2] ?? (path.endsWith('/history') ? 'history' : 'other'), kind });
+      historyConfirmed: Boolean(turn?.session), endpoint: match?.[2] ?? 'other', kind: pending ? 'pending' : 'unexpected' });
+    if (pending) {
+      readyConflicts++;
+      throw new HttpFailure(409, { code: 'conflict', reason: 'session_dialogue_pending' });
+    }
+    errors++;
   }
   return result;
 };
@@ -168,9 +172,11 @@ async function bodyLatency(t: Thread, turn: Turn, eof: number) {
         }
         turn.pending++;
       } catch (err) {
-        if (!(err instanceof HttpFailure && (err.status === 404 ||
-          (err.status === 409 && err.reason === 'archive_pending')))) throw err;
+        if (!(err instanceof HttpFailure && err.status === 409 && err.code === 'conflict' &&
+          err.reason === 'session_dialogue_pending')) throw err;
         turn.pending++;
+        await delay(1000);
+        continue;
       }
     }
     await delay(250);
@@ -320,10 +326,10 @@ function report() {
       turns: t.turns.map(({ http, usageMs, bodyMs, formal, pending }) => ({ http, usageMs, bodyMs, formal, pending })) });
   }
   const turns = threads.flatMap(t => t.turns);
-  const accepted = !errors && debits === 32 && settled === 32 && rows.length === 32 &&
+  const accepted = !errors && readyConflicts > 0 && debits === 32 && settled === 32 && rows.length === 32 &&
     new Set(rows.map(r => r.reservation)).size === 32 && new Set(turns.map(t => t.id)).size === 32 &&
     new Set(turns.map(t => t.reply)).size === 32 && hits.size === 32 && upstream === 32 && completed === 32;
-  evidence({ phase: 'mixed_summary', accepted, upstream, completed, debits, settled, errors,
+  evidence({ phase: 'mixed_summary', accepted, upstream, completed, debits, settled, errors, readyConflicts,
     questions: hits.size, replies: new Set(turns.map(t => t.reply).filter(Boolean)).size,
     formal: turns.filter(t => t.formal).length, http200: turns.filter(t => t.http === 200).length });
   assert(accepted);

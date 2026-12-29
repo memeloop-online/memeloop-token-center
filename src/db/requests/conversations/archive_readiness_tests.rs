@@ -771,6 +771,9 @@ async fn body_enrichment_preserves_relations(fixture: &Fixture) {
 }
 
 async fn declared_identity_before_body_contract(database_url: String) {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
     let malformed = Fixture::new(database_url.clone(), false).await;
     sqlx::query("UPDATE conversation_projection_outbox SET hints_json = $1 WHERE request_id = $2")
         .bind("{invalid hints")
@@ -937,8 +940,34 @@ async fn declared_identity_before_body_contract(database_url: String) {
         .unwrap();
     assert!(matches!(
         fixture.state.db.session_dialogue_leaf(&scope).await,
-        Err(AppError::Conflict(_))
+        Err(AppError::SessionDialoguePending)
     ));
+    // This fixture gives the key alias and tenant external ID the same UUID.
+    let dialogue = || {
+        let uri = format!(
+            "/internal/v1/sessions/{}/requests/{}/dialogue?tenant_external_id={}&key_id={}",
+            scope.session_id, scope.request_id, fixture.key.alias, fixture.key.key_id
+        );
+        crate::api::router_for_role(fixture.state.clone(), crate::config::RuntimeRole::All)
+            .oneshot(
+                Request::get(uri)
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", fixture.state.config.service_token),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+    };
+    let pending = dialogue().await.unwrap();
+    assert_eq!(pending.status(), 409);
+    assert_eq!(pending.headers()["retry-after"], "1");
+    assert_eq!(pending.headers()["cache-control"], "private, no-store");
+    let body = axum::body::to_bytes(pending.into_body(), 4096).await.unwrap();
+    let pending: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(pending["error"]["code"], "conflict");
+    assert_eq!(pending["error"]["reason"], "session_dialogue_pending");
+    assert_eq!(pending["error"]["retryable"], true);
     let filtered = fixture
         .state
         .db
@@ -988,6 +1017,13 @@ async fn declared_identity_before_body_contract(database_url: String) {
             .unwrap(),
         rows[0].get::<Option<String>, _>("leaf_node_hash")
     );
+    let ready = dialogue().await.unwrap();
+    assert_eq!(ready.status(), 200);
+    let body = axum::body::to_bytes(ready.into_body(), 65536).await.unwrap();
+    let ready: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ready["request_id"], scope.request_id.to_string());
+    assert_eq!(ready["session_id"], scope.session_id.to_string());
+    assert_eq!(ready["turns"][0]["parts"][0]["text"], "archive question");
     let count: i64 = sqlx::query_scalar(
         "SELECT request_count FROM conversation_key_clusters WHERE cluster_id = $1",
     )
