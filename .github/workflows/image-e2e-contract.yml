@@ -224,10 +224,10 @@ jobs:
       A_DIGEST: 'sha256:7aec946317f624dac35554ece18374f94710be211763b2e2e822a26f8987bf5f'
       # B: one coalesced capacity recheck on ordered progress after a busy tick.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: '8dfa6f335a6827af4d2e0e411798beea16903a67'
-      INPUT_RUN: '52453709418'
-      INPUT_ID: '18117028182'
-      INPUT_DIGEST: 'sha256:10a922fdfe04f61287b587b126f7a12462779ee7021c2877d95a4f2de3dae950'
+      INPUT_SHA: 'f126fb86f6ca1ec5dac0c30abe97d12e2cbea0d7'
+      INPUT_RUN: '52457701564'
+      INPUT_ID: '18119430907'
+      INPUT_DIGEST: 'sha256:8997c4d85642b418b7a2e16d86cc282953bc8e09be60ec37664fc615ee83fe82'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
@@ -253,8 +253,8 @@ jobs:
           case "$INPUT_RUN" in
             52452868196)
               export PR=1819 JOB=162262982094 HEAD_SHA=5ae0d0dd41ca863d3b1387224e56c9aa74bf89c3 TREE=ae8f69f0b07ed5e4ca6593f322209fc036ba0236 ;;
-            52453709418)
-              export PR=1829 JOB=162265711740 HEAD_SHA=405a675cd3ffd029f9a0b19eeaaea7c5373b4bc7 TREE=3729712250993c1bc43640b535a441ff8ceaae53 ;;
+            52457701564)
+              export PR=1831 JOB=162278826800 HEAD_SHA=a418f265e39adbc8311b5569869aea482ae1e41a TREE=197d00a36183627a6a1587d6a560ecad90002299 ;;
             *) exit 1 ;;
           esac
           repo="repos/$GITHUB_REPOSITORY"
