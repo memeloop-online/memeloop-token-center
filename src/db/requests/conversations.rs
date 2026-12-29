@@ -4057,12 +4057,13 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     // Keep the hot unlinked row out of receipt, history and event preparation.
     // As with terminal writers, aggregates must still precede the event cursor.
     finish_session_delta(transaction, pending_delta).await?;
+    let mut publication = crate::db::history_immutable_outbox::EventPublication::new(transaction);
     if deferred_events.0 {
-        if !super::lifecycle::try_request_event_cursor(transaction).await? {
+        if !publication.try_lock().await? {
             return Ok(ArchiveWriteOutcome::CursorBusy);
         }
         if !super::terminal_stats_write::terminal_events_are_delivered_in_transaction(
-            transaction,
+            publication.transaction(),
             &request_id,
             deferred_events.1,
         )
@@ -4071,14 +4072,9 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
             return Ok(ArchiveWriteOutcome::Deferred("terminal_events_pending"));
         }
     }
-    let (_, inserted) = crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
-        transaction,
-        pending_started,
-        prepared,
-        unix_millis(),
-        unix_millis(),
-    )
-    .await?;
+    let (_, inserted) = publication
+        .publish_pair(pending_started, prepared, unix_millis(), unix_millis())
+        .await?;
     if inserted != 1 {
         return Err(AppError::internal(
             "conversations_emit_conversation_projected_event_in_transaction_1",

@@ -21,7 +21,8 @@ impl Database {
         sqlx::query("SELECT set_config('lock_timeout', CASE WHEN setting::bigint BETWEEN 1 AND $1 THEN setting ELSE $1::text END, true) FROM pg_settings WHERE name='lock_timeout'")
             .bind(crate::worker::WRITE_INTERVAL.as_millis() as i64)
             .execute(&mut *tx).await?;
-        match crate::db::requests::lock_request_event_cursor(&mut tx).await {
+        let mut publication = crate::db::history_immutable_outbox::EventPublication::new(&mut tx);
+        match publication.lock().await {
             Ok(()) => {}
             Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
                 tx.rollback().await?;
@@ -29,12 +30,16 @@ impl Database {
             }
             Err(error) => return Err(error.into()),
         }
-        if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(&mut tx).await? {
+        if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(
+            publication.transaction(),
+        )
+        .await?
+        {
             tx.rollback().await?;
             return Ok(false);
         }
         if let Some(identity) = exact_events {
-            self.verify_locked_terminal_events(&mut tx, identity, Some(owner))
+            self.verify_locked_terminal_events(publication.transaction(), identity, Some(owner))
                 .await?;
         }
         // The previous ACK rolled back. Only the very same leased outbox
@@ -67,14 +72,14 @@ impl Database {
             .bind(unix_millis())
             .bind(revision)
             .bind(captures)
-            .execute(&mut *tx)
+            .execute(&mut **publication.transaction())
             .await?;
         if acknowledged.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
         let at = draft.event_at;
-        PreparedEventCapture::publish(&mut tx, Some(event), at).await?;
+        publication.publish_pair(None, Some(event), at, at).await?;
         tx.commit().await?;
         Ok(true)
     }

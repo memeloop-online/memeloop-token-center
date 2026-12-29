@@ -99,6 +99,68 @@ async fn postgres_event_partition_locks_retry_locator_and_preserve_exact_revisio
 
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
+async fn postgres_event_partition_locks_reuse_the_projector_cursor_until_commit() {
+    async fn acquisitions(tx: &mut Transaction<'_, Any>) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COALESCE(SUM(generic_plans + custom_plans), 0)::bigint
+             FROM pg_prepared_statements WHERE statement IN
+             ('SELECT pg_try_advisory_xact_lock($1, $2)', 'SELECT pg_advisory_xact_lock($1, $2)')",
+        )
+        .persistent(false)
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+    }
+
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut endpoint = url::Url::parse(isolated.url()).unwrap();
+    endpoint
+        .query_pairs_mut()
+        .append_pair("statement-cache-capacity", "64");
+    let db = Database::connect(endpoint.as_str()).await.unwrap();
+    db.migrate().await.unwrap();
+    for path in ["ordinary", "ordered", "queued"] {
+        let mut tx = db.pool.begin().await.unwrap();
+        let now = unix_millis();
+        let mut event = draft(now);
+        event.event_kind = "projected".into();
+        let prepared = event.prepare(&mut tx).await.unwrap();
+        let before = acquisitions(&mut tx).await;
+        let mut publication = EventPublication::new(&mut tx);
+        match path {
+            "ordered" => assert!(publication.try_lock().await.unwrap()),
+            "queued" => publication.lock().await.unwrap(),
+            _ => {}
+        }
+        assert_eq!(
+            publication
+                .publish_pair(None, Some(prepared), now, now)
+                .await
+                .unwrap(),
+            (0, 1)
+        );
+        assert_eq!(acquisitions(&mut tx).await - before, 1, "{path}");
+        let mut other = db.pool.begin().await.unwrap();
+        assert!(
+            !crate::db::requests::try_request_event_cursor(&mut other)
+                .await
+                .unwrap()
+        );
+        tx.commit().await.unwrap();
+        assert!(
+            crate::db::requests::try_request_event_cursor(&mut other)
+                .await
+                .unwrap()
+        );
+        other.rollback().await.unwrap();
+    }
+    db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
 async fn postgres_event_partition_locks_prune_old_leaves_and_preserve_pair_order() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;

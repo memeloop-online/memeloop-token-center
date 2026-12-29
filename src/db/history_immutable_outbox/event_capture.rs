@@ -518,23 +518,70 @@ impl PreparedEventCapture {
         first_now: i64,
         second_now: i64,
     ) -> Result<(u64, u64), AppError> {
+        EventPublication::new(tx)
+            .publish_pair(first, second, first_now, second_now)
+            .await
+    }
+}
+
+/// Projectors must check predecessors *after* taking the cursor. Keep the
+/// successful acquisition with the same transaction until the pair is sent.
+pub(in crate::db) struct EventPublication<'a, 'c> {
+    tx: &'a mut Transaction<'c, Any>,
+    locked: bool,
+}
+
+impl<'a, 'c> EventPublication<'a, 'c> {
+    pub(in crate::db) fn new(tx: &'a mut Transaction<'c, Any>) -> Self {
+        Self { tx, locked: false }
+    }
+
+    pub(in crate::db) fn transaction(&mut self) -> &mut Transaction<'c, Any> {
+        self.tx
+    }
+
+    pub(in crate::db) async fn try_lock(&mut self) -> Result<bool, AppError> {
+        self.locked = crate::db::requests::try_request_event_cursor(self.tx).await?;
+        Ok(self.locked)
+    }
+
+    pub(in crate::db) async fn lock(&mut self) -> Result<(), sqlx::Error> {
+        if !self.locked {
+            crate::db::requests::lock_request_event_cursor(self.tx).await?;
+            self.locked = true;
+        }
+        Ok(())
+    }
+
+    pub(in crate::db) async fn publish_pair(
+        mut self,
+        first: Option<PreparedEventCapture>,
+        second: Option<PreparedEventCapture>,
+        first_now: i64,
+        second_now: i64,
+    ) -> Result<(u64, u64), AppError> {
         if first.is_none() && second.is_none() {
             return Ok((0, 0));
         }
-        // Validate every moved off-mode draft before taking the global cursor.
-        // One transaction-level mode lock protects the entire ordered pair.
+        // Always validate moved off-mode drafts, including on a prelocked
+        // projector. Ordinary publication still checks before taking the cursor.
         if first
             .iter()
             .chain(second.iter())
             .any(|prepared| prepared.capture.is_none())
-            && locked_capture_mode(tx).await? != "off"
+            && locked_capture_mode(self.tx).await? != "off"
         {
             return Err(AppError::storage("history_event_capture_mode_changed"));
         }
-        crate::db::requests::lock_request_event_cursor(tx).await?;
-        Self::insert_pair_after_lock(tx, first, second, first_now, second_now, false).await
+        self.lock().await?;
+        PreparedEventCapture::insert_pair_after_lock(
+            self.tx, first, second, first_now, second_now, false,
+        )
+        .await
     }
+}
 
+impl PreparedEventCapture {
     async fn insert_pair_after_lock(
         tx: &mut Transaction<'_, Any>,
         first: Option<Self>,

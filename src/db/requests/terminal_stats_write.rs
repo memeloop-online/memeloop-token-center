@@ -1512,7 +1512,7 @@ impl Database {
         if keep_fresh_fact {
             sqlx::query("SAVEPOINT terminal_fact_written").execute(&mut *transaction).await?;
         }
-        let (pending_started, prepared, cursor_busy) = loop {
+        let (pending_started, prepared, cursor_busy, mut publication) = loop {
         // Build the event from the exact row acknowledged by this owner.
         let draft_row = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL
@@ -1573,11 +1573,13 @@ impl Database {
             return Ok(matches!(mode, TerminalWriteMode::HistoricalStats(_)));
         }
         timings.enter(StatsWriteStage::EventPrepare);
+        let mut publication = crate::db::history_immutable_outbox::EventPublication::new(&mut transaction);
         let cursor_busy = self.can_drain_deferred_terminal_events()
-            && !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
+            && !publication.try_lock().await?;
         if cursor_busy && keep_fresh_fact && pending_started.is_none() {
+            let transaction = publication.transaction();
             sqlx::query("ROLLBACK TO SAVEPOINT terminal_fact_written")
-                .execute(&mut *transaction).await?;
+                .execute(&mut **transaction).await?;
             // The original lease, stats fence and new fact predate the savepoint.
             // Recheck the facts-only contract without waiting on settlement.
             // A skipped started duty is not proof that there is no predecessor.
@@ -1598,9 +1600,9 @@ impl Database {
                                AND (NOT legacy_column OR legacy_sweep_complete))
                  FOR SHARE OF u SKIP LOCKED"
             ))).bind(&request_id).bind(&owner).bind(unix_millis())
-                .fetch_optional(&mut *transaction).await?;
+                .fetch_optional(&mut **transaction).await?;
             if eligible.is_some() && terminal_events_are_delivered_in_transaction(
-                &mut transaction, &request_id, self.can_drain_archive_events(),
+                transaction, &request_id, self.can_drain_archive_events(),
             ).await? {
                 timings.cursor_busy = true;
                 timings.enter(StatsWriteStage::AckUpdate);
@@ -1608,11 +1610,11 @@ impl Database {
                 continue;
             }
         }
-        break (pending_started, prepared, cursor_busy);
+        break (pending_started, prepared, cursor_busy, publication);
         };
         if self.can_drain_deferred_terminal_events() {
             let events_pending = !cursor_busy && !terminal_events_are_delivered_in_transaction(
-                &mut transaction, &request_id, self.can_drain_archive_events(),
+                publication.transaction(), &request_id, self.can_drain_archive_events(),
             ).await?;
             if cursor_busy || events_pending {
                 timings.cursor_busy = cursor_busy;
@@ -1650,9 +1652,7 @@ impl Database {
             }
         }
         timings.enter(StatsWriteStage::EventPublish);
-        crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
-            &mut transaction, pending_started, prepared, now, task.try_get("completed_at")?,
-        ).await?;
+        publication.publish_pair(pending_started, prepared, now, task.try_get("completed_at")?).await?;
         timings.enter(StatsWriteStage::Commit);
         transaction.commit().await?;
         return Ok(true);
