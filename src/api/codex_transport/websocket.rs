@@ -188,6 +188,7 @@ pub(in crate::api) struct Turn {
     pending: Arc<Mutex<Option<Pending>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
     pub(in crate::api) confirmed_interrupt: Arc<OnceLock<()>>,
+    pub(in crate::api) downstream_written: Arc<OnceLock<()>>,
     downstream: tokio::sync::watch::Receiver<()>,
     native: Arc<Mutex<Option<Binding>>>,
     pin: Option<(Uuid, Uuid)>,
@@ -359,6 +360,7 @@ impl Session {
                 pending: Arc::default(),
                 failure: Arc::default(),
                 confirmed_interrupt: Arc::default(),
+                downstream_written: Arc::default(),
                 downstream,
                 native: Arc::default(),
                 pin,
@@ -765,6 +767,7 @@ impl Turn {
         session: WireSession<'_>,
         body: &bytes::Bytes,
     ) -> Result<reqwest::Response, &'static str> {
+        let request_id = handshake.request_id;
         let identity = Identity {
             account: route.account_id,
             route: route.route_id,
@@ -906,8 +909,9 @@ impl Turn {
                 None::<String>,
                 None::<String>,
                 false,
+                false,
             )),
-            |state| async move {
+            move |state| async move {
                 let Some((
                     mut reader,
                     mut writer,
@@ -918,6 +922,7 @@ impl Turn {
                     mut awaiting,
                     mut accepted_interrupt,
                     mut rejected,
+                    read_event,
                 )) = state
                 else {
                     return Ok::<_, std::io::Error>(None);
@@ -929,7 +934,22 @@ impl Turn {
                         biased;
                         _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
                         sent = writer.finish() => writer = ControlWrite::Ready(sent?),
-                        event = upstream::read(&mut reader) => break event?,
+                        event = upstream::read(&mut reader) => break event.map_err(|cause| {
+                            tracing::warn!(
+                                %request_id,
+                                cause,
+                                stage = if awaiting.is_some() {
+                                    "control_pending"
+                                } else if read_event {
+                                    "subsequent_frame"
+                                } else {
+                                    "first_frame"
+                                },
+                                downstream_written = turn.downstream_written.get().is_some(),
+                                "upstream websocket frame read failed"
+                            );
+                            std::io::Error::other("websocket_stream_interrupted")
+                        })?,
                         Some(mut command) = controls.recv(), if matches!(writer, ControlWrite::Ready(_)) => {
                             let ControlWrite::Ready(sink) = writer else { unreachable!() };
                             if command.tracked.is_some() { awaiting = command.tracked.take(); }
@@ -1032,6 +1052,7 @@ impl Turn {
                         awaiting,
                         accepted_interrupt,
                         rejected,
+                        true,
                     ))
                 };
                 Ok(Some((
