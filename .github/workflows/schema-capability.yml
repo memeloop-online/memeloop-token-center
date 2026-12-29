@@ -8,7 +8,7 @@ jobs:
   thread-usage-pg16:
     if: github.ref == 'refs/heads/experiment/pg16-thread-ab-1229'
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 12
     services:
       postgres:
         image: postgres:16-alpine
@@ -21,19 +21,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          sparse-checkout: tests/ops/thread-usage-pg16
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 692aec6a11bc42e7d258b9e2c18f26717c7edc50
+          path: baseline
+          persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /src/conversation.rs
             /src/db/session_tasks.rs
-            /src/db/session_tasks/thread_usage.sql
+            /src/db/session_tasks/*.sql
+            /src/db/migrations/post_commit_indexes.rs
             /migrations/postgres/0001_initial.sql
             /migrations/postgres/0002_query_indexes.sql
             /migrations/postgres/0009_structured_conversation_hints.sql
             /migrations/common/
-            /tests/ops/thread-usage-pg16/
-      - name: Compare scoped thread membership against the pinned PG16 query
+      - name: Compare scoped receipt probes with JOIN only on the existing PG16 indexes
         env:
           PG_SERVICE_CONTAINER: ${{ job.services.postgres.id }}
+          LAB_RUNNER: ${{ runner.environment }}
         run: node tests/ops/thread-usage-pg16/experiment.mjs
 
   postgres-contract:

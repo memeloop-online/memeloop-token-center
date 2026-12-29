@@ -1,5 +1,5 @@
--- B only: one nonempty key and one exact thread. Never infer membership
--- from a representative thread or from other members of a matched cluster.
+-- One bound key and one exact thread. Authorize each candidate cluster
+-- once, then count only its individual source-confirmed observations.
 WITH hits AS MATERIALIZED (
     SELECT o.cluster_id, o.request_id
     FROM conversation_observations o
@@ -13,25 +13,21 @@ WITH hits AS MATERIALIZED (
     WHERE (SELECT c.tenant_id FROM conversation_clusters c WHERE c.id = d.cluster_id) = $1
       AND (SELECT p.key_id FROM conversation_key_clusters p
            WHERE p.key_id = $2 AND p.cluster_id = d.cluster_id) = $2
-), eligible AS MATERIALIZED (
-    SELECT i.cluster_id,
-           CASE WHEN (SELECT p.state FROM pending_proxy_settlements p
-                      WHERE p.request_id = i.request_id AND p.tenant_id = $1 AND p.key_id = $2) = 'pending'
-                  OR (SELECT t.projected_at IS NULL AND t.statistics_outcome IS NULL
-                      FROM terminal_projection_outbox t
-                      WHERE t.request_id = i.request_id AND t.tenant_id = $1 AND t.key_id = $2)
-                THEN NULL ELSE i.request_id END AS request_id
-    FROM hits i
-    WHERE i.cluster_id IN (SELECT cluster_id FROM authorized)
 )
+-- Match only open obligations, not one historical receipt per observation.
+-- Both queues have a request_id primary key. Even a member blocked by both
+-- remains one observation; an applied fact awaiting notification still counts.
 SELECT __threads__ AS explicit_session_id, $2 AS key_id,
        (SELECT COUNT(*) FROM authorized) AS clusters,
-       COUNT(*) AS observed_requests, MAX(f.created_at) AS last_activity_at,
-       COUNT(f.request_id) AS requests,
-       CAST(COALESCE(SUM(f.input_tokens), 0) AS BIGINT) AS input_tokens,
-       CAST(COALESCE(SUM(f.output_tokens), 0) AS BIGINT) AS output_tokens,
-       CAST(COALESCE(SUM(f.cached_input_tokens), 0) AS BIGINT) AS cached_input_tokens,
-       CAST(COALESCE(SUM(f.cache_write_tokens), 0) AS BIGINT) AS cache_write_tokens
-FROM eligible e LEFT JOIN request_stats_facts f
+       __usage_totals__
+FROM hits e
+LEFT JOIN pending_proxy_settlements p
+  ON p.tenant_id = $1 AND p.key_id = $2 AND p.request_id = e.request_id AND p.state = 'pending'
+LEFT JOIN terminal_projection_outbox t
+  ON t.tenant_id = $1 AND t.key_id = $2 AND t.request_id = e.request_id
+ AND t.projected_at IS NULL AND t.statistics_outcome IS NULL
+LEFT JOIN request_stats_facts f
   ON f.request_id = e.request_id AND f.tenant_id = $1 AND f.key_id = $2 AND f.session_id = e.cluster_id
+ AND p.request_id IS NULL AND t.request_id IS NULL
+WHERE e.cluster_id IN (SELECT cluster_id FROM authorized)
 HAVING COUNT(*) > 0
