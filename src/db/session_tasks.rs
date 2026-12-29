@@ -216,6 +216,18 @@ impl Database {
             let usage = client.thread_usage(tenant, key, &threads).await?;
             return Ok(json!({"sessions": [], "thread_usage": usage}));
         }
+        // A scoped deadline implies exactly one key and one thread. Queue
+        // before building the statement, never while holding a connection.
+        let admission = if let Some((end, key)) = deadline.zip(key) {
+            let scope = self.pool.scoped_threads.enter(tenant, key, threads[0])?;
+            let slot = tokio::time::timeout_at(end, self.pool.long_read.acquire())
+                .await
+                .map_err(|_| AppError::Overloaded)?
+                .map_err(|_| AppError::Overloaded)?;
+            Some((slot, scope))
+        } else {
+            None
+        };
         let mut rows = Vec::new();
         for batch in threads.chunks(100) {
             let first_thread = if usage_only { 7 } else { 3 };
@@ -267,18 +279,6 @@ impl Database {
                 query = query.bind(thread.as_str());
             }
             if let Some(end) = deadline {
-                // Reject duplicate thread work, but queue behind summaries in
-                // the same FIFO before checkout. Waiting consumes the original
-                // deadline and never holds the spare observation connection.
-                let _thread = self
-                    .pool
-                    .scoped_thread
-                    .try_lock()
-                    .map_err(|_| AppError::Overloaded)?;
-                let _permit = tokio::time::timeout_at(end, self.pool.long_read.acquire())
-                    .await
-                    .map_err(|_| AppError::Overloaded)?
-                    .map_err(|_| AppError::Overloaded)?;
                 rows.extend(
                     tokio::time::timeout_at(end, query.fetch_all(&self.pool))
                         .await
@@ -288,6 +288,7 @@ impl Database {
                 rows.extend(query.fetch_all(&self.pool).await?);
             }
         }
+        drop(admission);
         if usage_only {
             let mut usage = Vec::with_capacity(rows.len());
             for row in rows {
