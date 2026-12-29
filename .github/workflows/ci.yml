@@ -911,6 +911,15 @@ jobs:
             echo 'MTC_TEST_S3_LIST_ONLY_ACCESS_KEY=mtc-list-only'
             echo 'MTC_TEST_S3_LIST_ONLY_SECRET_KEY=mtc-list-only-secret'
           } >> "$GITHUB_ENV"
+      # Both fixtures use the same job volume. Finish the timed MinIO canary
+      # before starting RustFS; the CAS case still races its own writes.
+      - name: Run serialized MinIO archive tests
+        if: matrix.name == 'cucumber'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          : "${MTC_TEST_S3_ENDPOINT:?}" "${MTC_TEST_S3_LIST_ONLY_ACCESS_KEY:?}" "${MTC_TEST_S3_LIST_ONLY_SECRET_KEY:?}"
+          cargo test --locked --all-features --test archive_s3 -- --test-threads=1
       - name: Start isolated RustFS for recovery acceptance
         if: matrix.name == 'cucumber'
         env:
@@ -997,9 +1006,6 @@ jobs:
           # job volume instead of the container writable layer.
           export TMPDIR="$RUNNER_TEMP"
           if [ "${{ matrix.name }}" = "cucumber" ]; then
-            # One MinIO serves all cases. Keep the readiness deadline independent
-            # of unrelated multipart I/O; the CAS case still races its own writes.
-            cargo test --locked --all-features --test archive_s3 -- --test-threads=1
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
