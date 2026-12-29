@@ -913,7 +913,7 @@ pub(super) async fn internal_egress_summary(
     let service = require_service(&headers, &state, "requests:read").await?;
     let tenant = management_tenant(&service, query.tenant_external_id)?;
     let groups = state
-        .db
+        .observation_db
         .request_egress_summary_for_tenant(query.start, query.end, tenant.as_deref())
         .await?;
     let mut response = Json(json!({

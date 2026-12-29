@@ -271,7 +271,7 @@ impl Database {
                 // the direct read on expiry/disconnect closes its original socket.
                 let _permit = self
                     .pool
-                    .thread_usage
+                    .long_read
                     .try_acquire()
                     .map_err(|_| AppError::Overloaded)?;
                 rows.extend(

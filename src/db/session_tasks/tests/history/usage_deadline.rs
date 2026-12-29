@@ -91,7 +91,7 @@ async fn checkout_and_execution_share_one_budget(
         advance_deadline(2500).await;
         first.finish();
         let _ = blocked_reader(&mut blocker).await;
-        assert_eq!(reader.pool.thread_usage.available_permits(), 0);
+        assert_eq!(reader.pool.long_read.available_permits(), 0);
         advance_deadline(2100).await;
     };
     // A reset at SELECT would require >=7s; never release the SQL blocker
@@ -103,7 +103,7 @@ async fn checkout_and_execution_share_one_budget(
     .expect("checkout must consume the SELECT budget");
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(body.get("thread_usage").is_none());
-    assert_eq!(reader.pool.thread_usage.available_permits(), 1);
+    assert_eq!(reader.pool.long_read.available_permits(), 1);
     second.finish();
     blocker.rollback().await.unwrap();
 }
@@ -160,7 +160,7 @@ async fn postgres_thread_usage_shared_deadline_and_real_http_cancellation() {
         let pid = timeout(Duration::from_secs(3), blocked_reader(&mut blocker))
             .await
             .unwrap();
-        assert_eq!(reader.pool.thread_usage.available_permits(), 0);
+        assert_eq!(reader.pool.long_read.available_permits(), 0);
         let rejected = timeout(
             Duration::from_secs(1),
             reader.resolve_session_threads(
@@ -187,7 +187,7 @@ async fn postgres_thread_usage_shared_deadline_and_real_http_cancellation() {
         }
         drop(response);
         timeout(Duration::from_secs(3), async {
-            while reader.pool.thread_usage.available_permits() != 1
+            while reader.pool.long_read.available_permits() != 1
                 || sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1)",
                 )
