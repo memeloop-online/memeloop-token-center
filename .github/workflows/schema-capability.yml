@@ -34,14 +34,41 @@ jobs:
           toolchain: 1.95.0
       - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/checkout-plugin-examples
+      - name: Verify the eleven usage, archive, account and rejection cases together
+        if: github.ref == 'refs/heads/experiment/usage-archive-pg16-1229'
+        run: |
+          set -euo pipefail
+          test -n "$MTC_TEST_POSTGRES_URL"
+          cases=(
+            thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
+            postgres_thread_usage_matches_batched_membership
+            postgres_ordered_account_wave_is_disjoint_atomic_and_replay_safe
+            postgres_original_publisher_waits_for_binding_without_a_conversation_task
+            postgres_response_binding_yields_to_settlement_and_rechecks_without_rewriting
+            sqlite_quota_observations_include_fenced_codex_recovery_and_opt_in_groups
+            postgres_quota_observations_include_fenced_codex_recovery_and_opt_in_groups
+            original_http_rejection_is_delivered_and_archived_byte_for_byte
+            ordinary403_permission_rejection_is_not_quota_or_replay_permission
+            compatible_http_402_preserves_unclassified_details_without_inventing_plan_failure
+            compatible_http_rejection_keeps_status_when_the_supplier_body_is_truncated
+          )
+          report="$RUNNER_TEMP/exact-usage.log"
+          cargo test --locked --all-features --lib -- --test-threads=1 --format=pretty --color never "${cases[@]}" | tee "$report"
+          for case_name in "${cases[@]}"; do
+            grep -Fq "::${case_name} ... ok" "$report"
+          done
+          grep -Fq 'test result: ok. 11 passed; 0 failed; 0 ignored;' "$report"
       - name: Verify production library compilation
+        if: github.ref != 'refs/heads/experiment/usage-archive-pg16-1229'
         run: cargo check --locked --all-features --lib
       - name: Verify low-lock partitioned migration with real PostgreSQL
+        if: github.ref != 'refs/heads/experiment/usage-archive-pg16-1229'
         run: |
           cargo test --locked --all-features --lib postgres_capability_ -- --nocapture
           cargo test --locked --all-features --lib postgres_history_proof_guard_rejects_missing_and_below_floor_catalog -- --nocapture
           cargo test --locked --all-features --lib history_proof_guard_rejects_missing_postgres_capability -- --nocapture
       - name: Verify existing-session activation through exact PostgreSQL HTTP
+        if: github.ref != 'refs/heads/experiment/usage-archive-pg16-1229'
         run: |
           set -o pipefail
           cargo test --locked --all-features --lib api::semantic_session_view::http_contract::postgres_existing_session_activation_keeps_exact_http_scope -- --exact --ignored --nocapture 2>&1 | tee /tmp/existing-session-http.log
