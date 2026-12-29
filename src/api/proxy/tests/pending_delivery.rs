@@ -1,6 +1,8 @@
 use super::*;
 mod receipt_durability;
 
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+
 async fn owned_enqueued_source(
     fixture: &CodexRouteFixture,
     pool: &sqlx::AnyPool,
@@ -25,7 +27,9 @@ async fn owned_enqueued_source(
             .fetch_optional(pool).await.unwrap() {
                 break locator;
             }
-            tokio::task::yield_now().await;
+            // Dropping the SQL fault doesn't reset the live journal's retry
+            // clock. Don't continuously query SQLite between writer turns.
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     }).await.expect("original identity must retain an enqueued source object");
     assert_eq!(
@@ -42,7 +46,7 @@ async fn owned_enqueued_source(
             if let Ok(raw) = fixture.state.archive.get(&locator).await {
                 break raw;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -629,7 +633,7 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
                 return rows.remove(0);
             }
             // Leave the writer a turn without continuously reloading the full view.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
