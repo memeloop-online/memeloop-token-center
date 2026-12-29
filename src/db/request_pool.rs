@@ -248,6 +248,10 @@ pub(super) struct ScopedThreads(std::sync::Mutex<std::collections::HashSet<Threa
 pub(super) struct ThreadRead<'a>(&'a ScopedThreads, ThreadScope);
 
 impl ScopedThreads {
+    // Admit two waves of up to 32 independent lookups. This bounds retained
+    // identities and FIFO waiters; it does not increase DB concurrency.
+    const CAPACITY: usize = 64;
+
     pub(super) fn enter(
         &self,
         tenant: uuid::Uuid,
@@ -256,7 +260,7 @@ impl ScopedThreads {
     ) -> Result<ThreadRead<'_>, AppError> {
         let scope = (tenant, key, Arc::<str>::from(thread));
         let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !active.insert(scope.clone()) {
+        if active.len() >= Self::CAPACITY || !active.insert(scope.clone()) {
             return Err(AppError::Overloaded);
         }
         Ok(ThreadRead(self, scope))
