@@ -375,7 +375,7 @@ test('the Rust suite downloads only source artifacts and propagates PG and nexte
   assert.equal(tests.if, undefined);
   assert.equal(tests['continue-on-error'], undefined);
   assert.match(tests.run!, /^set -euo pipefail\n/);
-  const commands = tests.run!.trim().replace(/\\\n\s*/g, ' ').split('\n').map(line => line.trim());
+  const commands = tests.run!.trim().replace(/\\\n[ \t]*/g, '').split('\n').map(line => line.trim());
   assert.deepEqual(commands.slice(-3), [
     'cargo test --locked --all-features --lib -- --ignored --test-threads=1 postgres_fair_terminal_claims postgres_event_partition_locks_',
     'cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"',
