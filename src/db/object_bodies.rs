@@ -53,6 +53,12 @@ pub struct ExactRequestArchiveCopy {
     pub request: crate::archive::CasArchiveObject,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RequestCopyCheck {
+    ReadOnly,
+    Recovery,
+}
+
 impl ExactRequestArchiveCopy {
     pub(super) fn receipt(
         &self,
@@ -985,7 +991,7 @@ impl Database {
             return Ok(None);
         };
         if !self
-            .request_copy_readable(exact, reader, revision, &hash)
+            .request_copy_readable(exact, reader, revision, &hash, RequestCopyCheck::Recovery)
             .await?
         {
             return Ok(None);
@@ -1120,7 +1126,13 @@ impl Database {
         };
         Ok(self.exact_request_archive_copy_is_bound(exact).await?
             && self
-                .request_copy_readable(exact, reader, revision, &before.0)
+                .request_copy_readable(
+                    exact,
+                    reader,
+                    revision,
+                    &before.0,
+                    RequestCopyCheck::ReadOnly,
+                )
                 .await?
             && self.exact_request_archive_copy_is_bound(exact).await?
             && snapshot().await? == Some(before))
@@ -1132,14 +1144,19 @@ impl Database {
         reader: &crate::request_history::ClickHouse,
         revision: i64,
         hash: &str,
+        check: RequestCopyCheck,
     ) -> Result<bool, AppError> {
         let Some(expected) = &exact.expected_history_target else {
             return Ok(false);
         };
-        if !self
-            .reviewed_history_target_matches(reader, expected)
-            .await?
-        {
+        let target_matches = match check {
+            RequestCopyCheck::ReadOnly => &reader.target_identity().await? == expected,
+            RequestCopyCheck::Recovery => {
+                self.reviewed_history_target_matches(reader, expected)
+                    .await?
+            }
+        };
+        if !target_matches {
             return Ok(false);
         }
         let identity = crate::request_history::HistoryIdentity {
@@ -1160,7 +1177,7 @@ impl Database {
             &exact.request.object_locator,
             exact.response_gap.as_deref(),
         ) && self.exact_request_archive_root_is_readable(exact).await?
-            && self.request_copy_projection_matches(exact).await?)
+            && self.read_request_copy_projection(exact, check).await?)
     }
 
     pub(crate) async fn reviewed_staging_root_is_readable(
@@ -1193,7 +1210,13 @@ impl Database {
                     return Ok(false);
                 };
                 if !self
-                    .request_copy_readable(&ack.exact, &reader, ack.revision, &ack.hash)
+                    .request_copy_readable(
+                        &ack.exact,
+                        &reader,
+                        ack.revision,
+                        &ack.hash,
+                        RequestCopyCheck::Recovery,
+                    )
                     .await?
                 {
                     return Ok(false);

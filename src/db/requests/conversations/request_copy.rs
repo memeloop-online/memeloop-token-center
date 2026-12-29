@@ -3,6 +3,7 @@
 use super::*;
 use crate::archive::{ConversationBodyReference, SemanticCoverageState, SemanticPublication};
 use crate::db::ExactRequestArchiveCopy;
+use crate::db::object_bodies::RequestCopyCheck;
 use std::collections::BTreeSet;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1120,6 +1121,23 @@ impl Database {
         &self,
         copy: &ExactRequestArchiveCopy,
     ) -> Result<bool, AppError> {
+        self.read_request_copy_projection(copy, RequestCopyCheck::Recovery)
+            .await
+    }
+
+    pub(in crate::db) async fn read_request_copy_projection(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        check: RequestCopyCheck,
+    ) -> Result<bool, AppError> {
+        if matches!(check, RequestCopyCheck::ReadOnly)
+            && !copy
+                .semantic_snapshot_sha256
+                .as_deref()
+                .is_some_and(valid_lower_hex_digest)
+        {
+            return Ok(false);
+        }
         let mut connection = self.pool.acquire().await?;
         let receipt = self
             .request_copy_receipt(&mut connection, copy, false)
@@ -1128,6 +1146,13 @@ impl Database {
         match receipt {
             Some(RequestCopyProjectionReceipt::RequestSession(receipt)) => {
                 self.request_session_readable(copy, &receipt).await
+            }
+            // The old completion digest is BLAKE3 over a different snapshot.
+            // Only request_only_session_v1 binds the reviewed prior SHA-256.
+            Some(RequestCopyProjectionReceipt::Completed(_))
+                if matches!(check, RequestCopyCheck::ReadOnly) =>
+            {
+                Ok(false)
             }
             Some(RequestCopyProjectionReceipt::Completed(receipt)) => {
                 self.completed_request_session_readable(copy, &receipt)

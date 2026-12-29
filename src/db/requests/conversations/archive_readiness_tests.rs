@@ -7593,11 +7593,12 @@ async fn exact_request_archive_case(
         );
         assert_eq!(delivered.read_model["archive"]["response_object"], gap);
         let verify = async |copy: &crate::db::ExactRequestArchiveCopy, request, revision| {
-            crate::archive_reaper::verify_request_copy_read_only(
+            crate::archive_reaper::verify_request_copy_with_reader(
                 (*fixture.state.config).clone(),
                 copy,
                 request,
                 revision,
+                |_| Ok(reader.clone()),
             )
             .await
             .unwrap()
@@ -7636,6 +7637,9 @@ async fn exact_request_archive_case(
         let mut wrong_body = exact.clone();
         wrong_body.request.size_bytes += 1;
         assert!(!verify(&wrong_body, rid, delivered.revision).await);
+        let mut wrong_snapshot = exact.clone();
+        wrong_snapshot.semantic_snapshot_sha256 = Some("0".repeat(64));
+        assert!(!verify(&wrong_snapshot, rid, delivered.revision).await);
         assert!(verify(&exact, rid, delivered.revision).await);
         assert_eq!(versions().await.unwrap(), before);
         assert!(archive.source_object_exists(&old).await.unwrap());
@@ -8830,6 +8834,29 @@ async fn completed_request_copy_contract(database_url: String) {
     assert_eq!(receipt.len(), 99);
     let receipt_value: serde_json::Value = serde_json::from_str(&receipt).unwrap();
     assert_eq!(receipt_value.as_object().unwrap().len(), 1);
+    // The old completion can still recover normally, but does not prove the
+    // input SHA-256, even if the caller passes the completion digest itself.
+    for candidate in [
+        exact.clone(),
+        crate::db::ExactRequestArchiveCopy {
+            semantic_snapshot_sha256: Some(
+                receipt_value["completed_snapshot_digest_v1"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            ..exact.clone()
+        },
+    ] {
+        assert!(
+            !db.read_request_copy_projection(
+                &candidate,
+                crate::db::object_bodies::RequestCopyCheck::ReadOnly,
+            )
+            .await
+            .unwrap()
+        );
+    }
     assert_eq!(
         receipt_value["completed_snapshot_digest_v1"]
             .as_str()
