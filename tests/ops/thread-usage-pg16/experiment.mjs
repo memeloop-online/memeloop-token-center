@@ -182,9 +182,20 @@ function measure(chunk, series, mode, arm, cache, trial) {
   assert.ok(Number.isFinite(report['Execution Time']));
   const observations = nodes.filter(node => node['Relation Name'] === 'conversation_observations');
   assert.equal(observations.length, 1);
-  assert.equal(observations[0]['Actual Loops'], 1);
-  const hit = observations[0];
+  // One CTE producer. A parallel scan reports per-participant averages,
+  // not total rows; only the Gather above it has the exact combined count.
+  const hit = nodes.find(n => n['Subplan Name'] === 'CTE hits');
+  assert.ok(hit);
+  const leaf = observations[0];
+  const participants = leaf['Actual Loops'];
+  const gather = flatten(hit).find(n => n['Node Type'].startsWith('Gather'));
+  assert.equal(hit['Actual Loops'], 1);
   assert.equal(hit['Actual Rows'], 31081);
+  if (participants !== 1) {
+    assert.equal(leaf['Parallel Aware'], true);
+    assert.equal(gather['Actual Loops'], 1);
+    assert.ok(participants > 1 && participants <= gather['Workers Launched'] + 1);
+  }
   scans.forEach((group, index) => {
     assert.equal(group.length, 1, probes[index]);
     if (index < 2) {
@@ -193,7 +204,8 @@ function measure(chunk, series, mode, arm, cache, trial) {
     }
   });
   const row = { ...label, ms: report['Execution Time'], planning: report['Planning Time'],
-    ioMs: root['I/O Read Time'], blocks, loops, est: hit['Plan Rows'], actual: hit['Actual Rows'] };
+    ioMs: root['I/O Read Time'], blocks, loops, est: hit['Plan Rows'], actual: hit['Actual Rows'],
+    participants, workers: gather?.['Workers Launched'] ?? 0 };
   rows.push(row);
   console.log('MEASURE', JSON.stringify(row));
   console.log('ACCESS', JSON.stringify(nodes.filter(n => n['Relation Name'] || n['CTE Name']).map(n => ({
