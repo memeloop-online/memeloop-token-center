@@ -196,17 +196,17 @@ export async function run64(waveSql: (ids: string[]) => string,
     assert.equal(await res.text(), 'ok');
   };
   try {
+    if (readers.length) {
+      reads = startLiveReads({ users: readers });
+      await reads.ready;
+    }
     await Promise.all(agents.map(agent => exchange(agent)));
     if (profile) resetProfile();
     const idle = await pressure.sample();
     const snapshot = resources();
     await gate('arm');
-    if (readers.length) {
-      reads = startLiveReads({ users: readers });
-      await reads.ready;
-    }
-    const before = reads?.count() ?? 0;
     const start = now();
+    reads?.begin();
     const samples: Row[] = [];
     let measuring = true;
     const observe = async () => {
@@ -390,9 +390,9 @@ export async function run64(waveSql: (ids: string[]) => string,
     assert(recheck.every(r => r.pending_cleanup === 0), 'staging cleanup incomplete');
     assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
     if (readResult) {
-      evidence({ phase: 'wave_live_reads', ...await readResult, during_delivery: delivered - before,
+      evidence({ phase: 'wave_live_reads', ...await readResult, during_delivery: delivered,
         during_background: atProjection - delivered });
-      assert(delivered > before && atProjection > delivered, 'missing live reads during delivery or projection');
+      assert(delivered > 0 && atProjection > delivered, 'missing live reads during delivery or projection');
     }
   } catch (error) {
     pressure.failure();

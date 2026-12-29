@@ -77,7 +77,7 @@ function only(rows: unknown): Row {
   return rows[0];
 }
 
-/** Await ready before writes; always await stop in finally. No retries or service credentials. */
+/** Await ready before warmup, begin with the writers, always await stop in finally. */
 export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:18080' }: {
   users: readonly LiveReadUser[]; signal?: AbortSignal; baseUrl?: string;
 }) {
@@ -91,17 +91,17 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
   const lanes = users.map(({ key, nonce, requestId, keyId, sessionId }) => ({ key, nonce, requestId, keyId, sessionId }));
   const agent = new Agent({ keepAlive: true, maxSockets: width });
   const cancel = new AbortController(), wake = new AbortController();
+  const start = Promise.withResolvers<void>();
   const preflight = meter();
   let live: ReturnType<typeof meter> | undefined;
   let failure: Error | undefined, stopping = false;
   function fail(error: Error) {
     failure ??= error;
-    cancel.abort(); wake.abort();
+    cancel.abort(); wake.abort(); start.resolve();
   }
   const abort = () => fail(new Error('live reads aborted'));
   signal?.addEventListener('abort', abort, { once: true });
   if (signal?.aborted) abort();
-  const deadline = setTimeout(() => fail(new Error('live reads deadline')), 180_000);
 
   async function round(index: number, metrics: ReturnType<typeof meter>) {
     const u = lanes[index]!;
@@ -140,7 +140,7 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
       u.sessionId ??= s.session_id;
       u.keyId ??= s.key_id;
       return r.next_cursor === null && typeof u.sessionId === 'string'
-        && (uuid.test(u.sessionId) || u.sessionId === `unlinked:${u.keyId}`)
+        && uuid.test(u.sessionId)
         && s.session_id === u.sessionId && uuid.test(s.key_id) && s.key_id === u.keyId
         && s.model === model && s.requests === 1 && s.active_requests === 0 && s.errors === 0 && tokens(s);
     });
@@ -194,6 +194,10 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
     return preflight.report(lanes.length, true);
   })();
   const done = ready.then(async () => {
+    // The writer owns the overall projection deadline. Each GET is still
+    // independently bounded, including during preflight and shutdown.
+    await start.promise;
+    if (stopping || failure) return;
     live = meter();
     while (!stopping && !failure) {
       for (let i = 0; i < lanes.length && !stopping && !failure; i += width) {
@@ -204,20 +208,21 @@ export function startLiveReads({ users, signal, baseUrl = 'http://127.0.0.1:1808
       }
     }
   }).catch(() => fail(new Error('live reads incomplete'))).finally(() => {
-    clearTimeout(deadline);
     signal?.removeEventListener('abort', abort);
     agent.destroy();
   });
   const result = done.then(async () => {
     if (failure) throw failure;
-    return { users: lanes.length, preflight: await ready, live: live!.report(lanes.length, false) };
+    if (!live) throw new Error('live reads did not start');
+    return { users: lanes.length, preflight: await ready, live: live.report(lanes.length, false) };
   });
   // A failed background read may precede the writer's finally block.
   void result.catch(() => {});
   function stop() {
     stopping = true;
+    start.resolve();
     wake.abort(); // Drain already issued GETs under their original 5s deadline.
     return result;
   }
-  return { ready, stop, count: () => live?.completed() ?? 0 };
+  return { ready, begin: () => start.resolve(), stop, count: () => live?.completed() ?? 0 };
 }
