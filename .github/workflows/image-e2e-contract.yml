@@ -2,153 +2,177 @@ name: image-e2e-contract
 on:
   workflow_dispatch:
     inputs:
-      image:
-        description: Exact candidate image digest
-        required: false
-        default: ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a
       burst:
-        description: Exercise simultaneous independent streams and verify their background work
         type: boolean
-        default: false
+        default: true
       burst_size:
-        description: '16: all contents; 64: simultaneous streams, all SQL records and eight content samples'
         type: choice
-        options: ['16', '64']
-        default: '16'
+        options: ['worker-fairness-ab']
+        default: 'worker-fairness-ab'
       pg_stat_statements:
-        description: Report planning and execution costs for the 64-stream run
         type: boolean
         default: false
-  pull_request:
-    paths:
-      - .github/workflows/image-e2e-contract.yml
-      - tests/ops/image-e2e/**
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+  actions: read
 jobs:
-  exact-image-e2e:
+  same-host-ab:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
-      IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
-      IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
+      IMAGE_WORKER_FAIRNESS: 'true'
+      IMAGE_WAVE: '64'
+      IMAGE_PGSS: 'false'
+      IMAGE_FACT_SCHEDULING: baseline
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+      DOCKER_BUILD_SUMMARY: 'false'
+      # Actions records the PR base at dispatch; the sealed merge also includes CI-only #1819.
+      A_PR_BASE: e0bcf7ca869677d3aa90146cce0446185da27901
+      A_MERGE_BASE: f2d2893f92047b606cb588075bec5df2c13c8b6c
+      A_HEAD: 91f3056a98878711d5e27f3146e7094e773188b1
+      A_SHA: 665bed11164192fd4de9d090ee8664fdbf64e847
+      A_TREE: 13bf54f2b426af7d86e4e8e90e1318705a46dcf9
+      B_SHA: 1165e7c5883e3a8ed83b2cbd4c45d4817560b1d1
+      A_RUN: '52484716077'
+      A_ID: '18131040201'
+      A_DIGEST: sha256:9c4cc32ef7f378695bed98d3ddb923c1ed890c25114fccea40633d5976f968a9
     steps:
+      - name: Require the original mixed scenario
+        if: ${{ !inputs.burst || inputs.burst_size != 'worker-fairness-ab' || inputs.pg_stat_statements || github.run_attempt != '1' }}
+        run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 3
           persist-credentials: false
+      - name: Bind both revisions and isolate the candidate from experiment files
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$(git rev-parse HEAD^)" == "$B_SHA" ]]
+          [[ "$(git rev-parse "$B_SHA^")" == "$A_HEAD" ]]
+          [[ "$(git rev-parse "$A_HEAD^{tree}")" == 01c22abe78718161b7650b290d3863d136d8f86e ]]
+          [[ "$(git rev-parse HEAD:tests/ops/image-e2e)" == edc0be37100205bdaf698c604f8821986f502f50 ]]
+          git diff --exit-code "$B_SHA" HEAD -- . ':!tests/ops/image-e2e' ':!.github/workflows/image-e2e-contract.yml'
+          git diff --exit-code "$A_HEAD" "$B_SHA" -- . \
+            ':!src/db/history_immutable_outbox.rs' ':!src/db/history_immutable_outbox/event_capture.rs' \
+            ':!src/db/history_immutable_outbox/event_capture/tests.rs' ':!src/db/requests/conversations.rs' \
+            ':!src/db/requests/terminal_stats_write.rs' ':!src/db/requests/terminal_stats_write/queued_notification.rs'
+          git worktree add --detach "$RUNNER_TEMP/candidate" "$B_SHA"
+          echo "timestamp=$(git show -s --format=%cI "$B_SHA")" >> "$GITHUB_OUTPUT"
+      - name: Verify the PR merge tree, successful producer job and immutable artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/git/commits/$A_SHA" |
+            jq -e '.sha == env.A_SHA and .tree.sha == env.A_TREE
+              and [.parents[].sha] == [env.A_MERGE_BASE, env.A_HEAD]'
+          gh api "$repo/compare/$A_HEAD...$A_SHA" |
+            jq -e '.base_commit.sha == env.A_HEAD and .merge_base_commit.sha == env.A_HEAD
+              and all(.files[]; .status == "modified")
+              and ([.files[].filename] | sort) == ([
+                ".github/actions/rust-cache/action.yml", ".github/workflows/ci.yml",
+                "scripts/ci/detect-expensive-ci-scopes.ts", "tests/ops/ci-scope-contract.test.ts",
+                "tests/ops/release-packaging-contract.test.ts"] | sort)'
+          gh api "$repo/actions/runs/$A_RUN" |
+            jq -e '.id == (env.A_RUN|tonumber) and .event == "pull_request" and .run_attempt == 1
+              and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
+              and .head_sha == env.A_HEAD and .head_branch == "fix/pg-archive-claim-backlog-1229"
+              and any(.pull_requests[]; .number == 1831 and .base.ref == "master"
+                and .base.sha == env.A_PR_BASE and .head.sha == env.A_HEAD)'
+          gh api "$repo/actions/jobs/162367710299" |
+            jq -e '.id == 162367710299 and .run_attempt == 1 and .run_id == (env.A_RUN|tonumber)
+              and .head_sha == env.A_HEAD and .name == "memory-binary" and .conclusion == "success"'
+          gh api "$repo/actions/artifacts/$A_ID" |
+            jq -e '.id == (env.A_ID|tonumber) and .expired == false and .name == ("memory-binary-" + env.A_SHA)
+              and .workflow_run.id == (env.A_RUN|tonumber) and .workflow_run.head_sha == env.A_HEAD
+              and .digest == env.A_DIGEST'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ env.A_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: ${{ env.A_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-service-input-a-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify both sealed A manifests
+        run: |
+          dir="$RUNNER_TEMP/release-service-input-a-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$A_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.A_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
+      - uses: ./.github/actions/setup-hosted-buildx
+      - name: Build and smoke B once using the master memory-binary recipe
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: ${{ runner.temp }}/candidate
+          file: ${{ runner.temp }}/candidate/Dockerfile
+          target: release-input-export
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/release-service-input-b-${{ github.run_id }}-${{ github.run_attempt }}
+          build-args: |
+            MTC_BUILD_GIT_SHA_INPUT=${{ env.B_SHA }}
+            MTC_BUILD_TIMESTAMP_INPUT=${{ steps.source.outputs.timestamp }}
+            MTC_BUILD_TARGET_INPUT=linux/amd64
+          cache-from: type=gha,scope=service-release-input
+      - name: Seal and verify B without publishing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-service-input-b-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          node scripts/ci/create-memory-binary-manifest.ts "$dir/memeloop-token-center" "$B_SHA" "$RUNNER_TEMP/b-seal"
+          install -m 0644 "$RUNNER_TEMP/b-seal/memory-binary.json" "$dir/memory-binary.json"
+          node scripts/ci/create-release-service-input-manifest.ts "$dir" "$B_SHA"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$B_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.B_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
+      - name: Assemble local comparison image B
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mtc-image-under-test:b-${{ github.run_id }}-${{ github.run_attempt }}
+          build-contexts: |
+            release-input=${{ runner.temp }}/release-service-input-b-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Assemble local comparison image A
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mtc-image-under-test:a-${{ github.run_id }}-${{ github.run_attempt }}
+          build-contexts: |
+            release-input=${{ runner.temp }}/release-service-input-a-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y b3sum postgresql-client
           b3sum --version
-      - name: Generate isolated credentials
-        run: |
-          service_token=$(openssl rand -hex 32)
-          pepper=$(openssl rand -hex 32)
-          pgpass=$(openssl rand -hex 20)
-          s3pass=$(openssl rand -hex 20)
-          echo "::add-mask::$service_token"
-          echo "::add-mask::$pepper"
-          echo "::add-mask::$pgpass"
-          echo "::add-mask::$s3pass"
-          echo "E2E_SERVICE_TOKEN=$service_token" >> "$GITHUB_ENV"
-          echo "E2E_KEY_PEPPER=$pepper" >> "$GITHUB_ENV"
-          echo "E2E_PG_PASSWORD=$pgpass" >> "$GITHUB_ENV"
-          echo "E2E_S3_PASSWORD=$s3pass" >> "$GITHUB_ENV"
-      - name: Start isolated PostgreSQL
-        run: |
-          pg_args=()
-          if [[ "$IMAGE_PGSS" == true ]]; then
-            pg_args=(-c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=top -c pg_stat_statements.track_utility=off -c pg_stat_statements.track_planning=on)
-          fi
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine "${pg_args[@]}"
-          for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
-          exit 1
-      - name: Start isolated synthetic mock
-        run: |
-          node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
-          for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
-          exit 1
-      - name: Start isolated object store
-        run: |
-          export RUSTFS_ACCESS_KEY=rustfs-test-fixture RUSTFS_SECRET_KEY="$E2E_S3_PASSWORD"
-          docker run -d --name image-e2e-rustfs -p 127.0.0.1:19000:9000 --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false --env RUSTFS_OBS_LOG_DIRECTORY= --entrypoint /usr/bin/rustfs rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
-          for n in $(seq 1 60); do curl -fsS --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" -X PUT http://127.0.0.1:19000/image-e2e && exit 0; sleep 2; done
-          exit 1
-      - name: Start loopback fault proxy
-        run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
-      - name: Start the isolated history database
-        if: inputs.burst
-        run: |
-          docker run -d --name image-e2e-history -p 127.0.0.1:8123:8123 \
-            -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
-          for n in $(seq 1 60); do curl -fsS http://127.0.0.1:8123/ping && exit 0; sleep 1; done
-          exit 1
-      - name: Start exact candidate
+      - name: A — fresh 128 + 64
+        id: a
         env:
-          HISTORY: ${{ inputs.burst }}
-          IMAGE: ${{ inputs.image || 'ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a' }}
+          INPUT_SHA: ${{ env.A_SHA }}
+        run: bash tests/ops/image-e2e/mixed-round.sh a
+      - name: B — fresh 128 + 64, even if A failed acceptance
+        if: ${{ !cancelled() && steps.a.outputs.cleaned == 'yes' }}
+        env:
+          INPUT_SHA: ${{ env.B_SHA }}
+        run: bash tests/ops/image-e2e/mixed-round.sh b
+      - name: Release only the local comparison tags
+        if: always()
         run: |
-          [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
-          history_args=()
-          if [[ "$HISTORY" == true ]]; then
-            history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
-          fi
-          docker run -d --name image-e2e-service --network host \
-            "${history_args[@]}" \
-            -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
-            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
-            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
-            -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
-            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            "$IMAGE"
-          for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
-          docker logs --tail 40 image-e2e-service
-          exit 1
-      - name: Activate the verified empty history reader and start incremental delivery
-        if: inputs.burst
-        env:
-          E2E_HISTORY_IMAGE: '1'
-        run: |
-          node tests/ops/projector-delivery-reader/install.ts
-          docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16 >"$RUNNER_TEMP/history-delivery.log" 2>&1 &
-          echo "DELIVERY_PID=$!" >> "$GITHUB_ENV"
-      - name: Measure concurrent delivery and verify usage, events and published conversations
-        id: burst
-        if: inputs.burst
-        run: node tests/ops/image-e2e/burst.ts
-      # Keep the failure on the step that detected it. Still collect the
-      # independent single-stream checks after a failed concurrency probe.
-      - name: Verify stream, request, usage, session and both archives
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
-        run: node tests/ops/image-e2e/verify.ts
-      - name: Verify slow object publication preserves complete stream
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
-        env:
-          E2E_FAULT_MODE: slow
-        run: node tests/ops/image-e2e/verify.ts
-      - name: Verify unavailable object publication preserves complete stream
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
-        env:
-          E2E_FAULT_MODE: fail
-        run: node tests/ops/image-e2e/verify.ts
-      - name: Verify durable retirement through exact receipts and formal session contents
-        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
-        env:
-          E2E_REQUIRE_RETIRED: both
-        run: node tests/ops/image-e2e/verify.ts
-      - name: Check history process and report batch counts without source contents
-        if: ${{ !cancelled() && inputs.burst }}
-        run: |
-          kill -0 "$DELIVERY_PID"
-          grep -Eo '(attempted|acked)=[0-9]+|batch deadline exceeded|delivery deferred' "$RUNNER_TEMP/history-delivery.log" | sort | uniq -c || true
-      - name: Safe diagnostics
-        if: failure()
-        run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'
+          for side in a b; do
+            tag="mtc-image-under-test:$side-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            if docker image inspect "$tag" >/dev/null 2>&1; then docker image rm "$tag" >/dev/null; fi
+          done
