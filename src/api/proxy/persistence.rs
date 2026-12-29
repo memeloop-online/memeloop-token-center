@@ -459,7 +459,7 @@ pub(crate) fn capture(
                 ) {
                     return Ok(None);
                 }
-                db.try_bind_raw_capture(
+                db.try_bind_buffered_raw_capture(
                     identity.tenant_id,
                     identity.request_id,
                     purpose.as_str(),

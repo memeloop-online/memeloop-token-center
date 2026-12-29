@@ -2195,6 +2195,100 @@ async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
 }
 
 #[tokio::test]
+async fn postgres_original_publisher_waits_for_binding_without_a_conversation_task() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new(url, false).await;
+        let pool = &fixture.state.db.pool;
+        let id = fixture.request_id.to_string();
+        let tenant = fixture.key.tenant_id;
+        let [(_, question), (_, answer)] = archive_bodies();
+        let archive = &fixture.state.archive;
+        let input = archive.put_tenant_content(tenant, question).await.unwrap();
+        archive
+            .publish_raw_capture(tenant, fixture.request_id, "request", &input)
+            .await
+            .unwrap();
+        // Model a response with no body worker to repair a skipped binding.
+        let removed = sqlx::query("DELETE FROM conversation_projection_outbox WHERE request_id=$1")
+            .bind(&id)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+        let mut owner = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 AND response_object='gap://' || id || '/response' FOR UPDATE")
+            .bind(&id)
+            .fetch_one(&mut *owner)
+            .await
+            .unwrap();
+        // The buffered request retains its own retry, even without a worker.
+        let buffered = || {
+            fixture.state.db.try_bind_buffered_raw_capture(
+                tenant,
+                fixture.request_id,
+                "request",
+                &input,
+            )
+        };
+        let budget = std::time::Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(budget, buffered()).await.unwrap().unwrap(),
+            RawBinding::Busy {
+                already_bound: false
+            }
+        );
+        let mut producer = response_archive_spool::ResponseArchiveProducer::begin_original(
+            &fixture.state,
+            fixture.identity,
+        )
+        .await
+        .unwrap();
+        assert!(producer.append_with_backpressure(answer).await);
+        let settled = producer.seal().unwrap().wait();
+        tokio::pin!(settled);
+        let blocked = async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_locks w JOIN pg_locks h USING (locktype, transactionid)
+                     WHERE h.pid=pg_backend_pid() AND h.locktype='transactionid' AND h.granted
+                       AND NOT w.granted AND h.pid=ANY(pg_blocking_pids(w.pid))",
+                )
+                .fetch_one(&mut *owner)
+                .await
+                .unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut settled => panic!("publisher dropped the SQL bind while the request was locked"),
+            result = tokio::time::timeout(budget, blocked) => result.expect("publisher must reach the held request"),
+        }
+        owner.commit().await.unwrap();
+        tokio::time::timeout(budget, settled).await.unwrap();
+        assert_eq!(buffered().await.unwrap(), RawBinding::Bound);
+        let root = archive
+            .raw_capture_reference(tenant, fixture.request_id, "response")
+            .await
+            .unwrap()
+            .unwrap();
+        let bound: String = sqlx::query_scalar(
+            "SELECT response_object FROM request_records WHERE id=$1 AND request_object=$2
+             AND NOT EXISTS (SELECT 1 FROM conversation_projection_outbox WHERE request_id=$1)",
+        )
+        .bind(&id)
+        .bind(&input.object_locator)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(bound, root.object_locator);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rewriting() {
     run_postgres(None, |url| async move {
         let fixture = Fixture::new(url, true).await;
@@ -2216,7 +2310,7 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
             .unwrap();
         let bind =
             |lease| db.bind_raw_capture_for_archive(tenant, request, "response", &object, lease);
-        let gateway = || db.try_bind_raw_capture(tenant, request, "response", &object);
+        let gateway = || db.try_bind_buffered_raw_capture(tenant, request, "response", &object);
         let mut writer = db.pool.begin().await.unwrap();
         sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
             .bind(request.to_string())
@@ -3185,7 +3279,7 @@ async fn rejected_raw_bind_contract(url: String) {
         };
         let gap = format!("gap://{id}/{rejected_side}");
         let expected = expected.unwrap();
-        let gateway = || db.try_bind_raw_capture(tenant, id, rejected_side, &expected);
+        let gateway = || db.try_bind_buffered_raw_capture(tenant, id, rejected_side, &expected);
         replace(&changed.object_locator, &gap).await;
         assert_eq!(gateway().await.unwrap(), RawBinding::Rejected);
         let stale = fixture.assert_deferred().await;

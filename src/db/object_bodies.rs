@@ -23,6 +23,13 @@ pub(crate) enum RawBinding {
     Busy { already_bound: bool },
 }
 
+enum RawBindingCaller {
+    // A one-shot publisher may have no conversation task to repair the pointer.
+    Publisher,
+    BufferedRetry,
+    Archive(Uuid),
+}
+
 impl RawBinding {
     pub(crate) fn is_bound(&self) -> bool {
         matches!(self, Self::Bound)
@@ -457,20 +464,32 @@ impl Database {
         object: &crate::archive::CasArchiveObject,
     ) -> Result<bool, AppError> {
         Ok(self
-            .try_bind_raw_capture(tenant_id, request_id, side, object)
+            .bind_raw_capture_inner(
+                tenant_id,
+                request_id,
+                side,
+                object,
+                RawBindingCaller::Publisher,
+            )
             .await?
             .is_bound())
     }
 
-    pub(crate) async fn try_bind_raw_capture(
+    pub(crate) async fn try_bind_buffered_raw_capture(
         &self,
         tenant_id: Uuid,
         request_id: Uuid,
         side: &str,
         object: &crate::archive::CasArchiveObject,
     ) -> Result<RawBinding, AppError> {
-        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, None)
-            .await
+        self.bind_raw_capture_inner(
+            tenant_id,
+            request_id,
+            side,
+            object,
+            RawBindingCaller::BufferedRetry,
+        )
+        .await
     }
 
     pub(crate) async fn bind_raw_capture_for_archive(
@@ -481,17 +500,23 @@ impl Database {
         object: &crate::archive::CasArchiveObject,
         owner: Uuid,
     ) -> Result<RawBinding, AppError> {
-        self.bind_raw_capture_with_archive_owner(tenant_id, request_id, side, object, Some(owner))
-            .await
+        self.bind_raw_capture_inner(
+            tenant_id,
+            request_id,
+            side,
+            object,
+            RawBindingCaller::Archive(owner),
+        )
+        .await
     }
 
-    async fn bind_raw_capture_with_archive_owner(
+    async fn bind_raw_capture_inner(
         &self,
         tenant_id: Uuid,
         request_id: Uuid,
         side: &str,
         object: &crate::archive::CasArchiveObject,
-        owner: Option<Uuid>,
+        caller: RawBindingCaller,
     ) -> Result<RawBinding, AppError> {
         let archive = self.body_archive()?;
         let (effective, published) = match archive
@@ -510,7 +535,7 @@ impl Database {
         let partition =
             super::requests::request_partition(&self.pool, self.backend, &request_id.to_string())
                 .await?;
-        let legacy = if owner.is_some() {
+        let legacy = if matches!(caller, RawBindingCaller::Archive(_)) {
             let query = match side {
                 "request" => {
                     "SELECT r.request_object AS old_locator, r.key_id, r.created_at FROM request_record_locators l JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id WHERE l.id=$1 AND l.tenant_id=$2"
@@ -630,7 +655,7 @@ impl Database {
             }
         };
         let mut transaction = self.begin_write_transaction().await?;
-        if let Some(owner) = owner {
+        if let RawBindingCaller::Archive(owner) = caller {
             // Gateway settlement can hold the request before waking the outbox.
             // Yield both locks to the existing retry path instead of waiting in
             // reverse order. SQLite already serializes writers at BEGIN IMMEDIATE.
@@ -711,11 +736,11 @@ impl Database {
                 return Ok(RawBinding::Rejected);
             }
         }
-        // Only a verified root can hand the bind back to the body worker.
-        // Probe the same partition and identity in the UPDATE itself, so a
-        // gateway publisher never queues ahead of settlement on a busy row.
-        let yield_to_owner =
-            owner.is_none() && published && matches!(self.backend, DatabaseBackend::PostgreSql);
+        // Only the buffered retry loop retains the published reference on Busy.
+        // The one-shot publisher must wait even when a root already exists.
+        let yield_to_owner = matches!(caller, RawBindingCaller::BufferedRetry)
+            && published
+            && matches!(self.backend, DatabaseBackend::PostgreSql);
         let guard = if yield_to_owner {
             format!(
                 " AND EXISTS (SELECT 1 FROM request_records WHERE id=$2 AND tenant_id=$3{partition} FOR UPDATE SKIP LOCKED)"
@@ -723,7 +748,8 @@ impl Database {
         } else {
             String::new()
         };
-        let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}{guard}")))
+        let sql = format!("{statement}{partition}{guard}");
+        let changed = sqlx::query(sqlx::AssertSqlSafe(sql))
             .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(&effective.object_locator)
             .bind(request_id.to_string())
