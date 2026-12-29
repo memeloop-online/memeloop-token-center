@@ -59,6 +59,15 @@ pub(super) const SESSION_REBUILD: Index = Index {
     ..SESSION_DUE
 };
 
+// Coverage recovery polls even when empty. Only index pending confirmations,
+// never the snapshot payload or unrelated, already projected conversations.
+pub(super) const SEMANTIC_COVERAGE: Index = Index {
+    name: "conversation_semantic_coverage_order_idx",
+    table: "conversation_projection_outbox",
+    keys: "observed_at, request_id",
+    predicate: Some("((projected_at IS NOT NULL) AND (lease_owner = 'semantic-coverage-v2'::text))"),
+};
+
 // Retirement runs after projection, outside all the pending-only indexes.
 // Keep the NULL-as-zero retry order of SEMANTIC_RETIREMENT_PAGE.
 pub(super) const SEMANTIC_RETIREMENT: Index = Index {

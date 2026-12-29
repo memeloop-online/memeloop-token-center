@@ -2,6 +2,11 @@
 //! from object upload. Reviewed pointer repair is separate from retirement.
 use super::*;
 
+pub(super) const SEMANTIC_COVERAGE_PAGE: &str =
+    "SELECT request_id, tenant_id, semantic_snapshot_json FROM conversation_projection_outbox
+     WHERE projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2'
+     ORDER BY observed_at, request_id LIMIT 4";
+
 // Same expression tree as the PostgreSQL retirement index; SQLite also
 // treats a missing retry clock exactly like the original COALESCE(..., 0).
 pub(super) const SEMANTIC_RETIREMENT_PAGE: &str =
@@ -245,8 +250,9 @@ impl Database {
                 .bind(exact.request_id.to_string()).bind(exact.tenant_id.to_string())
                 .bind(exact.key_id.to_string()).fetch_all(&self.pool).await?
         } else {
-            sqlx::query("SELECT request_id,tenant_id,semantic_snapshot_json FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND lease_owner='semantic-coverage-v2' ORDER BY observed_at,request_id LIMIT 4")
-            .fetch_all(&self.pool).await?
+            sqlx::query(SEMANTIC_COVERAGE_PAGE)
+                .fetch_all(&self.pool)
+                .await?
         };
         let archive = self
             .archive
