@@ -348,6 +348,7 @@ struct TerminalClaimLane {
 struct TerminalFifoTurns {
     ordered: TerminalClaimLane,
     facts: TerminalClaimLane,
+    ordered_ready: tokio::sync::Notify,
 }
 
 #[derive(Clone)]

@@ -382,6 +382,10 @@ impl Database {
 }
 
 impl Database {
+    pub(crate) fn terminal_ordered_ready(&self) -> &tokio::sync::Notify {
+        &self.terminal_fifo_turn.ordered_ready
+    }
+
     pub(crate) async fn publish_pending_proxy_started_events(&self) -> Result<(), AppError> {
         self.publish_pending_request_events(self.can_drain_archive_events())
             .await
@@ -538,6 +542,7 @@ impl Database {
     ) -> Result<bool, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
         let mut published = false;
+        let signal_ordered = exact.is_none() && matches!(self.backend, DatabaseBackend::PostgreSql);
         let mut rows = rows.into_iter().map(|row| (row, None));
         let mut released = None;
         while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
@@ -732,6 +737,9 @@ impl Database {
                     transaction.rollback().await?;
                     continue;
                 }
+                // A commit is a hint only if it clears the last known gate.
+                // The ordered claim rechecks all fences in a fresh snapshot.
+                let last_finish = archive.is_none() && (operational.is_none() || settled.is_none());
                 let selected = match (settled, operational) {
                     (Some(settled), Some(operational)) => {
                         if FrozenOperationalEvents::follows_operational(&settled)? {
@@ -775,6 +783,9 @@ impl Database {
                         }
                         transaction.commit().await?;
                         published = true;
+                        if signal_ordered && last_archive && selected.is_none() {
+                            self.terminal_ordered_ready().notify_waiters();
+                        }
                         // A newer page can displace this live identity before
                         // the next scan. Give only its just-unblocked finished
                         // one fresh transaction, never another archive or retry.
@@ -836,6 +847,9 @@ impl Database {
                     }
                     transaction.commit().await?;
                     published = true;
+                    if signal_ordered && last_finish {
+                        self.terminal_ordered_ready().notify_waiters();
+                    }
                     continue;
                 }
             }

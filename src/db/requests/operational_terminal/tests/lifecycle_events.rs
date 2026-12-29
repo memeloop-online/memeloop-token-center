@@ -492,6 +492,8 @@ async fn ready_consumer_accepts_old_synchronous_operational_producer() {
 }
 
 async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
+    use futures_util::FutureExt;
+
     fixture.database.deferred_operational_events_test = (true, true);
     let db = &fixture.database;
     let id = fixture.claim.request_id;
@@ -562,7 +564,9 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
         .await
         .unwrap();
     if let Some(tx) = gate.take() {
+        let blocked = db.terminal_ordered_ready().notified();
         db.publish_pending_proxy_started_events().await.unwrap();
+        assert!(blocked.now_or_never().is_none());
         let pending: i64 = sqlx::query_scalar(
             "SELECT finished_event_pending FROM proxy_operational_terminals WHERE request_id=$1",
         )
@@ -593,9 +597,16 @@ async fn deferred_operational_terminal_contract(mut fixture: Fixture) {
             .is_empty()
     );
 
+    let ready = db.terminal_ordered_ready().notified();
     db.publish_pending_proxy_started_events().await.unwrap();
+    assert_eq!(
+        ready.now_or_never().is_some(),
+        matches!(db.backend, DatabaseBackend::PostgreSql)
+    );
     fixture.record(receipt, &terminal).await.unwrap();
+    let replay = db.terminal_ordered_ready().notified();
     db.publish_pending_proxy_started_events().await.unwrap();
+    assert!(replay.now_or_never().is_none());
     assert_eq!(
         db.claim_terminal_stats_write_tasks(owner, 32)
             .await

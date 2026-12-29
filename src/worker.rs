@@ -1362,6 +1362,34 @@ async fn update_conversation_identity_page(
     }
 }
 
+// An empty ordered scan can race the first committed finish of a long
+// publisher page. Allow one early pass per tick, never a chain of wakeups.
+async fn run_ordered_ticks<F, Fut>(
+    ready: &tokio::sync::Notify,
+    mut stop: watch::Receiver<bool>,
+    mut scan: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks.tick().await;
+    let mut regular = true;
+    while !*stop.borrow() && stop.has_changed().is_ok() {
+        // notify_waiters covers commits during this scan without retaining
+        // stale permits from any earlier (possibly busy) scan.
+        let progress = ready.notified();
+        let empty = scan().await;
+        regular = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut stop) => return,
+            _ = ticks.tick() => true,
+            _ = progress, if regular && empty => false,
+        };
+    }
+}
+
 // Both roles must be able to make progress when the other is offline.
 // Facts can commit before ordered notifications; body projection still waits
 // for the terminal event. Keep all three lanes independent of archive I/O.
@@ -1377,13 +1405,15 @@ fn spawn_projection_inputs(
     let ordered = state.clone();
     let stop = shutdown.clone();
     roles.spawn(async move {
-        run_periodic(WRITE_INTERVAL, stop.clone(), || async {
+        let event_ready = ordered.db.terminal_ordered_ready();
+        run_ordered_ticks(event_ready, stop.clone(), || async {
+            let mut first = true;
             while !*stop.borrow() && stop.has_changed().is_ok() {
                 let limit = projection_batch_limit(&ordered, dedicated);
-                let projected =
+                let (projected, empty) =
                     process_terminal_batch(&ordered, Uuid::now_v7(), limit, false).await;
                 if projected == 0 {
-                    break;
+                    return first && empty && limit > 1;
                 }
                 if let Some(ready) = &archive_ready {
                     ready.notify_one();
@@ -1392,8 +1422,10 @@ fn spawn_projection_inputs(
                 if projected != limit {
                     break;
                 }
+                first = false;
                 tokio::task::yield_now().await;
             }
+            false
         })
         .await;
         "terminal_stats_write"
@@ -1418,7 +1450,9 @@ fn spawn_projection_inputs(
                     .db
                     .terminal_fact_capacity(projection_batch_limit(&state, dedicated));
                 if capacity == 0
-                    || process_terminal_batch(&state, Uuid::now_v7(), capacity, true).await
+                    || process_terminal_batch(&state, Uuid::now_v7(), capacity, true)
+                        .await
+                        .0
                         != capacity
                 {
                     break;
@@ -1479,7 +1513,7 @@ async fn process_terminal_batch(
     lease_owner: Uuid,
     limit: i64,
     facts_only: bool,
-) -> i64 {
+) -> (i64, bool) {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
@@ -1495,7 +1529,7 @@ async fn process_terminal_batch(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 error_category = error.diagnostic_category(),
                 "worker failed to claim terminal statistics write");
-            return 0;
+            return (0, false);
         }
     };
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
@@ -1536,7 +1570,8 @@ async fn process_terminal_batch(
             stage_failures = ?batch.stage_failures,
             "terminal statistics batch timing");
     }
-    batch.projected as i64
+    // No progress on a released lease or a failure is not an empty scan.
+    (batch.projected as i64, batch.attempted == 0)
 }
 
 async fn process_metered_usage_write_batch(state: &AppState, lease_owner: Uuid) {
@@ -2419,6 +2454,50 @@ mod tests {
             .unwrap();
         assert_eq!(notified.limit(3), 3);
         assert_eq!(now.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordered_empty_scan_observes_commits_once_without_moving_the_tick() {
+        let (stop, shutdown) = watch::channel(false);
+        let ready = tokio::sync::Notify::new();
+        let start = tokio::time::Instant::now();
+        let mut scans = Vec::new();
+        ready.notify_waiters(); // A commit before the first scan is stale.
+        run_ordered_ticks(&ready, shutdown, || {
+            scans.push(start.elapsed());
+            let empty = match scans.len() {
+                1 => true,
+                2 | 3 => {
+                    // Changes during the empty scan count, but changes during
+                    // its immediate follow-up cannot start a third scan.
+                    ready.notify_waiters();
+                    ready.notify_waiters();
+                    true
+                }
+                4 => {
+                    ready.notify_waiters();
+                    false // failure or a nonempty batch retains its backoff
+                }
+                5 => {
+                    ready.notify_waiters();
+                    stop.send(true).unwrap();
+                    true
+                }
+                _ => panic!("ordered scan ran after shutdown"),
+            };
+            std::future::ready(empty)
+        })
+        .await;
+        assert_eq!(
+            scans,
+            [
+                Duration::ZERO,
+                WRITE_INTERVAL,
+                WRITE_INTERVAL,
+                WRITE_INTERVAL * 2,
+                WRITE_INTERVAL * 3
+            ]
+        );
     }
 
     #[tokio::test]

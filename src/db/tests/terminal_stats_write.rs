@@ -2217,6 +2217,7 @@ async fn generation_capture_revision(db: &Database, id: Uuid, expected_status: &
 async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     use crate::db::history_immutable_outbox::{ArchiveEventTransition, EventDraft};
     use crate::response_archive_spool::BufferedArchivePurpose;
+    use futures_util::FutureExt;
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG required");
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let mut db = Database::connect_with_max(fixture.url(), 6)
@@ -2416,12 +2417,22 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
     );
     deletion.rollback().await.unwrap();
     cursor.rollback().await.unwrap();
+    let mut hints = 0;
     for _ in 0..4 {
+        let ready = rollback_db.terminal_ordered_ready().notified();
         rollback_db
             .publish_pending_proxy_started_events()
             .await
             .unwrap();
+        if ready.now_or_never().is_some() {
+            hints += 1;
+            let pending: (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT archive_event_envelope_json,finished_event_envelope_json FROM request_record_locators WHERE id=$1",
+            ).bind(&rid).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(pending, (None, None), "intermediate event woke the writer");
+        }
     }
+    assert_eq!(hints, 1);
     let events: Vec<String> = sqlx::query_scalar(
         "SELECT e.event_kind FROM request_events e
          JOIN request_history_export h ON h.source='event' AND h.request_id=e.event_id
