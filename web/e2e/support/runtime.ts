@@ -367,7 +367,8 @@ class E2ERuntime {
     } finally {
       clearTimeout(deadline);
     }
-    this.seed = await seedThroughHttp();
+    assert.ok(this.databasePath, 'missing browser fixture database path');
+    this.seed = await seedThroughHttp(this.databasePath);
     if (this.oidc) {
       await seedOidcIdentity({ controlOrigin: baseURL.origin, bootstrapToken, tenant });
       // The shared secondary upstream belongs to tenant A for routing tests.
@@ -528,7 +529,7 @@ function waitForCatalog(id: string, message: string) {
   }, message);
 }
 
-async function seedThroughHttp(): Promise<SeedState> {
+async function seedThroughHttp(databasePath: string): Promise<SeedState> {
   // Keep the browser contract representative of both supported scopes: the
   // tenant-scoped service below sees only `tenant`, while the global service
   // can select between it and this empty default tenant.
@@ -695,24 +696,31 @@ async function seedThroughHttp(): Promise<SeedState> {
     },
   });
 
-  // Response delivery precedes background financial acknowledgement. Wait for
-  // each seed's concurrency reservation before issuing the next non-idempotent POST.
-  for (let requestNumber = 1; requestNumber <= 50; requestNumber += 1) {
-    await requestJson('/v1/chat/completions', {
-      method: 'POST', credential: client.key,
-      body: {
-        model,
-        messages: [{ role: 'user', content: `Create observable browser test request ${requestNumber}.` }],
-        max_tokens: 32,
-      },
-    });
-    await waitForSeed(async () => {
-      const limits = await requestJson<{ concurrency: { active: number } }>(
-        '/self/v1/key/limits', { credential: client.key },
-      );
-      assert.equal(limits.concurrency.active, 0, 'seed concurrency reservation is still pending');
-    }, 'seed request did not release its concurrency reservation');
-  }
+  // Response delivery precedes settlement. While this key is still reserved,
+  // avoid competing for the service pool with a full limits snapshot. This
+  // read-only hint can only defer a check; only the real HTTP response passes it.
+  const observer = new DatabaseSync(databasePath, { readOnly: true });
+  try {
+    const reserved = observer.prepare("SELECT 1 FROM usage_reservations WHERE key_id = ? AND status = 'reserved' LIMIT 1");
+    for (let requestNumber = 1; requestNumber <= 50; requestNumber += 1) {
+      await requestJson('/v1/chat/completions', {
+        method: 'POST', credential: client.key,
+        body: {
+          model,
+          messages: [{ role: 'user', content: `Create observable browser test request ${requestNumber}.` }],
+          max_tokens: 32,
+        },
+      });
+      const deadline = AbortSignal.timeout(seedTimeout);
+      await waitForSeed(async () => {
+        if (reserved.all(client.key_id).length) throw new Error('seed settlement still pending');
+        const limits = await requestJson<{ concurrency: { active: number } }>(
+          '/self/v1/key/limits', { credential: client.key, signal: deadline },
+        );
+        assert.equal(limits.concurrency.active, 0, 'seed concurrency reservation is still pending');
+      }, `seed request ${requestNumber} did not release its concurrency reservation`);
+    }
+  } finally { observer.close(); }
   const failed = await fetch(new URL('/v1/chat/completions', baseURL), {
     method: 'POST',
     headers: { Authorization: `Bearer ${client.key}`, 'Content-Type': 'application/json' },
