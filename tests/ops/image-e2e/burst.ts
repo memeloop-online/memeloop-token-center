@@ -1,7 +1,7 @@
 /** Explicit manual image exercise. Use the same synthetic identity and readback contract as single requests. */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { evidence, runImageContract, verifySafely } from './image-contract.ts';
+import { evidence, runImageContract } from './image-contract.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.E2E_REQUIRE_RETIRED, undefined);
@@ -10,7 +10,12 @@ const size = process.env.IMAGE_WAVE || '16';
 assert(['16', '64'].includes(size));
 if (size === '64') {
   const { run64 } = await import('./wave64.ts');
-  await verifySafely(() => run64(waveSql, assertWave));
+  try { await run64(waveSql, assertWave); }
+  catch (error) {
+    // Do not dump assert operands, upstream bodies or SQL rows.
+    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|worker-fairness|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
+  }
 } else {
   await run16();
 }
@@ -73,12 +78,42 @@ assert.equal(new Set(complete.map(r => r.keyId)).size, concurrency);
 }
 
 function waveSql(ids: string[]) {
-  assert(ids.length > 0 && ids.length <= 64);
+  assert(ids.length > 0 && ids.length <= 192);
   for (const id of ids) assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  const fairness = process.env.IMAGE_WORKER_FAIRNESS === 'true';
   return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
-      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'settled_at',u.settled_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
+      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
+      ${fairness ? `
+      'tenant',r.tenant_id,'account',u.account_id,'created',r.created_at,
+      'head',h.head_revision::text,'hash',h.acknowledged_hash,
+      'receipt',md5(to_jsonb(u)::text),
+      'ledger',(SELECT json_agg(md5(to_jsonb(l)::text) ORDER BY l.id) FROM ledger_entries l WHERE l.source=u.id),
+      'charged',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=2
+        AND r.usage_basis='provider_reported' AND r.completed_at IS NOT NULL AND r.status_code=200
+        AND r.cost_micros=2 AND r.input_tokens=2 AND r.output_tokens=1 AND r.currency='USD'
+        AND o.request_created_at=r.created_at AND o.reservation_id=u.id AND o.account_id=u.account_id AND o.status_code=200
+        AND t.reservation_id=u.id AND t.account_id=u.account_id AND t.cost_micros=2 AND t.created_at=r.created_at
+        AND t.status_code=200 AND t.currency='USD' AND t.input_tokens=2 AND t.output_tokens=1
+        AND m.account_id=u.account_id AND m.key_id=r.key_id AND m.actual_micros=2
+        AND (SELECT count(*)=1 AND bool_and(l.amount_micros=-2 AND l.currency='USD' AND l.key_id=r.key_id
+              AND l.account_id=u.account_id AND l.idempotency_key='metered-usage:'||u.id)
+             FROM ledger_entries l WHERE l.source=u.id AND l.kind='usage'),
+      'lifetime',(SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=u.account_id),
+      'deferred',t.projected_at IS NULL AND t.account_projected_at IS NULL AND t.statistics_outcome IS NULL
+        AND m.projected_at IS NULL AND f.request_id IS NULL AND t.lease_owner IS NULL AND t.lease_expires_at IS NULL
+        AND c.request_id IS NOT NULL AND c.projected_at IS NULL
+        AND o.finished_event_pending=(o.finished_event_envelope_json IS NOT NULL)::int
+        AND (o.finished_event_envelope_json IS NOT NULL OR p.finished_event_envelope_json IS NOT NULL),
+      'account_ack',m.projected_at IS NOT NULL AND t.account_projected_at IS NOT NULL,
+      'free',t.lease_owner IS NULL AND t.lease_expires_at IS NULL AND m.lease_owner IS NULL AND m.lease_expires_at IS NULL
+        AND c.lease_owner IS NULL AND c.lease_expires_at IS NULL AND c.terminal_lease_owner IS NULL AND c.terminal_lease_expires_at IS NULL,
+      'archive_clear',p.archive_event_envelope_json IS NULL,
+      'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at)
+        ORDER BY e.event_at,e.event_id),'[]') FROM request_events e
+        WHERE e.request_id=r.id AND e.key_id=r.key_id AND e.tenant_id=r.tenant_id),
+      ` : ''}
       'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
       'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
       'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',
@@ -103,13 +138,14 @@ function waveSql(ids: string[]) {
          FROM ledger_entries l WHERE l.source=u.id AND l.kind='usage'),
       'cleanup_stage',c.lease_owner,
       'pending_cleanup',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
-         AND a.owner_id=r.id AND a.state IS DISTINCT FROM 'cleaned'),
+         AND a.owner_id=r.id AND a.state IN ('writing','cleanup_pending')),
       'protected',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
          AND a.owner_id=r.id AND a.historical_retirement IS NOT NULL AND a.historical_retirement NOT LIKE 'verified:%')
     )
     FROM request_records r
     JOIN request_record_locators p ON p.id=r.id AND p.key_id=r.key_id AND p.tenant_id=r.tenant_id AND p.created_at=r.created_at
     LEFT JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
+    ${fairness ? 'LEFT JOIN metered_usage_projection_outbox m ON m.reservation_id=u.id' : ''}
     LEFT JOIN terminal_projection_outbox t ON t.request_id=r.id AND t.tenant_id=r.tenant_id AND t.key_id=r.key_id
     LEFT JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
     LEFT JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.key_id=r.key_id AND o.tenant_id=r.tenant_id
