@@ -365,12 +365,12 @@ impl Database {
                 "invalid egress observation window".into(),
             ));
         }
-        if let Some(client) = self.history_reader().await? {
-            return Ok(client
-                .egress_summary(self.history_scope(tenant_external_id).await?, start, end)
-                .await?);
+        let read = self.pool.summary_read();
+        if let Some(client) = read.wait(self.history_reader()).await? {
+            let scope = read.wait(self.history_scope(tenant_external_id)).await?;
+            return Ok(client.egress_summary(scope, start, end).await?);
         }
-        let rows = if let Some(external_id) = tenant_external_id {
+        let query = if let Some(external_id) = tenant_external_id {
             sqlx::query(
                 "SELECT snapshot_json, COUNT(*) AS recorded_attempts,
                     CAST(SUM(completed) AS BIGINT) AS completed_attempts,
@@ -388,8 +388,6 @@ impl Database {
             .bind(start)
             .bind(end)
             .bind(external_id)
-            .fetch_all(&self.pool)
-            .await?
         } else {
             sqlx::query(
                 "SELECT snapshot_json, COUNT(*) AS recorded_attempts,
@@ -404,9 +402,8 @@ impl Database {
             )
             .bind(start)
             .bind(end)
-            .fetch_all(&self.pool)
-            .await?
         };
+        let rows = read.fetch_all(query).await?;
         // SQL aggregates by stored bytes. Fold legacy and sparse encodings
         // of the same endpoint together, just like the history reader.
         let mut groups = std::collections::BTreeMap::new();

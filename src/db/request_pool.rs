@@ -16,7 +16,7 @@ use sqlx::{
     any::{AnyConnectOptions, AnyPoolOptions, AnyQueryResult, AnyRow, AnyStatement, AnyTypeInfo},
 };
 
-use super::{DatabaseBackend, request_connection::RequestConnection};
+use super::{AppError, DatabaseBackend, request_connection::RequestConnection};
 
 #[derive(Default)]
 struct WriteEvidence {
@@ -232,8 +232,9 @@ pub(crate) struct RequestPool {
     diagnostics: Arc<PoolDiagnostics>,
     pub(super) group_reads: Arc<super::queued_reads::GroupReads>,
     pub(super) dispatch_reads: Arc<super::queued_reads::DispatchReads>,
+    // Scoped thread totals and native window summaries share one slot.
     // Reserve the other observation slot for ordinary reads.
-    pub(super) thread_usage: Arc<tokio::sync::Semaphore>,
+    pub(super) long_read: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for RequestPool {
@@ -258,12 +259,69 @@ impl From<SqlxPool> for RequestPool {
             diagnostics: PoolDiagnostics::new("unclassified"),
             group_reads: Default::default(),
             dispatch_reads: Default::default(),
-            thread_usage: Arc::new(tokio::sync::Semaphore::new(1)),
+            long_read: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
 
+// Both summary consumers have a 15s read budget. Include PG mode/scope
+// lookups and admission in that same interval, even if a proxy hides a reset.
+pub(super) struct SummaryRead<'a> {
+    pool: &'a RequestPool,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl SummaryRead<'_> {
+    pub(super) async fn wait<T, E: Into<AppError>>(
+        &self,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, AppError> {
+        match self.deadline {
+            Some(end) => tokio::time::timeout_at(end, read)
+                .await
+                .map_err(|_| AppError::Overloaded)?,
+            None => read.await,
+        }
+        .map_err(Into::into)
+    }
+
+    pub(super) async fn fetch_all(
+        &self,
+        query: sqlx::query::Query<'_, Any, sqlx::any::AnyArguments>,
+    ) -> Result<Vec<AnyRow>, AppError> {
+        if self.deadline.is_none() {
+            return Ok(query.fetch_all(self.pool).await?);
+        }
+        // Queue before checkout. The direct executor owns the PG socket:
+        // dropping this future on timeout or disconnect cancels the read.
+        self.wait(async {
+            let _permit = self
+                .pool
+                .long_read
+                .acquire()
+                .await
+                .map_err(|_| AppError::Overloaded)?;
+            query.fetch_all(self.pool).await.map_err(|error| {
+                if crate::error::sqlx_error_kind(&error) == "query_cancelled" {
+                    AppError::Overloaded
+                } else {
+                    error.into()
+                }
+            })
+        })
+        .await
+    }
+}
+
 impl RequestPool {
+    pub(super) fn summary_read(&self) -> SummaryRead<'_> {
+        SummaryRead {
+            pool: self,
+            deadline: matches!(self.backend, DatabaseBackend::PostgreSql)
+                .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(15)),
+        }
+    }
+
     pub(super) fn with_diagnostics(mut self, diagnostics: Arc<PoolDiagnostics>) -> Self {
         self.diagnostics = diagnostics;
         self
@@ -498,6 +556,9 @@ impl<'pool> Executor<'pool> for &'pool RequestPool {
         })
     }
 }
+
+#[cfg(test)]
+mod summary_tests;
 
 #[cfg(test)]
 mod tests {
