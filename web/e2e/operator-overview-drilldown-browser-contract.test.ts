@@ -328,6 +328,11 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     const drawerScroll = await page.evaluate(() => window.scrollY);
     await drawerOrigin.click();
     await readyDetail();
+    const linked = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    assert.equal(await page.locator('.session-detail select').inputValue(), linked);
+    assert.equal(await page.locator('.session-detail select option').last().getAttribute('value'), 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      'the opening request predates the loaded page, which only has a cache hint');
+    await page.locator('.session-detail').getByText('12345678-1234-4123-8123-123456789AbC', { exact: true }).waitFor();
     const total = page.getByText('Metered tokens for the whole thread: 176', { exact: true });
     await total.waitFor();
     await page.getByText('11 MTC sessions · Linked: 12 · Counted: 11', { exact: true }).waitFor();
@@ -338,13 +343,14 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
     await page.getByText(/^Requests listed: 12\./).waitFor();
     assert.equal(await page.locator('.session-detail select option').count(), 12);
+    assert.equal(await page.locator('.session-detail select').inputValue(), linked, 'thread paging retains the linked request');
     assert.equal(await total.isVisible(), true, 'the aggregate includes cache exactly once and is independent of page size');
     assert.deepEqual(await page.evaluate(() => window.overviewDrilldownFixture.requestQueryBodies.at(-1)), {
       tenant_external_id: 'drilldown-tenant', limit: 100, paged: true,
       before_created_at: Date.UTC(2026, 8, 8, 11, 0, 1), before_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
       ast: { logical_operator: 'and', conditions: [
         { field: 'key_id', operator: 'equals', value: { type: 'uuid', value: '5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650' } },
-        { field: 'client_session_id', operator: 'equals', value: { type: 'text', value: '12345678-1234-4123-8123-123456789abc' } },
+        { field: 'client_session_id', operator: 'equals', value: { type: 'text', value: '12345678-1234-4123-8123-123456789AbC' } },
       ] },
     });
     await page.getByRole('button', { name: 'Previous request', exact: true }).click();

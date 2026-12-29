@@ -6,7 +6,8 @@ import { AppearanceSettings } from '../app/AppearanceSettings';
 import { operatorRoutesFor, pricingAccessFor } from './scope/operatorAccess';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
-import type { TypedFilterAst, UsageAnalysisSessionBucket } from '../types';
+import type { RequestView, TypedFilterAst, UsageAnalysisSessionBucket } from '../types';
+import { requestThreadOrigin } from '../sessionThread.js';
 import './operator.css';
 import './managementSurfaces.css';
 import '../plugins/pluginUiSlot.css';
@@ -258,7 +259,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     navigate('sessions');
   }
 
-  function openSessionById(sessionId: string, keyId?: string, origin?: string | SessionRequestOrigin) {
+  function openSessionById(sessionId: string, keyId?: string, origin?: string | SessionRequestOrigin, request?: RequestView) {
     if (isUnlinkedSession(sessionId)) {
       openUnlinkedRequests(sessionId, keyId);
       return;
@@ -266,6 +267,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     const requestOrigin = activeRoute === 'overview' || activeRoute === 'requests' ? {
       route: activeRoute,
       requestId: typeof origin === 'string' ? origin : origin?.requestId,
+      thread: typeof origin === 'object' ? origin.thread : requestThreadOrigin(request),
       filters: typeof origin === 'object' ? origin.filters : undefined,
       openDetail: typeof origin === 'object' ? origin.openDetail : undefined,
       scrollY: typeof origin === 'object' ? origin.scrollY : window.scrollY,

@@ -12,6 +12,7 @@ import { useSessionParentLabel } from '../sessionTasks';
 import { unnamedSessionName } from '../../sessionTitles';
 import { credentialDisplayName } from '../../identityPresentation';
 import type { RequestDetail, RequestEvent, RequestListResponse, RequestView, TypedFilterAst, UpstreamAccount } from '../../types';
+import { requestThreadOrigin } from '../../sessionThread.js';
 import { RequestEgressDetails } from '../RequestEgressDetails';
 import type { SessionStreamState } from '../SessionMonitor';
 import { restoreRequestSessionOrigin, type SessionRequestOrigin } from '../sessionNavigation';
@@ -463,9 +464,9 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     restoreRequestSessionOrigin(origin);
   }, [requests, detail?.request_id]);
 
-  const openSession = (sessionId: string, keyId?: string, requestId?: string) => {
+  const openSession = (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => {
     onOpenSession(sessionId, keyId, {
-      route: 'requests', requestId, filters, scrollY: window.scrollY,
+      route: 'requests', requestId, filters, scrollY: window.scrollY, thread: requestThreadOrigin(request),
       openDetail: Boolean(requestId && selectedRequestId.current === requestId && detail?.request_id === requestId),
     });
   };

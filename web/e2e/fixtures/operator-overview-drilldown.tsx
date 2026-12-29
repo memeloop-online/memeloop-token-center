@@ -41,7 +41,7 @@ const bucketStart = now - 3_600_000;
 const usageSessions = new URLSearchParams(location.search).has('usage-sessions');
 const requestSession = new URLSearchParams(location.search).has('request-session');
 const threadSession = new URLSearchParams(location.search).has('thread');
-const explicitThread = '12345678-1234-4123-8123-123456789abc';
+const explicitThread = '12345678-1234-4123-8123-123456789AbC';
 const initialSessions = new URLSearchParams(location.search).has('initial-sessions');
 const initialRequests = new URLSearchParams(location.search).has('initial-requests');
 const sessionKey = '5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650';
@@ -102,7 +102,11 @@ const drilledRequest: RequestView = {
   input_tokens: 12, cached_input_tokens: 2, cache_write_tokens: 1, output_tokens: 4,
   cost: '0.001', currency: 'USD', error_code: null,
   credential_identity: { tenant_external_id: tenant, key_id: sessionKey, key_alias: 'Codex credential', principal_external_id: 'Codex user' },
-  ...(requestSession ? { session_context: { session_id: realSession, association: 'confirmed' as const, session_name: 'Named Codex conversation', task_kind: 'interactive', agent_id: 'codex', semantics_source: 'declared' } } : {}),
+  ...(requestSession ? { session_context: { session_id: realSession, association: 'confirmed' as const,
+    session_name: 'Named Codex conversation', task_kind: 'interactive', agent_id: 'codex', semantics_source: 'declared',
+    ...(threadSession ? { captured: { thread_id: explicitThread, source: 'header:thread-id', declared_id: null,
+      client_session_id: '55555555-5555-4555-8555-555555555555', parent_thread_id: null } } : {}),
+  } } : {}),
 };
 const drilledRequestDetail: RequestDetail = { ...drilledRequest, request_body: { model: drilledRequest.model }, response_body: { id: 'fixture-response' }, archive_complete: true };
 
@@ -164,8 +168,9 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === `/internal/v1/sessions/${realSession}`) return json({
     session_id: realSession, cluster_id: realSession, unlinked: false,
     requests: [{ ...drilledRequest, source: 'live', provenance: 'native', unlinked: false,
-      ...(threadSession ? { structure: { session_id: explicitThread } }
-        : requestSession ? { request_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', created_at: now } : {}),
+      ...(requestSession ? { request_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', created_at: now } : {}),
+      ...(threadSession ? { structure: { session_id: '55555555-5555-4555-8555-555555555555' },
+        execution: { labels: { mtc_session_identity_source: 'body:prompt_cache_key' } } } : {}),
       session_context: { session_id: realSession, association: 'confirmed', session_name: 'Named Codex conversation', task_kind: 'interactive', agent_id: 'codex', semantics_source: 'declared' } }],
     edges: [], has_more: requestSession,
     next_cursor: requestSession ? { before_request_id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', before_created_at: now } : null,
