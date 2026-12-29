@@ -514,22 +514,45 @@ async fn encoded_buffered_upstream_is_rejected_once_without_replay() {
 
 #[tokio::test]
 async fn original_http_rejection_is_delivered_and_archived_byte_for_byte() {
-    let upstream = MockServer::start().await;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Count only matched POSTs. Mock verification must not dump the request.
+    let upstream = MockServer::builder()
+        .disable_request_recording()
+        .start()
+        .await;
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let matched = hits.clone();
     let original = br#"{ "error": { "message": "private-original-provider-text", "opaque": {"tool_call_id":"call-1"} } }"#;
     Mock::given(method("POST"))
-        .respond_with(
-            ResponseTemplate::new(403).set_body_raw(original.as_slice(), "application/json"),
-        )
+        .respond_with(move |_: &wiremock::Request| {
+            matched.fetch_add(1, Ordering::Relaxed);
+            ResponseTemplate::new(403).set_body_raw(original.as_slice(), "application/json")
+        })
         .expect(1)
         .mount(&upstream)
         .await;
     let fixture = resilient_route_fixture("raw-rejection", &[(upstream.uri(), 0)]).await;
     let response = send_resilient_chat(&fixture, None, false).await;
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "error_category={} upstream_post_hits={}",
+        response
+            .extensions()
+            .get::<crate::error::PublicErrorCode>()
+            .map(|code| code.0)
+            .filter(|code| crate::error::is_public_error_code(code))
+            .unwrap_or("unclassified"),
+        hits.load(Ordering::Relaxed)
+    );
     let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
         .unwrap();
-    assert_eq!(delivered.as_ref(), original.as_slice());
+    assert!(
+        delivered.as_ref() == original.as_slice(),
+        "delivery bytes differ"
+    );
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -554,7 +577,10 @@ async fn original_http_rejection_is_delivered_and_archived_byte_for_byte() {
                         .get_tenant_content(tenant, &reference, MAX_PROXY_RESPONSE_BODY)
                         .await
                         .unwrap();
-                    assert_eq!(restored.as_ref(), original.as_slice());
+                    assert!(
+                        restored.as_ref() == original.as_slice(),
+                        "archive bytes differ"
+                    );
                     break;
                 }
             }
