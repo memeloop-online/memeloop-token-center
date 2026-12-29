@@ -1,5 +1,5 @@
 name: session-image-e2e
-run-name: "Isolated Codex thread · #1839 · 52541417126"
+run-name: "Isolated mixed Codex threads · #1839 · 52541417126"
 on:
   workflow_dispatch:
 permissions:
@@ -19,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 2607a239a8921a3e86aedc3d67cce3e1437aba89
+          ref: ${{ github.sha }}
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -29,8 +30,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
-          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD~2)" = "$SOURCE"
+          test "$(git rev-parse "$SOURCE^{tree}")" = "$TREE"
+          test "$(git diff --name-only "$SOURCE" HEAD)" = "$(printf '%s\n' .github/workflows/session-image-e2e.yml tests/ops/session-image-e2e/mixed.ts)"
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/git/commits/$MERGE_SHA" | jq -e '
             .verification.verified and .sha==env.MERGE_SHA and .tree.sha==env.TREE and
@@ -87,11 +90,6 @@ jobs:
           docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
-      - name: Start isolated synthetic mock
-        run: |
-          node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
-          for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
-          exit 1
       - name: Start isolated object store
         run: |
           export RUSTFS_ACCESS_KEY=rustfs-test-fixture RUSTFS_SECRET_KEY="$E2E_S3_PASSWORD"
@@ -116,21 +114,19 @@ jobs:
             --entrypoint /usr/local/bin/memeloop-token-center gcr.io/distroless/base-nossl-debian13:nonroot serve
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
           exit 1
-      - name: Reconcile Codex thread totals, paginated history and both conversations on the candidate
+      - name: Verify mixed streams, concurrent history, usage, contents and billing
         run: |
           set -euo pipefail
-          if ! node tests/ops/session-image-e2e/thread.ts >"$RUNNER_TEMP/thread.jsonl" 2>"$RUNNER_TEMP/failure"; then
-            grep -Eo '(thread|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true
-            exit 1
+          rc=0
+          node tests/ops/session-image-e2e/mixed.ts >"$RUNNER_TEMP/mixed.jsonl" 2>"$RUNNER_TEMP/failure" || rc=$?
+          jq -c 'select(.phase=="mixed_wave" or .phase=="mixed_session" or .phase=="mixed_failure" or .phase=="mixed_summary")' "$RUNNER_TEMP/mixed.jsonl"
+          if (( rc )); then
+            grep -Eo '(mixed|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true
+            exit "$rc"
           fi
-          jq -cs -e '
-            [.[]|select(.thread_verified==true)] as $result |
-            select(($result|length)==1 and $result[0].requests==2 and $result[0].total_tokens==6 and
-              $result[0].history_pages==2 and $result[0].both_dialogues_verified and $result[0].same_owner_other_key_empty and
-              ([.[]|select(.formal_content_exact==true and .phase=="published_archive_verified")]|length)==2) |
-            {turns:[.[]|select(.turn)|{turn,response_read_ms}],verified:($result[0]|
-              {thread_verified,requests,total_tokens,history_pages,both_dialogues_verified,same_owner_other_key_empty})}
-          ' "$RUNNER_TEMP/thread.jsonl"
+          jq -se '([.[]|select(.phase=="mixed_session" and .ok)]|length)==16 and
+            ([.[]|select(.phase=="published_archive_verified" and .formal_content_exact)]|length)==32 and
+            ([.[]|select(.phase=="mixed_summary" and .accepted and .debits==32 and .upstream==32)]|length)==1' "$RUNNER_TEMP/mixed.jsonl"
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'
