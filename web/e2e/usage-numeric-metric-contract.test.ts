@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 
 import { chromium } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
 import { fixtureOrigin } from './support/fixture-origin.js';
 
 const getOrigin = fixtureOrigin(['usage-analysis']);
+function openFixture(context: TestContext, executablePath: string) {
+  const launch = chromium.launch({ executablePath, headless: true });
+  context.after(() => launch.then(browser => browser.close(), () => {}));
+  return Promise.all([getOrigin(), launch]);
+}
+
 const viewportWidths = [320, 390, 768, 1024, 1440, 1920, 2560] as const;
 const displayValuesByLabel: Record<string, string> = {
   'Total tokens': '3.13T',
@@ -28,11 +34,10 @@ test('UsageAnalysis renders the omitted TPS card as a dash with a note, never a 
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the usage numeric metric CI gate');
     return context.skip('a local Chromium runtime is required for UsageAnalysis layout assertions');
   }
-  const origin = await getOrigin();
-  const browser = await chromium.launch({ executablePath, headless: true });
-  try {
+  await openFixture(context, executablePath).then(async ([origin, browser]) => {
     const page = await browser.newPage();
-    await page.clock.install({ time: new Date('2026-10-02T12:00:00Z') });
+    // Only the range anchor is fixed; layout and input use real browser frames.
+    await page.clock.setFixedTime(new Date('2026-10-02T12:00:00Z'));
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${origin}/e2e/fixtures/usage-analysis.html`);
     await page.locator('.usage-metrics').waitFor();
@@ -67,9 +72,7 @@ test('UsageAnalysis renders the omitted TPS card as a dash with a note, never a 
         assert.ok(layout.documentScrollWidth <= layout.documentClientWidth, `${theme} ${width}px UsageAnalysis page must not overflow`);
       }
     }
-  } finally {
-    await browser.close();
-  }
+  });
 });
 
 test('UsageAnalysis keeps every rendered NumericMetric exact value on one readable line', { timeout: 30_000 }, async (context) => {
@@ -78,9 +81,7 @@ test('UsageAnalysis keeps every rendered NumericMetric exact value on one readab
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the usage numeric metric CI gate');
     return context.skip('a local Chromium runtime is required for UsageAnalysis layout assertions');
   }
-  const origin = await getOrigin();
-  const browser = await chromium.launch({ executablePath, headless: true });
-  try {
+  await openFixture(context, executablePath).then(async ([origin, browser]) => {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${origin}/e2e/fixtures/usage-analysis.html`);
@@ -143,7 +144,5 @@ test('UsageAnalysis keeps every rendered NumericMetric exact value on one readab
         assert.ok(layout.documentScrollWidth <= layout.documentClientWidth, `${theme} ${width}px UsageAnalysis page must not overflow`);
       }
     }
-  } finally {
-    await browser.close();
-  }
+  });
 });
