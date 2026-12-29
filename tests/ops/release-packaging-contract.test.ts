@@ -138,13 +138,17 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.equal(jobs.changes?.['runs-on'], 'ubuntu-latest');
   assert.doesNotMatch(JSON.stringify(jobs.changes), /secrets\.|ci-storage\.sh/);
-  const downstreamChecks = ['api-contract', 'archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
+  const api = jobs['api-contract']!;
+  assert.equal(api['runs-on'], 'ubuntu-latest');
+  assert.doesNotMatch(JSON.stringify(api), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh/);
+  assert.equal(api.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
+  const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
+  const selector = jobs['rust-suite']!['runs-on']!;
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
   for (const key of downstreamChecks) {
-    const selector = jobs['api-contract']!['runs-on']!;
     assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
   }
-  const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs['api-contract']!['runs-on']!.slice(3, -2), {
+  const downstream = (value?: string, trigger = 'author') => runInNewContext(selector.slice(3, -2), {
     needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
   });
   assert.equal(downstream('true'), 'k3s-staging-runner');
@@ -496,7 +500,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   ]);
   assert.ok(restoreScript.trimEnd().endsWith('mv -T "$stage" "$GITHUB_WORKSPACE"'));
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
+  const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
