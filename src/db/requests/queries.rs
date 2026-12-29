@@ -1,6 +1,8 @@
 use super::super::effective_cost::effective_displayed_cost_micros;
 use super::super::*;
 mod egress;
+#[cfg(test)]
+mod first100;
 use crate::filter_ast::{
     TypedFilterAst, TypedFilterField, TypedFilterOperator, TypedFilterValue, filter_integer,
     filter_text, filter_uuid, search_contains,

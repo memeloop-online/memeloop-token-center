@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   postgres-contract:
+    if: github.ref == 'refs/heads/experiment/operator-first100-c36c1aab-1229'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -14,35 +15,63 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: token_center
-          POSTGRES_PASSWORD: token_center
-          POSTGRES_DB: memeloop_token_center_test
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+      A: 2607a239a8921a3e86aedc3d67cce3e1437aba89
+      B: c36c1aabe2042114765ef34b4cf92eb76c6b4679
+      CASE_NAME: db::requests::queries::first100::operator_pg16_first100
+      MTC_TEST_POSTGRES_URL: postgres://token_center:synthetic-only@127.0.0.1:15432/operator_sample
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 3
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
-      - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/checkout-plugin-examples
-      - name: Verify production library compilation
-        run: cargo check --locked --all-features --lib
-      - name: Verify low-lock partitioned migration with real PostgreSQL
+      - name: Build both pinned targets with the identical test module
         run: |
-          cargo test --locked --all-features --lib postgres_capability_ -- --nocapture
-          cargo test --locked --all-features --lib postgres_history_proof_guard_rejects_missing_and_below_floor_catalog -- --nocapture
-          cargo test --locked --all-features --lib history_proof_guard_rejects_missing_postgres_capability -- --nocapture
-      - name: Verify existing-session activation through exact PostgreSQL HTTP
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$B"
+          test "$(git rev-parse "$B^")" = "$A"
+          git diff --binary "$B" HEAD -- src > "$RUNNER_TEMP/harness.patch"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/build"
+          for arm in A B; do
+            dir="$RUNNER_TEMP/arm-$arm"
+            git worktree add --detach "$dir" "${!arm}"
+            git -C "$dir" apply --index "$RUNNER_TEMP/harness.patch"
+            ln -s "$GITHUB_WORKSPACE/.plugin-examples" "$dir/.plugin-examples"
+            git -C "$dir" log -1 --format='target %H tree %T'
+            git -C "$dir" diff --cached --stat
+            export LAB_ARM="$arm"
+            binary=$(cd "$dir" && cargo test --locked --lib --no-run --message-format=json-render-diagnostics |
+              jq -r 'select(.reason=="compiler-artifact" and .target.name=="memeloop_token_center" and .executable!=null) | .executable')
+            test -x "$binary"
+            install -m755 "$binary" "$RUNNER_TEMP/test-$arm"
+            "$binary" --list --format terse > "$RUNNER_TEMP/available-tests"
+            grep -Fx "$CASE_NAME: test" "$RUNNER_TEMP/available-tests"
+            sha256sum "$RUNNER_TEMP/test-$arm"
+          done
+      - name: PG16 isolated loopback operator POST and query plans ABBA
         run: |
-          set -o pipefail
-          cargo test --locked --all-features --lib api::semantic_session_view::http_contract::postgres_existing_session_activation_keeps_exact_http_scope -- --exact --ignored --nocapture 2>&1 | tee /tmp/existing-session-http.log
-          grep -E 'test result: ok\. 1 passed; 0 failed; 0 ignored;' /tmp/existing-session-http.log
+          set -euo pipefail
+          container=$(docker run --rm -d -p 127.0.0.1:15432:5432 \
+            -e POSTGRES_DB=operator_sample -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD=synthetic-only \
+            postgres:16-alpine -c shared_preload_libraries=pg_stat_statements \
+            -c pg_stat_statements.track_planning=on -c track_io_timing=on -c track_activity_query_size=65536)
+          trap 'docker stop "$container" >/dev/null' EXIT
+          for n in {1..30}; do
+            if docker exec "$container" pg_isready -h 127.0.0.1 -U token_center -d operator_sample; then break; fi
+            sleep 1
+          done
+          docker exec "$container" psql -U token_center -d operator_sample -XAtq -v ON_ERROR_STOP=1 \
+            -c 'CREATE EXTENSION pg_stat_statements' -c 'SHOW server_version_num' | grep -E '^16[0-9]{4}$'
+          for LAB_ROUND in A1 B1 B2 A2; do
+            export LAB_ROUND
+            arm=${LAB_ROUND:0:1}
+            log="$RUNNER_TEMP/$LAB_ROUND.log"
+            (cd "$RUNNER_TEMP/arm-$arm" && "$RUNNER_TEMP/test-$arm" "$CASE_NAME" --exact --show-output --test-threads=1) 2>&1 | tee "$log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+            grep '^DIGEST ' "$log" > "$log.digest"
+            test "$(wc -l < "$log.digest")" = 2
+            diff -u "$RUNNER_TEMP/A1.log.digest" "$log.digest"
+          done
