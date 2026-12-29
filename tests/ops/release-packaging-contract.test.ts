@@ -44,7 +44,7 @@ test('npm readers have no setup-node upload and only trusted packaging saves dow
   assert.deepEqual(writers, ['ci/packaging']);
 });
 
-test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
+test('ARC readers restore only the sparse index and the sole writer refreshes the locked registry', () => {
   const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
@@ -56,13 +56,14 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.doesNotMatch(JSON.stringify(steps), /arc-target-|target\/debug/);
   assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
   assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
+  assert.equal(registry?.if, "runner.environment == 'self-hosted' && steps.arc.outputs.writer == 'true'");
   assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
   assert.equal(steps.filter(step => step.with?.path === registry?.with?.path).length, 1);
   assert.equal(index?.id, 'index');
   assert.equal(index?.uses, registry?.uses);
-  assert.equal(index?.if, "runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')");
+  assert.equal(index?.if, "runner.environment == 'self-hosted'");
   assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
   assert.deepEqual(registry?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
   assert.deepEqual(index?.with, {
@@ -701,6 +702,10 @@ test('release contains only runtime images and no retired migration delivery sur
   const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
   assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ env.MTC_RELEASE_GATEWAY_BINARY }}');
+  assert.equal(cucumber?.if, undefined);
+  const previews = browserSteps.filter((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.path === 'web/dist/');
+  assert.deepEqual(previews.map((step) => step.if), ["github.event_name == 'workflow_dispatch'"]);
+  assert.equal(previews[0]?.with?.name, 'browser-app-${{ github.sha }}');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
   assert.ok(!workflow.includes('Dockerfile.importer'));
   assert.ok(!workflow.includes('memeloop-token-center-importer'));
