@@ -779,6 +779,17 @@ impl Database {
         request_archive_refs_from_row(row)
     }
 
+    // Only supplement the exact, bound identity. Constant day limits prune
+    // unrelated partitions even in a generic plan without a new SQL string per
+    // request. Clip the two partial days at the edges of the i64 time domain.
+    pub(in crate::db) fn native_day_guard(at: i64) -> String {
+        const DAY_MS: i64 = 86_400_000;
+        let offset = at.rem_euclid(DAY_MS);
+        let first = at.saturating_sub(offset);
+        let last = at.saturating_add(DAY_MS - 1 - offset);
+        format!(" AND r.created_at >= {first} AND r.created_at <= {last}")
+    }
+
     async fn history_native_row(
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
@@ -788,7 +799,7 @@ impl Database {
         sql.push_str(" AND r.tenant_id = $4");
         let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
         if postgres {
-            sql.push_str(&native_day_guard(identity.created_at));
+            sql.push_str(&Self::native_day_guard(identity.created_at));
         }
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .persistent(postgres)
@@ -1336,17 +1347,6 @@ fn build_request_list_query_for_history(
     build_request_list_query_with_partition(scope, filter, identity, false)
 }
 
-// Only supplement the exact, bound identity. Constant day limits prune
-// unrelated partitions even in a generic plan without a new SQL string per
-// request. Clip the two partial days at the edges of the i64 time domain.
-fn native_day_guard(at: i64) -> String {
-    const DAY_MS: i64 = 86_400_000;
-    let offset = at.rem_euclid(DAY_MS);
-    let first = at.saturating_sub(offset);
-    let last = at.saturating_add(DAY_MS - 1 - offset);
-    format!(" AND r.created_at >= {first} AND r.created_at <= {last}")
-}
-
 fn build_request_list_query_with_partition(
     scope: RequestListScope<'_>,
     filter: &RequestListFilter,
@@ -1394,7 +1394,7 @@ fn build_request_list_query_with_partition(
     if prune_postgres
         && let Some(identity) = identity.filter(|identity| identity.source == "native")
     {
-        query.push(&native_day_guard(identity.created_at));
+        query.push(&Database::native_day_guard(identity.created_at));
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
@@ -2479,7 +2479,7 @@ fn point_request_event_sql(
         Some(at) => request_events_projection_sql(
             events,
             "",
-            &format!("AND r.created_at = ${time_parameter}{}", if postgres { native_day_guard(at) } else { String::new() }),
+            &format!("AND r.created_at = ${time_parameter}{}", if postgres { Database::native_day_guard(at) } else { String::new() }),
             "e.protocol = 'generation' AND ",
             "CAST(CASE WHEN r.protocol = e.protocol AND tenant.id IS NOT NULL AND key_record.id IS NOT NULL
                   THEN 1 ELSE 0 END AS BIGINT) AS scoped_native_parent,",
@@ -3467,9 +3467,12 @@ mod history_point_contract_tests {
         assert!(last.binds.contains(&RequestListBind::I64(86_399_999)));
         assert_ne!(pg.statement, query_at(86_400_000).statement);
         assert_ne!(pg.statement, query_at(-1).statement);
-        assert_eq!(native_day_guard(-1), native_day_guard(-86_400_000));
-        assert!(native_day_guard(i64::MIN).contains(&i64::MIN.to_string()));
-        assert!(native_day_guard(i64::MAX).contains(&i64::MAX.to_string()));
+        assert_eq!(
+            Database::native_day_guard(-1),
+            Database::native_day_guard(-86_400_000)
+        );
+        assert!(Database::native_day_guard(i64::MIN).contains(&i64::MIN.to_string()));
+        assert!(Database::native_day_guard(i64::MAX).contains(&i64::MAX.to_string()));
         for point in [&pg, &query] {
             let before_page = point.statement.split("OFFSET 0) r").next().unwrap();
             for predicate in [

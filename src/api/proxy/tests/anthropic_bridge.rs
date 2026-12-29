@@ -1,12 +1,13 @@
 use super::*;
 
 async fn fixture(label: &str, upstream: &MockServer) -> CodexRouteFixture {
-    response_usage_fixture_with_uri_contract_driver_model_and_credential(
+    let driver = "fixture-messages";
+    let mut fixture = response_usage_fixture_with_uri_contract_driver_model_and_credential(
         label,
         upstream.uri(),
         0,
         None,
-        crate::oauth::claude::PROVIDER_DRIVER,
+        driver,
         "claude-sonnet-route",
         UpstreamCredential::OAuth {
             access_token: "claude-oauth-access-token".to_owned(),
@@ -19,7 +20,13 @@ async fn fixture(label: &str, upstream: &MockServer) -> CodexRouteFixture {
             proxy_network_scope: None,
         },
     )
-    .await
+    .await;
+    fixture
+        .state
+        .providers
+        .extend([crate::provider::ProviderCatalog::messages_fixture(driver)])
+        .unwrap();
+    fixture
 }
 
 #[tokio::test]
@@ -61,13 +68,7 @@ async fn contributed_provider_responses_use_declared_messages_headers() {
         },
     )
     .await;
-    let mut provider = fixture
-        .state
-        .providers
-        .get(crate::oauth::claude::PROVIDER_DRIVER)
-        .unwrap()
-        .clone();
-    provider.id = driver.into();
+    let mut provider = crate::provider::ProviderCatalog::messages_fixture(driver);
     provider.oauth_adapter = None;
     provider.request_compatibility.anthropic_messages_headers =
         crate::provider::FixedProtocolHeaders {
@@ -103,7 +104,7 @@ async fn responses_route_dispatches_anthropic_messages_and_restores_buffered_con
         .and(header_matcher("anthropic-version", "2023-06-01"))
         .and(header_matcher(
             "anthropic-beta",
-            crate::oauth::claude::OAUTH_BETA_HEADER,
+            "oauth-2025-04-20",
         ))
         .and(header_matcher(
             "authorization",

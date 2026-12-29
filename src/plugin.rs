@@ -221,6 +221,105 @@ pub enum PostAuthInput {
 pub struct WireShimContribution {
     pub drivers: Vec<String>,
     pub protocols: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_headers: Option<ClientHeaders>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientHeaders {
+    pub session_id: String,
+    pub forward: Vec<String>,
+}
+
+impl ClientHeaders {
+    const SLOTS: [&str; 4] = [
+        "-session-id",
+        "-agent-id",
+        "-parent-agent-id",
+        "-client-extension",
+    ];
+
+    pub(crate) fn reserved(name: &str) -> bool {
+        name.starts_with("x-")
+            && (Self::SLOTS.iter().any(|suffix| name.ends_with(suffix))
+                || name
+                    .split('-')
+                    .any(|part| matches!(part, "telemetry" | "analytics")))
+    }
+
+    pub(crate) fn owns_namespace(&self, name: &str) -> bool {
+        self.session_id
+            .strip_suffix("session-id")
+            .is_some_and(|prefix| name.starts_with(prefix))
+    }
+
+    fn valid(&self) -> bool {
+        let Some(prefix) = self.session_id.strip_suffix("-session-id") else {
+            return false;
+        };
+        let Some(namespace) = prefix.strip_prefix("x-") else {
+            return false;
+        };
+        namespace.contains('-')
+            && namespace.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    && !matches!(
+                        part,
+                        "mtc"
+                            | "auth"
+                            | "authorization"
+                            | "api"
+                            | "key"
+                            | "cookie"
+                            | "password"
+                            | "token"
+                            | "secret"
+                            | "credential"
+                            | "proxy"
+                            | "forwarded"
+                            | "bearer"
+                            | "telemetry"
+                            | "analytics"
+                    )
+            })
+            && self.forward.contains(&self.session_id)
+            && self.forward.len() <= Self::SLOTS.len()
+            && self.forward.iter().collect::<BTreeSet<_>>().len() == self.forward.len()
+            && self.forward.iter().all(|name| {
+                name.len() <= 96
+                    && name
+                        .strip_prefix(prefix)
+                        .is_some_and(|suffix| Self::SLOTS.contains(&suffix))
+            })
+    }
+
+    pub(crate) fn single<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?.trim();
+        (values.next().is_none()
+            && !value.is_empty()
+            && value.len() <= 256
+            && !value.contains(',')
+            && !value.chars().any(char::is_control))
+        .then_some(value)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        mut request: reqwest::RequestBuilder,
+        inbound: &axum::http::HeaderMap,
+    ) -> reqwest::RequestBuilder {
+        for name in &self.forward {
+            if let Some(value) = Self::single(inbound, name) {
+                request = request.header(name.as_str(), value);
+            }
+        }
+        request
+    }
 }
 
 pub(crate) struct WireShimOutcome {
@@ -2684,6 +2783,15 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
             || wire_shim.drivers.is_empty()
             || wire_shim.drivers.len() > 32
             || wire_shim.protocols.is_empty()
+            || wire_shim.client_headers.as_ref().is_some_and(|headers| {
+                !headers.valid()
+                    || wire_shim.protocols != ["anthropic"]
+                    || wire_shim.drivers.len() != 1
+                    || !manifest.contributions.providers.iter().any(|provider| {
+                        provider.id == wire_shim.drivers[0]
+                            && provider.protocols.iter().any(|p| p == "anthropic")
+                    })
+            })
             || wire_shim
                 .drivers
                 .iter()
@@ -3463,6 +3571,15 @@ fn validate_provider_contribution(
     }
     if let Some(adapter) = &provider.oauth_adapter {
         crate::oauth::authorization_code::validate_contribution(adapter)?;
+        if adapter.authorization_code.as_ref().is_some_and(|code| {
+            code.legacy_credentials
+                .iter()
+                .any(|old| old.provider_driver != provider.id)
+        }) {
+            return Err(AppError::BadRequest(
+                "Legacy credentials must belong to the declaring provider".into(),
+            ));
+        }
         if adapter.api_version != "oauth-adapter-v1"
             || !matches!(
                 adapter.flow_kind,
@@ -3886,6 +4003,57 @@ mod tests {
     }
 
     #[test]
+    fn client_headers_keep_the_shared_manifest_browser_safe_and_provider_scoped() {
+        let original = include_bytes!("../tests/fixtures/claude-wire-subscription-1.1.0.json");
+        parse_plugin_manifest(original)
+            .expect("existing packages still load without client headers");
+        let mut manifest: Value = serde_json::from_slice(original).unwrap();
+        let shim = &mut manifest["contributions"]["wire_shim"];
+        shim["drivers"] = serde_json::json!(["claude-code-subscription"]);
+        shim["client_headers"] = serde_json::json!({
+            "session_id":"x-example-code-v2-session-id",
+            "forward":["x-example-code-v2-session-id","x-example-code-v2-agent-id"]
+        });
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json")).unwrap();
+        let compiled = crate::schema::compile(&schema).unwrap();
+        compiled.validate(&manifest).unwrap();
+        parse_plugin_manifest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        for namespace in [
+            "example",
+            "example--code",
+            "example-code-",
+            "Example-code",
+            "example-*",
+        ] {
+            let mut changed = manifest.clone();
+            let policy = &mut changed["contributions"]["wire_shim"]["client_headers"];
+            policy["session_id"] = Value::String(format!("x-{namespace}-session-id"));
+            assert!(compiled.validate(&changed).is_err());
+            let mut changed = manifest.clone();
+            changed["contributions"]["wire_shim"]["client_headers"]["forward"][1] =
+                Value::String(format!("x-{namespace}-agent-id"));
+            assert!(compiled.validate(&changed).is_err());
+        }
+        // These are syntactically valid. Only the exact business contract
+        // can reject a foreign namespace or a sensitive session source.
+        for (session, agent) in [
+            ("x-example-code-v2-session-id", "x-other-code-agent-id"),
+            (
+                "x-example-telemetry-session-id",
+                "x-example-telemetry-agent-id",
+            ),
+            ("x-example-auth-session-id", "x-example-auth-agent-id"),
+        ] {
+            let mut changed = manifest.clone();
+            changed["contributions"]["wire_shim"]["client_headers"] =
+                serde_json::json!({"session_id":session,"forward":[session,agent]});
+            compiled.validate(&changed).unwrap();
+            assert!(parse_plugin_manifest(&serde_json::to_vec(&changed).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "GHA supplies the signed public WASM with the exact 1.1.0 release hash"]
     fn privacy_wire_shim_release_component_subscription_package_validation() {
         use sha2::{Digest, Sha256};
@@ -3919,9 +4087,97 @@ mod tests {
     #[tokio::test]
     #[ignore = "CI builds the pinned claude-code-wire v1.0.1 component"]
     async fn privacy_wire_shim_release_component() {
-        let fixture = std::path::PathBuf::from(
-            std::env::var("MTC_CLAUDE_WIRE_FIXTURE").expect("CI fixture directory"),
+        check_privacy_component("MTC_CLAUDE_WIRE_FIXTURE", "1.0.1").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "GHA supplies the exact external Claude provider package"]
+    async fn claude_external_provider_package() {
+        use crate::oauth::authorization_code::{adopt_legacy, supports_reauthorization};
+        use crate::provider::{ProviderCatalog, UpstreamCredential};
+        let runtime = check_privacy_component("MTC_CLAUDE_PACKAGE", "1.2.0").await;
+        let mut catalog = ProviderCatalog::builtins();
+        let driver = "anthropic-claude";
+        assert!(!catalog.contains(driver));
+        catalog.extend(runtime.provider_types()).unwrap();
+        assert!(catalog.supports_responses_via_anthropic_messages_v1(driver));
+        assert!(catalog.supports_codex_multi_agent_v2(driver, &serde_json::json!({})));
+        let lifecycle = "anthropic_claude_manual_pkce";
+        // A directory fixture is not a verified inventory and cannot claim accounts.
+        assert!(catalog.legacy_adapter(driver, lifecycle).is_none());
+        assert!(catalog.client_headers(driver).is_none());
+        let mut manifest = runtime.manifests().remove(0);
+        for invalid in [
+            "authorization",
+            "x-api-key",
+            "x-claude-code-telemetry-event",
+            "x-claude-code-analytics-session-id",
+            "x-other-client-agent-id",
+            "x-claude-code-*",
+            "x-claude-code-session-id",
+        ] {
+            let mut changed = manifest.clone();
+            changed
+                .contributions
+                .wire_shim
+                .as_mut()
+                .unwrap()
+                .client_headers
+                .as_mut()
+                .unwrap()
+                .forward[1] = invalid.into();
+            assert!(validate_manifest(&changed).is_err(), "accepted {invalid}");
+        }
+        manifest.contributions.wire_shim.as_mut().unwrap().drivers = vec!["http-json".into()];
+        assert!(validate_manifest(&manifest).is_err());
+        let provider = catalog.get(driver).unwrap();
+        let adapter = provider.oauth_adapter.as_ref().unwrap();
+        let url = "https://platform.claude.com/v1/oauth/token";
+        assert_eq!(adapter.refresh_url, url);
+        let id = Uuid::now_v7();
+        let credential = UpstreamCredential::OAuth {
+            access_token: "fixture".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(i64::MAX),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            proxy_url: None,
+            proxy_network_scope: None,
+            adapter_state: Some(
+                serde_json::json!({"schema":"anthropic-claude-oauth-v1","account_id":id}),
+            ),
+        };
+        let adopted = adopt_legacy(&credential, adapter, driver, lifecycle, url).unwrap();
+        assert!(supports_reauthorization(&adopted));
+        assert_eq!(
+            adopted.adapter_state().unwrap()["authorization_code"]["provider_identity"]["id"],
+            id.to_string()
         );
+        assert!(adopt_legacy(&credential, adapter, "other", lifecycle, url).is_err());
+        assert!(adopt_legacy(&credential, adapter, driver, "other", url).is_err());
+        assert!(
+            adopt_legacy(
+                &credential,
+                adapter,
+                driver,
+                lifecycle,
+                "https://other.example/token"
+            )
+            .is_err()
+        );
+        let mut changed = adapter.clone();
+        changed.authorization_code.as_mut().unwrap().revocation_url =
+            Some("https://other.example/revoke".into());
+        assert!(adopt_legacy(&credential, &changed, driver, lifecycle, url).is_err());
+        changed = adapter.clone();
+        changed.authorization_code.as_mut().unwrap().include_state = false;
+        assert!(adopt_legacy(&adopted, &changed, driver, lifecycle, url).is_err());
+    }
+
+    async fn check_privacy_component(variable: &str, version: &str) -> PluginRuntime {
+        let fixture =
+            std::path::PathBuf::from(std::env::var(variable).expect("CI fixture directory"));
+        super::validate_plugin_package(&fixture).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("plugins");
         let package = root.join("claude-code-wire");
@@ -3934,8 +4190,8 @@ mod tests {
         ))
         .await
         .unwrap();
-        let runtime = PluginRuntime::load(root.to_str(), database).unwrap();
-        assert_eq!(runtime.manifests()[0].version, "1.0.1");
+        let runtime = PluginRuntime::load(root.to_str(), database.clone()).unwrap();
+        assert_eq!(runtime.manifests()[0].version, version);
         assert_eq!(runtime.manifests()[0].wit_version, "0.3.0");
         let context = types::RequestContext {
             tenant_id: Uuid::nil().to_string(),
@@ -4005,6 +4261,84 @@ mod tests {
                 )
                 .unwrap()
                 .is_none()
+        );
+        #[cfg(feature = "experimental-plugin-revisions")]
+        if variable == "MTC_CLAUDE_PACKAGE" {
+            let mut catalog = crate::provider::ProviderCatalog::builtins();
+            catalog.extend(runtime.provider_types()).unwrap();
+            assert!(
+                catalog
+                    .extend_verified_provider_contracts(&runtime)
+                    .is_err()
+            );
+            // Simulate the verified loader's receipt, not a release signature.
+            std::fs::write(package.join(".mtc-oci-install.json"),serde_json::to_vec(&serde_json::json!({
+                "format_version":1,"source":"ghcr.io/example/claude-code-wire",
+                "digest":format!("sha256:{}", "a".repeat(64)),"signature_policy":"cosign-public-key"
+            })).unwrap()).unwrap();
+            let verified = PluginRuntime::load(root.to_str(), database.clone()).unwrap();
+            catalog
+                .extend_verified_provider_contracts(&verified)
+                .unwrap();
+            check_client_headers(&catalog);
+            database.migrate().await.unwrap();
+            crate::oauth::authorization_code::contract_tests::exercise(&database, &catalog).await;
+        }
+        runtime
+    }
+    #[cfg(feature = "experimental-plugin-revisions")]
+    fn check_client_headers(catalog: &crate::provider::ProviderCatalog) {
+        let policy = catalog.client_headers("anthropic-claude").unwrap();
+        assert!(policy.owns_namespace("x-claude-code-future"));
+        assert!(!policy.owns_namespace("x-other-client-extension"));
+        assert!(catalog.client_headers("http-json").is_none());
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("x-claude-code-session-id", "session"),
+            ("x-claude-code-agent-id", "agent"),
+            ("x-claude-code-parent-agent-id", "parent"),
+            ("x-claude-code-client-extension", "extension"),
+            ("x-claude-code-telemetry-event", "private"),
+            ("x-claude-code-analytics-session", "private"),
+            ("x-claude-code-future", "private"),
+            ("authorization", "private"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        assert!(
+            crate::provider::ProviderCatalog::builtins()
+                .client_session("openai", &headers)
+                .is_none()
+        );
+        for protocol in ["openai", "anthropic"] {
+            assert_eq!(catalog.client_session(protocol, &headers), Some("session"));
+        }
+        assert!(catalog.client_session("generation", &headers).is_none());
+        let apply = |headers: &axum::http::HeaderMap| {
+            policy
+                .apply(
+                    reqwest::Client::new().post("http://localhost/messages"),
+                    headers,
+                )
+                .build()
+                .unwrap()
+        };
+        let request = apply(&headers);
+        assert_eq!(request.headers().len(), 4);
+        for name in [
+            "x-claude-code-session-id",
+            "x-claude-code-agent-id",
+            "x-claude-code-parent-agent-id",
+            "x-claude-code-client-extension",
+        ] {
+            assert_eq!(request.headers()[name], headers[name]);
+        }
+        headers.append("x-claude-code-session-id", "conflict".parse().unwrap());
+        assert!(catalog.client_session("openai", &headers).is_none());
+        assert!(
+            !apply(&headers)
+                .headers()
+                .contains_key("x-claude-code-session-id")
         );
     }
     #[test]
