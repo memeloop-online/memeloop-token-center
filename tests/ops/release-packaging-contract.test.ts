@@ -317,15 +317,23 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   });
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
-  const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
+  const steps = suite.steps!;
+  const storage = steps.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
   assert.equal(storage.length, 2);
   for (const step of storage) {
     assert.equal(step.if, "matrix.name == 'cucumber'");
     assert.match(step.run!, /\/opt\/gha-fixtures\//);
     assert.match(step.run!, /sha256sum --check --strict/);
   }
-  const run = suite.steps!.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
-  assert.match(run, /cargo test --locked --all-features --test archive_s3/);
+  const command = 'cargo test --locked --all-features --test archive_s3';
+  const runs = steps.map(step => step.run).join('\n');
+  assert.equal(occurrences(runs, command), 1);
+  inOrder(runs, ['MTC_TEST_S3_ENDPOINT=', `${command} -- --test-threads=1`,
+    'MTC_RUSTFS_TEST_ENDPOINT=', 'cargo test --locked --all-features --test cucumber']);
+  const archive = steps.find(step => step.run?.includes(command))!;
+  assert.equal(archive.if, "matrix.name == 'cucumber'");
+  assert.equal(archive['continue-on-error'], undefined);
+  const run = steps.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
   assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
   assert.match(run, /cargo nextest run --locked --all-targets --all-features .* -E "\$filter"/);
