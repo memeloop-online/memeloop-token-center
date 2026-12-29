@@ -10,7 +10,29 @@ mod recovery_object_proxy {
             if enabled {
                 faults.put_prefixes.insert(prefix.to_owned());
             } else {
-                faults.put_prefixes.remove(prefix);
+                // Arm observation atomically with lifting the fault. A PUT may
+                // complete before the customer request list returns the ID.
+                assert!(faults.put_prefixes.remove(prefix));
+                let (observed, _) = tokio::sync::watch::channel(HashSet::new());
+                faults.observed_puts = Some((prefix.to_owned(), observed));
+            }
+        }
+        pub(crate) async fn wait_for_raw_puts(&self, id: uuid::Uuid) {
+            let observed = self
+                .state
+                .faults
+                .lock()
+                .unwrap()
+                .observed_puts
+                .as_ref()
+                .map(|(_, paths)| paths.subscribe());
+            if let Some(mut paths) = observed {
+                let request = format!("{id}/request.json");
+                let response = format!("{id}/response.json");
+                paths
+                    .wait_for(|seen| seen.contains(&request) && seen.contains(&response))
+                    .await
+                    .expect("raw publication observer closed");
             }
         }
         pub(crate) fn fail_put_scope(&self, prefix: &str, suffix: &str, enabled: bool) {

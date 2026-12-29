@@ -306,6 +306,13 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     let mut completed_reads = 0;
     let mut pending = request_ids.to_vec();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
+        // During fault recovery a detail probe itself reads both object roots.
+        // Observe their PUTs within the same deadline before checking the API.
+        if let Some(recovery) = &world.recovery {
+            for &id in request_ids {
+                recovery.proxy.wait_for_raw_puts(id).await;
+            }
+        }
         let mut delay = Duration::from_millis(10);
         while !pending.is_empty() {
             let mut remaining = Vec::new();
