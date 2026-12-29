@@ -1,11 +1,11 @@
 //! Supplier quota quota_window; mutations live in the explicit durable reset workflow.
 mod amount_windows;
 mod antigravity;
-mod cursor;
 mod kimi;
 mod normalize;
 pub(crate) mod oauth_recovery;
 pub(crate) mod observations;
+mod period_usage;
 mod proxy;
 #[cfg(test)]
 mod r2_tests;
@@ -407,19 +407,25 @@ pub(crate) struct QuotaCapabilities {
 
 impl QuotaCapabilities {
     pub(crate) fn for_provider(provider: &str) -> Self {
+        Self::for_reader(provider, false)
+    }
+
+    pub(crate) fn for_reader(provider: &str, period_reader: bool) -> Self {
         Self {
-            read: matches!(
-                provider,
-                "openai-codex" | "kimi-oauth" | "google-antigravity" | "cursor"
-            ),
-            plan: matches!(provider, "openai-codex" | "cursor"),
+            read: period_reader
+                || matches!(
+                    provider,
+                    "openai-codex" | "kimi-oauth" | "google-antigravity"
+                ),
+            plan: period_reader || provider == "openai-codex",
             workspace: false,
             window_amounts: provider == "kimi-oauth",
             window_amount_unit: false,
-            window_percent: matches!(
-                provider,
-                "openai-codex" | "kimi-oauth" | "google-antigravity" | "cursor"
-            ),
+            window_percent: period_reader
+                || matches!(
+                    provider,
+                    "openai-codex" | "kimi-oauth" | "google-antigravity"
+                ),
             reset_credit_expiry: provider == "openai-codex",
             subscription_expiry: false,
             supplier_read_only: true,
@@ -699,8 +705,17 @@ impl QuotaCache {
         policy: CacheReadPolicy,
         trigger: QuotaReadTrigger,
     ) -> QuotaSnapshot {
-        let empty = |error| QuotaSnapshot::empty(account, tenant, error);
-        if !QuotaCapabilities::for_provider(&account.driver).read {
+        let period_reader = state.providers.has_connect_reader(&account.driver);
+        let empty = |error| {
+            let mut snapshot = QuotaSnapshot::empty(account, tenant, error);
+            if period_reader {
+                snapshot.capabilities = QuotaCapabilities::for_reader(&account.driver, true);
+                snapshot.status = "error";
+                snapshot.reset_capability.evidence = "server_driver_contract";
+            }
+            snapshot
+        };
+        if !QuotaCapabilities::for_reader(&account.driver, period_reader).read {
             return empty(None);
         }
         // Tenant is the authorized endpoint's canonical external ID. Include it
@@ -800,7 +815,9 @@ impl QuotaCache {
                 "kimi-oauth" => {
                     kimi::read(state, account, credential, empty(None), trigger, &session).await
                 }
-                "cursor" => cursor::read(state, account, credential, empty(None), trigger).await,
+                _ if period_reader => {
+                    period_usage::read(state, account, credential, empty(None), trigger).await
+                }
                 _ => read_codex(state, account, credential, empty(None), trigger, &session).await,
             }
         })

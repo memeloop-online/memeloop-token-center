@@ -984,7 +984,7 @@ export interface ProviderType {
   credential_schema: Record<string, unknown>;
   oauth_adapter?: {
     api_version: 'oauth-adapter-v1';
-    flow_kind: 'cursor_pkce' | 'openai_device' | 'github_device_copilot' | 'kimi_device' | 'authorization_code_pkce';
+    flow_kind: 'polling_pkce' | 'openai_device' | 'github_device_copilot' | 'kimi_device' | 'authorization_code_pkce';
     login_url: string;
     poll_url: string;
     refresh_url: string;

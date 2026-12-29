@@ -49,6 +49,7 @@ type UpstreamConnectionProps = {
   embedded?: boolean;
   readOnOpen?: boolean;
   blockOwnerOnRead?: boolean;
+  pollingProxy?: boolean;
 };
 
 function EndpointSummary({ account, embedded = false }: { account: UpstreamAccount; embedded?: boolean }) {
@@ -79,7 +80,7 @@ export function UpstreamConnection(props: UpstreamConnectionProps) {
   return <LegacyUpstreamConnection {...props} />;
 }
 
-function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged, onEditingChange, onSaved, embedded = false, readOnOpen = false }: UpstreamConnectionProps) {
+function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged, onEditingChange, onSaved, embedded = false, readOnOpen = false, pollingProxy = false }: UpstreamConnectionProps) {
   const { t, locale } = useI18n();
   const copy = providerConnectionCopy(locale);
   const [editing, setEditing] = useState(false);
@@ -126,7 +127,7 @@ function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged,
     return () => onEditingChange?.(false);
   }, [editing, onEditingChange]);
   const codex = account.driver === 'openai-codex' && account.auth_kind === 'oauth';
-  const strictOAuthProxy = codex || (account.auth_kind === 'oauth' && ['cursor', 'github-copilot'].includes(account.driver));
+  const strictOAuthProxy = codex || (account.auth_kind === 'oauth' && (pollingProxy || account.driver === 'github-copilot'));
   const proxyHint = strictOAuthProxy ? t('connection.proxyInvalid') : t('connection.genericProxyHint');
   const canEditProxy = account.can_update_transport_proxy === true;
   const proxyState = account.has_proxy === undefined ? 'connection.proxyUnknown' : account.has_proxy ? account.proxy_scheme ? 'connection.proxyConfigured' : 'connection.proxyNeedsUpdate' : 'connection.proxyMissing';

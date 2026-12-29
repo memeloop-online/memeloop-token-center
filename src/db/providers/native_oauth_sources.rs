@@ -3,7 +3,7 @@ use super::accounts::{upstream_account_view_with_transport, validate_upstream_ac
 use super::native_oauth_imports::lock_native_oauth_import_tenant;
 
 #[derive(Clone)]
-pub struct NativeCursorImportInput {
+pub struct PollingImportInput {
     pub tenant_external_id: String,
     pub source_identity_hash: String,
     pub provider_subject_hash: String,
@@ -17,7 +17,7 @@ pub struct NativeCursorImportInput {
     pub credential: UpstreamCredential,
 }
 
-pub struct NativeCursorImportResult {
+pub struct PollingImportResult {
     pub account: UpstreamAccountView,
     pub disposition: &'static str,
 }
@@ -25,25 +25,43 @@ pub struct NativeCursorImportResult {
 impl Database {
     /// Import only provider-native OAuth material. A replay never overwrites a
     /// newer generation installed by the managed refresh owner.
-    pub async fn import_native_cursor_source(
+    #[cfg(test)]
+    async fn import_native_cursor_source(
         &self,
-        input: NativeCursorImportInput,
+        input: PollingImportInput,
         key_material: &[u8],
-    ) -> Result<NativeCursorImportResult, AppError> {
+    ) -> Result<PollingImportResult, AppError> {
+        self.import_polling_source(input, &crate::oauth::PollingSource::fixture(), key_material)
+            .await
+    }
+
+    pub(crate) async fn import_polling_source(
+        &self,
+        input: PollingImportInput,
+        source: &crate::oauth::PollingSource,
+        key_material: &[u8],
+    ) -> Result<PollingImportResult, AppError> {
         validate_upstream_account_name(&input.account_name)?;
         input.credential.validate(i64::MIN)?;
-        let subject = crate::oauth::cursor_account_id(&input.credential)?;
+        let subject = crate::oauth::polling_account_id(&input.credential)?;
+        let driver = source.driver.as_str();
+        let lifecycle = if driver == crate::oauth::LEGACY_READ_DRIVER {
+            driver
+        } else {
+            "provider_adapter"
+        };
         let now = unix_millis();
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id =
             crate::db::tenants::resolve_tenant_id(&mut tx, &input.tenant_external_id, now, true)
                 .await?;
         lock_native_oauth_import_tenant(self.backend, &mut tx, &tenant_id).await?;
-        let existing = cursor_source_row(
+        let existing = polling_source_row(
             self.backend,
             &mut tx,
             &tenant_id,
             &input.source_identity_hash,
+            driver,
         )
         .await?;
         let (account_id, disposition) = if let Some(row) = existing {
@@ -51,22 +69,32 @@ impl Database {
             let generation: i64 = row.try_get("credential_generation")?;
             let updated_at: i64 = row.try_get("updated_at")?;
             let document: String = row.try_get("import_source_document_sha256")?;
-            if row.try_get::<String, _>("driver")? != "cursor"
+            let config: serde_json::Value =
+                serde_json::from_str(&row.try_get::<String, _>("config_json")?).map_err(|_| {
+                    AppError::Conflict("invalid polling account configuration".into())
+                })?;
+            source.validate_existing(&config)?;
+            if row.try_get::<String, _>("driver")? != driver
                 || row.try_get::<String, _>("auth_kind")? != "oauth"
-                || row.try_get::<Option<String>, _>("oauth_driver")?.as_deref() != Some("cursor")
+                || row.try_get::<Option<String>, _>("oauth_driver")?.as_deref() != Some(lifecycle)
+                || row
+                    .try_get::<Option<String>, _>("oauth_refresh_url")?
+                    .as_deref()
+                    != Some(source.refresh_url.as_str())
+                || config.get("base_url") != source.mapping.config.get("base_url")
                 || row.try_get::<String, _>("provider_subject_hash")? != input.provider_subject_hash
             {
                 return Err(AppError::Conflict(
-                    "native Cursor source identity changed".into(),
+                    "polling OAuth source identity changed".into(),
                 ));
             }
             let current = open_credential(
                 &row.try_get::<String, _>("credential_ciphertext")?,
                 key_material,
             )?;
-            if crate::oauth::cursor_account_id(&current)? != subject {
+            if crate::oauth::polling_account_id(&current)? != subject {
                 return Err(AppError::Conflict(
-                    "native Cursor account identity changed".into(),
+                    "polling OAuth account identity changed".into(),
                 ));
             }
             if document == input.source_document_sha256
@@ -79,7 +107,7 @@ impl Database {
                     .is_some_and(|expected| expected.to_string() != id)
                 {
                     return Err(AppError::Conflict(
-                        "native Cursor source is bound to another account".into(),
+                        "polling OAuth source is bound to another account".into(),
                     ));
                 }
                 (id, "replayed")
@@ -93,7 +121,7 @@ impl Database {
                     || input.expected_credential_generation != Some(generation)
                 {
                     return Err(AppError::Conflict(
-                        "native Cursor source changed; reload its account and generation".into(),
+                        "polling OAuth source changed; reload its account and generation".into(),
                     ));
                 }
                 let lease_sql = match self.backend {
@@ -112,21 +140,24 @@ impl Database {
                     .is_some()
                 {
                     return Err(AppError::Conflict(
-                        "native Cursor refresh owns this generation; retry after it completes"
+                        "polling OAuth refresh owns this generation; retry after it completes"
                             .into(),
                     ));
                 }
                 // Transport settings are independently managed. Omitting a
                 // source proxy must not erase an already installed account proxy.
-                let credential = input.credential.clone().preserve_proxy_from(&current);
+                let mut credential = input.credential.clone().preserve_proxy_from(&current);
+                if let Some(patch) = current.provider_adapter_secret_patch()? {
+                    credential = credential.with_provider_adapter_secret_patch(&patch)?;
+                }
                 let next = generation.checked_add(1).ok_or(AppError::internal(
-                    "native_oauth_sources_import_native_cursor_source_1",
+                    "native_oauth_sources_import_polling_source_1",
                 ))?;
                 let revoked = sqlx::query("UPDATE upstream_credentials SET revoked_at = $1 WHERE upstream_account_id = $2 AND generation = $3 AND revoked_at IS NULL")
                     .bind(now).bind(&id).bind(generation).execute(&mut *tx).await?;
                 if revoked.rows_affected() != 1 {
                     return Err(AppError::Conflict(
-                        "native Cursor credential changed".into(),
+                        "polling OAuth credential changed".into(),
                     ));
                 }
                 sqlx::query("INSERT INTO upstream_credentials (id, upstream_account_id, generation, credential_ciphertext, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6)")
@@ -136,11 +167,14 @@ impl Database {
                     .bind(next).bind(now.max(updated_at.saturating_add(1))).bind(&id).bind(&tenant_id).bind(generation).bind(updated_at)
                     .execute(&mut *tx).await?;
                 if changed.rows_affected() != 1 {
-                    return Err(AppError::Conflict("native Cursor account changed".into()));
+                    return Err(AppError::Conflict("polling OAuth account changed".into()));
                 }
-                sqlx::query("UPDATE native_oauth_source_bindings SET source_document_sha256 = $1, payload_digest = $2, source_layout = $3, updated_at = $4 WHERE tenant_id = $5 AND provider_driver = 'cursor' AND source_identity_hash = $6 AND upstream_account_id = $7 AND source_document_sha256 = $8")
+                let binding = sqlx::query("UPDATE native_oauth_source_bindings SET source_document_sha256 = $1, payload_digest = $2, source_layout = $3, updated_at = $4 WHERE tenant_id = $5 AND source_identity_hash = $6 AND upstream_account_id = $7 AND source_document_sha256 = $8 AND provider_driver = $9")
                     .bind(&input.source_document_sha256).bind(&input.payload_digest).bind(&input.source_layout).bind(now)
-                    .bind(&tenant_id).bind(&input.source_identity_hash).bind(&id).bind(document).execute(&mut *tx).await?;
+                    .bind(&tenant_id).bind(&input.source_identity_hash).bind(&id).bind(document).bind(driver).execute(&mut *tx).await?;
+                if binding.rows_affected() != 1 {
+                    return Err(AppError::Conflict("OAuth source binding changed".into()));
+                }
                 (id, "rotated")
             }
         } else {
@@ -149,63 +183,66 @@ impl Database {
                 || input.expected_credential_generation.is_some()
             {
                 return Err(AppError::Conflict(
-                    "native Cursor source binding no longer exists".into(),
+                    "polling OAuth source binding no longer exists".into(),
                 ));
             }
             // A renamed source path must not create a duplicate provider subject.
-            if sqlx::query("SELECT upstream_account_id FROM native_oauth_source_bindings WHERE tenant_id = $1 AND provider_driver = 'cursor' AND provider_subject_hash = $2")
-                .bind(&tenant_id).bind(&input.provider_subject_hash).fetch_optional(&mut *tx).await?.is_some() {
-                return Err(AppError::Conflict("native Cursor identity already has a source binding".into()));
+            if sqlx::query("SELECT upstream_account_id FROM native_oauth_source_bindings WHERE tenant_id = $1 AND provider_subject_hash = $2 AND provider_driver = $3")
+                .bind(&tenant_id).bind(&input.provider_subject_hash).bind(driver).fetch_optional(&mut *tx).await?.is_some() {
+                return Err(AppError::Conflict("polling OAuth identity already has a source binding".into()));
             }
             let id = Uuid::now_v7().to_string();
-            sqlx::query("INSERT INTO upstream_accounts (id, tenant_id, name, driver, auth_kind, config_json, status, credential_generation, oauth_session_id, oauth_driver, oauth_refresh_url, created_at, updated_at) VALUES ($1, $2, $3, 'cursor', 'oauth', $4, 'active', 1, $1, 'cursor', $5, $6, $6)")
-                .bind(&id).bind(&tenant_id).bind(&input.account_name)
-                .bind(serde_json::json!({"base_url":"https://api2.cursor.sh", "network_scope":"public", "reservation_token_bounds":{}}).to_string())
-                .bind(crate::oauth::DEFAULT_CURSOR_REFRESH_URL).bind(now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO upstream_accounts (id, tenant_id, name, driver, auth_kind, config_json, status, credential_generation, oauth_session_id, oauth_driver, oauth_refresh_url, created_at, updated_at) VALUES ($1, $2, $3, $4, 'oauth', $5, 'active', 1, $1, $6, $7, $8, $8)")
+                .bind(&id).bind(&tenant_id).bind(&input.account_name).bind(driver)
+                .bind(source.mapping.config.to_string()).bind(lifecycle)
+                .bind(&source.refresh_url).bind(now).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO upstream_credentials (id, upstream_account_id, generation, credential_ciphertext, expires_at, created_at) VALUES ($1, $2, 1, $3, $4, $5)")
                 .bind(Uuid::now_v7().to_string()).bind(&id).bind(seal_credential(&input.credential, key_material)?)
                 .bind(input.credential.expires_at()).bind(now).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO native_oauth_source_bindings (tenant_id, provider_driver, source_identity_hash, provider_subject_hash, source_document_sha256, payload_digest, source_layout, upstream_account_id, created_at, updated_at) VALUES ($1, 'cursor', $2, $3, $4, $5, $6, $7, $8, $8)")
-                .bind(&tenant_id).bind(&input.source_identity_hash).bind(&input.provider_subject_hash)
+            sqlx::query("INSERT INTO native_oauth_source_bindings (tenant_id, provider_driver, source_identity_hash, provider_subject_hash, source_document_sha256, payload_digest, source_layout, upstream_account_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)")
+                .bind(&tenant_id).bind(driver).bind(&input.source_identity_hash).bind(&input.provider_subject_hash)
                 .bind(&input.source_document_sha256).bind(&input.payload_digest).bind(&input.source_layout).bind(&id).bind(now)
                 .execute(&mut *tx).await?;
             (id, "created")
         };
-        let row = cursor_source_row(
+        let row = polling_source_row(
             self.backend,
             &mut tx,
             &tenant_id,
             &input.source_identity_hash,
+            driver,
         )
         .await?
         .ok_or(AppError::internal("native_oauth_sources_site_1"))?;
         let account = upstream_account_view_with_transport(row, key_material)?;
         debug_assert_eq!(account.id.to_string(), account_id);
         tx.commit().await?;
-        Ok(NativeCursorImportResult {
+        Ok(PollingImportResult {
             account,
             disposition,
         })
     }
 }
 
-async fn cursor_source_row(
+async fn polling_source_row(
     backend: DatabaseBackend,
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tenant_id: &str,
     source_identity: &str,
+    driver: &str,
 ) -> Result<Option<sqlx::any::AnyRow>, AppError> {
     let sql = match backend {
         DatabaseBackend::PostgreSql => {
-            "SELECT b.provider_subject_hash, b.payload_digest, b.source_identity_hash AS import_source_identity_hash, b.source_document_sha256 AS import_source_document_sha256, a.*, t.external_id AS tenant_external_id, c.expires_at, c.credential_ciphertext, (SELECT COUNT(DISTINCT r.model_route_id) FROM model_route_upstream_accounts r WHERE r.tenant_id = a.tenant_id AND r.upstream_account_id = a.id) AS route_count FROM native_oauth_source_bindings b JOIN upstream_accounts a ON a.id = b.upstream_account_id AND a.tenant_id = b.tenant_id JOIN tenants t ON t.id = a.tenant_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE b.tenant_id = $1 AND b.provider_driver = 'cursor' AND b.source_identity_hash = $2 FOR UPDATE OF b, a, c"
+            "SELECT b.provider_subject_hash, b.payload_digest, b.source_identity_hash AS import_source_identity_hash, b.source_document_sha256 AS import_source_document_sha256, a.*, t.external_id AS tenant_external_id, c.expires_at, c.credential_ciphertext, (SELECT COUNT(DISTINCT r.model_route_id) FROM model_route_upstream_accounts r WHERE r.tenant_id = a.tenant_id AND r.upstream_account_id = a.id) AS route_count FROM native_oauth_source_bindings b JOIN upstream_accounts a ON a.id = b.upstream_account_id AND a.tenant_id = b.tenant_id JOIN tenants t ON t.id = a.tenant_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE b.tenant_id = $1 AND b.source_identity_hash = $2 AND b.provider_driver = $3 FOR UPDATE OF b, a, c"
         }
         DatabaseBackend::Sqlite => {
-            "SELECT b.provider_subject_hash, b.payload_digest, b.source_identity_hash AS import_source_identity_hash, b.source_document_sha256 AS import_source_document_sha256, a.*, t.external_id AS tenant_external_id, c.expires_at, c.credential_ciphertext, (SELECT COUNT(DISTINCT r.model_route_id) FROM model_route_upstream_accounts r WHERE r.tenant_id = a.tenant_id AND r.upstream_account_id = a.id) AS route_count FROM native_oauth_source_bindings b JOIN upstream_accounts a ON a.id = b.upstream_account_id AND a.tenant_id = b.tenant_id JOIN tenants t ON t.id = a.tenant_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE b.tenant_id = $1 AND b.provider_driver = 'cursor' AND b.source_identity_hash = $2"
+            "SELECT b.provider_subject_hash, b.payload_digest, b.source_identity_hash AS import_source_identity_hash, b.source_document_sha256 AS import_source_document_sha256, a.*, t.external_id AS tenant_external_id, c.expires_at, c.credential_ciphertext, (SELECT COUNT(DISTINCT r.model_route_id) FROM model_route_upstream_accounts r WHERE r.tenant_id = a.tenant_id AND r.upstream_account_id = a.id) AS route_count FROM native_oauth_source_bindings b JOIN upstream_accounts a ON a.id = b.upstream_account_id AND a.tenant_id = b.tenant_id JOIN tenants t ON t.id = a.tenant_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE b.tenant_id = $1 AND b.source_identity_hash = $2 AND b.provider_driver = $3"
         }
     };
     Ok(sqlx::query(sql)
         .bind(tenant_id)
         .bind(source_identity)
+        .bind(driver)
         .fetch_optional(&mut **tx)
         .await?)
 }
@@ -214,8 +251,8 @@ async fn cursor_source_row(
 mod tests {
     use super::*;
 
-    fn input(tenant: &str) -> NativeCursorImportInput {
-        NativeCursorImportInput {
+    fn input(tenant: &str) -> PollingImportInput {
+        PollingImportInput {
             tenant_external_id: tenant.into(),
             source_identity_hash: "1".repeat(64),
             provider_subject_hash: "2".repeat(64),
@@ -265,6 +302,26 @@ mod tests {
         changed.expected_account_id = Some(id);
         changed.expected_document_sha256 = Some(original.source_document_sha256.clone());
         changed.expected_credential_generation = Some(1);
+        let mut pinned = created.account.config.clone();
+        pinned[crate::plugin::upstream_read::CONFIG_KEY] = serde_json::json!({
+            "package_id":"mtc-cursor-read","package_digest":format!("sha256:{}", "a".repeat(64))
+        });
+        let set_config = async |config: &serde_json::Value| {
+            sqlx::query("UPDATE upstream_accounts SET config_json = $1 WHERE id = $2")
+                .bind(config.to_string())
+                .bind(id.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        };
+        set_config(&pinned).await;
+        for request in [original.clone(), changed.clone()] {
+            assert!(matches!(
+                db.import_native_cursor_source(request, key).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
+        set_config(&created.account.config).await;
         sqlx::query("INSERT INTO upstream_oauth_refresh_leases (account_id, credential_generation, idempotency_key, lease_expires_at, created_at, request_started_at) VALUES ($1, 1, $2, 1, 0, 0)")
             .bind(id.to_string()).bind(Uuid::now_v7().to_string()).execute(&db.pool).await.unwrap();
         assert!(

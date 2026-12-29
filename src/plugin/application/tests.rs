@@ -858,10 +858,17 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
     // exist when either AppState or the authority was created.
     let new_root = directory.path().join("new-root");
     write_inventory(&new_root, false);
+    let mock = wiremock::MockServer::start().await;
     let manifest_path = new_root.join("example-policy-rewrite/plugin.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     manifest["contributions"]["providers"][0]["credential_schema"] = json!({"type":"object"});
+    manifest["contributions"]["providers"][0]["oauth_adapter"] = json!({
+        "api_version":"oauth-adapter-v1","flow_kind":"polling_pkce",
+        "login_url":format!("{}/login",mock.uri()),"poll_url":format!("{}/poll",mock.uri()),
+        "refresh_url":format!("{}/refresh",mock.uri()),
+        "polling":serde_json::from_str::<serde_json::Value>(include_str!("../../../tests/fixtures/polling-wire.json")).unwrap()
+    });
     std::fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     trusted.extend(inventory(&state.db, &[("new", new_root)]));
     std::fs::write(&inventory_path, serde_json::to_vec(&trusted).unwrap()).unwrap();
@@ -889,10 +896,9 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
     assert_provider_phases(&current, false).await;
     use crate::config::RuntimeRole;
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
+        Mock, ResponseTemplate,
         matchers::{method, path},
     };
-    let mock = MockServer::start().await;
     Mock::given(method("GET")).and(path("/poll"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "accessToken":"test-access", "refreshToken":"test-refresh", "accountId":"stable-cursor-id"
@@ -974,10 +980,9 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
             .iter()
             .any(|model| model["id"] == "dynamic-model")
     );
-    let (status, login) = application_json(&state, RuntimeRole::Control, "POST", "/internal/v1/oauth/cursor/start", token,
+    let (status, login) = application_json(&state, RuntimeRole::Control, "POST", "/internal/v1/oauth/provider-adapter/start", token,
         json!({"tenant_external_id":"dynamic-tenant","account_name":"historical-oauth","provider_driver":PROVIDER,
-            "provider_config":{"base_url":mock.uri(),"network_scope":"private"},
-            "endpoints":{"login_url":format!("{}/login",mock.uri()),"poll_url":format!("{}/poll",mock.uri()),"refresh_url":format!("{}/refresh",mock.uri())}})).await;
+            "provider_config":{"base_url":mock.uri(),"network_scope":"private"}})).await;
     assert_eq!(status, StatusCode::OK, "{login}");
     assert!(previous.providers.get(PROVIDER).is_none());
     let resumed = state
@@ -1056,7 +1061,7 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
         &state,
         RuntimeRole::Control,
         "POST",
-        "/internal/v1/oauth/cursor/poll",
+        "/internal/v1/oauth/provider-adapter/poll",
         token,
         poll_body.clone(),
     )
@@ -1066,7 +1071,7 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
         &state,
         RuntimeRole::Control,
         "POST",
-        "/internal/v1/oauth/cursor/poll",
+        "/internal/v1/oauth/provider-adapter/poll",
         token,
         poll_body,
     )
@@ -1128,7 +1133,7 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
         &state,
         RuntimeRole::Control,
         "POST",
-        "/internal/v1/oauth/cursor/poll",
+        "/internal/v1/oauth/provider-adapter/poll",
         token,
         json!({"session_token":login["session_token"]}),
     )
@@ -1145,7 +1150,7 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
         &state,
         RuntimeRole::Control,
         "POST",
-        "/internal/v1/oauth/cursor/poll",
+        "/internal/v1/oauth/provider-adapter/poll",
         token,
         json!({"session_token":login["session_token"]}),
     )
@@ -1177,7 +1182,7 @@ async fn running_authority_admits_new_contract_and_pins_history_without_restart(
         &cold_state,
         RuntimeRole::Control,
         "POST",
-        "/internal/v1/oauth/cursor/poll",
+        "/internal/v1/oauth/provider-adapter/poll",
         token,
         json!({"session_token":login["session_token"]}),
     )

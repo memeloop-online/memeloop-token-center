@@ -1,15 +1,35 @@
 import assert from 'node:assert/strict';
-import test, { before } from 'node:test';
+import test, { after, before } from 'node:test';
 
-import { chromium } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
 import { fixtureOrigin } from './support/fixture-origin.js';
 
-const getOrigin = fixtureOrigin(['route-loading']);
 let fixtureUrl: string;
+let browser: Browser | undefined;
+let startup: Promise<unknown> | undefined;
+// Drain both starts before fixtureOrigin's cleanup, even if the setup hook times out.
+after(async () => {
+  await startup;
+  await browser?.close();
+});
+const getOrigin = fixtureOrigin(['route-loading']);
+
+async function launchChromium() {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath && process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the route loading CI gate');
+  if (executablePath) browser = await chromium.launch({ executablePath, headless: true, timeout: 30_000 });
+}
+
 before(async () => {
-  // Finish Vite's dependency crawl in the existing setup budget. No page or API calls yet.
-  fixtureUrl = `${await getOrigin()}/e2e/fixtures/route-loading.html`;
+  // Share only the process. Start it alongside Vite in the existing setup
+  // budget; each browser.newPage() still creates a fresh isolated context.
+  const pending = Promise.allSettled([getOrigin(), launchChromium()]);
+  startup = pending;
+  const [origin, launch] = await pending;
+  if (origin.status === 'rejected') throw origin.reason;
+  if (launch.status === 'rejected') throw launch.reason;
+  fixtureUrl = `${origin.value}/e2e/fixtures/route-loading.html`;
 }, { timeout: 30_000 });
 
 declare global {
@@ -24,15 +44,10 @@ declare global {
 }
 
 test('route credentials stay off the list critical path and load inside an opened form', { timeout: 30_000 }, async (context) => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the route loading CI gate');
-    return context.skip('a local Chromium runtime is required for route loading behavior assertions');
-  }
-  context.diagnostic('route credentials: launching Chromium');
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
+  context.diagnostic('route credentials: opening isolated page');
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     context.diagnostic('route credentials: loading route list');
     await page.goto(fixtureUrl);
@@ -88,21 +103,16 @@ test('route credentials stay off the list critical path and load inside an opene
     assert.equal(colors.alert, colors.semanticText, 'light-theme error uses the readable picker text token');
     assert.equal(colors.retry, colors.semanticAction, 'light-theme retry uses the existing secondary-action token');
   } finally {
-    context.diagnostic('route credentials: closing Chromium');
-    await browser.close();
+    context.diagnostic('route credentials: closing isolated page');
+    await page.close();
   }
 });
 
 
 test('route account choices retain the scoped account beyond the first server page', { timeout: 30_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
-    return context.skip('Chromium runtime required');
-  }
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${fixtureUrl}?paged-accounts`);
     await page.getByText('fixture-public-model', { exact: true }).waitFor();
@@ -113,19 +123,14 @@ test('route account choices retain the scoped account beyond the first server pa
     assert.equal(next.get('tenant_external_id'), 'tenant-route-loading');
     assert.equal(next.get('before_id'), 'account-002');
     assert.equal(next.get('before_created_at'), '42');
-  } finally { await browser.close(); }
+  } finally { await page.close(); }
 });
 
 
 test('route first page and route groups render independently while edits preserve existing grants', { timeout: 45_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
-    return context.skip('Chromium runtime required');
-  }
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${fixtureUrl}?paged-routes&hold-route-tail&hold-candidates&hold-route-groups&preserve-edit-grants`);
 
@@ -185,20 +190,16 @@ test('route first page and route groups render independently while edits preserv
     await page.getByRole('textbox', { name: 'Search client request names or upstream model names', exact: true }).fill('Last page route model');
     await page.locator('[data-route-id="tenant-route-loading-route-100"]').waitFor();
     assert.equal(await page.locator('.model-route-list tbody tr[data-route-id]').count(), 1, 'complete search still reaches the final route page');
-  } finally { await browser.close(); }
+  } finally { await page.close(); }
 });
 
 
 test('route group auto-selection waits for the complete route catalog while manual selection remains available', { timeout: 45_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
-    return context.skip('Chromium runtime required');
-  }
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
   const url = `${fixtureUrl}?paged-routes&hold-route-tail&auto-select-strategy`;
+  const page = await browser.newPage();
+  let manual: Page | undefined;
   try {
-    const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(url);
     await page.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
@@ -218,7 +219,7 @@ test('route group auto-selection waits for the complete route catalog while manu
     assert.equal(await quota.inputValue(), '', 'a completed multi-account catalog must remain an explicit choice');
     await page.close();
 
-    const manual = await browser.newPage();
+    manual = await browser.newPage();
     await manual.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await manual.goto(url);
     await manual.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
@@ -229,19 +230,14 @@ test('route group auto-selection waits for the complete route catalog while manu
     await partialQuota.locator('option').filter({ hasText: 'Weekly quota' }).waitFor({ state: 'attached' });
     await partialQuota.selectOption({ label: 'Codex · Weekly quota' });
     assert.notEqual(await partialQuota.inputValue(), '', 'an operator may explicitly choose a visible partial-catalog option');
-  } finally { await browser.close(); }
+  } finally { await (manual ?? page).close(); }
 });
 
 
 test('route pagination failure stays visible through editing and retries to the complete catalog', { timeout: 45_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
-    return context.skip('Chromium runtime required');
-  }
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${fixtureUrl}?paged-routes&fail-route-tail-until-retry`);
     const firstRow = page.locator('[data-route-id="tenant-route-loading-route-000"]');
@@ -259,19 +255,15 @@ test('route pagination failure stays visible through editing and retries to the 
     await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
     assert.equal(await notice.count(), 0, 'a successful complete retry clears the persistent failure');
     assert.equal(await publicModel.inputValue(), 'Draft preserved during retry');
-  } finally { await browser.close(); }
+  } finally { await page.close(); }
 });
 
 
 test('route focus waits for its later page and tenant switches abort pending route and group reads', { timeout: 45_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
-    return context.skip('Chromium runtime required');
-  }
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
+  const focused = await browser.newPage();
+  let switched: Page | undefined;
   try {
-    const focused = await browser.newPage();
     await focused.addInitScript(() => {
       localStorage.setItem('mtc-locale', 'en');
       sessionStorage.setItem('mtc-route-focus-v1', JSON.stringify({ tenant: 'tenant-route-loading', routeId: 'tenant-route-loading-route-100' }));
@@ -283,7 +275,7 @@ test('route focus waits for its later page and tenant switches abort pending rou
     await focused.waitForFunction(() => document.activeElement?.getAttribute('data-route-id') === 'tenant-route-loading-route-100');
     await focused.close();
 
-    const switched = await browser.newPage();
+    switched = await browser.newPage();
     await switched.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await switched.goto(`${fixtureUrl}?paged-routes&hold-route-tail&hold-route-groups&tenant-switch`);
     await switched.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
@@ -302,19 +294,14 @@ test('route focus waits for its later page and tenant switches abort pending rou
     await switched.evaluate(() => { window.routeLoadingFixture.release('route-tail'); window.routeLoadingFixture.release('route-groups'); });
     await switched.waitForTimeout(100);
     assert.equal(await switched.locator('[data-route-id^="tenant-route-loading-"]').count(), 0);
-  } finally { await browser.close(); }
+  } finally { await (switched ?? focused).close(); }
 });
 
 
 test('route first catalog failure clears the section loading state and retries', { timeout: 45_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) {
-    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
-    return context.skip('Chromium runtime required');
-  }
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('Chromium runtime required');
+  const page = await browser.newPage();
   try {
-    const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${fixtureUrl}?fail-catalog-until-retry`);
     const notice = page.getByRole('alert').filter({ hasText: 'Fixture catalog failed' });
@@ -326,5 +313,5 @@ test('route first catalog failure clears the section loading state and retries',
     await page.waitForFunction(() => window.routeLoadingFixture.calls.filter(call => new URL(call, 'http://fixture').pathname === '/internal/v1/provider-types').length >= 2);
     await page.waitForFunction(() => !document.querySelector('.mtc-loading-progress[data-loading-active]'));
     assert.equal(await page.locator('.mtc-loading-progress[data-loading-active]').count(), 0, 'a successful catalog retry returns to a settled loading state');
-  } finally { await browser.close(); }
+  } finally { await page.close(); }
 });
