@@ -464,6 +464,8 @@ async fn dispatch(
                 ))
                 .await
                 .map_err(|_| ())?;
+            // Only a completed WS write counts, not upstream receipt or SSE enqueue.
+            turn.downstream_written.get_or_init(|| ());
             if terminal {
                 if value["type"] == "response.completed"
                     && let Some((model, input, output, memory)) = capture.take()
