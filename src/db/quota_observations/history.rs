@@ -128,10 +128,20 @@ impl Database {
         // costs belong to each interval separately, never sum across windows.
         // Match usage_analysis: request facts also contain audio transcription
         // tagged as generation. source_kind alone cannot select the fact table.
+        // Look beyond this page, including the open week. An overlapping week
+        // (even one ending earlier) takes precedence over a later adjacent one.
+        // Only compare reported intervals: adjacency isn't proof of a reset.
         let statement = format!(
             "WITH cycles AS (
             SELECT h.*, (h.window_start+3599999)/3600000 AS first_hour,
-                   h.reset_at/3600000 AS end_hour
+                   h.reset_at/3600000 AS end_hour,
+                   CASE WHEN h.reset_at-h.window_start=604800000 THEN (
+                       SELECT n.window_start FROM upstream_quota_history n
+                       WHERE n.tenant_id=h.tenant_id AND n.upstream_account_id=h.upstream_account_id
+                         AND n.window_id=h.window_id AND n.reset_at>h.window_start
+                         AND n.reset_at<>h.reset_at AND n.reset_at-n.window_start=604800000
+                       ORDER BY n.reset_at LIMIT 1
+                   ) END AS neighbor_start
             FROM upstream_quota_history h JOIN tenants t ON t.id=h.tenant_id
             WHERE h.upstream_account_id IN ({ids}) AND t.external_id=$2
               AND h.reset_at >= $3 AND h.reset_at < $4 AND h.reset_at <= $5
@@ -217,9 +227,15 @@ impl Database {
                     .map(|(window, ..)| window)
                     .filter(|w| w.period_seconds == Some(604_800))
                     .collect();
+                let discontinuity = match row.try_get::<Option<i64>, _>("neighbor_start")? {
+                    Some(start) if start < key.1 => Some("overlap"),
+                    Some(start) if start > key.1 => Some("gap"),
+                    _ => None,
+                };
                 results.push(json!({"upstream_account_id":key.0,"window_id":key.2,
                     "period_seconds":window.period_seconds,"reset_at":key.1,
                     "observed_at":sample.observed_at,"remaining_fraction":window.remaining_fraction,
+                    "weekly_discontinuity":discontinuity,
                     "first_observation":first,"weekly":weekly}));
                 previous = Some(key);
             }

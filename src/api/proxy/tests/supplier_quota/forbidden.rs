@@ -1,5 +1,24 @@
 use super::*;
 
+async fn warm_403_routing_writer(
+    fixture: &mut ResilientRouteFixture,
+) -> crate::db::upstream_service_probes::ProbeAccountContext {
+    // SQLite has one writer. Read the expected account epoch on the real
+    // independent pool before the diagnostic's two-second write budget starts.
+    fixture.state.routing_persistence_db = fixture
+        .state
+        .db
+        .clone()
+        .with_auxiliary_pool_max_connections(1)
+        .independent_persistence_pool_for("routing-persistence");
+    fixture
+        .state
+        .routing_persistence_db
+        .probe_account_context(fixture.accounts[0])
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn concurrency403_uses_authorized_alternate_without_invalidating_credentials() {
     for (body, status, standby_requests, failure) in [
@@ -46,21 +65,7 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
         sqlx::query("DELETE FROM routing_grants WHERE key_id=$1 AND model_route_id IN (SELECT id FROM model_routes WHERE upstream_account_id=$2)")
             .bind(fixture.key_id.to_string()).bind(fixture.accounts[2].to_string()).execute(&pool).await.unwrap();
-        // SQLite has one writer. Warm a single independent routing connection
-        // with the existing baseline read so quota and diagnostic jobs don't
-        // race cold connections inside the diagnostic's two-second budget.
-        fixture.state.routing_persistence_db = fixture
-            .state
-            .db
-            .clone()
-            .with_auxiliary_pool_max_connections(1)
-            .independent_persistence_pool_for("routing-persistence");
-        let before = fixture
-            .state
-            .routing_persistence_db
-            .probe_account_context(fixture.accounts[0])
-            .await
-            .unwrap();
+        let before = warm_403_routing_writer(&mut fixture).await;
         let response = send_resilient_chat(&fixture, None, false).await;
         assert_eq!(response.status(), status);
         let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
@@ -602,8 +607,9 @@ async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
         .expect(0)
         .mount(&standby)
         .await;
-    let fixture =
+    let mut fixture =
         resilient_route_fixture("ordinary403", &[(denied.uri(), 0), (standby.uri(), 10)]).await;
+    let before = warm_403_routing_writer(&mut fixture).await;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
@@ -618,9 +624,32 @@ async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
         .await
         .unwrap();
     assert_eq!(bytes.as_ref(), original.as_bytes());
-    // Wire bytes retain the provider code; the independently published, scoped
-    // diagnostic uses the shared internal classification.
-    let refs = tokio::time::timeout(Duration::from_secs(5), async {
+    // The attempt submits its diagnostic before returning the 403. Let that
+    // writer finish before polling the independent supplier summary. A missing
+    // row after drain is a failure, not a reason to start another wait.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        fixture.state.routing_persistence.drain().await;
+        let diagnostics = fixture
+            .state
+            .db
+            .source_request_upstream_transport_diagnostics(request_id)
+            .await
+            .unwrap();
+        let [diagnostic] = diagnostics.as_slice() else {
+            panic!(
+                "expected one ordinary 403 diagnostic, found {} after routing drain: {}",
+                diagnostics.len(),
+                fixture.state.routing_persistence.render_routing()
+            );
+        };
+        assert_eq!(diagnostic.upstream_account_id, fixture.accounts[0]);
+        assert_eq!(
+            diagnostic.credential_generation,
+            before.credential_generation
+        );
+        assert_eq!(diagnostic.transport_revision, before.transport_revision);
+        assert_eq!(diagnostic.failure_kind, "authentication");
+        assert_eq!(diagnostic.failure_stage, "upstream_response");
         loop {
             let refs = fixture
                 .state
@@ -628,29 +657,27 @@ async fn ordinary403_permission_rejection_is_not_quota_or_replay_permission() {
                 .request_archive_refs(fixture.key_id, request_id)
                 .await
                 .unwrap();
-            if refs.view.supplier_error.is_some() {
-                break refs;
+            if let Some(summary) = refs.view.supplier_error {
+                assert_eq!(refs.view.request_id, request_id);
+                assert_eq!(
+                    refs.view.upstream_account_id,
+                    Some(diagnostic.upstream_account_id)
+                );
+                assert_eq!(refs.view.route_id, Some(diagnostic.route_id));
+                assert_eq!(summary.code, "authentication_invalid");
+                break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("same-request authentication summary must be published");
-    assert_eq!(refs.view.request_id, request_id);
-    assert_eq!(
-        refs.view.supplier_error.as_ref().unwrap().code,
-        "authentication_invalid"
-    );
-    fixture.state.routing_persistence.drain_for_test().await;
+    .expect("same-request authentication diagnostic and summary must be published");
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstream_supplier_availability")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(count, 0);
-    let kind: String = sqlx::query_scalar("SELECT failure_kind FROM request_upstream_transport_diagnostics WHERE upstream_account_id=$1")
-        .bind(fixture.accounts[0].to_string()).fetch_one(&pool).await.unwrap();
-    assert_eq!(kind, "authentication");
     denied.verify().await;
     standby.verify().await;
     pool.close().await;

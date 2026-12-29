@@ -17038,7 +17038,7 @@
         ],
         "operationId": "getUpstreamQuotaHistory",
         "summary": "Read completed upstream quota windows",
-        "description": "Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from the corresponding observation. MTC recorded costs use hourly usage aggregates and partial-hour facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.",
+        "description": "Filter supplier-reported cycle ends by [from,to) in epoch milliseconds. These times do not prove a reset occurred. Only accepted observations with absolute resets and known durations are retained. Weekly windows come from the corresponding observation. MTC recorded costs use hourly usage aggregates and partial-hour facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.",
         "security": [
           {
             "serviceBearer": []
@@ -17090,7 +17090,7 @@
         },
         "responses": {
           "200": {
-            "description": "Latest observations before each known reset, newest resets first.",
+            "description": "Latest observations per reported cycle, newest cycle ends first.",
             "headers": {
               "Cache-Control": {
                 "schema": {
@@ -17145,6 +17145,18 @@
                           },
                           "observed_at": {
                             "type": "integer"
+                          },
+                          "weekly_discontinuity": {
+                            "description": "Weekly windows for the same account and window ID overlap or have a gap before the next recorded week, including outside this page. Missing or null does not confirm a reset.",
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "overlap",
+                              "gap",
+                              null
+                            ]
                           },
                           "first_observation": {
                             "description": "First accepted sample in this cycle, not the reset instant. Missing or null means unknown. Weekly balances are from this same sample.",

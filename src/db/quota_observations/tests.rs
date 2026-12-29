@@ -19,6 +19,8 @@ async fn sqlite_quota_observations_include_fenced_codex_recovery_and_opt_in_grou
 async fn postgres_quota_observations_include_fenced_codex_recovery_and_opt_in_groups() {
     if let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") {
         verify(Config::for_test(url)).await;
+    } else {
+        assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
     }
 }
 
@@ -411,6 +413,47 @@ async fn verify(config: Config) {
     verify_scoped_supplier_usage_recovery(db, &tenant, state.config.key_pepper.as_bytes()).await;
 }
 
+const WEEK_MS: i64 = 604_800_000;
+
+// Live publication rejects expired resets. Use the history writer for closed
+// weeks and the real worker lease for the still-open week.
+async fn record_closed_week(
+    db: &Database,
+    tenant: Uuid,
+    current: &RoutingQuotaObservation,
+    reset: i64,
+    opening: f64,
+    closing: f64,
+) {
+    let mut first = current.clone();
+    first.ordinary_code_allowance = None;
+    first.started_at = reset - WEEK_MS;
+    first.observed_at = first.started_at;
+    first.valid_until = reset;
+    first.windows[0].reset_at = Some(reset);
+    first.windows[0].remaining_fraction = Some(opening);
+    let mut last = first.clone();
+    last.started_at = reset - 2;
+    last.observed_at = reset - 1;
+    last.windows[0].remaining_fraction = Some(closing);
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    for sample in [&first, &last, &last, &first] {
+        history::record(&mut tx, tenant, sample).await.unwrap();
+    }
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        // The primary key alone cannot detect redundant rewrites on replay.
+        let writes: (i64, i64) = sqlx::query_as(
+            "SELECT n_tup_ins,n_tup_upd FROM pg_stat_xact_user_tables
+             WHERE relid='upstream_quota_history'::regclass",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(writes, (1, 1));
+    }
+    tx.commit().await.unwrap();
+}
+
 async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepper: &[u8]) {
     use crate::upstream_quota::observations::OrdinaryCodeAllowance;
     let account = db
@@ -434,7 +477,8 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .execute(&db.pool)
         .await
         .unwrap();
-    let now = unix_millis();
+    // Leave a distinct timestamp for the late worker even in the same clock tick.
+    let now = unix_millis() - 1;
     let started_at = now - 100;
     for (model, scope, generation, revision, failed_at) in [
         (
@@ -673,6 +717,10 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .is_empty(),
         "aborted recovery retains the dispatch blockers"
     );
+    let live_start = value.windows[0].reset_at.unwrap() - WEEK_MS;
+    let previous_reset = live_start - WEEK_MS;
+    record_closed_week(db, tenant_id, &value, previous_reset, 0.41, 0.07).await;
+    record_closed_week(db, tenant_id, &value, live_start, 0.96, 0.14).await;
     db.finish_quota_observation(&target, lease, Some(&value), now + 10_000)
         .await
         .unwrap();
@@ -683,7 +731,26 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 3, "one row per week for the same account and window");
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let current: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM upstream_quota_history h
+             JOIN upstream_quota_observations o USING (tenant_id,upstream_account_id)
+             WHERE h.upstream_account_id=$1 AND h.window_start=$2 AND h.window_id=$3
+               AND h.xmin=o.xmin AND h.observed_at=o.observed_at AND o.lease_id IS NULL
+               AND (h.observation_json::jsonb - 'first_observation')=o.observation_json::jsonb",
+        )
+        .bind(account.id.to_string())
+        .bind(live_start)
+        .bind(&value.windows[0].id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            current, 1,
+            "worker must commit routing and history together"
+        );
+    }
     // Yesterday at 12:30 UTC: two partial hours surround complete hours.
     // Each fact also contributes to both rollups, so double counts are visible.
     let reset = now / 86_400_000 * 86_400_000 - 41_400_000;
@@ -733,23 +800,53 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     past.observed_at -= 150;
     past.windows[1].remaining_fraction = Some(0.12);
     history::record(&mut tx, tenant_id, &past).await.unwrap();
-    for (offset, currency, amount) in [
-        (-172_800_000_i64, "USD", 11_i64),
-        (-86_400_000, "USD", 13),
-        (-18_000_000_i64, "USD", 3_i64),
-        (-16_200_000, "USD", 7), // 08:00: first complete hour
-        (-1_800_000, "USD", 9),  // 12:00: start of the final partial hour
-        (-1, "USD", 4),
-        (-2, "EUR", 5),
-        (0, "USD", 8),
+    let boundary = previous_reset - reset;
+    // Flat, undiscounted rate in each currency: 1 micro per input token,
+    // 2 per output token. Feed the settlement price and the same usage to facts.
+    let price = UsageReservation {
+        id: Uuid::now_v7(),
+        account_id: key.account_id,
+        key_id: key.key_id,
+        enforcement_mode: EnforcementMode::Prepaid,
+        reserved_micros: 256,
+        input_micros_per_million: 1_000_000,
+        output_micros_per_million: 2_000_000,
+        price_tiers: vec![],
+        rate_window_start: 0,
+        reserved_tokens: 128,
+    };
+    for (offset, currency, input_tokens, output_tokens) in [
+        (boundary - WEEK_MS - 1, "USD", 31, 35),
+        (boundary - WEEK_MS, "USD", 7, 5),
+        (boundary - 86_400_000, "EUR", 9, 7),
+        (boundary - 1, "USD", 3, 8),
+        (boundary, "USD", 17, 43),
+        (-172_800_000, "USD", 5, 3),
+        (-86_400_000, "USD", 7, 3),
+        (-18_000_000, "USD", 1, 1),
+        (-16_200_000, "USD", 3, 2), // 08:00: first complete hour
+        (-1_800_000, "USD", 5, 2),  // 12:00: start of the final partial hour
+        (-1, "USD", 2, 1),
+        (-2, "EUR", 3, 1),
+        (0, "USD", 4, 2),
     ] {
+        let usage = TokenUsage {
+            input_tokens,
+            output_tokens,
+            ..Default::default()
+        };
+        let amount = crate::db::requests::price_token_usage(&price, &usage).unwrap();
+        if offset == boundary {
+            assert_eq!(amount, 103, "reset instant: 17 × 1 + 43 × 2 micro-USD");
+        }
         let request_id = Uuid::now_v7().to_string();
         sqlx::query("INSERT INTO request_stats_facts
             (request_id,tenant_id,key_id,created_at,model,protocol,status_class,error_code,
              upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros)
-            VALUES ($1,$2,$3,$4,'example','openai','success','',$5,$6,1,1,1,$7,$8)")
+            VALUES ($1,$2,$3,$4,'example','openai','success','',$5,$6,1,$7,$8,$9,$10)")
             .bind(&request_id).bind(tenant_id.to_string()).bind(key.key_id.to_string())
             .bind(reset+offset).bind(account.id.to_string()).bind(route.id.to_string())
+            .bind(input_tokens).bind(output_tokens)
             .bind(currency).bind(amount).execute(&mut *tx).await.unwrap();
         crate::db::requests::project_request_usage_fixture(&mut tx, &request_id)
             .await
@@ -877,8 +974,9 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     newer.valid_until = now + 40_000;
     newer.windows[0].remaining_fraction = Some(0.88);
     let old_background_lease = Uuid::now_v7();
+    let live_reset = value.windows[0].reset_at.unwrap();
     sqlx::query("UPDATE upstream_quota_observations SET lease_id=$2,lease_until=$3 WHERE upstream_account_id=$1")
-        .bind(account.id.to_string()).bind(old_background_lease.to_string()).bind(now+30_000).execute(&db.pool).await.unwrap();
+        .bind(account.id.to_string()).bind(old_background_lease.to_string()).bind(live_reset).execute(&db.pool).await.unwrap();
     db.publish_manual_quota_observation(&newer).await.unwrap();
     let evidence: String = sqlx::query_scalar(
         "SELECT observation_json FROM upstream_quota_history WHERE upstream_account_id=$1 AND reset_at=$2",
@@ -923,17 +1021,30 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     );
     let mut late_old = value.clone();
     late_old.observed_at = unix_millis();
+    late_old.valid_until = live_reset;
     late_old.windows[0].remaining_fraction = Some(0.01);
+    assert!(late_old.started_at < newer.started_at && late_old.observed_at > newer.observed_at);
     db.finish_quota_observation(&target, old_background_lease, Some(&late_old), now + 10_000)
         .await
         .unwrap();
-    let accepted: i64 = sqlx::query_scalar(
-        "SELECT observed_at FROM upstream_quota_observations WHERE upstream_account_id=$1",
+    let finished_at = unix_millis();
+    assert!(late_old.valid_until > finished_at && valid_windows(&late_old, finished_at));
+    let (accepted, retained_history): (i64, String) = sqlx::query_as(
+        "SELECT o.observed_at,h.observation_json FROM upstream_quota_observations o
+         JOIN upstream_quota_history h USING (tenant_id,upstream_account_id)
+         WHERE o.upstream_account_id=$1 AND h.reset_at=$2 AND h.window_id=$3
+           AND o.lease_id IS NULL AND o.lease_until=0",
     )
     .bind(account.id.to_string())
+    .bind(live_reset)
+    .bind(&value.windows[0].id)
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    assert_eq!(
+        retained_history, evidence,
+        "late worker changed live history"
+    );
     assert_eq!(
         accepted, now,
         "older publication cannot replace newer authority"
@@ -951,6 +1062,45 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         accepted_value.windows[0].remaining_fraction,
         Some(0.88),
         "late older supplier read cannot overwrite newer manual windows"
+    );
+    // Both closed weeks survive the live refresh and late worker. The reset
+    // instant belongs to the second week only (history is newest first).
+    let closed = db
+        .quota_history(tenant, &[account.id], previous_reset, live_start + 1)
+        .await
+        .unwrap();
+    assert_eq!(closed.len(), 2);
+    for (week, end, opening, closing) in [
+        (&closed[0], live_start, 0.96, 0.14),
+        (&closed[1], previous_reset, 0.41, 0.07),
+    ] {
+        assert_eq!(week["window_id"], "code:primary_window");
+        assert_eq!(week["period_seconds"], 604_800);
+        assert_eq!(week["reset_at"], end);
+        assert_eq!(
+            week["first_observation"],
+            json!({
+                "observed_at": end - WEEK_MS, "remaining_fraction": opening,
+                "weekly": [{"id":"code:primary_window", "reset_at":end,
+                            "remaining_fraction":opening}]
+            })
+        );
+        assert_eq!(week["observed_at"], end - 1);
+        assert_eq!(week["remaining_fraction"], closing);
+        assert_eq!(week["weekly"].as_array().unwrap().len(), 1);
+        assert_eq!(week["weekly"][0]["reset_at"], end);
+        assert_eq!(week["weekly"][0]["remaining_fraction"], closing);
+    }
+    assert_eq!(
+        closed[0]["costs"],
+        json!([{"model":"example","currency":"USD","requests":1,"cost_micros":103}])
+    );
+    assert_eq!(
+        closed[1]["costs"],
+        json!([
+            {"model":"example","currency":"EUR","requests":1,"cost_micros":23},
+            {"model":"example","currency":"USD","requests":2,"cost_micros":36}
+        ])
     );
     let rows = sqlx::query("SELECT upstream_model,failure_kind,capacity_scope,request_id FROM upstream_supplier_availability WHERE upstream_account_id=$1")
         .bind(account.id.to_string()).fetch_all(&db.pool).await.unwrap();
@@ -1006,5 +1156,81 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .unwrap(),
         7,
         "migration replay retains all facts"
+    );
+    verify_reported_weeks(db, tenant, tenant_id, accepted_value, reset).await;
+}
+
+async fn verify_reported_weeks(
+    db: &Database,
+    tenant: &str,
+    tenant_id: Uuid,
+    mut sample: RoutingQuotaObservation,
+    billed_end: i64,
+) {
+    let end = unix_millis() - 3_600_000;
+    let previous_end = billed_end - 86_400_000;
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    // A new reset appears before the old one is due. The open neighbors
+    // are outside the requested reset range.
+    for (id, reset, seen, left) in [
+        ("changed", end, end - 120_000, 0.42),
+        ("changed", end, end - 60_000, 0.28),
+        ("changed", end + 86_400_000, end - 30_000, 0.78),
+        ("adjacent", end, end - 1, 0.37),
+        ("adjacent", end + 604_800_000, end, 0.81),
+        ("missing", end, end - 1, 0.59),
+        ("gap", end, end - 1, 0.25),
+        ("gap", end + 604_801_000, end + 1_000, 0.63),
+        // The previous week overlaps; the next starts exactly at the billed boundary.
+        ("billed", previous_end, previous_end - 1, 0.31),
+        ("billed", billed_end, billed_end - 1, 0.24),
+        ("billed", billed_end + 604_800_000, billed_end, 0.93),
+    ] {
+        sample.started_at = seen - 1;
+        sample.observed_at = seen;
+        sample.valid_until = reset;
+        sample.windows = vec![RoutingQuotaWindow {
+            id: id.into(),
+            period_seconds: Some(604_800),
+            reset_at: Some(reset),
+            reset_is_estimated: false,
+            remaining_fraction: Some(left),
+            exhausted: None,
+        }];
+        history::record(&mut tx, tenant_id, &sample).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let rows = db
+        .quota_history(tenant, &[sample.account_id], end, end + 1)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    let row = |id: &str| rows.iter().find(|r| r["window_id"] == id).unwrap();
+    let changed = row("changed");
+    assert_eq!(changed["weekly_discontinuity"], "overlap");
+    assert_eq!(changed["reset_at"], end);
+    assert_eq!(changed["observed_at"], end - 60_000);
+    assert_eq!(changed["remaining_fraction"], 0.28);
+    assert_eq!(changed["first_observation"]["remaining_fraction"], 0.42);
+    assert_eq!(changed["weekly"][0]["remaining_fraction"], 0.28);
+    assert_eq!(row("gap")["weekly_discontinuity"], "gap");
+    for id in ["adjacent", "missing"] {
+        assert_eq!(row(id).get("weekly_discontinuity"), Some(&json!(null)));
+    }
+    let billed = db
+        .quota_history(tenant, &[sample.account_id], billed_end, billed_end + 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r["window_id"] == "billed")
+        .unwrap();
+    assert_eq!(billed["weekly_discontinuity"], "overlap");
+    // Keep the overlapping usage, but exclude the 8 micro-USD at the boundary.
+    assert_eq!(
+        billed["costs"],
+        json!([
+            {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
+            {"model":"example","currency":"USD","requests":6,"cost_micros":47}
+        ])
     );
 }

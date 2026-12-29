@@ -560,6 +560,75 @@ async fn buffered_original_shares_raw_carrier_without_waiting_for_publication() 
 }
 
 #[tokio::test]
+async fn postgres_deferred_original_keeps_its_turn_when_submission_precedes_consumption() {
+    use crate::db::{ArchiveSpoolIdentity, Database, test_support::PostgresTestDatabase};
+
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let database = PostgresTestDatabase::create(&url).await;
+    let state = AppState::initialize(crate::config::Config::for_test(database.url().to_owned()))
+        .await
+        .unwrap();
+    let journal = &state.pending_terminals;
+    let budget = Duration::from_secs(5);
+    for mode in ["buffered", "stream", "drop_before_selection"] {
+        let id = ArchiveSpoolIdentity {
+            request_id: Uuid::now_v7(),
+            tenant_id: Uuid::now_v7(),
+            reservation_id: Uuid::now_v7(),
+        };
+        let turn = journal.register_response_turn_for_test(id, Uuid::now_v7(), Uuid::now_v7());
+        let expected = Bytes::from_static(br#"{"raw":"before-selection"}"#);
+        let mut original = response(expected.clone(), Arc::default())
+            .with_scoped_original_archive_capture(&state, id, None);
+        journal.take_claim(id.request_id).unwrap();
+        assert!(journal.response_write_turn(id).is_none());
+        let terminal = turn.lock().await;
+        let gate = Database::gate_coverage_read_for_test(id.request_id);
+        tokio::time::timeout(budget, async {
+            match mode {
+                "buffered" => {
+                    let captured = original
+                        .start_buffered_original(1024)
+                        .unwrap()
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(captured.length, expected.len());
+                }
+                "stream" => {
+                    let mut stream = original.bytes_stream();
+                    assert_eq!(stream.next().await.unwrap().unwrap(), expected);
+                    assert!(stream.next().await.is_none());
+                }
+                _ => drop(original),
+            }
+            gate.0.notified().await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{mode} publisher lost its original terminal turn"));
+        let root = state
+            .archive
+            .raw_capture_reference(id.tenant_id, id.request_id, "response")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            root.blake3_digest,
+            blake3::hash(&expected).to_hex().to_string()
+        );
+        drop(terminal);
+        gate.1.notify_one();
+        tokio::time::timeout(budget, state.persistence.drain())
+            .await
+            .unwrap();
+    }
+    drop(state);
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn buffered_original_owner_drains_cancelled_and_oversized_clients_but_never_seals_read_errors()
  {
     for mode in ["cancel", "oversize", "read_error", "before_selection"] {

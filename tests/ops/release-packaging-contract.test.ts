@@ -142,11 +142,18 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(api['runs-on'], 'ubuntu-latest');
   assert.doesNotMatch(JSON.stringify(api), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh/);
   assert.equal(api.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
-  const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
+  const web = jobs['web-e2e']!;
+  assert.equal(web['runs-on'], 'ubuntu-latest');
+  assert.doesNotMatch(JSON.stringify(web), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh|local-debian-tools/);
+  assert.equal(web.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
+  const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser'];
   const selector = jobs['rust-suite']!['runs-on']!;
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
   for (const key of downstreamChecks) {
-    assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
+    const expected = key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04')
+      : key === 'migration-smoke' ? selector.replace('needs.changes', "needs.memory-binary.outputs.memory != 'true' && needs.changes")
+      : selector;
+    assert.equal(jobs[key]?.['runs-on'], expected);
   }
   const downstream = (value?: string, trigger = 'author') => runInNewContext(selector.slice(3, -2), {
     needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
@@ -158,11 +165,16 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   for (const key of ['migration-smoke', 'rust-suite', 'signed-host-contracts']) {
     const job = jobs[key] as WorkflowJob & { services: { postgres: { image: string } } };
     assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
-    for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author']] as const) {
-      const image = runInNewContext(job.services.postgres.image.slice(3, -2), {
-        needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
-      });
-      assert.equal(image, downstream(value, trigger) === 'ubuntu-latest' ? 'postgres:16-alpine' : '');
+    for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author'], [undefined, 'author']] as const) {
+      for (const memory of ['true', 'false', '']) {
+        const evaluate = (expression: string) => runInNewContext(expression.slice(3, -2).replace(/needs\.([\w-]+)/g, 'needs["$1"]'), {
+          needs: { changes: { outputs: { isolated: value } }, 'memory-binary': { outputs: { memory } } },
+          github: { actor: 'author', triggering_actor: trigger },
+        });
+        const expected = key === 'migration-smoke' && memory === 'true' ? 'ubuntu-latest' : downstream(value, trigger);
+        assert.equal(evaluate(job['runs-on']!), expected);
+        assert.equal(evaluate(job.services.postgres.image), expected === 'ubuntu-latest' ? 'postgres:16-alpine' : '');
+      }
     }
   }
   const repo = 'memeloop-online/memeloop-token-center';
@@ -203,17 +215,25 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(uploads[0]?.['continue-on-error'], true);
 });
 
-test('both web checks reuse only the locked Playwright Chromium installation on isolated runners', async () => {
+test('both web checks use locked Chromium and hosted E2E retains the OIDC certificate tools', async () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  for (const [job, profile] of [['web-e2e', 'browser-oidc'], ['web-browser', 'browser']] as const) {
+  for (const job of ['web-e2e', 'web-browser']) {
     const steps = jobs[job]!.steps!;
     const preparation = steps.filter(step => step.uses === './.github/actions/prepare-chromium');
     assert.equal(preparation.length, 1);
     assert.equal(preparation[0]!['timeout-minutes'], 15);
-    const tools = steps[steps.indexOf(preparation[0]!) - 1]!;
-    assert.equal(tools.uses, './.github/actions/local-debian-tools');
-    assert.equal(tools.if, "runner.environment == 'self-hosted'");
-    assert.equal(tools.with?.profile, profile);
+    const index = steps.indexOf(preparation[0]!);
+    if (job === 'web-browser') {
+      const tools = steps[index - 1]!;
+      assert.equal(tools.uses, './.github/actions/local-debian-tools');
+      assert.equal(tools.if, "runner.environment == 'self-hosted'");
+      assert.equal(tools.with?.profile, 'browser');
+    } else {
+      const tools = steps[index + 1]!;
+      assert.equal(tools.if, undefined);
+      assert.equal(tools['continue-on-error'], undefined);
+      inOrder(tools.run!, ['command -v certutil', 'command -v openssl', 'apt-get install', 'libnss3-tools openssl']);
+    }
     assert.ok(!steps.some(step => step.run?.includes('playwright install')));
   }
   const { runs } = parse(read('.github/actions/prepare-chromium/action.yml')) as { runs: { steps: WorkflowStep[] } };
@@ -505,7 +525,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.doesNotMatch(probe, /MTC_CI_PUT_UNAVAILABLE/);
   assert.ok(restoreScript.trimEnd().endsWith('mv -T "$stage" "$GITHUB_WORKSPACE"'));
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
+  const consumers = ['web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
@@ -514,7 +534,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     optional(internal!);
     assert.equal(internal?.['working-directory'], '.');
     assert.equal(internal?.run, '${{ env.TRY_INTERNAL_SOURCE }}');
-    const waits = ['web-e2e', 'migration-smoke', 'signed-host-contracts'].includes(name);
+    const waits = ['migration-smoke', 'signed-host-contracts'].includes(name);
     assert.equal(internal?.if, waits ? "runner.environment == 'self-hosted'" : "steps.source-digest.outcome == 'success'");
     if (!waits) {
       const digest = steps[start - 1];
