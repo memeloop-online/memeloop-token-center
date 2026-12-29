@@ -82,8 +82,12 @@ impl ClickHouse {
             predicates: vec![],
         }
         .latest()?;
-        // One bound set for the entire request, not a FINAL scan per SQL batch.
-        let ids = sql.bind(serde_json::to_string(threads)?, "String");
+        let ids_index = sql.parameters.len();
+        let ids = sql.bind("[]", "String");
+        let sources = sql.bind(
+            serde_json::to_string(&crate::conversation::THREAD_ID_SOURCES)?,
+            "String",
+        );
         // Membership and accounting can both change between revisions. A
         // projected operational failure alone can already have a zero fact.
         sql.sql = format!(
@@ -108,11 +112,42 @@ impl ClickHouse {
                         )
                         AS settled
                  FROM ({}) AS h WHERE source IN ('native','archive') AND session_id IS NOT NULL
+                   AND JSONExtractString(snapshot,'read_model','execution','source')='declared'
+                   AND JSONExtractString(snapshot,'read_model','execution','labels','mtc_session_identity_source')
+                       IN (SELECT arrayJoin(JSONExtract({sources},'Array(String)')))
              ) WHERE explicit_session_id IN (SELECT arrayJoin(JSONExtract({ids},'Array(String)')))
              GROUP BY explicit_session_id, key_id ORDER BY explicit_session_id, key_id FORMAT JSONEachRow",
             sql.sql
         );
-        self.rows(sql).await
+        // http::Uri stores offsets below u16::MAX. Reserve the endpoint, all
+        // other query parameters and both encoded array brackets. The caller
+        // has already deduplicated and ordered the IDs across the whole set.
+        let budget = (u16::MAX as usize - 1).saturating_sub(self.read_url_bytes(&sql));
+        let mut usage = Vec::new();
+        let mut start = 0;
+        let mut bytes = 0;
+        for (index, id) in threads.iter().enumerate() {
+            let encoded =
+                url::form_urlencoded::byte_serialize(serde_json::to_string(id)?.as_bytes())
+                    .map(str::len)
+                    .sum::<usize>();
+            if encoded > budget {
+                return Err(HistoryError::Invalid("thread query URL"));
+            }
+            if index > start && bytes + "%2C".len() + encoded > budget {
+                let mut batch = sql.clone();
+                batch.parameters[ids_index].1 = serde_json::to_string(&threads[start..index])?;
+                usage.extend(self.rows::<ThreadUsage>(batch).await?);
+                start = index;
+                bytes = 0;
+            }
+            bytes += encoded + if index > start { "%2C".len() } else { 0 };
+        }
+        if start < threads.len() {
+            sql.parameters[ids_index].1 = serde_json::to_string(&threads[start..])?;
+            usage.extend(self.rows::<ThreadUsage>(sql).await?);
+        }
+        Ok(usage)
     }
 
     /// Input is the exact, already-authorized union produced by PR699. Empty

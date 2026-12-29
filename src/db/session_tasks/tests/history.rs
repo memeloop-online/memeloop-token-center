@@ -132,8 +132,8 @@ async fn self_thread_scope_and_cursor_never_expand_to_a_shared_cluster_or_anothe
     let pure = session(db, &owner, thread).await;
     let extra = native(db, &owner, Some(&mixed), 10, "USD").await;
     sqlx::query("INSERT INTO conversation_observations
-        (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version)
-        SELECT $1,cluster_id,$1,key_id,$2,atom_hashes_json,10,2 FROM conversation_observations
+        (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version,metadata_source,labels_json)
+        SELECT $1,cluster_id,$1,key_id,$2,atom_hashes_json,10,2,metadata_source,labels_json FROM conversation_observations
         WHERE key_id=$3 AND cluster_id=$4")
         .bind(extra.to_string()).bind(thread.to_string()).bind(owner.key_id.to_string())
         .bind(mixed.session_id.to_string()).execute(&db.pool).await.unwrap();
@@ -338,8 +338,9 @@ async fn session_tasks_history_real_services_acceptance() {
     .unwrap();
     sqlx::query(
         "INSERT INTO conversation_observations
-         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version)
-         SELECT id,conversation_cluster_id,id,key_id,$3,'{\"context_prefix_v1\":null,\"atom_count\":0}',created_at,2
+         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version,metadata_source,labels_json)
+         SELECT id,conversation_cluster_id,id,key_id,$3,'{\"context_prefix_v1\":null,\"atom_count\":0}',created_at,2,
+                'declared','{\"mtc_session_identity_source\":\"body:client_metadata.thread_id\"}'
          FROM request_records WHERE key_id=$1 AND conversation_cluster_id=$2 AND id<>$4",
     )
     .bind(owner.key_id.to_string()).bind(root.session_id.to_string()).bind(thread.to_string())
@@ -535,7 +536,7 @@ async fn session_tasks_history_real_services_acceptance() {
     assert_ne!(root.session_id, thread);
     assert_eq!(thread_usage().await, settled);
     check_self().await;
-    let mut ids = (0..999).map(|_| Uuid::now_v7()).collect::<Vec<_>>();
+    let mut ids = (0..1999).map(|_| Uuid::now_v7()).collect::<Vec<_>>();
     ids.push(thread);
     let (status, result) = post(
         &app,
