@@ -512,7 +512,7 @@ async fn executed_response_rejects_memory_without_waiting_or_replaying_upstream(
             if rows.len() == 1 && rows[0].error_code.is_some() {
                 break rows;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(pending_delivery::OBSERVATION_INTERVAL).await;
         }
     })
     .await

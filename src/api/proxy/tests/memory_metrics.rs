@@ -33,7 +33,7 @@ async fn response_memory_rejection_is_counted_without_retry_or_status_change() {
             {
                 break rows;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(pending_delivery::OBSERVATION_INTERVAL).await;
         }
     })
     .await
