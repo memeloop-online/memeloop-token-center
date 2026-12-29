@@ -5968,6 +5968,26 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
     .await;
 }
 
+async fn historical_retirement_fixture(url: String) -> Fixture {
+    let mut config = Config::for_test(url);
+    config.archive_backend = crate::config::ArchiveBackend::S3;
+    config.s3_endpoint = Some(std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap());
+    config.s3_bucket = Some(std::env::var("MTC_RUSTFS_TEST_BUCKET").unwrap());
+    config.s3_access_key = Some(std::env::var("MTC_RUSTFS_TEST_ACCESS_KEY").unwrap());
+    config.s3_secret_key = Some(std::env::var("MTC_RUSTFS_TEST_SECRET_KEY").unwrap());
+    config.s3_region = "us-east-1".into();
+    config.s3_allow_http = true;
+    Fixture::new_with_config(
+        config,
+        true,
+        None,
+        None,
+        ArchiveBeforeTerminal::Pending,
+        true,
+    )
+    .await
+}
+
 async fn historical_session_retirement_case(handoff_mode: bool) {
     use crate::archive_staging::{
         ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
@@ -5977,23 +5997,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
     run_postgres(
         Some("isolated historical retirement contract"),
         move |url| async move {
-            let mut config = Config::for_test(url);
-            config.archive_backend = crate::config::ArchiveBackend::S3;
-            config.s3_endpoint = Some(std::env::var("MTC_RUSTFS_TEST_ENDPOINT").unwrap());
-            config.s3_bucket = Some(std::env::var("MTC_RUSTFS_TEST_BUCKET").unwrap());
-            config.s3_access_key = Some(std::env::var("MTC_RUSTFS_TEST_ACCESS_KEY").unwrap());
-            config.s3_secret_key = Some(std::env::var("MTC_RUSTFS_TEST_SECRET_KEY").unwrap());
-            config.s3_region = "us-east-1".into();
-            config.s3_allow_http = true;
-            let fixture = Fixture::new_with_config(
-                config,
-                true,
-                None,
-                None,
-                ArchiveBeforeTerminal::Pending,
-                true,
-            )
-            .await;
+            let fixture = historical_retirement_fixture(url).await;
             let db = &fixture.state.db;
             let archive = &fixture.state.archive;
             let request = fixture.request_id;
@@ -7134,7 +7138,11 @@ async fn exact_request_archive_case(
         BeginArchiveStagingResult,
     };
     use sha2::{Digest, Sha256};
-    let fixture = Fixture::new(url, true).await;
+    let fixture = if services {
+        historical_retirement_fixture(url).await
+    } else {
+        Fixture::new(url, true).await
+    };
     let db = &fixture.state.db;
     let archive = &fixture.state.archive;
     let rid = fixture.request_id;
@@ -7584,9 +7592,38 @@ async fn exact_request_archive_case(
             candidate.object_locator
         );
         assert_eq!(delivered.read_model["archive"]["response_object"], gap);
+        let verify = async |copy: &crate::db::ExactRequestArchiveCopy, request, revision| {
+            crate::archive_reaper::verify_request_copy_read_only(
+                (*fixture.state.config).clone(),
+                copy,
+                request,
+                revision,
+            )
+            .await
+            .unwrap()
+        };
+        // Even taking and releasing a lease or rewriting an identical ACK
+        // would change a row version. Keep the original, unverified hold.
+        let versions = || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT ROW(a.xmin, h.xmin, c.xmin, r.xmin)::text
+                 FROM archive_staging_attempts a
+                 JOIN request_history_identities h ON h.source='native' AND h.request_id=a.attempt_id
+                 JOIN conversation_projection_outbox c ON c.request_id=h.request_id
+                 JOIN request_records r ON r.id=h.request_id AND r.created_at=h.created_at
+                 WHERE a.attempt_id=$1 AND a.historical_retirement=$2
+                   AND a.state='cleanup_pending' AND a.empty_observed_at IS NULL
+                   AND a.lease_token IS NULL AND a.cleaned_at IS NULL",
+            )
+            .bind(&id)
+            .bind(hold.as_deref().unwrap())
+            .fetch_one(&db.pool)
+        };
+        let before = versions().await.unwrap();
         let mut expected = reader.target_identity().await.unwrap();
         expected.authority = Uuid::now_v7().to_string();
         exact.expected_history_target = Some(expected);
+        assert!(!verify(&exact, rid, delivered.revision).await);
         assert!(
             db.confirm_request_copy_readback(&exact, &reader)
                 .await
@@ -7594,6 +7631,14 @@ async fn exact_request_archive_case(
                 .is_none()
         );
         exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+        assert!(!verify(&exact, Uuid::now_v7(), delivered.revision).await);
+        assert!(!verify(&exact, rid, delivered.revision + 1).await);
+        let mut wrong_body = exact.clone();
+        wrong_body.request.size_bytes += 1;
+        assert!(!verify(&wrong_body, rid, delivered.revision).await);
+        assert!(verify(&exact, rid, delivered.revision).await);
+        assert_eq!(versions().await.unwrap(), before);
+        assert!(archive.source_object_exists(&old).await.unwrap());
         let mut tx = db.begin_write_transaction().await.unwrap();
         sqlx::query("INSERT INTO request_history_baseline_runs (owner,epoch,ceiling,source_snapshot,status,created_at,updated_at,read_model_version,activation_epoch) VALUES ($1,1,1,'pending','active',1,1,$2,1)")
             .bind(Uuid::now_v7().to_string()).bind(crate::request_history::READ_MODEL_VERSION).execute(&mut *tx).await.unwrap();
@@ -7699,6 +7744,15 @@ async fn exact_request_archive_case(
             tx.commit().await.unwrap();
         };
         advance_statistics().await;
+        let pending_revision = sqlx::query_scalar::<_, i64>(
+            "SELECT head_revision FROM request_history_identities
+             WHERE source='native' AND request_id=$1 AND head_revision IS DISTINCT FROM acknowledged_revision",
+        )
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!verify(&exact, rid, pending_revision).await);
         assert!(
             db.confirm_request_copy_readback(&exact, &reader)
                 .await

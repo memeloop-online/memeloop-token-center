@@ -111,6 +111,17 @@ enum Command {
         #[arg(long, conflicts_with = "deliver_history")]
         retire_staging_attempt: Option<uuid::Uuid>,
     },
+    /// Read-only check of one acknowledged request copy. Never deliver, bind or retire.
+    VerifyRequestArchiveCopy {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        manifest_sha256: String,
+        #[arg(long)]
+        request_id: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_revision: i64,
+    },
     /// Bind one pre-verified archive to an existing observation in this database.
     ActivateExistingSessionArchive {
         #[arg(long)]
@@ -261,8 +272,43 @@ fn read_event_manifest(
     serde_json::from_slice(&bytes).map_err(|_| "terminal_event_manifest_invalid")
 }
 
+fn read_request_archive_copy(
+    manifest: &std::path::Path,
+    digest: &str,
+) -> Result<memeloop_token_center::db::ExactRequestArchiveCopy, &'static str> {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
+    if format!("{:x}", Sha256::digest(&bytes)) != digest {
+        return Err("session_body_manifest_digest_mismatch");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")
+}
+
+fn verification_exit(verified: bool) -> ExitCode {
+    println!(
+        "{}",
+        serde_json::json!({"read_only": true, "request_copy_verified": verified})
+    );
+    if verified {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().nth(1).as_deref()
+                    == Some(std::ffi::OsStr::new("verify-request-archive-copy")) =>
+        {
+            // Clap diagnostics can include the supplied value.
+            return verification_exit(false);
+        }
+        Err(error) => error.exit(),
+    };
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     if matches!(
         &cli.command,
@@ -352,6 +398,11 @@ fn gateway_glibc_default_respects_overrides_and_restarts_only_once() {
 
 #[tokio::main]
 async fn run_main(cli: Cli) -> ExitCode {
+    if matches!(&cli.command, Command::VerifyRequestArchiveCopy { .. }) {
+        // No diagnostic subscriber: even verbose transport logs can identify
+        // the target, object paths or request. Emit exactly one boolean result.
+        return verification_exit(run(cli).await.is_ok());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .json()
@@ -505,6 +556,25 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 serde_json::json!({ "claimed": claimed, "projected": projected })
             );
         }
+        Command::VerifyRequestArchiveCopy {
+            manifest,
+            manifest_sha256,
+            request_id,
+            expected_revision,
+        } => {
+            let exact = read_request_archive_copy(&manifest, &manifest_sha256)?;
+            if !memeloop_token_center::archive_reaper::verify_request_copy_read_only(
+                config,
+                &exact,
+                request_id,
+                expected_revision,
+            )
+            .await
+            .map_err(|_| "request_copy_verification_failed")?
+            {
+                return Err("request_copy_not_verified");
+            }
+        }
         Command::RecoverRequestArchiveCopy {
             manifest,
             manifest_sha256,
@@ -512,13 +582,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             project_session,
             retire_staging_attempt,
         } => {
-            use sha2::{Digest, Sha256};
-            let bytes = std::fs::read(manifest).map_err(|_| "session_body_manifest_unreadable")?;
-            if format!("{:x}", Sha256::digest(&bytes)) != manifest_sha256 {
-                return Err("session_body_manifest_digest_mismatch");
-            }
-            let exact =
-                serde_json::from_slice(&bytes).map_err(|_| "session_body_manifest_invalid")?;
+            let exact = read_request_archive_copy(&manifest, &manifest_sha256)?;
             let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
@@ -1138,6 +1202,49 @@ mod lifecycle_tests {
         assert_eq!(process.await.unwrap(), Ok(()));
         assert_eq!(ordinary_stopped.load(Ordering::SeqCst), 1);
         assert_eq!(saved.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn request_copy_verification_is_pinned_and_cannot_select_recovery() {
+        let args = [
+            "mtc",
+            "verify-request-archive-copy",
+            "--manifest",
+            "copy.json",
+            "--manifest-sha256",
+            "digest",
+            "--request-id",
+            "501746f7-3501-4566-b2bf-d7be33ea30bd",
+            "--expected-revision",
+            "7",
+        ];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::VerifyRequestArchiveCopy {
+                expected_revision: 7,
+                ..
+            }
+        ));
+        for index in [2, 4, 6, 8] {
+            let mut missing = args.to_vec();
+            missing.drain(index..index + 2);
+            assert!(Cli::try_parse_from(missing).is_err());
+        }
+        for extra in [
+            &["--deliver-history"][..],
+            &["--project-session"][..],
+            &["--retire-staging-attempt", args[7]][..],
+        ] {
+            assert!(Cli::try_parse_from(args.into_iter().chain(extra.iter().copied())).is_err());
+        }
+        let mut zero = args;
+        zero[9] = "0";
+        assert!(Cli::try_parse_from(zero).is_err());
+        let manifest = tempfile::NamedTempFile::new().unwrap();
+        assert!(matches!(
+            read_request_archive_copy(manifest.path(), &"0".repeat(64)),
+            Err("session_body_manifest_digest_mismatch")
+        ));
     }
 
     #[test]

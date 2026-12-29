@@ -24,6 +24,40 @@ pub const ARCHIVE_REAPER_INTERVAL: Duration = Duration::from_secs(10);
 pub const ARCHIVE_REAPER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const ARCHIVE_REAPER_CLAIM_BATCH: usize = 4;
 
+/// Inspect one reviewed copy without constructing a reaper or a cleanup owner.
+/// This is a readback, not a delivery receipt or authorization to retire.
+pub async fn verify_request_copy_read_only(
+    mut config: crate::config::Config,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    request_id: uuid::Uuid,
+    expected_revision: i64,
+) -> Result<bool, AppError> {
+    if exact.request_id != request_id || expected_revision <= 0 {
+        return Ok(false);
+    }
+    // SQLite startup sets WAL and local archive startup may create directories.
+    // Apply the PostgreSQL guard at connection startup, including replacement
+    // sockets, before the reviewed reader opens any stores.
+    let mut url = url::Url::parse(&config.database_url)
+        .map_err(|_| AppError::storage("request_copy_read_only_database"))?;
+    if !matches!(url.scheme(), "postgres" | "postgresql")
+        || !matches!(config.archive_backend, crate::config::ArchiveBackend::S3)
+    {
+        return Ok(false);
+    }
+    url.query_pairs_mut()
+        .append_pair("options", "-cdefault_transaction_read_only=on");
+    config.database_url = url.into();
+    let (db, _) = crate::worker::connect_reviewed_session_archive(&config).await?;
+    let reader = crate::request_history::ClickHouse::reader_from_env(
+        db.http_clients
+            .handle(crate::http_settings::HttpPurpose::General),
+    )?
+    .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
+    db.verify_request_copy_read_only(exact, &reader, expected_revision)
+        .await
+}
+
 // Only crash recovery needs prefix discovery. Normal publication and carrier
 // release use exact keys; SQL cleanup has its own independent drain loop.
 const MAX_DISCOVERY_DELAY: Duration = Duration::from_secs(300);
