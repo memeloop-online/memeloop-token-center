@@ -127,6 +127,17 @@ test('operational reconciliation respects pause, history, filtering and scope ca
     assert.equal(await cost.innerText(), '—', 'an old-scope response cannot apply money to a new scope');
     assert.equal(await page.getByRole('dialog').count(), 0);
 
+    const before = await page.evaluate(() => window.requestLifecycleFixture.detailCalls);
+    await page.evaluate(() => { window.requestLifecycleFixture.hold(); window.requestLifecycleFixture.settle('1.25', 'finished'); });
+    await page.waitForFunction(() => window.requestLifecycleFixture.held);
+    await page.evaluate(() => window.requestLifecycleFixture.settle('2.50', 'projected'));
+    await cost.filter({ hasText: /2[.,]50?/ }).waitFor();
+    assert.equal(await page.evaluate(() => window.requestLifecycleFixture.detailCalls), before + 2,
+      'a new event ID for the same request and timestamp supersedes the in-flight read');
+    await page.evaluate(() => window.requestLifecycleFixture.release());
+    await page.waitForFunction(() => !window.requestLifecycleFixture.held);
+    assert.match(await cost.innerText(), /2[.,]50?/);
+
     await page.goto(url);
     await row.locator('[data-outcome="cancelled"]').waitFor();
     await page.evaluate(() => window.requestLifecycleFixture.filter());

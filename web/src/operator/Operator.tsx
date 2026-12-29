@@ -371,8 +371,10 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
         case 'system-settings': page = <><AppearanceSettings /><SystemSettingsPage {...pageProps} /></>; break;
       }
-      const extensions = pluginRegistry.pageExtensions.get(activeRoute);
-      if (page && extensions && scope.tenant) {
+      // The directory can arrive after the page. Keep the page in the same
+      // sibling slot so adding an extension cannot remount it and repeat reads.
+      if (page && scope.tenant) {
+        const extensions = pluginRegistry.pageExtensions.get(activeRoute) ?? { before: [], after: [] };
         page = <>
           <PluginPageExtensions extensions={extensions.before} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />
           {page}

@@ -23,6 +23,8 @@ declare global {
     sessionBodyCalls: string[];
     threadRefresh?: 'unlinked' | 'linked';
     terminalBatches: unknown[];
+    releaseTerminalBatch?: () => void;
+    terminalSignal?: AbortSignal | null;
     requestNavigationMutations?: string[];
   }
 }
@@ -109,6 +111,10 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
             })), next_cursor: null });
           }
           window.terminalBatches.push(query.ast.conditions);
+          if (window.terminalBatches.length === 1) {
+            window.terminalSignal = init?.signal;
+            await new Promise<void>(resolve => { window.releaseTerminalBatch = resolve; });
+          }
           return Response.json({ requests: ['other-key', 'repeated'].map(request_id => ({
             request_id, created_at: 2_000, operational_terminal: { completed_at: 2_800, stage: null, financial_state: 'applied' },
             credential_identity: { tenant_external_id: 'fixture-tenant', key_id: request_id === 'repeated' ? 'fixture-key' : 'second-key' },
@@ -148,6 +154,13 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     };
     await expectLogicalSession('repeated');
     await page.evaluate(() => window.dispatchEvent(new Event('terminal-burst')));
+    await page.waitForFunction(() => Boolean(window.releaseTerminalBatch));
+    await page.evaluate(() => window.dispatchEvent(new Event('unrelated-progress')));
+    await page.locator('[data-request-id="background"]').waitFor();
+    assert.equal(await page.evaluate(() => window.terminalSignal?.aborted), false, 'an unrelated SSE publication keeps the original read');
+    assert.equal(await page.evaluate(() => window.terminalBatches.length), 1);
+    assert.equal(await page.evaluate(() => window.requestNavigationFixture.upstreamCalls), 1);
+    await page.evaluate(() => window.releaseTerminalBatch!());
     for (const id of ['other-key', 'repeated']) {
       await page.locator(`[data-request-id="${id}"] .request-session-cell`).filter({ hasText: `updated-${id}` }).waitFor();
     }

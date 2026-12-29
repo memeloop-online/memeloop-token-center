@@ -134,6 +134,14 @@ window.addEventListener('terminal-burst', () => {
   }
 });
 
+window.addEventListener('unrelated-progress', () => {
+  // Same timestamp, ordered after finish-* and before nav-event-finished.
+  const event = { ...streamEvent('started'), event_at: 2_800, event_id: 'later-progress',
+    request_id: 'background', model: 'background', session_context: { ...confirmedContext,
+      session_id: 'background-session', session_name: 'Background session' } };
+  streamController!.enqueue(encoder.encode(`id: ${event.event_id}\nevent: request.started\ndata: ${JSON.stringify(event)}\n\n`));
+});
+
 window.fetch = async (input, init) => {
   const url = new URL(String(input), location.origin);
   if (url.pathname === '/internal/v1/request-events') {
