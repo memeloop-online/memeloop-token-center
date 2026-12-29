@@ -97,6 +97,11 @@ async fn correction_contract(
                 &serde_json::json!({}),
                 &crate::conversation::ConversationHints {
                     session_id: Some(id.clone()),
+                    labels: [(
+                        "mtc_session_identity_source".into(),
+                        "body:metadata.thread_id".into(),
+                    )]
+                    .into(),
                     ..Default::default()
                 },
                 Some("Codex"),

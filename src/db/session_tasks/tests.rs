@@ -15,6 +15,11 @@ async fn session(
         &json!({"input":[{"role":"user","content":thread.to_string()}]}),
         &ConversationHints {
             session_id: Some(thread.to_string()),
+            labels: [(
+                "mtc_session_identity_source".into(),
+                "header:thread-id".into(),
+            )]
+            .into(),
             ..Default::default()
         },
         Uuid::now_v7(),
@@ -53,8 +58,9 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
     let mut tx = db.pool.begin().await.unwrap();
     sqlx::query(
         "INSERT INTO conversation_observations
-         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version)
-         VALUES ($1,$2,$3,$4,$5,'{\"context_prefix_v1\":null,\"atom_count\":0}',2,2)",
+         (id,cluster_id,request_id,key_id,explicit_session_id,atom_hashes_json,created_at,inference_version,metadata_source,labels_json)
+         VALUES ($1,$2,$3,$4,$5,'{\"context_prefix_v1\":null,\"atom_count\":0}',2,2,'declared',
+                 '{\"mtc_session_identity_source\":\"body:thread_id\"}')",
     )
     .bind(Uuid::now_v7().to_string()).bind(mixed.session_id.to_string())
     .bind(Uuid::now_v7().to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
@@ -119,6 +125,40 @@ async fn thread_usage_spans_clusters_without_charging_siblings_or_readding_cache
         .await
         .unwrap();
     assert_eq!(hidden["thread_usage"], json!([]));
+    // The other member now carries the very same UUID. Neither a legacy
+    // declaration nor cache affinity may turn its 999 tokens into thread use.
+    for labels in [
+        "{}",
+        r#"{"mtc_session_identity_source":"compatibility_session_header"}"#,
+        r#"{"mtc_session_identity_source":"body:prompt_cache_key"}"#,
+        "{invalid",
+    ] {
+        let update = sqlx::query("UPDATE conversation_observations SET explicit_session_id=$3,labels_json=$4 WHERE key_id=$1 AND cluster_id=$2 AND created_at=1")
+            .bind(owner.key_id.to_string()).bind(mixed.session_id.to_string())
+            .bind(thread.to_string()).bind(labels).execute(&db.pool).await.unwrap();
+        assert_eq!(update.rows_affected(), 1);
+        assert_eq!(
+            db.resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+                .await
+                .unwrap(),
+            result
+        );
+    }
+    sqlx::query("UPDATE conversation_observations SET labels_json='{}' WHERE key_id=$1")
+        .bind(owner.key_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let missing = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+        .await
+        .unwrap();
+    assert_eq!(missing["thread_usage"], json!([]));
+    let legacy = db
+        .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, false)
+        .await
+        .unwrap();
+    assert_eq!(legacy["sessions"].as_array().unwrap().len(), 2);
 }
 
 #[tokio::test]
