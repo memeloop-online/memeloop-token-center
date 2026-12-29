@@ -2,15 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import type { Page } from 'playwright';
+import { cancelSoleAccountReplacement, createFromSharedCandidate } from './group-single-account.cases.js';
 import { useBrowserFixture } from './support/fixture-origin.js';
 
 const fixture = useBrowserFixture('route-loading');
 
 // Read the result inside the test, never from a sibling startup hook.
-function routeFixture() {
+function routeFixture(entry: 'route-loading' | 'group-single-account' = 'route-loading') {
   const { browser, origin } = fixture();
   if (process.env.MTC_REQUIRE_BROWSER === '1') assert.ok(browser, 'Chromium is required for route loading');
-  return { browser, fixtureUrl: `${origin}/e2e/fixtures/route-loading.html` };
+  return { browser, fixtureUrl: `${origin}/e2e/fixtures/${entry}.html` };
 }
 
 declare global {
@@ -303,3 +304,10 @@ test('route first catalog failure clears the section loading state and retries',
     assert.equal(await page.locator('.mtc-loading-progress[data-loading-active]').count(), 0, 'a successful catalog retry returns to a settled loading state');
   } finally { await page.close(); }
 });
+
+// Share the RoutesPage cold start, not route-loading's in-page fetch mock.
+test('a shared candidate opens a fresh route for exactly one account and the selected group', { timeout: 30_000 },
+  context => createFromSharedCandidate(context, routeFixture('group-single-account')));
+
+test('a sole active source needs no picker and cancelling replacement keeps the closed draft', { timeout: 30_000 },
+  context => cancelSoleAccountReplacement(context, routeFixture('group-single-account')));

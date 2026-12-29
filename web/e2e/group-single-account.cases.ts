@@ -1,14 +1,8 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import type { Page } from 'playwright';
-import { useBrowserFixture } from './support/fixture-origin.js';
+import type { TestContext } from 'node:test';
+import type { Browser, Page } from 'playwright';
 
-const fixture = useBrowserFixture('group-single-account');
-function readyFixture() {
-  const ready = fixture();
-  if (process.env.MTC_REQUIRE_BROWSER === '1') assert.ok(ready.browser, 'Chromium is required for model group creation');
-  return ready;
-}
+type RouteFixture = { browser: Browser | undefined; fixtureUrl: string };
 const source = {
   id: 'shared', tenant_external_id: 'alpha', public_model: 'shared-name', upstream_model: 'default-model',
   protocol: 'anthropic', enabled: true, priority: 20, context_window: 8192, created_at: 1, updated_at: 1, grant_revision: 7,
@@ -73,8 +67,7 @@ async function mockCatalog(page: Page, oneActive: boolean, catalogReady: Promise
   return { writes, queries };
 }
 
-test('a shared candidate opens a fresh route for exactly one account and the selected group', { timeout: 30_000 }, async context => {
-  const { browser, origin } = readyFixture();
+export async function createFromSharedCandidate(context: TestContext, { browser, fixtureUrl }: RouteFixture) {
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   page.setDefaultTimeout(5_000);
@@ -85,7 +78,7 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
   try {
     const { writes, queries } = await mockCatalog(page, false, catalogReady);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`${origin}/e2e/fixtures/group-single-account.html`);
+    await page.goto(fixtureUrl);
     step = 'select the target group and shared account';
     const groupPanel = page.locator('[data-group-kind="route"]');
     await groupPanel.getByRole('listitem').filter({ hasText: 'target' }).click();
@@ -139,16 +132,15 @@ test('a shared candidate opens a fresh route for exactly one account and the sel
     context.diagnostic(`Shared account creation failed at: ${step}`);
     throw error;
   } finally { releaseCatalog(); await page.close(); }
-});
+}
 
-test('a sole active source needs no picker and cancelling replacement keeps the closed draft', { timeout: 30_000 }, async context => {
-  const { browser, origin } = readyFixture();
+export async function cancelSoleAccountReplacement(context: TestContext, { browser, fixtureUrl }: RouteFixture) {
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   try {
     const { writes } = await mockCatalog(page, true, Promise.resolve());
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'zh-CN'));
-    await page.goto(`${origin}/e2e/fixtures/group-single-account.html`);
+    await page.goto(fixtureUrl);
     const picker = page.locator('[data-group-kind="route"] .shared-route-account');
     const add = picker.getByRole('button', { name: '从共享候选单独添加账号' });
     await add.waitFor();
@@ -168,4 +160,4 @@ test('a sole active source needs no picker and cancelling replacement keeps the 
     assert.equal(await name.inputValue(), 'pending-name');
     assert.deepEqual(writes, []);
   } finally { await page.close(); }
-});
+}
