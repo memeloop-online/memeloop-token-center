@@ -224,8 +224,8 @@ impl ArchiveStore {
             if page.previous.is_some() && page.first_ordinal == 0 {
                 return Err(AppError::storage("semantic_instance_sequence_invalid"));
             }
-            // Instance order and canonical prefix order must describe the same
-            // atoms. A valid CAS body or page alone is not coverage proof.
+            // Reverse traversal verifies the immutable head first, then each
+            // parent against its instance. A valid page alone is not coverage proof.
             for instance in page.instances.iter().rev() {
                 let head = expected_node
                     .as_ref()
@@ -252,9 +252,6 @@ impl ArchiveStore {
         }
         if manifest.semantic_head.is_some() != manifest.instances_head.is_some() {
             return Err(AppError::storage("semantic_manifest_invalid"));
-        }
-        if let Some(head) = &manifest.semantic_head {
-            self.get_semantic_prefix_node(manifest, head).await?;
         }
         let encoded = serde_json::to_vec(manifest)
             .map_err(|_| AppError::internal("semantic_manifest_encode"))?;
@@ -782,7 +779,9 @@ mod exact_read_tests {
     }
 
     async fn verify_v2_publication(atom: serde_json::Value) {
-        let archive = super::super::tests::memory_store();
+        let store = Arc::new(ObservedStore::default());
+        let mut archive = super::super::tests::memory_store();
+        archive.inner = store.clone();
         let tenant = Uuid::now_v7();
         let request = Uuid::now_v7();
         let encoded = serde_json::to_vec(&atom).unwrap();
@@ -858,7 +857,16 @@ mod exact_read_tests {
                 .await
                 .unwrap(),
         );
+        let node_path = format!("tenants/{tenant}/semantic/v2/nodes/{leaf}.json");
+        let take_node_reads = || {
+            std::mem::take(&mut *store.gets.lock().unwrap())
+                .into_iter()
+                .filter(|path| path == &node_path)
+                .count()
+        };
+        assert_eq!(take_node_reads(), 1, "node PUT readback");
         let prepared = archive.prepare_semantic_manifest(&manifest).await.unwrap();
+        assert_eq!(take_node_reads(), 1, "verify the head once per traversal");
         assert_eq!(
             archive
                 .published_semantic_revision(tenant, request, &leaf)
@@ -875,6 +883,7 @@ mod exact_read_tests {
             archive.prepare_semantic_manifest(&manifest).await.unwrap(),
             prepared
         );
+        assert_eq!(take_node_reads(), 1, "a new preparation must read again");
         assert_eq!(
             archive
                 .published_semantic_revision(tenant, request, &leaf)
@@ -935,6 +944,8 @@ mod exact_read_tests {
                 .unwrap(),
             Some(1)
         );
+        store.inner.delete(&Path::from(node_path)).await.unwrap();
+        assert!(archive.prepare_semantic_manifest(&manifest).await.is_err());
     }
 
     #[tokio::test]
