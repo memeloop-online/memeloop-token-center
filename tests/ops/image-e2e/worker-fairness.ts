@@ -64,6 +64,9 @@ type SourceTrace = Map<string, SourceEvent[]>;
 async function observeWorker(args: string[]) {
   const events: SourceTrace = new Map();
   const statsBatches: Row[] = [];
+  const historyBatches: Row[] = [];
+  const historyCounters = ['attempted', 'acked', 'selection_ms', 'build_envelope_ms', 'lease_ms',
+    'append_batches', 'append_ms', 'acknowledge_ms', 'total_ms'];
   const startedAt = Date.now();
   const fields = ['claim_ms', 'claimed', 'projected', 'deferred', 'failed', 'cursor_busy',
     'events_pending', 'concurrency', 'batch_wall_ms'];
@@ -80,6 +83,16 @@ async function observeWorker(args: string[]) {
     try { event = JSON.parse(line); } catch { malformed++; return; }
     const f = event?.fields;
     if (f?.message === 'token center build') started = true;
+    if (event?.target === 'memeloop_token_center::request_history::migration'
+      && f?.message === 'request history export phase timings') {
+      const end = Date.parse(event.timestamp) - startedAt;
+      if (!Number.isFinite(end) || !historyCounters.every(k => count(f[k])) || f.acked > f.attempted) {
+        malformed++;
+        return;
+      }
+      historyBatches.push({ end_ms: end, ...Object.fromEntries(historyCounters.map(k => [k, f[k]])) });
+      return;
+    }
     if (event?.target !== 'memeloop_token_center::worker') return;
     workerLines++;
     if (f?.message === 'terminal statistics batch timing') {
@@ -128,7 +141,7 @@ async function observeWorker(args: string[]) {
     close();
     throw new Error('worker launch not observed');
   }
-  return { events, statsBatches, close, status: () => ({ started, malformed, worker_lines: workerLines,
+  return { events, statsBatches, historyBatches, close, status: () => ({ started, malformed, worker_lines: workerLines,
     connected: child.exitCode === null && !child.stdout.destroyed }) };
 }
 
@@ -355,6 +368,7 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
   }
   function report(rows: Row[], old: Map<string, Row>) {
     for (const batch of source?.statsBatches ?? []) evidence({ phase: 'worker_stats_batch', ...batch });
+    for (const batch of source?.historyBatches ?? []) evidence({ phase: 'worker_history_batch', ...batch });
     evidence({ phase: 'worker_body_batches', source_pipe: source?.status(),
       sampled_members: stats([...batches.values()].map(ids => ids.size)),
       peak_long_leases: peakLong, peak_simultaneous_long_batches: peakBatches });
