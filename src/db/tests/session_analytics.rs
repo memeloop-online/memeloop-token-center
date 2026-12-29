@@ -1011,7 +1011,7 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     sqlx::query(
         "INSERT INTO conversation_observations
          (id,cluster_id,request_id,key_id,atom_hashes_json,created_at,inference_version,session_name)
-         VALUES ($1,$2,$3,$4,'[]',$5,2,'previous name')",
+         VALUES ($1,$2,$3,$4,'{\"context_prefix_v1\":null,\"atom_count\":0}',$5,2,'previous name')",
     )
     .bind(Uuid::now_v7().to_string())
     .bind(&all_ids[0])
