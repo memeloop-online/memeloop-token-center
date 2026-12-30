@@ -145,6 +145,7 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     config.archive_response_write_rules = Some(cleanup.to_string());
     assert!(super::ArchiveStore::from_config(&config).await.is_err());
     config.archive_staging_s3 = None;
+    config.archive_object_s3 = None;
     config.archive_response_write_rules = Some(rules.to_string());
     assert!(super::ArchiveStore::from_config(&config).await.is_err());
 }
