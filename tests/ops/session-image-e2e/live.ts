@@ -290,6 +290,6 @@ export const live = process.env.SIGNED_LIVE === 'true' ? {
     proxy.unref();
   },
   async beforeReply() { sent.resolve(); await bounded(reply.promise); },
-  observe, cancelOnLeave,
+  bounded, observe, cancelOnLeave,
   close() { reply.resolve(); release.resolve(); proxy.closeAllConnections(); proxy.close(); },
 } : undefined;

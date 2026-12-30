@@ -90,7 +90,7 @@ jobs:
           set -euo pipefail
           rc=0
           node tests/ops/session-image-e2e/mixed.ts >"$RUNNER_TEMP/mixed.jsonl" 2>"$RUNNER_TEMP/failure" || rc=$?
-          jq -c 'select(.phase == ("live_running","live_terminal","live_identity","live_pending","live_reread","live_recovered",
+          jq -c 'select(.phase == ("live_upstream","live_running","live_terminal","live_identity","live_pending","live_reread","live_recovered",
             "live_original","live_aborted","live_cancel","live_billing","live_summary","browser_failure"))' "$RUNNER_TEMP/mixed.jsonl"
           if (( rc )); then
             grep -Eo '(browser|live|mixed|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true

@@ -54,6 +54,8 @@ const hits = new Map<string, number>();
 const state = new MockState();
 let overlapping = Promise.withResolvers<void>();
 let upstream = 0, completed = 0, errors = 0, allUpstream = 0;
+const catalog = Promise.withResolvers<void>();
+let catalogGets = 0;
 let cooled = false;
 async function proxy(mode: 'slow' | 'normal' | 'count') {
   const res = await originalFetch(`http://127.0.0.1:19001/__test__/${mode}`, {
@@ -64,6 +66,11 @@ async function proxy(mode: 'slow' | 'normal' | 'count') {
 }
 const mock = createServer((req, res) => {
   allUpstream++;
+  // Account creation schedules a catalog read. Keep its original 404 response.
+  if (live && req.method === 'GET' && req.url === '/scenario/normal/v1/models') {
+    catalogGets++;
+    catalog.resolve();
+  }
   if (req.method !== 'POST' || req.url !== '/scenario/normal/v1/chat/completions') {
     res.writeHead(404); res.end(); return;
   }
@@ -421,6 +428,13 @@ try {
   });
   const old = threads.slice(0, width), fresh = threads.slice(width);
   if (live) {
+    const counts = (step: string) => evidence({ phase: 'live_upstream', step, allUpstream, catalogGets,
+      upstream, completed, questions: hits.size, unexpected: allUpstream - catalogGets - upstream, errors });
+    // Fence the sole setup GET before measuring any browser activity.
+    try { await live.bounded(catalog.promise); } finally { counts('setup'); }
+    const setup = allUpstream;
+    assert.equal(catalogGets, 1);
+    assert.equal(setup, 1);
     const current = old[0]!;
     await verifyBrowser(oidc, [current], [], false, async page => {
       const before = billing();
@@ -445,7 +459,12 @@ try {
       evidence({ phase: 'live_billing', unchanged: true, debits: paid.debits, upstream: hits.get(turn.question) });
       assert(original, 'original live page did not acquire the confirmed session automatically');
     });
-    for (const n of [upstream, allUpstream, completed, hits.size]) assert.equal(n, 1);
+    counts('final');
+    assert.equal(allUpstream - setup, 1);
+    assert.equal(catalogGets, 1);
+    assert.equal(upstream, 1);
+    assert.equal(completed, 1);
+    assert.equal(hits.size, 1);
     assert.equal(errors, 0);
     evidence({ phase: 'live_summary', accepted: true, upstream, debits: 1, usd_micros: 2, tokens: 3, unchanged: true });
   } else {
