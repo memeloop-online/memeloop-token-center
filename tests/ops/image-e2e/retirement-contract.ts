@@ -86,15 +86,22 @@ export function boundManifest(publication: Value, scope: Value): Value {
   assert.equal(blake3(bytes), reference.blake3_digest); return preciseJson(utf8(bytes));
 }
 
-export async function verifyPublishedContents(http: any, key: string, sessionId: string, requestId: string, revision: string | undefined, expected: { role: string; text: string }[]): Promise<void> {
+export async function verifyPublishedContents(http: any, key: string, sessionId: string, requestId: string, revision: string | undefined, expected: { role: string; text: string }[], expectedLeaf?: string): Promise<void> {
   const path = `/self/v1/sessions/${encodeURIComponent(sessionId)}/requests/${requestId}/semantic-view`;
   const cursors = new Set<string>(); let reads = 0;
   const get = async (query = '') => { assert(++reads <= 1024, 'synthetic metadata read bound'); if (query) { assert(!cursors.has(query), 'repeated semantic cursor'); cursors.add(query); } return preciseJson(utf8((await http.request(path + query, 'GET', undefined, key)).raw)); };
   let page = await get(); const instances: Value[] = []; const seen = new Set<string>();
-  // The diagnostic may precede raw retirement. Pin the authorized first
-  // page in that case; final acceptance still requires the detail revision.
+  // Only diagnostics may self-pin the first page. Acceptance supplies a
+  // revision from the exact publication receipt or the retired detail.
   if (revision === undefined) revision = page.manifest_revision;
   assert(typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision));
+  if (expectedLeaf !== undefined) {
+    // The first page is the manifest head; cursors walk to earlier pages.
+    const head = page.instances.at(-1);
+    assert(digest.test(expectedLeaf));
+    assert.equal(head.ordinal, expected.length - 1);
+    assert.equal(head.node_hash, expectedLeaf);
+  }
   for (;;) {
     assert.equal(page.status, 'published'); assert.equal(page.manifest_revision, revision); complete(page.coverage);
     for (const instance of page.instances) { assert(!seen.has(instance.instance_id)); seen.add(instance.instance_id); instances.push(instance); assert(instances.length <= 128); }

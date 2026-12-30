@@ -8,8 +8,8 @@ import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createObjectProxy } from './object_proxy.ts';
-import { diagnosePublished, HttpFailure, object, prepareImageFixture, sha256, verifyImageReadback, verifySingleDispatch, verifyStream } from './image-contract.ts';
-import { blake3, fixtureIdentity, preciseJson } from './retirement-contract.ts';
+import { bothSidesRetired, expectedContents, HttpFailure, matchingSession, object, prepareImageFixture, sha256, verifyImageReadback, verifySingleDispatch, verifyStream } from './image-contract.ts';
+import { blake3, fixtureIdentity, preciseJson, verifyPublishedContents } from './retirement-contract.ts';
 import { buckets, placement, stores } from './root-layout.ts';
 import { roleMeter, type Role } from './role-meter.ts';
 import { assertWave, waveSql } from './burst.ts';
@@ -437,6 +437,7 @@ function publication(sample: Sample, row: Record<string, any>, kind: string) {
 }
 async function verify(sample: Sample, kind: 'old' | 'interrupted' | 'new') {
   const { fixture, id, body } = sample;
+  const deadline = performance.now() + 180_000;
   const row = await waitAck(sample);
   await history([sample]);
   const { proof } = locations(sample, row);
@@ -447,43 +448,28 @@ async function verify(sample: Sample, kind: 'old' | 'interrupted' | 'new') {
   assert.deepEqual(receipt.binding, { tenant_id: row.tenant, request_id: id, projected_at: row.projected, node_hash: row.leaf });
   assert.deepEqual(receipt.coverage, manifest.coverage);
   assert.deepEqual(receipt.raw_sources, manifest.raw_sources);
-  const detail = object((await fixture.http.request(`/self/v1/requests/${id}`, 'GET', undefined, fixture.key)).raw);
-  assert.equal(detail.request_id, id);
-  assert.equal(detail.usage.tokens.input_tokens, 2);
-  assert.equal(detail.usage.tokens.output_tokens, 1);
-  assert.equal(detail.semantic_archive.manifest_revision, String(row.pending.revision));
-  assert.equal(detail.semantic_archive.semantic_head.node_hash, row.leaf);
-  const result = await diagnosePublished(fixture, id, body);
-  log({ kind, ...result, verifiedCoverage: true, ledgerCount: row.usage, rawRetirementPending: row.owner !== null });
-  assert.equal(result.http, 200);
-  for (const flag of [result.identity, result.archive, result.completed, result.tokens, result.revision,
-    result.request, result.response, result.session, result.exact]) assert(flag);
-  for (const side of ['request', 'response']) {
-    try {
-      const raw = await fixture.http.request(`/self/v1/requests/${id}/archive/${side}`, 'GET', undefined, fixture.key);
-      assert(!sample.retired.has(side));
-      assert.equal(raw.status, 200);
-      assert.deepEqual(raw.raw, side === 'request' ? Buffer.from(fixture.requestWire) : body);
-    } catch (error) {
-      if (!(error instanceof HttpFailure && error.status === 409 && error.code === 'archive_content_unavailable'
-        && error.reason === 'raw_retired_semantic_archive')) throw error;
-      sample.retired.add(side); // Require the matching permanent fence at rest below.
-    }
-  }
+  // Active history enriches frozen details only after both exact raw sources
+  // retire. The authorized conversation reader is independently bound now.
+  const revision = String(row.pending.revision);
+  const { matched, sessionStatus } = await matchingSession(fixture, { waveSnapshot: true }, id);
+  assert.equal(sessionStatus, 200);
+  await verifyPublishedContents(fixture.http, fixture.key, matched[0]!, id, revision, expectedContents(fixture, body), row.leaf);
+  log({ kind, verifiedCoverage: true, ledgerCount: row.usage, semanticRevisionAndLeaf: true, exact: true });
+  await verifyRaw(sample, revision, row.leaf, deadline);
   verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
-  // Coverage is immutable. A retirement lease may clear between exact reads.
-  // Audit retained references or exact retirement markers separately at rest.
+  // A protected source can retire between generations, never the converse.
   const { owner, ...binding } = row;
   return binding;
 }
 
 // Record only gate booleans and operation/status counts, never locators or payloads.
-function retirement(sample: Sample, kind: string, expected: Record<string, any>) {
+function protection(sample: Sample) {
   const id = sample.id;
   assert(uuid.test(id) && uuid.test(sample.fixture.issued.key_id));
   const query = `BEGIN READ ONLY; SET LOCAL statement_timeout='3s';
     SELECT json_build_object(
       'retirementPending',COALESCE(o.lease_owner='semantic-raw-retire-v1',false),
+      'cleared',o.lease_owner IS NULL AND o.lease_expires_at IS NULL,
       'retried',o.lease_expires_at IS NOT NULL,
       'shadow',o.semantic_snapshot_json::jsonb #>> '{historical_retirement_ack_v1,shadow_target}' IS NOT NULL,
       'reviewed',o.semantic_snapshot_json::jsonb #>> '{historical_retirement_ack_v1,reviewed}' IS NOT NULL,
@@ -496,8 +482,61 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
          AND owner_id=o.request_id AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%'))
     FROM conversation_projection_outbox o WHERE o.request_id='${id}' AND o.key_id='${sample.fixture.issued.key_id}';
     ROLLBACK;`;
-  const flags = preciseJson(run('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+  return preciseJson(run('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
     '-U', 'token_center', '-d', 'token_center_test', '-c', query]).toString().trim());
+}
+
+async function verifyRaw(sample: Sample, revision: string, leaf: string, deadline: number) {
+  const { id, fixture, body, retired } = sample;
+  const read = (suffix = '') => fixture.http.request(`/self/v1/requests/${id}${suffix}`, 'GET', undefined, fixture.key);
+  let previous = '';
+  await until(async () => {
+    const flags = protection(sample);
+    const gate = flags.cleared ? 'retired' : flags.protected ? 'protected' : 'retiring';
+    if (previous !== gate) { log({ gate, ...flags }); previous = gate; }
+    assert(flags.retirementPending || flags.cleared);
+    if (gate === 'retiring') return false;
+    assert.equal(flags.protected, !flags.cleared);
+    if (!flags.cleared) assert.equal(retired.size, 0);
+    const response = await read();
+    assert.equal(response.status, 200);
+    const detail = object(response.raw);
+    assert.equal(detail.request_id, id);
+    assert(detail.completed_at && detail.archive_complete === true);
+    assert.equal(detail.usage.tokens.input_tokens, 2);
+    assert.equal(detail.usage.tokens.output_tokens, 1);
+    if (detail.semantic_archive != null || flags.cleared) {
+      assert(detail.semantic_archive);
+      assert.equal(detail.semantic_archive.manifest_revision, revision);
+      assert.equal(detail.semantic_archive.semantic_head.node_hash, leaf);
+    }
+    if (flags.cleared) assert(bothSidesRetired(detail));
+    for (const side of ['request', 'response']) {
+      assert.equal(detail.archive[side].complete, true);
+      try {
+        const raw = await read(`/archive/${side}`);
+        assert(!flags.cleared && !retired.has(side));
+        assert.notEqual(detail.archive[side].reason, 'raw_retired_semantic_archive');
+        assert.equal(raw.status, 200);
+        assert.deepEqual(raw.raw, side === 'request' ? Buffer.from(fixture.requestWire) : body);
+      } catch (error) {
+        if (!(error instanceof HttpFailure && error.status === 409 && error.code === 'archive_content_unavailable'
+          && error.reason === 'raw_retired_semantic_archive')) throw error;
+        retired.add(side);
+        // A hold released during the HTTP reads must pass the entire retired
+        // contract on a fresh observation. Never accept a mixed pair.
+        if (!flags.cleared) { assert(!protection(sample).protected); return false; }
+      }
+    }
+    if (!flags.cleared && !protection(sample).protected) return false;
+    log({ detailAuthority: detail.semantic_archive != null, rawExact: 2 - retired.size, retired409: retired.size });
+    return true;
+  }, Math.max(0, deadline - performance.now()) / 1000);
+}
+
+function retirement(sample: Sample, kind: string, expected: Record<string, any>) {
+  const { id } = sample;
+  const flags = protection(sample);
   const actions: Record<string, number> = {};
   for (const event of rawActions) {
     if (!event.key.includes(`/${id}/`)) continue;
@@ -511,9 +550,12 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
   assert(pending || owner === null);
   assert.equal(flags.retirementPending, pending);
   log({ kind, ...flags, actions });
-  // A retained source is not itself evidence of a completed retirement.
-  const held = flags.shadow || flags.reviewed || flags.protected;
-  if (held || flags.spooling || flags.writing) assert(pending);
+  // On the active reader, a past shadow/review ACK alone is not a hold.
+  // Require the unverified staging obligation as well as both physical roots.
+  assert.equal(pending, flags.protected);
+  assert.equal(flags.cleared, !pending);
+  assert.equal(sample.retired.size, pending ? 0 : 2);
+  if (flags.spooling || flags.writing) assert(pending);
   if (!pending) {
     assert(!flags.retried);
     fixtureIdentity(id, sample.fixture.issued.key_id);
@@ -539,17 +581,13 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
     const raw = metadata(`tenants/${tenant}/raw/v1/${id}/${side}.json`);
     const marker = metadata(`tenants/${tenant}/semantic/v2/requests/${id}/retired-${side}.json`);
     const source = manifest.raw_sources[side];
-    if (sample.retired.has(side)) assert(marker);
-    if (held) assert.equal(marker, null);
-    if (marker) {
+    if (!pending) {
+      assert(sample.retired.has(side));
       assert.deepEqual(marker, { format_version: 1, tenant_id: tenant, request_id: id, side, source,
         semantic_revision: publicationRef.revision, semantic_leaf: leaf, release_generation: generation });
-    }
-    if (raw?.retired === true) {
-      assert(marker && !held);
       assert.deepEqual(raw, { format_version: 1, retired: true, release_generation: generation });
     } else {
-      assert(pending);
+      assert.equal(marker, null);
       assert.deepEqual(raw, source);
       references++;
     }

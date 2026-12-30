@@ -149,7 +149,7 @@ export async function runImageContract(options: ImageOptions = {}) {
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 
-async function matchingSession(fixture: Fixture, options: ImageOptions, requestId: string) {
+export async function matchingSession(fixture: Fixture, options: ImageOptions, requestId: string) {
   const { http, key } = fixture;
   let matched: string[] = [], listing: Value = {}, sessionStatus = 0;
   for (let attempt = 0; attempt < 90; attempt++) {
@@ -243,9 +243,11 @@ export async function verifyImageReadback(fixture: Fixture, options: ImageOption
     assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
     const revision = authority.manifest_revision, leaf = authority.semantic_head?.node_hash;
     assert(typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision));
+    assert(typeof leaf === 'string' && /^[a-f0-9]{64}$/.test(leaf));
+    if (options.waveSnapshot) assert(bothSidesRetired(current));
     // A mixed pair can still carry a cleanup lease. Report actual readability
     // before testing that separate obligation, without relaxing its proof.
-    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expectedContents(fixture, body));
+    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expectedContents(fixture, body), leaf);
     evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
     if (retired.length) {
       const identity = fixtureIdentity(requestId, issued.key_id);
