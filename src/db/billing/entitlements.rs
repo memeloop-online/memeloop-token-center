@@ -153,6 +153,8 @@ impl Database {
             // Release the read connection before taking any per-key write lock.
             // Renewal removes rows from the due set, so OFFSET would skip keys.
             let due = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                // A generic plan can probe every cycle by PK when few are due.
+                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
                 .bind(now)
                 .bind(&after)
                 .fetch_all(&self.pool)
