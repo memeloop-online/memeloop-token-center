@@ -168,12 +168,13 @@ fn connection_builder(limits: ServerLimits) -> auto::Builder<TokioExecutor> {
     builder
 }
 
-fn cancel_list_on_close<B>(request: &hyper::Request<B>) -> bool {
+fn cancel_read_on_close<B>(request: &hyper::Request<B>) -> bool {
     // FIN alone is ambiguous. Only a caller explicitly giving up its right
-    // to a half-closed response may cancel one of these two read operations.
+    // to a half-closed response may cancel one of these read operations.
     if !matches!(
         (request.method().as_str(), request.uri().path()),
-        ("POST", "/internal/v1/requests/query") | ("GET", "/internal/v1/upstreams")
+        ("POST", "/internal/v1/requests/query")
+            | ("GET", "/internal/v1/upstreams" | "/self/v1/stats")
     ) {
         return false;
     }
@@ -251,7 +252,7 @@ where
                         );
                         // Only one HTTP/1 service future runs at once. Disarm
                         // before returning its headers or reusing the socket.
-                        let watch = http1 && cancel_list_on_close(&request);
+                        let watch = http1 && cancel_read_on_close(&request);
                         if watch {
                             peer.watch();
                         }

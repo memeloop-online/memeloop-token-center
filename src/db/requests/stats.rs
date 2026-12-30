@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use super::super::*;
 
 pub(crate) const MAX_STATS_RANGE_MILLIS: i64 = 93 * 86_400_000;
+const DAY_MILLIS: i64 = 86_400_000;
 
 const OPERATIONAL_ACTIVITY_DELTA: &str = r#"
 SELECT r.created_at,
@@ -66,21 +67,32 @@ const OPERATIONAL_STATE_CHECK: &str = r#"
   ))
 "#;
 
-// A terminal may have both obligations. UNION the complete ownership tuple
-// before looking up the terminal; only its request timestamp defines the window.
-const KEY_OPEN_TERMINALS: &str = r#"
-SELECT op.request_id, op.request_created_at, op.tenant_id, op.key_id, op.reservation_id,
-       op.status_code, op.error_code, op.upstream_account_id, op.model_route_id, op.duration_ms
-FROM (
-    SELECT request_id, tenant_id, key_id, reservation_id
-    FROM pending_proxy_settlements WHERE state = 'pending' AND key_id = $2
-    UNION
-    SELECT request_id, tenant_id, key_id, reservation_id
-    FROM terminal_projection_outbox WHERE projected_at IS NULL AND key_id = $2
-) obligations
-JOIN proxy_operational_terminals op USING (request_id, tenant_id, key_id, reservation_id)
-WHERE op.request_created_at >= $3 AND op.request_created_at <= $4
-"#;
+// Share the narrow key/time index scan with missing_facts. Neither obligation
+// table has a key-leading index, and their own timestamps do not date a request.
+fn key_rollup_ctes() -> String {
+    // A PK lookup checks both obligations once. De-duplicate only open
+    // terminals before joining back to the original records for attribution.
+    format!(
+        r#"key_window AS MATERIALIZED (
+    SELECT id, created_at FROM request_records
+    WHERE key_id = $2 AND created_at >= $3 AND created_at <= $4
+),
+operational_candidates AS MATERIALIZED (
+SELECT DISTINCT ON (terminal.request_id) terminal.*
+FROM key_window w
+CROSS JOIN LATERAL (
+    SELECT op.request_id, op.request_created_at, op.tenant_id, op.key_id, op.reservation_id,
+           op.status_code, op.error_code, op.upstream_account_id, op.model_route_id, op.duration_ms
+    FROM proxy_operational_terminals op
+    WHERE op.request_id = w.id AND op.request_created_at = w.created_at AND op.key_id = $2
+    {OPERATIONAL_STATE_CHECK}
+    OFFSET 0
+) terminal
+),
+{KEY_MISSING_FACTS}
+"#
+    )
+}
 
 const OPERATIONAL_CANDIDATES: &str = r#"
 SELECT request_id, request_created_at, tenant_id, key_id, reservation_id,
@@ -350,16 +362,14 @@ pub(super) fn split_rollup_edges(key_scoped: bool) -> String {
 }
 
 // Allow an anti-join rather than forcing one correlated lookup per request.
-// Keep the window scan covered by request_records_key_time_idx. Only missing
-// fact IDs need the wider request fields (including reservation and status).
+// Only missing fact IDs need the wider request fields.
 const KEY_MISSING_FACTS: &str = r#"
 missing_facts AS MATERIALIZED (
     SELECT r.id, r.created_at
-    FROM request_records r
-    WHERE r.key_id = $2 AND r.created_at >= $3 AND r.created_at <= $4
-      AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact
+    FROM key_window r
+    WHERE NOT EXISTS (SELECT 1 FROM request_stats_facts fact
                       WHERE fact.request_id = r.id)
-),
+)
 "#;
 
 const UNSETTLED_SELECT: &str = r#"
@@ -501,6 +511,26 @@ pub struct StatsFilter {
     pub max_cost_micros: Option<i64>,
     pub key_alias: Option<String>,
     pub principal: Option<String>,
+}
+
+impl StatsFilter {
+    fn requires_facts(&self) -> bool {
+        self.min_duration_ms.is_some()
+            || self.max_duration_ms.is_some()
+            || self.min_cost_micros.is_some()
+            || self.max_cost_micros.is_some()
+    }
+
+    fn key_rollup(&self, backend: DatabaseBackend) -> bool {
+        matches!(backend, DatabaseBackend::PostgreSql)
+            && self.key_id.is_some()
+            && !self.requires_facts()
+            && self.status.is_none()
+            && self
+                .from_created_at
+                .zip(self.to_created_at)
+                .is_some_and(|(from, to)| to.saturating_sub(from) >= DAY_MILLIS - 1)
+    }
 }
 
 #[derive(Default)]
@@ -672,7 +702,15 @@ impl Database {
             )?;
             return Ok(client.statistics(&query).await?);
         }
-        self.source_history_stats(tenant_external_id, filter).await
+        let source = self.source_history_stats(tenant_external_id, filter);
+        if filter.key_rollup(self.backend)
+            && matches!(self.connection_profile, ConnectionProfile::Observation)
+        {
+            // A proxy may keep the HTTP connection open after the page leaves.
+            // Bound the interactive read, never history parity or migration.
+            return self.pool.summary_read().wait(source).await;
+        }
+        source.await
     }
 
     pub(crate) async fn source_history_stats(
@@ -714,11 +752,6 @@ impl Database {
         // use compact facts for the whole bounded interval. Date-bounded operational terminals
         // add point reads of their pending/stats write state and request metadata. Requests
         // without terminal evidence stay pending until their observed outcome arrives.
-        let use_facts = filter.min_duration_ms.is_some()
-            || filter.max_duration_ms.is_some()
-            || filter.min_cost_micros.is_some()
-            || filter.max_cost_micros.is_some();
-        const DAY_MILLIS: i64 = 86_400_000;
         let full_day_from = from_created_at
             .saturating_add(DAY_MILLIS - 1)
             .div_euclid(DAY_MILLIS)
@@ -732,7 +765,7 @@ impl Database {
         let split_edges;
         let base_activity_source = if filter.status.as_deref() == Some("pending") {
             FILTERED_ACTIVITY_SOURCE_PENDING
-        } else if use_facts || full_day_from >= full_day_to_exclusive {
+        } else if filter.requires_facts() || full_day_from >= full_day_to_exclusive {
             FILTERED_ACTIVITY_SOURCE_FACTS
         } else if matches!(self.backend, DatabaseBackend::PostgreSql) {
             split_edges = split_rollup_edges(filter.key_id.is_some());
@@ -740,26 +773,18 @@ impl Database {
         } else {
             FILTERED_ACTIVITY_SOURCE_ROLLUPS
         };
-        // For multi-day key rollups, start from open work instead of probing
-        // settlement and projection state for every historical terminal.
-        let key_rollup = matches!(self.backend, DatabaseBackend::PostgreSql)
-            && filter.key_id.is_some()
-            && !use_facts
-            && filter.status.is_none()
-            && to_created_at - from_created_at >= DAY_MILLIS - 1;
-        let (candidates, state_check, missing, missing_join, fact_check) = if key_rollup {
+        // Bound the open-work overlay to the same request window as the facts.
+        let (ctes, state_check, missing_join, fact_check) = if filter.key_rollup(self.backend) {
             (
-                KEY_OPEN_TERMINALS,
+                key_rollup_ctes(),
                 "",
-                KEY_MISSING_FACTS,
                 "JOIN missing_facts m ON m.id = r.id AND m.created_at = r.created_at",
                 "",
             )
         } else {
             (
-                OPERATIONAL_CANDIDATES,
+                format!("operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES})"),
                 OPERATIONAL_STATE_CHECK,
-                "",
                 "",
                 "AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact WHERE fact.request_id = r.id)",
             )
@@ -801,8 +826,7 @@ impl Database {
         let stats_sql = match self.backend {
             DatabaseBackend::PostgreSql => format!(
                 r#"
-WITH operational_candidates AS MATERIALIZED ({candidates}),
-{missing}
+WITH {ctes},
 filtered_activity AS ({activity_source}),
 enriched AS (
     SELECT model,
@@ -882,7 +906,7 @@ SELECT bucket_kind, name, day_bucket, requests, successful_requests,
             ),
             DatabaseBackend::Sqlite => format!(
                 r#"
-WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}),
+WITH {ctes},
 filtered_activity AS MATERIALIZED ({activity_source}),
 grouped AS (
     SELECT 'summary' AS bucket_kind,
@@ -1307,6 +1331,30 @@ mod operational_plan_tests {
                     .unwrap();
             }
             assert_key_window(database, &key_id, created_at, 1).await;
+            if let Some(pool) = postgres {
+                // The point-window EXPLAIN below uses a different branch. Run
+                // the real monthly overlay against 8192 older open obligations
+                // for this same key, both with and without a pending settlement.
+                let plan_sql = format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) WITH {}
+                     SELECT request_id FROM operational_candidates WHERE tenant_id <> $1
+                     UNION ALL SELECT id FROM missing_facts",
+                    key_rollup_ctes()
+                );
+                let row = sqlx::query(sqlx::AssertSqlSafe(plan_sql))
+                    .bind("")
+                    .bind(&key_id)
+                    .bind(created_at - 30 * 86_400_000)
+                    .bind(created_at)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                let raw = row.try_get_unchecked::<String, _>(0).unwrap();
+                let plan: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                let mut operational_rows = 0;
+                inspect_postgres_plan(&plan[0]["Plan"], &mut operational_rows);
+                assert_eq!(operational_rows, 1, "{plan}");
+            }
             for (tenant, key) in [
                 ("", ""),
                 ("operational-plan", ""),
