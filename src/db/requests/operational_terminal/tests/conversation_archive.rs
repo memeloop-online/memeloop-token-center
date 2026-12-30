@@ -135,25 +135,22 @@ async fn enqueue_contract(fixture: Fixture) {
         .unwrap();
     let mut forged = fixture.claim.clone();
     forged.fence = Uuid::now_v7();
-    assert!(
-        fixture
-            .database
-            .enqueue_operational_conversation_archive(&forged, receipt, &conversation, None)
-            .await
-            .is_err()
-    );
-    assert!(
-        fixture
-            .database
-            .enqueue_operational_conversation_archive(
-                &fixture.claim,
-                Uuid::now_v7(),
-                &conversation,
-                None,
-            )
-            .await
-            .is_err()
-    );
+    for (claim, id) in [(&forged, receipt), (&fixture.claim, Uuid::now_v7())] {
+        let mut source = None;
+        assert!(matches!(
+            fixture
+                .database
+                .enqueue_operational_conversation_archive(
+                    claim,
+                    id,
+                    &conversation,
+                    Some((ack.request_created_at, &mut source)),
+                )
+                .await,
+            Err(AppError::NotFound)
+        ));
+        assert!(source.is_none());
+    }
     for _ in 0..2 {
         let mut source = None;
         fixture
@@ -206,6 +203,27 @@ async fn enqueue_contract(fixture: Fixture) {
     .await
     .unwrap();
     assert_eq!(remaining, 0, "replay must not resurrect consumed content");
+    // A real handoff invalidates enqueue authority, not the original receipt.
+    sqlx::query("UPDATE pending_proxy_settlements SET fence=$1 WHERE request_id=$2")
+        .bind(forged.fence.to_string())
+        .bind(fixture.claim.request_id.to_string())
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
+    let mut source = None;
+    assert!(matches!(
+        fixture
+            .database
+            .enqueue_operational_conversation_archive(
+                &fixture.claim,
+                receipt,
+                &conversation,
+                Some((ack.request_created_at, &mut source)),
+            )
+            .await,
+        Err(AppError::NotFound)
+    ));
+    assert_eq!(source.as_deref(), Some("gap://operational/request"));
     fixture.close().await;
 }
 

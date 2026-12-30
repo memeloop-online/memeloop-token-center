@@ -726,8 +726,10 @@ impl Database {
             None => "CAST(NULL AS TEXT)".into(),
         };
         let observation = sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"SELECT o.completed_at, {locator} AS request_object FROM proxy_operational_terminals o
-               JOIN pending_proxy_settlements p
+            r#"SELECT CASE WHEN p.request_id IS NOT NULL THEN o.completed_at END AS enqueue_at,
+                      {locator} AS request_object
+               FROM proxy_operational_terminals o
+               LEFT JOIN pending_proxy_settlements p
                  ON p.request_id = o.request_id AND p.fence = o.fence
                 AND p.owner_token = o.owner_token AND p.contract_digest = o.contract_digest
                WHERE o.request_id = $1 AND o.tenant_id = $2 AND o.key_id = $3
@@ -750,15 +752,17 @@ impl Database {
         // Runtime publication can race this background attempt. Absence is
         // retryable; it is not a conflicting financial receipt.
         let observation = observation.ok_or(AppError::NotFound)?;
-        let observed_at = observation.try_get("completed_at")?;
-        // An observed original can still protect reconciliation if enqueue fails.
-        // It is never by itself an enqueue or financial ACK.
+        // The exact operational receipt can still locate the original after a
+        // handoff. Only the matching settlement owner may enqueue a conversation.
         let locator = if let Some((_, out)) = source {
             *out = observation.try_get("request_object")?;
             out.as_deref()
         } else {
             None
         };
+        let observed_at = observation
+            .try_get::<Option<i64>, _>("enqueue_at")?
+            .ok_or(AppError::NotFound)?;
         enqueue_conversation_archive_with_source(
             &mut transaction,
             ConversationArchiveEnqueueInput {
