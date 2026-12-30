@@ -1160,6 +1160,44 @@ impl<R: BufRead> Read for SseFrame<'_, R> {
 }
 
 impl ArchiveStore {
+    pub(super) async fn publish_prefix_nodes(
+        &self,
+        manifest: &super::SemanticManifestV2,
+        nodes: &[PrefixNode],
+    ) -> Result<(), AppError> {
+        fn semantic(node: &PrefixNode) -> super::SemanticNode {
+            super::SemanticNode {
+                node_hash: node.node_hash.clone(),
+                parent_hash: node.parent_hash.clone(),
+                atom_hash: node.atom_hash.clone(),
+                depth: node.depth as u64,
+            }
+        }
+
+        // A page tip commits to its parents, but cannot prove they still exist.
+        // Stop probing at the first cold page; short sessions never probe.
+        let mut shared = nodes.len() > PAGE_SIZE;
+        for mut page in nodes.chunks(PAGE_SIZE) {
+            if shared && let Some((tip, parents)) = page.split_last() {
+                shared = self
+                    .semantic_prefix_present(manifest, &semantic(tip))
+                    .await?;
+                if shared {
+                    page = parents;
+                }
+            }
+            futures_util::future::try_join_all(page.iter().map(|node| async move {
+                let node = semantic(node);
+                if shared && self.semantic_prefix_present(manifest, &node).await? {
+                    return Ok(());
+                }
+                self.put_semantic_prefix_node(manifest, &node).await
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Parse retained source objects without a whole-body read or a total body
     /// ceiling. Each long decoded string is written through a bounded writer.
     #[cfg(test)]
@@ -1588,24 +1626,8 @@ impl Context {
             },
         };
         let prefix_start = std::time::Instant::now();
-        for page in nodes.chunks(PAGE_SIZE) {
-            self.runtime
-                .block_on(futures_util::future::try_join_all(page.iter().map(
-                    |node| async {
-                        self.archive
-                            .put_semantic_prefix_node(
-                                &manifest,
-                                &super::SemanticNode {
-                                    node_hash: node.node_hash.clone(),
-                                    parent_hash: node.parent_hash.clone(),
-                                    atom_hash: node.atom_hash.clone(),
-                                    depth: node.depth as u64,
-                                },
-                            )
-                            .await
-                    },
-                )))?;
-        }
+        self.runtime
+            .block_on(self.archive.publish_prefix_nodes(&manifest, &nodes))?;
         tracing::debug!(request_id = %request, stage = "prefix_nodes_published",
             nodes = nodes.len(), pages = nodes.len().div_ceil(PAGE_SIZE),
             elapsed_ms = prefix_start.elapsed().as_millis(), "conversation archive stage");
