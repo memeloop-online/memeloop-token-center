@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { readWindowedTableColumn, revealWindowedTableRow } from './support/windowed-table.js';
-import { chromium, type Route } from 'playwright';
+import { chromium, type Page, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { fixtureOrigin } from './support/fixture-origin.js';
 
@@ -33,7 +33,48 @@ function deferredRoute() {
   return { promise, resolve };
 }
 
-async function verifySelfThread(page: import('playwright').Page) {
+async function visibility(page: Page, hidden: boolean) {
+  const changed = await page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    const at = performance.now();
+    document.dispatchEvent(new Event('visibilitychange'));
+    return at;
+  }, hidden);
+  await page.locator(`[role="status"][data-refresh-state="${hidden ? 'paused' : 'polling'}"]`).waitFor();
+  return changed;
+}
+
+async function resumePolling(page: Page) {
+  const visibleAt = await visibility(page, false);
+  // The polling status commits before the passive effect arms its interval.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await page.clock.fastForward(5_000);
+  return visibleAt;
+}
+
+// Observe starts synchronously, before Playwright's route event can cross the
+// process boundary. Never retain credentials or bodies or change the response.
+async function observePolls(page: Page) {
+  const monitor = await page.evaluateHandle(() => {
+    const original = window.fetch;
+    const starts: { hidden: boolean; at: number }[] = [];
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.pathname === '/self/v1/requests') starts.push({ hidden: document.hidden, at: performance.now() });
+      return original(input, init);
+    };
+    return { original, starts };
+  });
+  return {
+    starts: () => monitor.evaluate(state => state.starts),
+    stop: async () => {
+      await monitor.evaluate(state => { window.fetch = state.original; });
+      await monitor.dispose();
+    },
+  };
+}
+
+async function verifySelfThread(page: Page) {
   const threadId = '12345678-1234-4123-8123-123456789AbC';
   const latest = { request_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', session_id: '11111111-1111-4111-8111-111111111111', created_at: 1000 };
   const older = { request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', session_id: '22222222-2222-4222-8222-222222222222', created_at: 1000 };
@@ -159,12 +200,15 @@ async function verifySelfThread(page: import('playwright').Page) {
 
 test('self request polling is accessible, identity-safe, visibility-aware, and history-stable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
+  const started = performance.now();
+  const checkpoint = (phase: string) => context.diagnostic(`self refresh: ${phase} +${Math.round(performance.now() - started)}ms`);
   let heldFirstRequest: Route | undefined;
-  let heldHistoryRefresh: Route | undefined;
+  const heldHistoryRefresh = deferredRoute();
   let listReads = 0;
   let historyRefresh = false;
   await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
+    await page.clock.install();
     const sessionReads: string[] = [];
     await page.route('**/internal/**', route => { sessionReads.push('unexpected operator read'); return route.abort(); });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
@@ -184,7 +228,7 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       if (first) { heldFirstRequest = route; return; }
       listReads += 1;
       if (url.searchParams.has('before_id')) return route.fulfill({ json: [request('older-second', 900)] });
-      if (historyRefresh) { heldHistoryRefresh = route; return; }
+      if (historyRefresh) return heldHistoryRefresh.resolve(route);
       return route.fulfill({ json: firstPage });
     });
     await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
@@ -232,23 +276,25 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await cadence.press('ArrowRight');
     assert.equal(await cadence.inputValue(), '1');
 
+    // Advance the application's interval, not the Node deadline.
+    checkpoint('identity and drawer');
     const beforeHidden = listReads;
-    const noHiddenPoll = page.waitForRequest(request => new URL(request.url()).pathname === '/self/v1/requests', { timeout: 5_200 })
-      .then(() => true).catch(() => false);
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await page.locator('[role="status"][data-refresh-state="paused"]').waitFor();
-    assert.equal(await noHiddenPoll, false, 'hidden pages do not poll');
+    const polls = await observePolls(page);
+    await visibility(page, true);
+    await page.clock.fastForward(5_200);
+    assert.deepEqual(await polls.starts(), []);
     assert.equal(listReads, beforeHidden, 'hidden pages do not poll');
-    const resumedPoll = page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/requests', { timeout: 7_000 });
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await resumedPoll;
-    assert.ok(listReads > beforeHidden, 'visible pages resume polling');
+    const [, visibleAt] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/requests' && response.ok(), { timeout: 7_000 }),
+      resumePolling(page),
+    ]);
+    const starts = await polls.starts();
+    assert.equal(starts.length, 1);
+    assert.ok(!starts[0]!.hidden && starts[0]!.at >= visibleAt && starts[0]!.at - visibleAt <= 7_000,
+      'resume stays within the original browser-time budget');
+    await polls.stop();
+    assert.equal(listReads, beforeHidden + 1, 'visible pages resume polling once');
+    checkpoint('visibility and resumed GET');
 
     await cadence.press('Home');
     await waitForCadenceText('Manual');
@@ -263,12 +309,15 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     await refreshStarted;
     await page.locator('[role="status"][data-refresh-state="refreshing"]').waitFor();
-    await heldHistoryRefresh!.fulfill({ json: [request('new-injected', 2_000), ...firstPage.slice(0, 49)] });
+    const historyRoute = await heldHistoryRefresh.promise;
+    await historyRoute.fulfill({ json: [request('new-injected', 2_000), ...firstPage.slice(0, 49)] });
+    await page.locator('[role="status"][data-refresh-state="manual"]').waitFor();
     await waitForCadenceText('Manual');
     const refreshed = await readWindowedTableColumn(table, '.request-id-control.compact code');
     assert.deepEqual(refreshed, loaded, 'refresh cannot inject or reorder an explicit history window');
     assert.equal(refreshed.includes('new-injected'), false);
     assert.equal(await page.getByText('new-injected', { exact: true }).count(), 0);
+    checkpoint('history order');
 
     historyRefresh = false;
     await cadence.press('ArrowRight');
@@ -443,9 +492,62 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/sessions'),
       refresh.click(),
     ]);
+    checkpoint('session recovery and pagination');
     await verifySelfThread(page);
+    checkpoint('thread and cancellation');
     assert.deepEqual(searches, [exact, exact, exact], 'older pages and refresh stay scoped to the same search');
   });
+});
+
+test('self polling skips hidden and in-flight ticks without losing the resumed response', { timeout: 20_000 }, async context => {
+  if (!hasDefaultChromium(context)) return;
+  const [origin, browser] = await openFixture(context);
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+  const held = deferredRoute();
+  const reads: string[] = [];
+  await page.route('**/self/v1/**', route => {
+    const req = route.request();
+    if (req.headers().authorization !== 'Bearer polling') return route.abort();
+    switch (new URL(req.url()).pathname) {
+      case '/self/v1/key': return route.fulfill({ json: key('Polling', 1) });
+      case '/self/v1/stats': return route.fulfill({ json: stats('key-polling') });
+      case '/self/v1/requests':
+        reads.push(req.method());
+        if (reads.length === 2) return held.resolve(route);
+        return route.fulfill({ json: [request(reads.length === 1 ? 'initial' : 'overlap', 1000)] });
+      default: return route.abort();
+    }
+  });
+  await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
+  await page.getByLabel('Client credential', { exact: true }).fill('polling');
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  const model = page.locator('.request-model-cell code');
+  await model.filter({ hasText: /^initial$/ }).waitFor();
+  const polls = await observePolls(page);
+  await visibility(page, true);
+  await page.clock.fastForward(5_000);
+  await page.clock.fastForward(5_000);
+  assert.deepEqual(await polls.starts(), []);
+  assert.deepEqual(reads, ['GET']);
+  const visibleAt = await resumePolling(page);
+  const pending = await held.promise;
+  await page.locator('[role="status"][data-refresh-state="refreshing"]').waitFor();
+  await page.clock.fastForward(5_000);
+  const starts = await polls.starts();
+  assert.equal(starts.length, 1);
+  assert.ok(!starts[0]!.hidden && starts[0]!.at >= visibleAt);
+  assert.deepEqual(reads, ['GET', 'GET']);
+  await pending.fulfill({ json: [request('resumed', 2000)] });
+  await model.filter({ hasText: /^resumed$/ }).waitFor();
+  await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).press('Home');
+  await page.locator('[role="status"][data-refresh-state="manual"]').waitFor();
+  await page.clock.fastForward(5_000);
+  assert.deepEqual(await polls.starts(), starts);
+  await polls.stop();
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(await model.textContent(), 'resumed');
 });
 
 test('Portal and Operator refresh preferences stay isolated in both directions', { timeout: 20_000 }, async (context) => {
