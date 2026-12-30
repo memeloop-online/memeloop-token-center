@@ -272,13 +272,13 @@ async fn postgres_capability_startup_rejects_absent_and_below_floor_ledger() {
 }
 
 #[tokio::test]
-async fn postgres_serving_roles_require_migration_before_startup() {
+async fn postgres_capability_serving_roles_require_migration_before_startup() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PG contract requires PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
     db.migrate().await.unwrap();
     sqlx::raw_sql(
-        "DROP INDEX request_record_locators_created_tenant_id_idx; ALTER TABLE model_routes DROP COLUMN context_window; ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement; DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178); DROP TABLE operator_human_grants; DELETE FROM schema_migrations WHERE version = 172",
+        "DROP TABLE upstream_quota_history; DELETE FROM schema_migrations WHERE version = 178",
     )
     .execute(&db.pool)
     .await
@@ -315,7 +315,7 @@ async fn postgres_serving_roles_require_migration_before_startup() {
     assert_eq!(
         ledger,
         sqlx::query_scalar::<_, String>(
-            "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations WHERE version < 172 ORDER BY version",
+            "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations WHERE version < 178 ORDER BY version",
         )
         .fetch_all(&db.pool)
         .await
