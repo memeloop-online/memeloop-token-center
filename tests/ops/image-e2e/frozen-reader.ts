@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createObjectProxy } from './object_proxy.ts';
 import { diagnosePublished, HttpFailure, object, prepareImageFixture, verifySingleDispatch, verifyStream } from './image-contract.ts';
@@ -70,6 +71,7 @@ async function dependencies() {
 let frozen = false, interruptExcept = '', rejectedCoverage = 0, invalid = 0;
 const withheld = new Set<string>();
 let inFlight = 0;
+const terminalIo: Record<string, number> = {};
 const attempts = { any: 0, put: 0, copy: 0, probe: 0, post: 0, delete: 0 };
 const rawActions: { key: string; method: string; conditional: boolean; status: number }[] = [];
 const successful: { bucket: string; key: string; method: string; frozen: boolean }[] = [];
@@ -104,6 +106,10 @@ const fence = createServer((req, res) => {
   res.once('close', () => { inFlight--; });
   res.once('finish', () => {
     if (res.statusCode >= 200 && res.statusCode < 300) successful.push(event);
+    if (key.includes('terminal-receipt') && ['PUT', 'GET', 'HEAD', 'DELETE'].includes(method)) {
+      const label = `${method}:${res.statusCode}`;
+      terminalIo[label] = (terminalIo[label] ?? 0) + 1;
+    }
     if (key.includes('/raw/v1/') || key.includes('/retired-') || key.endsWith('-coverage.json')) {
       rawActions.push({ key, method, conditional: Boolean(req.headers['if-match']), status: res.statusCode });
     }
@@ -125,12 +131,41 @@ function backend(name: string, bucket: string) {
     [`${name}_REGION`]: 'us-east-1', [`${name}_ACCESS_KEY`]: access, [`${name}_SECRET_KEY`]: password,
     [`${name}_ALLOW_HTTP`]: 'true' };
 }
+// Consume tracing locally. No raw log line, identifier, error text or URL leaves the pipe.
+const diagnostics = () => ({ http: 'unknown', connections: -1, coverage: 0, original: 0,
+  settled: 0, retired: 0, conversation: 0, terminal: 0, spool: 0, workerDeadline: 0, otherWarnings: 0 });
+let drain = diagnostics();
+function observe(child: ChildProcess, events: ReturnType<typeof diagnostics>) {
+  createInterface({ input: child.stdout! }).on('line', line => {
+    let record;
+    try { record = JSON.parse(line); } catch { return; }
+    const fields = record?.fields;
+    if (fields?.event === 'http_shutdown_drain' &&
+        ['started', 'progress', 'completed'].includes(fields.phase) && Number.isSafeInteger(fields.active_connections)) {
+      events.http = fields.phase;
+      events.connections = fields.active_connections;
+      log({ httpDrain: events.http, connections: events.connections });
+    }
+    if (fields?.message === 'terminal settlement acknowledged independently of receipt publication') events.settled++;
+    if (fields?.message === 'terminal settlement acknowledged and receipt retired') events.retired++;
+    if (record?.level !== 'WARN' && record?.level !== 'ERROR') return;
+    switch (fields?.message) {
+      case 'semantic coverage confirmation remains pending': events.coverage++; break;
+      case 'shutdown retains request original pending durable recovery ACK': events.original++; break;
+      case 'conversation archive remains pending independently of financial settlement': events.conversation++; break;
+      case 'terminal settlement requires retry': events.terminal++; break;
+      case 'durable archive retry pending': events.spool++; break;
+      case 'worker shutdown deadline reached; aborting remaining roles': events.workerDeadline++; break;
+      default: events.otherWarnings++;
+    }
+  });
+}
 async function start() {
   assert(!service);
   const staging_rollout = frozen ? 'frozen_reader' : 'writer';
   const defaults = frozen ? { cas_backend_identity: identity(active), staging_backend_identity: identity(active) }
     : { staging_backend_identity: identity(cache) };
-  service = spawn(binary, ['serve', '--role', 'all'], { stdio: 'ignore', env: {
+  service = spawn(binary, ['serve', '--role', 'all'], { stdio: ['ignore', 'pipe', 'ignore'], env: {
     ...safeEnv, MTC_LISTEN: '127.0.0.1:18080', MTC_ALLOW_OAUTH_LOOPBACK: 'true',
     MTC_DATABASE_URL: `postgres://token_center:${pgpass}@127.0.0.1:5432/token_center_test`,
     MTC_SERVICE_TOKEN: token, MTC_KEY_PEPPER: pepper, MTC_ARCHIVE_BACKEND: 's3',
@@ -140,6 +175,7 @@ async function start() {
     ...(frozen ? backend('MTC_ARCHIVE_OBJECT_S3', active) : {}),
     MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({ version: 1, staging_rollout, defaults, rules: [] }),
   } });
+  observe(service, drain = diagnostics());
   await until(async () => {
     try {
       const r = await fetch(`${url}/readyz`, { signal: AbortSignal.timeout(5000) });
@@ -150,9 +186,19 @@ async function start() {
 }
 async function stop() {
   assert(service && service.exitCode === null && service.signalCode === null);
+  const started = performance.now();
+  const report = () => log({ stopMs: Math.round(performance.now() - started), drain, terminalIo, inFlight, rejectedCoverage });
+  report();
+  const checks = [2000, 10000, 30000].map(ms => setTimeout(report, ms));
   const done = once(service, 'exit', { signal: AbortSignal.timeout(90000) });
-  service.kill('SIGTERM');
-  assert.deepEqual(await done, [0, null]);
+  try {
+    const sent = service.kill('SIGTERM');
+    assert.deepEqual(await done, [0, null]);
+    assert(sent);
+  } finally {
+    for (const check of checks) clearTimeout(check);
+    report();
+  }
   service = undefined;
   await until(() => inFlight === 0, 20);
 }
@@ -475,7 +521,30 @@ catch (error) {
     activeReady: pushes(active, 'readiness/', true), activeStage: pushes(active, 'staging/', true) });
   process.exitCode = 1;
 } finally {
-  service?.kill('SIGTERM');
+  // A failed assertion is not a source handoff. Keep the fenced S3 path
+  // alive while the gateway drains; never open the old buckets again.
+  if (service && service.exitCode === null && service.signalCode === null) {
+    assert.equal(process.exitCode, 1);
+    if (!service.killed) {
+      try { await stop(); }
+      catch { log({ failedDrain: true, inFlight, attempts }); }
+    }
+    // A timed-out drain already failed the job. Do not repeat it, promote
+    // a new writer, or let an unacknowledged child hide the original error.
+    if (service && service.exitCode === null && service.signalCode === null) {
+      const child = service;
+      const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
+      try {
+        const sent = child.kill('SIGKILL');
+        const [code, signal] = await exited;
+        log({ failureCleanup: true, forced: sent, reaped: true, code, signal, attempts });
+      } catch {
+        log({ failureCleanup: true, reaped: false, attempts });
+        child.stdout?.destroy();
+        child.unref();
+      }
+    }
+  }
   fence.close();
   fence.closeAllConnections();
 }
