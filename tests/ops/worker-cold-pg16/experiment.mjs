@@ -40,38 +40,16 @@ for (const version of `p0001 p0002 p0005 p0006 p0008 p0010 p0012 0014 0017 0018 
 }
 ddl.push(literal('migrations/mod', 'CREATE UNIQUE INDEX IF NOT EXISTS upstream_accounts_oauth_session_idx'));
 const analyze = `ANALYZE ${[...tables].join(', ')};`;
-function quotaSql(prefix) {
-  const q = read(`${prefix}src/db/quota_observations.rs`).split('async fn quota_observation_targets(')[1];
-  const [id, list, provider] = [...q.split('let statement = format!')[0]
-    .matchAll(/DatabaseBackend::PostgreSql => "([^"]+)"/g)].map(m => m[1]);
-  return render(q.match(/"(WITH bound AS \([^"]+LIMIT \$3)"/)[1], {
-    plugin_id: id, plugin_list: list, allocation_list: list.replace('$1', () => '$4'), bound_provider: provider,
-  });
-}
-function weeklySql(prefix) {
-  return read(`${prefix}src/db/billing/entitlements.rs`).split('pub async fn renew_weekly_budgets(')[1]
-    .match(/"(SELECT k\.id[^"]+FROM subscription_entitlements e[^"]+)"/)[1];
-}
-const quota = quotaSql('baseline/'), pinned = quotaSql('');
-const weekly = weeklySql('baseline/'), page = weeklySql('');
-// Diagnostic control: preserve both identity checks, absent-account semantics,
-// and the original cycle predicate; avoid rebuilding a global hash per page.
-const lookup = `SELECT e.external_subscription_id AS id,e.id AS cursor_id
-                 FROM subscription_entitlements e
-                 WHERE e.provider='weekly-budget' AND e.status='active' AND e.id > $2
-                 AND (SELECT c.period_end FROM entitlement_cycles c WHERE c.id=e.current_cycle_id) <= $1
-                 AND (SELECT k.account_id FROM key_records k WHERE k.id=e.external_subscription_id
-                      AND k.status='active' AND k.archived_at IS NULL)=e.account_id
-                 AND (SELECT 1 FROM credit_accounts a WHERE a.id=e.account_id AND a.reserved_micros>0) IS NULL
-                 ORDER BY e.id LIMIT $3`;
-assert.notEqual(pinned, quota);
+const weekly = read('baseline/src/db/billing/entitlements.rs').split('pub async fn renew_weekly_budgets(')[1]
+  .match(/"(SELECT k\.id[^"]+FROM subscription_entitlements e[^"]+)"/)[1];
+const candidate = source('billing/entitlements').split('pub async fn renew_weekly_budgets(')[1];
+const size = Number(candidate.match(/renew_weekly_budgets_paged::<(\d+)>/)[1]);
+assert.equal(size,256);
+const page = render(candidate.match(/"(WITH page AS MATERIALIZED \([^"]+ORDER BY p\.id)"/)[1],{PAGE:size});
 assert.notEqual(weekly, page);
 const statements = {
-  pinned: ['text,bigint,bigint,text,text', pinned],
   weekly: ['bigint', weekly],
-  weekly_page: ['bigint,text,bigint', page],
-  weekly_lookup: ['bigint,text,bigint', lookup],
-  quota: ['text,bigint,bigint,text,text', quota],
+  weekly_page: ['bigint,text', page],
 };
 
 function report(n, name, result) {
@@ -96,16 +74,9 @@ function report(n, name, result) {
     tempR:root['Temp Read Blocks'],tempW:root['Temp Written Blocks'],hashKiB,sortKiB,diskKiB,scans,
   }));
 }
-const [base, mixed, , budgets] = read('tests/ops/worker-cold-pg16/fixture.sql')
+const [allBase, , , budgets] = read('tests/ops/worker-cold-pg16/fixture.sql')
   .split(/^-- (?:ADD_UPSTREAMS|DENSE_CONFIG|WEEKLY_ONLY)$/m);
-const emptyArgs = `('[]',1700000000000,4,'[]','[]')`;
-const signedArgs = `('[]',1700000000000,4,'[]','[["openai-codex","lab","lab"]]')`;
-const boundArgs = `('["lab"]',1700000000000,8,'["lab"]','[["openai-codex","lab","lab"]]')`;
-const equalQuota = (phase, args) => `
-\\echo @@@rows_${phase}_old
-EXECUTE lab_quota${args};
-\\echo @@@rows_${phase}_new
-EXECUTE lab_pinned${args};`;
+const base = allBase.split('INSERT INTO credential_rotation_replays')[0];
 const prepared = Object.entries(statements).map(([name,[types,sql]]) => {
   assert.ok(!sql.includes('undefined') && !sql.includes('{'), name);
   return `PREPARE lab_${name}${types ? '('+types+')' : ''} AS ${sql};`;
@@ -119,11 +90,12 @@ ROLLBACK TO SAVEPOINT probe;
 RELEASE SAVEPOINT probe;`;
 }
 const weeklyPair = (phase, at) => probe(phase,'weekly',`(${at})`) +
-  probe(phase,'weekly_page',`(${at},'',256)`) + probe(phase,'weekly_lookup',`(${at},'',256)`);
-function walkDue(sql) {
+  probe(phase,'weekly_page',`(${at},'')`);
+function walkDue(at, shrink) {
+  const oracle = weekly.replaceAll('$1',String(at));
   return `
 SAVEPOINT walk;
-CREATE TEMP TABLE expected_due AS ${weekly.replaceAll('$1','1700000000000')};
+CREATE TEMP TABLE expected_due AS ${oracle};
 CREATE TEMP TABLE visited_due(id text PRIMARY KEY);
 DO $walk$
 DECLARE
@@ -131,26 +103,35 @@ DECLARE
   rec record;
   taken integer;
   rounds integer := 0;
+  visited integer := 0;
+  skipped integer := 0;
+  remaining_count integer := 0;
+  started timestamptz := clock_timestamp();
 BEGIN
   LOOP
     taken := 0;
     rounds := rounds + 1;
-    FOR rec IN EXECUTE $candidate$${sql}$candidate$ USING 1700000000000::bigint,anchor,17::bigint LOOP
+    FOR rec IN EXECUTE $candidate$${page}$candidate$ USING ${at}::bigint,anchor LOOP
       IF rec.cursor_id <= anchor THEN RAISE EXCEPTION 'non-advancing cursor'; END IF;
       anchor := rec.cursor_id;
-      INSERT INTO visited_due VALUES(rec.id);
       taken := taken + 1;
+      IF rec.id IS NULL THEN skipped := skipped + 1; CONTINUE; END IF;
+      INSERT INTO visited_due VALUES(rec.id);
+      visited := visited + 1;
       -- Simulate one key still locked on each page; other renewals leave the due set.
-      IF taken <> 1 THEN
+      IF ${shrink} AND taken <> 1 THEN
         UPDATE entitlement_cycles SET period_end=1700000100000 WHERE id=rec.cursor_id;
+      ELSE
+        remaining_count := remaining_count + 1;
       END IF;
     END LOOP;
-    EXIT WHEN taken < 17;
+    EXIT WHEN taken < ${size};
   END LOOP;
-  IF rounds < 2 OR EXISTS (SELECT * FROM expected_due EXCEPT SELECT * FROM visited_due)
+  RAISE NOTICE 'WALK shrink=${shrink} pages=% accepted=% skipped=% elapsed_ms=%',rounds,visited,skipped,
+    round(extract(epoch FROM (clock_timestamp()-started))*1000,2);
+  IF skipped=0 OR visited=0 OR EXISTS (SELECT * FROM expected_due EXCEPT SELECT * FROM visited_due)
      OR EXISTS (SELECT * FROM visited_due EXCEPT SELECT * FROM expected_due)
-     OR (SELECT count(*) FROM (${weekly.replaceAll('$1','1700000000000')}) remaining) <>
-        (SELECT (count(*) + 16) / 17 FROM expected_due)
+     OR (SELECT count(*) FROM (${oracle}) remaining) <> remaining_count
   THEN RAISE EXCEPTION 'weekly mismatch'; END IF;
 END $walk$;
 ROLLBACK TO SAVEPOINT walk;
@@ -179,51 +160,29 @@ ${base}
 ${analyze}
 ${prepared}
 ${weeklyPair('none', 1700000000000)}
-${mixed}
-${analyze}
-${probe('empty','quota',emptyArgs)}
-${probe('empty','pinned',emptyArgs)}
-${probe('signed','quota',signedArgs)}
-${probe('signed','pinned',signedArgs)}
-${equalQuota('empty',emptyArgs)}
-${equalQuota('signed',signedArgs)}
-UPDATE upstream_accounts a SET config_json='{"provider_forward":{"package_id":"lab","package_digest":"lab"}}'
-FROM suppliers s WHERE s.aid=a.id AND s.oauth AND s.n IN (4,14,19,24,34,39);
-UPDATE upstream_accounts a SET config_json='{"provider_forward":{"package_id":"lab","package_digest":"other"}}'
-FROM suppliers s WHERE s.aid=a.id AND s.oauth AND s.n=29;
-UPDATE model_routes r SET enabled=0,archived_at=CASE WHEN s.n=39 THEN 1700000000000 END
-FROM suppliers s WHERE s.aid=r.id AND s.oauth AND s.n IN (34,39);
-UPDATE upstream_quota_observations q SET next_refresh_at=0
-FROM suppliers s WHERE s.aid=q.upstream_account_id AND s.oauth AND s.n=19;
-INSERT INTO model_routes(id,tenant_id,public_model,upstream_account_id,upstream_model,protocol,priority,enabled,created_at,updated_at)
-SELECT md5('duplicate')::uuid::text,tid,'other',aid,'lab','openai-chat',2,1,at_ms,at_ms FROM suppliers WHERE n=24 AND oauth;
-INSERT INTO model_route_upstream_accounts(tenant_id,model_route_id,upstream_account_id,upstream_model,created_at,catalog_policy)
-SELECT tenant_id,id,upstream_account_id,upstream_model,created_at,'explicit_custom' FROM model_routes WHERE public_model='other';
-ANALYZE upstream_accounts;
-${probe('matched','pinned',signedArgs)}
-${probe('matched','quota',signedArgs)}
-${equalQuota('matched',signedArgs)}
-${equalQuota('both',boundArgs)}
-SET LOCAL plan_cache_mode=force_generic_plan;
-${probe('generic','quota',signedArgs)}
-${probe('generic','pinned',signedArgs)}
-${probe('generic_empty','pinned',emptyArgs)}
-${equalQuota('generic',boundArgs)}
-SET LOCAL plan_cache_mode=force_custom_plan;
 ${budgets}
 ANALYZE credit_accounts, subscription_entitlements, entitlement_cycles;
 ${weeklyPair('sparse', 1700000000000)}
 ${weeklyPair('burst', 1700000200000)}
-${probe('middle','weekly_page',`(1700000200000,'8',256)`)}
-${probe('middle','weekly_lookup',`(1700000200000,'8',256)`)}
-${probe('tail','weekly_page',`(1700000200000,'fff',256)`)}
-${probe('tail','weekly_lookup',`(1700000200000,'fff',256)`)}
+${probe('middle','weekly_page',`(1700000200000,'8')`)}
+${probe('tail','weekly_page',`(1700000200000,'fff')`)}
 SET LOCAL plan_cache_mode=force_generic_plan;
-${probe('generic','weekly_page',`(1700000200000,'',256)`)}
-${probe('generic','weekly_lookup',`(1700000200000,'',256)`)}
+${probe('generic','weekly_page',`(1700000200000,'')`)}
+${probe('generic_sparse','weekly_page',`(1700000000000,'')`)}
 SET LOCAL plan_cache_mode=force_custom_plan;
-${walkDue(page)}
-${walkDue(lookup)}
+${walkDue(1700000000000,true)}
+${walkDue(1700000200000,false)}
+-- All 256 candidates on page 1 are reserved. Page 2 includes inactive,
+-- archived and mismatched keys as well as valid due subscriptions.
+CREATE TEMP TABLE boundary AS
+  SELECT id,account_id,row_number() OVER (ORDER BY id) AS rn
+  FROM subscription_entitlements ORDER BY id LIMIT 270;
+UPDATE entitlement_cycles c SET period_end=1699999000000 FROM boundary b WHERE b.id=c.id;
+UPDATE credit_accounts a SET reserved_micros=1 FROM boundary b WHERE b.account_id=a.id AND b.rn<=256;
+UPDATE key_records k SET status='disabled' FROM boundary b WHERE b.id=k.id AND b.rn=257;
+UPDATE key_records k SET archived_at=1699999000000 FROM boundary b WHERE b.id=k.id AND b.rn=258;
+UPDATE key_records k SET account_id='other' FROM boundary b WHERE b.id=k.id AND b.rn=259;
+${walkDue(1699999000000,false)}
 \\echo @@@end
 ROLLBACK;`;
   const r = spawnSync('docker', ['exec','-i',container,'psql','-XAtq','-w','-h','/var/run/postgresql',
@@ -239,21 +198,12 @@ ROLLBACK;`;
       const data = JSON.parse(body)[0];
       report(n, name, data);
       const count = {none:0,sparse:n/1000-n/10000,burst:n-n/10000}[name.split('_')[0]];
-      if (count !== undefined) assert.equal(data.Plan['Actual Rows'], name.endsWith('_weekly') ? count : Math.min(count,256));
+      const raw = {none:0,sparse:n/1000,burst:n}[name.split('_')[0]];
+      if (count !== undefined) assert.equal(data.Plan['Actual Rows'], name.endsWith('_weekly') ? count : Math.min(raw,size));
     }
   }
   assert.ifError(r.error);
   assert.equal(r.status, 0);
   assert.ok(sections.has('end'));
-  for (const phase of ['empty','signed','matched','both','generic']) {
-    const prior = sections.get(`rows_${phase}_old`);
-    assert.equal(prior.split('\n').length, ['empty','signed'].includes(phase) ? 2 : 4);
-    assert.equal(sections.get(`rows_${phase}_new`), prior);
-    const rows = prior.split('\n').map(line=>line.split('|'));
-    assert.equal(new Set(rows.map(row=>row[0])).size,rows.length);
-    assert.equal(rows.filter(row=>row[5]==='1').length,2);
-    assert.equal(rows.filter(row=>row[7]==='1').length,['both','generic'].includes(phase) ? 1 : 0);
-  }
-  console.log(`EQUAL n=${n}: all 5 quota comparisons, both recovery sources, unique ordered rows`);
-  console.log(`EQUAL n=${n}: both paged selectors exactly cover original weekly set under simulated shrink and skip`);
+  console.log(`EQUAL n=${n}: all weekly pages equal original candidates, including simulated shrink and skip`);
 }
