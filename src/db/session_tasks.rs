@@ -188,11 +188,12 @@ impl Database {
             .collect::<Vec<_>>();
         // A saturated observer may wait indefinitely even for the mode lookup.
         // Charge both lookups and the original scoped SELECT to one deadline.
-        let deadline = (usage_only
+        let scoped_pg_usage = usage_only
             && key.is_some()
             && threads.len() == 1
-            && matches!(self.backend, DatabaseBackend::PostgreSql))
-        .then(|| tokio::time::Instant::now() + Duration::from_millis(4_500));
+            && matches!(self.backend, DatabaseBackend::PostgreSql);
+        let deadline =
+            scoped_pg_usage.then(|| tokio::time::Instant::now() + Duration::from_millis(4_500));
         let lookup = async {
             let tenant = match tenant.into() {
                 ThreadTenant::Authenticated(id) => id,
@@ -251,6 +252,14 @@ impl Database {
                     (include_str!("session_tasks/thread_usage.sql"), "i.key_id")
                 };
                 statement
+                    .replace(
+                        "__request_order__",
+                        if scoped_pg_usage {
+                            "ORDER BY i.request_id"
+                        } else {
+                            ""
+                        },
+                    )
                     .replace(
                         "__eligible_request__",
                         include_str!("session_tasks/eligible_request.sql"),

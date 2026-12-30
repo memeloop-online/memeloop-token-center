@@ -1157,17 +1157,18 @@ impl Database {
     #[cfg(test)]
     pub(crate) async fn history_capture_pending(&self, page_size: i64) -> Result<(), AppError> {
         self.history_capture_pending_scoped(page_size, None, None, PageOrder::Oldest)
-            .await
+            .await?;
+        Ok(())
     }
-    pub(crate) async fn history_capture_pending_scoped(
+    pub(super) async fn history_capture_pending_scoped(
         &self,
         page_size: i64,
         ceiling: Option<i64>,
         scope: Option<&crate::request_history::ExactEventExport>,
         order: PageOrder,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<Vec<AnyRow>>, AppError> {
         if self.history_mode().await.map_err(AppError::from)? == "off" {
-            return Ok(());
+            return Ok(None);
         }
         let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             " FOR UPDATE SKIP LOCKED"
@@ -1179,17 +1180,50 @@ impl Database {
         // rows with plain MVCC SELECTs; never reverse it with source FOR UPDATE.
         // A committed envelope needs no source read or journal lock. Probe only
         // the bounded page; misses still recheck under the writer fence below.
+        // The two queues can have different heads (retired sources, older
+        // revisions, or an in-flight ACK). Only reuse a full page of matching
+        // primary keys, selected under the same snapshot and ceiling. Never
+        // substitute a capture for an already frozen delivery.
+        let reuse = if scope.is_none() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+            format!(
+                "CASE WHEN i.delivery_snapshot IS NULL AND i.revision IN (
+                SELECT revision FROM request_history_immutable_outbox
+                WHERE revision<=COALESCE($7,9223372036854775807)
+                ORDER BY revision {} LIMIT $1) THEN 1 ELSE 0 END",
+                order.sql()
+            )
+        } else {
+            "0".to_owned()
+        };
         let rows=sqlx::query(sqlx::AssertSqlSafe(format!("WITH page AS MATERIALIZED (
             SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export
             WHERE snapshot IS NULL AND revision<=COALESCE($7,9223372036854775807)
               AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6))
             ORDER BY revision {} LIMIT $1)
-            SELECT p.*,i.snapshot AS captured FROM page p
+            SELECT p.*,i.snapshot AS snapshot,CAST(NULL AS TEXT) AS legacy_snapshot,
+                CAST(NULL AS TEXT) AS delivery_snapshot, {reuse} AS reusable FROM page p
             LEFT JOIN request_history_immutable_outbox i
               ON i.revision=p.revision AND i.source=p.source AND i.request_id=p.request_id
               AND i.tenant_id=p.tenant_id AND i.key_id=p.key_id AND i.created_at=p.created_at
             ORDER BY p.revision", order.sql())))
             .bind(page_size).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(ceiling).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
+        if !rows.is_empty()
+            && rows.len() as i64 == page_size
+            && rows
+                .iter()
+                .all(|row| row.try_get::<i32, _>("reusable").ok() == Some(1))
+        {
+            // Validate every capture before any delivery can be frozen. Keep
+            // the raw bytes for the normal conditional freeze, not a new DTO.
+            for row in &rows {
+                let identity =
+                    super::request_history::history_identity(row).map_err(AppError::from)?;
+                let frozen: String = row.try_get("snapshot")?;
+                decode_captured_envelope(&frozen, &identity, row.try_get("revision")?)
+                    .map_err(AppError::from)?;
+            }
+            return Ok(Some(rows));
+        }
         let pending = rows
             .into_iter()
             .map(|row| {
@@ -1201,7 +1235,7 @@ impl Database {
                     key_id: parse_uuid(row.try_get("key_id")?)?,
                     created_at: row.try_get("created_at")?,
                 };
-                let captured: Option<String> = row.try_get("captured")?;
+                let captured: Option<String> = row.try_get("snapshot")?;
                 Ok::<_, AppError>(PendingHistoryCapture {
                     revision,
                     identity,
@@ -1260,14 +1294,14 @@ impl Database {
             while let Some(result) = capture.next().await {
                 result?;
             }
-            return Ok(());
+            return Ok(None);
         }
         // SQLite has one writer; serializing avoids deferred read-to-write
         // upgrade races while PostgreSQL overlaps independent transactions.
         for group in groups {
             self.capture_history_group(group, lock).await?;
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn capture_event_batch(
@@ -1498,27 +1532,28 @@ impl Database {
         order: PageOrder,
     ) -> Result<Vec<crate::request_history::HistorySnapshot>, crate::request_history::HistoryError>
     {
-        use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
-        use futures_util::{StreamExt, stream};
-
         // Select only the indexed page before probing the legacy journal.
         // The join preserves the original legacy lookup identity and avoids one
         // connection checkout / SQL round trip per unfrozen delivery.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,CASE WHEN delivery_snapshot IS NULL THEN snapshot END AS snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision {} LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision", order.sql())))
             .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
+        self.prepare_immutable_history_page(rows).await
+    }
+
+    pub(super) async fn prepare_immutable_history_page(
+        &self,
+        rows: Vec<AnyRow>,
+    ) -> Result<Vec<crate::request_history::HistorySnapshot>, crate::request_history::HistoryError>
+    {
+        use crate::request_history::{HistoryError, HistorySnapshot};
+        use futures_util::{StreamExt, stream};
         let mut snapshots = Vec::with_capacity(rows.len());
         let summaries = SummaryBatch::default();
         let prepared = stream::iter(rows).map(|row| {
             let summaries = &summaries;
             async move {
                 let revision: i64 = row.try_get("revision")?;
-                let identity = HistoryIdentity {
-                    source: row.try_get("source")?,
-                    request_id: parse_uuid(row.try_get("request_id")?)?,
-                    tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
-                    key_id: parse_uuid(row.try_get("key_id")?)?,
-                    created_at: row.try_get("created_at")?,
-                };
+                let identity = super::request_history::history_identity(&row)?;
                 if let Some(frozen) = row.try_get::<Option<String>, _>("delivery_snapshot")? {
                     return Ok::<_, HistoryError>(PreparedHistoryDelivery {
                         identity,
@@ -1868,6 +1903,60 @@ mod tests {
         assert_eq!(sql.matches("::TEXT").count(), POSTGRES_WRITE_ROWS * 6);
         assert!(sql.contains("$512::BIGINT"));
         assert!(!sql.contains("$513"));
+    }
+
+    #[tokio::test]
+    async fn postgres_capture_reuses_only_the_same_unfrozen_delivery_page() {
+        let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+        let db = Database::connect_with_max(fixture.url(), 4).await.unwrap();
+        db.migrate().await.unwrap();
+        db.history_start().await.unwrap();
+        for revision in [20, 21, 22] {
+            let id = test_history_identity("event", revision);
+            let envelope = test_capture_envelope(&id, revision);
+            insert_test_outbox_row(&db, &id, revision, &envelope, None).await;
+            // Revision 20 is an older, still deliverable outbox-only entry.
+            if revision != 20 {
+                sqlx::query("INSERT INTO request_history_export (revision,source,request_id,tenant_id,key_id,created_at) VALUES ($1,'event',$2,$3,$4,$5)")
+                    .bind(revision).bind(id.request_id.to_string()).bind(id.tenant_id.to_string())
+                    .bind(id.key_id.to_string()).bind(id.created_at).execute(&db.pool).await.unwrap();
+            }
+        }
+        for (order, ceiling) in [(PageOrder::Oldest, None), (PageOrder::Newest, Some(21))] {
+            assert!(
+                db.history_capture_pending_scoped(2, ceiling, None, order)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let page = db
+            .history_capture_pending_scoped(2, None, None, PageOrder::Newest)
+            .await
+            .unwrap()
+            .expect("matching bounded pages");
+        let rows = db.prepare_immutable_history_page(page).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|s| s.revision).collect::<Vec<_>>(),
+            [21, 22]
+        );
+        assert!(
+            db.history_capture_pending_scoped(2, None, None, PageOrder::Newest)
+                .await
+                .unwrap()
+                .is_none(),
+            "do not rebuild a frozen winner"
+        );
+        let oldest = db
+            .history_pending_ordered(1, None, None, PageOrder::Oldest)
+            .await
+            .unwrap();
+        assert_eq!(oldest[0].revision, 20);
+        db.close().await;
+        fixture.cleanup().await;
     }
 
     #[tokio::test]

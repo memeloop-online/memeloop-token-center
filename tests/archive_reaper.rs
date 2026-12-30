@@ -627,6 +627,11 @@ async fn protected_and_first_empty_batches_drain_without_waiting_for_the_next_ti
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move { reaper.run(shutdown).await });
     tokio::time::timeout(Duration::from_secs(4), async {
+        // An empty observation cannot be committed before the segment delete.
+        // Leave the SQLite writer alone until every unprotected attempt has started.
+        while counted.deletes.load(Ordering::SeqCst) < BATCH + 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         loop {
             let observed: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM archive_staging_attempts WHERE state='cleanup_pending' AND empty_observed_at IS NOT NULL",

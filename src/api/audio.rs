@@ -1,3 +1,4 @@
+use crate::proxy_lifecycle::pending_terminal::is_audio_rejection_status;
 use axum::extract::{Extension, Multipart, multipart::MultipartRejection};
 use reqwest::multipart::{Form, Part};
 
@@ -205,14 +206,14 @@ pub(super) async fn create_audio_transcription(
                 Ok(attempt) => attempt,
                 Err(error) => {
                     super::proxy::persistence::record_capture_failure(&state, identity);
-                    finish_audio_failure(
+                    finish_audio_request(
                         &state,
                         &reservation,
                         request_id,
                         key.tenant_id,
                         audio,
                         started,
-                        "audio_upstream_unavailable",
+                        AudioOutcome::Failed("audio_upstream_unavailable"),
                     )
                     .await?;
                     return Err(error);
@@ -232,14 +233,14 @@ pub(super) async fn create_audio_transcription(
                 Err(_error) => {
                     super::proxy::persistence::record_capture_failure(&state, identity);
                     attempt.complete(audio_transport_failure());
-                    finish_audio_failure(
+                    finish_audio_request(
                         &state,
                         &reservation,
                         request_id,
                         key.tenant_id,
                         audio,
                         started,
-                        "audio_upstream_transport",
+                        AudioOutcome::Failed("audio_upstream_transport"),
                     )
                     .await?;
                     return Err(AppError::upstream("audio_upstream_transport_failed"));
@@ -249,38 +250,41 @@ pub(super) async fn create_audio_transcription(
             // Capture before inspection so prefetched bytes are archived once.
             let upstream = super::proxy::upstream_response::UpstreamResponse::from(upstream)
                 .with_original_archive_capture(&state, identity);
-            if !upstream_status.is_success() {
+            if is_audio_rejection_status(i64::from(upstream_status.as_u16())) {
                 let (upstream, _, terminal) =
                     super::proxy::inspect_http_rejection(upstream, &state, &route, request_id)
                         .await;
                 attempt.complete(terminal);
-                let error_code = format!("http_{}", upstream_status.as_u16());
-                if let Err(error) = finish_audio_request(
+                finish_audio_request(
                     &state,
                     &reservation,
                     request_id,
                     key.tenant_id,
                     audio,
                     started,
-                    upstream_status,
-                    0,
-                    Some(&error_code),
+                    AudioOutcome::Rejected(upstream_status),
                 )
-                .await
-                {
-                    tracing::error!(
-                        %request_id,
-                        %upstream_status,
-                        error_category = error.diagnostic_category(),
-                        "audio rejection settlement not confirmed"
-                    );
-                }
+                .await?;
                 let response =
                     super::proxy::upstream_error::relay_http_error(upstream, request_id, true);
                 return Ok(super::auth::hold_response_body_permit(
                     response,
                     sent.activity,
                 ));
+            }
+            if !upstream_status.is_success() {
+                attempt.complete(MediaAttemptTerminal::invalid_response());
+                finish_audio_request(
+                    &state,
+                    &reservation,
+                    request_id,
+                    key.tenant_id,
+                    audio,
+                    started,
+                    AudioOutcome::Failed("audio_upstream_invalid_status"),
+                )
+                .await?;
+                return Err(AppError::upstream("audio_upstream_invalid_status"));
             }
             let upstream_body = match read_audio_response_bounded(upstream).await {
                 Ok(body) => body,
@@ -295,14 +299,14 @@ pub(super) async fn create_audio_transcription(
                         ),
                     };
                     attempt.complete(terminal);
-                    finish_audio_failure(
+                    finish_audio_request(
                         &state,
                         &reservation,
                         request_id,
                         key.tenant_id,
                         audio,
                         started,
-                        code,
+                        AudioOutcome::Failed(code),
                     )
                     .await?;
                     return Err(AppError::upstream_with(
@@ -319,14 +323,14 @@ pub(super) async fn create_audio_transcription(
                 Ok(value) => value,
                 Err(error) => {
                     attempt.complete(MediaAttemptTerminal::invalid_response());
-                    finish_audio_failure(
+                    finish_audio_request(
                         &state,
                         &reservation,
                         request_id,
                         key.tenant_id,
                         audio,
                         started,
-                        "audio_upstream_invalid_response",
+                        AudioOutcome::Failed("audio_upstream_invalid_response"),
                     )
                     .await?;
                     return Err(error);
@@ -339,9 +343,7 @@ pub(super) async fn create_audio_transcription(
                 key.tenant_id,
                 audio,
                 started,
-                StatusCode::OK,
-                audio.billed_seconds,
-                None,
+                AudioOutcome::Completed,
             )
             .await?;
             let body =
@@ -823,30 +825,13 @@ fn finite_non_negative(value: Option<&Value>) -> Result<f64, AppError> {
         .ok_or_else(|| AppError::upstream("audio_segment_is_invalid"))
 }
 
-async fn finish_audio_failure(
-    state: &AppState,
-    reservation: &crate::model::MeteredUsageReservation,
-    request_id: Uuid,
-    tenant_id: Uuid,
-    audio: Pcm16WavDuration,
-    started: Instant,
-    error_code: &'static str,
-) -> Result<(), AppError> {
-    finish_audio_request(
-        state,
-        reservation,
-        request_id,
-        tenant_id,
-        audio,
-        started,
-        StatusCode::BAD_GATEWAY,
-        0,
-        Some(error_code),
-    )
-    .await
+#[derive(Clone, Copy)]
+enum AudioOutcome {
+    Completed,
+    Failed(&'static str),
+    Rejected(StatusCode),
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn finish_audio_request(
     state: &AppState,
     reservation: &crate::model::MeteredUsageReservation,
@@ -854,29 +839,53 @@ async fn finish_audio_request(
     tenant_id: Uuid,
     audio: Pcm16WavDuration,
     started: Instant,
-    status: StatusCode,
-    billed_seconds: i64,
-    error_code: Option<&str>,
+    outcome: AudioOutcome,
 ) -> Result<(), AppError> {
+    let rejection;
+    let (status, billed_seconds, error_code) = match outcome {
+        AudioOutcome::Completed => (StatusCode::OK, audio.billed_seconds, None),
+        AudioOutcome::Failed(code) => (StatusCode::BAD_GATEWAY, 0, Some(code)),
+        AudioOutcome::Rejected(status) => {
+            rejection = format!("http_{}", status.as_u16());
+            (status, 0, Some(rejection.as_str()))
+        }
+    };
     // Financial completion is independent of object-store availability. The
     // owned writer/root resolver binds a completed raw response separately.
     let response_object = state.response_body_locator(request_id);
-    state
-        .db
-        .finish_metered_synchronous_request(FinishMeteredSynchronousRequest {
-            generation_duration_ms: Some(audio.duration_ms),
-            request_id,
-            tenant_id,
-            reservation,
-            unit_ceiling: audio.billed_seconds,
-            billed_units: billed_seconds,
-            status_code: i64::from(status.as_u16()),
-            duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-            error_code,
-            response_object: &response_object,
-        })
-        .await?;
-    Ok(())
+    let input = FinishMeteredSynchronousRequest {
+        generation_duration_ms: Some(audio.duration_ms),
+        request_id,
+        tenant_id,
+        reservation,
+        unit_ceiling: audio.billed_seconds,
+        billed_units: billed_seconds,
+        status_code: i64::from(status.as_u16()),
+        duration_ms: started.elapsed().as_millis().min(i64::MAX as u128) as i64,
+        error_code,
+        response_object: &response_object,
+    };
+    let result = state.db.finish_metered_synchronous_request(input).await;
+    if matches!(outcome, AudioOutcome::Rejected(_)) {
+        if !matches!(
+            result,
+            Ok(crate::db::FinishProxyRequestResult::Finished {
+                cost_micros: 0,
+                usage_invalid: false
+            })
+        ) {
+            let receipt_id = state.pending_terminals.submit_audio_rejection(input);
+            let error_category = result
+                .as_ref()
+                .err()
+                .map_or("unconfirmed", |e| e.diagnostic_category());
+            tracing::error!(%request_id, %receipt_id, %status, error_category,
+                "audio rejection handed to terminal journal for reconciliation");
+        }
+        // Never replace an observed HTTP rejection with a local SQL error.
+        return Ok(());
+    }
+    result.map(|_| ())
 }
 
 #[cfg(test)]
@@ -1072,7 +1081,13 @@ mod tests {
         key_id: Uuid,
         request_id: Uuid,
     ) -> crate::model::RequestArchiveRefs {
-        state.persistence.drain_for_test().await;
+        // Capture and financial recovery are independent. Neither drain alone
+        // proves a terminal: the caller still checks this exact request.
+        let ((), terminal) = tokio::join!(
+            state.persistence.drain_for_test(),
+            tokio::time::timeout(Duration::from_secs(15), state.pending_terminals.drain()),
+        );
+        terminal.expect("audio terminal recovery did not drain");
         let _writers = tokio::time::timeout(
             Duration::from_secs(5),
             state
@@ -1082,11 +1097,13 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        state
+        let refs = state
             .db
             .request_archive_refs(key_id, request_id)
             .await
-            .unwrap()
+            .unwrap();
+        assert!(refs.view.completed_at.is_some());
+        refs
     }
 
     #[tokio::test]
@@ -1165,6 +1182,201 @@ mod tests {
             );
             upstream.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn audio_rejection_recovers_rolled_back_zero_charge_and_reconciles_lost_ack() {
+        check_audio_rejection_recovery(false).await;
+    }
+
+    #[test]
+    fn audio_rejection_journal_only_accepts_final_non_success_statuses() {
+        for code in [101, 199, 200, 299, 600, 999] {
+            assert!(!is_audio_rejection_status(code));
+        }
+        for code in [300, 403, 504, 599] {
+            assert!(is_audio_rejection_status(code));
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_rejection_retains_conflict_when_orphan_expiry_wins() {
+        check_audio_rejection_recovery(true).await;
+    }
+
+    async fn check_audio_rejection_recovery(expire: bool) {
+        let upstream = MockServer::start().await;
+        let original = br#"{"error":{"message":"policy"}}"#;
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_raw(original.to_vec(), "application/json"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let (state, _directory, issued) = transcription_fixture(&upstream.uri()).await;
+        let pool = sqlx::AnyPool::connect(&state.config.database_url)
+            .await
+            .unwrap();
+        // The reservation and ledger have been updated in this transaction.
+        // Abort the terminal CAS, not the upstream call or archive writer.
+        sqlx::query(
+            "CREATE TRIGGER fail_audio_terminal BEFORE UPDATE OF completed_at ON request_records
+             WHEN NEW.completed_at IS NOT NULL AND NEW.status_code=403
+             BEGIN SELECT RAISE(ABORT, 'audio terminal unavailable'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The trigger blocks every 403 settlement until DROP. The journal's
+        // writer permit must stay available to publish the durable receipt.
+        let (request, _) = transcription_request(&issued.key, &wav(16_000, 1, 24_001));
+        let response = router_for_role(state.clone(), RuntimeRole::Gateway)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let id: Uuid = response.headers()[REQUEST_ID_HEADER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), original.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            original
+        );
+
+        // Read the compact receipt actually published, not the in-memory entry.
+        let receipt: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(entry) = state.pending_terminals.receipt_jsons_for_test().first()
+                    && let Some(receipt_id) = entry["receipt_id"].as_str()
+                {
+                    let file = state
+                        .pending_terminals
+                        .directory_for_test()
+                        .join(format!("{receipt_id}.json"));
+                    if let Ok(bytes) = tokio::fs::read(file).await {
+                        break serde_json::from_slice(&bytes).unwrap();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("durable rejection receipt");
+        assert_eq!(receipt["request_id"], id.to_string());
+        assert_eq!(receipt["status_code"], 403);
+        assert_eq!(receipt["audio_rejection"]["unit_ceiling"], 2);
+        assert_eq!(receipt["audio_rejection"]["billed_units"], 0);
+        let reservation = receipt["reservation"]["id"].as_str().unwrap();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_records r JOIN usage_reservations u ON u.id=r.reservation_id
+             WHERE r.id=$1 AND u.id=$2 AND r.completed_at IS NULL AND u.status='reserved'
+               AND NOT EXISTS (SELECT 1 FROM ledger_entries WHERE source=u.id)",
+        )
+        .bind(id.to_string())
+        .bind(reservation)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 1);
+        if expire {
+            // Keep the 403 fault active so the real orphan writer wins.
+            let aged = sqlx::query(
+                "UPDATE usage_reservations SET created_at=created_at-31*60*1000
+                 WHERE id=$1 AND status='reserved'",
+            )
+            .bind(reservation)
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert_eq!(aged.rows_affected(), 1);
+            assert_eq!(state.db.release_orphaned_reservations(1).await.unwrap(), 1);
+        }
+        sqlx::query("DROP TRIGGER fail_audio_terminal")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let refs = archived_transcription(&state, issued.key_id, id).await;
+        let (status, code) = if expire {
+            (504, "request_expired")
+        } else {
+            (403, "http_403")
+        };
+        assert_eq!(refs.view.status_code, Some(status));
+        assert_eq!(refs.view.error_code.as_deref(), Some(code));
+        assert_eq!(refs.view.usage.generation.unwrap().billed_units, Some(0));
+        assert_eq!(refs.view.cost, "0");
+        assert_eq!(
+            state
+                .archive
+                .get(refs.response_object.as_deref().unwrap())
+                .await
+                .unwrap()
+                .as_ref(),
+            original
+        );
+
+        // A crash after COMMIT can leave this exact pre-ACK receipt behind.
+        let ledger = || {
+            sqlx::query_as::<_, (String, i64, String, i64)>(
+                "SELECT e.id, e.amount_micros, u.status, u.actual_micros
+                 FROM ledger_entries e JOIN usage_reservations u ON u.id=e.source
+                 WHERE u.id=$1 AND e.kind='usage'",
+            )
+            .bind(reservation)
+            .fetch_all(&pool)
+        };
+        let before = ledger().await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(
+            (before[0].1, before[0].2.as_str(), before[0].3),
+            (0, "settled", 0)
+        );
+        if expire {
+            let receipt_id = receipt["receipt_id"].as_str().unwrap().parse().unwrap();
+            assert!(
+                state
+                    .pending_terminals
+                    .requires_arbitration_for_test(receipt_id)
+            );
+            assert!(
+                state
+                    .pending_terminals
+                    .contains_receipt_for_test(receipt_id)
+            );
+        }
+        assert_eq!(
+            state
+                .pending_terminals
+                .recover_snapshot_for_test(&state.db, receipt.clone())
+                .await,
+            !expire
+        );
+        let mut changed = receipt.clone();
+        changed["audio_rejection"]["unit_ceiling"] = json!(3);
+        assert!(
+            !state
+                .pending_terminals
+                .recover_snapshot_for_test(&state.db, changed)
+                .await
+        );
+        assert_eq!(ledger().await.unwrap(), before);
+        let key = state
+            .db
+            .authenticate_key(&issued.key, state.config.key_pepper.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.db.key_view(&key).await.unwrap().available_balance,
+            "10"
+        );
+        upstream.verify().await;
     }
 
     #[tokio::test]

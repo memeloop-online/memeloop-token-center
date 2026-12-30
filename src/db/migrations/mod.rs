@@ -1,6 +1,8 @@
 use super::*;
 use sqlx::Connection;
 
+const TRY_MIGRATION_LOCK: &str = "SELECT pg_try_advisory_lock(734627102948311)";
+
 #[cfg(test)]
 tokio::task_local! {
     static MIGRATION_LOCK_WAIT_ATTEMPTS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
@@ -2009,7 +2011,7 @@ impl Database {
             // snapshot, so finish each unsuccessful autocommit query before
             // waiting on the client. Keep this same session through migration.
             let mut lock_backoff = std::time::Duration::from_millis(1);
-            while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(734627102948311)")
+            while !sqlx::query_scalar::<_, bool>(TRY_MIGRATION_LOCK)
                 .fetch_one(&mut *connection)
                 .await?
             {
@@ -2238,21 +2240,7 @@ impl Database {
             sqlx::query("SET lock_timeout = 0")
                 .execute(&mut *connection)
                 .await?;
-            for index in [
-                post_commit_indexes::TERMINAL_ORDER,
-                post_commit_indexes::TERMINAL_FACT_ORDER,
-                post_commit_indexes::TERMINAL_SESSION,
-                post_commit_indexes::EDGE_SOURCE,
-                post_commit_indexes::UNKNOWN_RECOVERY,
-                post_commit_indexes::ELIGIBLE_CLEANUP,
-                post_commit_indexes::SESSION_DUE,
-                post_commit_indexes::SESSION_RECENT,
-                post_commit_indexes::SESSION_RETRY,
-                post_commit_indexes::SESSION_REBUILD,
-                post_commit_indexes::SEMANTIC_COVERAGE,
-                post_commit_indexes::SEMANTIC_RETIREMENT,
-                post_commit_indexes::STAGING_WRITER,
-            ] {
+            for index in post_commit_indexes::INDEXES {
                 index.ensure(&mut connection).await?;
             }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {

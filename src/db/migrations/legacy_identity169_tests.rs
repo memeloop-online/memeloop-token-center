@@ -35,6 +35,10 @@ fn assert_released_prefix() {
 }
 
 pub(super) async fn released_database(database: &Database) {
+    released_prefix(database, true).await;
+}
+
+pub(super) async fn released_prefix(database: &Database, with_legacy_identity: bool) {
     assert_released_prefix();
     let mut connection = database.pool.acquire().await.unwrap();
     connection.close_on_drop();
@@ -62,18 +66,20 @@ pub(super) async fn released_database(database: &Database) {
     apply_migration_range(&mut transaction, POSTGRES_MIGRATIONS, 44, 163)
         .await
         .unwrap();
-    apply_migration_range(
-        &mut transaction,
-        &[Migration {
-            version: 169,
-            name: "operator_identity_links",
-            sql: OLD_IDENTITY169,
-        }],
-        169,
-        169,
-    )
-    .await
-    .unwrap();
+    if with_legacy_identity {
+        apply_migration_range(
+            &mut transaction,
+            &[Migration {
+                version: 169,
+                name: "operator_identity_links",
+                sql: OLD_IDENTITY169,
+            }],
+            169,
+            169,
+        )
+        .await
+        .unwrap();
+    }
     maintain_postgres_partitions(&mut transaction)
         .await
         .unwrap();
@@ -87,6 +93,12 @@ pub(super) async fn released_database(database: &Database) {
 }
 
 pub(super) async fn seed_preserved_business(database: &Database) {
+    seed_settled_request(database).await;
+    sqlx::query("INSERT INTO operator_identity_links(issuer,subject,service_principal_id) VALUES('https://synthetic.invalid','synthetic-subject','00000000-0000-4000-8000-000000000005')")
+        .execute(&database.pool).await.unwrap();
+}
+
+pub(super) async fn seed_settled_request(database: &Database) {
     // All IDs, issuer and amounts below are intentionally synthetic. A settled
     // request has its actual reservation, one usage debit and settlement feed;
     // it is not a lone request row that merely claims to have been settled.
@@ -96,7 +108,6 @@ INSERT INTO principals(id,tenant_id,external_id,created_at) VALUES('00000000-000
 INSERT INTO credit_accounts(id,tenant_id,principal_id,currency,available_micros,reserved_micros,created_at,updated_at,settlement_sequence) VALUES('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002','USD',900,0,1000,2000,1);
 INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,status,credential_generation,created_at,updated_at) VALUES('00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000003','synthetic-key','USD','{}','active',1,1000,1000);
 INSERT INTO service_principals(id,name,status,credential_generation,created_at,updated_at) VALUES('00000000-0000-4000-8000-000000000005','synthetic-operator','active',1,1000,1000);
-INSERT INTO operator_identity_links(issuer,subject,service_principal_id) VALUES('https://synthetic.invalid','synthetic-subject','00000000-0000-4000-8000-000000000005');
 INSERT INTO model_prices(id,model,currency,input_micros_per_million,output_micros_per_million,source,updated_at) VALUES('00000000-0000-4000-8000-000000000006','synthetic-model','USD',1,1,'synthetic',1000);
 INSERT INTO usage_reservations(id,account_id,key_id,price_id,reserved_micros,reserved_tokens,rate_window_start,actual_micros,status,created_at,settled_at,enforcement_mode) VALUES('00000000-0000-4000-8000-000000000007','00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000004','00000000-0000-4000-8000-000000000006',100,3,1000,100,'settled',1000,2000,'prepaid');
 INSERT INTO ledger_entries(id,account_id,key_id,kind,amount_micros,currency,source,idempotency_key,created_at) VALUES('00000000-0000-4000-8000-000000000008','00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000004','grant',1000,'USD','synthetic-grant','synthetic-grant',1000),('00000000-0000-4000-8000-000000000009','00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000004','usage',-100,'USD','00000000-0000-4000-8000-000000000007','synthetic-usage',2000);
@@ -135,7 +146,7 @@ async fn assert_released_three_column_writer(database: &Database) {
     transaction.rollback().await.unwrap();
 }
 
-async fn ledger(database: &Database) -> Vec<(i64, String, i64)> {
+pub(super) async fn ledger(database: &Database) -> Vec<(i64, String, i64)> {
     sqlx::query_as("SELECT version,name,applied_at FROM schema_migrations ORDER BY version")
         .fetch_all(&database.pool)
         .await

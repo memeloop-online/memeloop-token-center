@@ -742,15 +742,23 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
         }
+        self.verify_generation_receipt_capture_in(&mut tx).await?;
+        tx.commit().await
+    }
+
+    pub(super) async fn verify_generation_receipt_capture_in(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), sqlx::Error> {
         let mode: String = sqlx::query_scalar("SELECT mode FROM request_history_state WHERE id=1")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if mode != "off" {
             let definition = self
                 .generation_receipt_capture_definition(true)
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
             if !self
-                .update_capture_matches(&mut tx, &definition)
+                .update_capture_matches(tx, &definition)
                 .await
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
             {
@@ -759,7 +767,6 @@ impl Database {
                 ));
             }
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -1285,16 +1292,23 @@ impl Database {
         order: PageOrder,
     ) -> Result<Vec<HistorySnapshot>, HistoryError> {
         let started = std::time::Instant::now();
-        self.history_capture_pending_scoped(page_size, ceiling, scope, order)
+        let captured = self
+            .history_capture_pending_scoped(page_size, ceiling, scope, order)
             .await?;
         let capture_ms = started.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
-        let immutable = self
-            .history_immutable_pending_scoped(page_size, ceiling, scope, order)
-            .await?;
+        let reused_capture_page = captured.is_some();
+        let immutable = match captured {
+            Some(rows) => self.prepare_immutable_history_page(rows).await?,
+            None => {
+                self.history_immutable_pending_scoped(page_size, ceiling, scope, order)
+                    .await?
+            }
+        };
         if !immutable.is_empty() {
             tracing::info!(
                 rows = immutable.len(),
+                reused_capture_page,
                 capture_ms,
                 build_envelope_ms = phase.elapsed().as_millis() as u64,
                 "request history capture storage timings"
@@ -1352,7 +1366,22 @@ impl Database {
         snapshots: &[&HistorySnapshot],
         expected_native_head: Option<i64>,
     ) -> Result<usize, HistoryError> {
-        let mut transaction = self.pool.begin().await?;
+        self.history_acknowledge_leased(None, snapshots, expected_native_head)
+            .await
+    }
+
+    /// Commit the ACK on the same connection that owns the delivery locks.
+    /// A cancelled/ambiguous COMMIT must not release them on another connection.
+    pub(crate) async fn history_acknowledge_leased(
+        &self,
+        lease: Option<Transaction<'static, Any>>,
+        snapshots: &[&HistorySnapshot],
+        expected_native_head: Option<i64>,
+    ) -> Result<usize, HistoryError> {
+        let mut transaction = match lease {
+            Some(transaction) => transaction,
+            None => self.pool.begin().await?,
+        };
         let acknowledged = acknowledgement::remove_deliveries(&mut transaction, snapshots).await?;
         // Keep the normal journal -> identity lock order. A source update can
         // advance the head during CH I/O; roll back both journal removals if
@@ -1882,7 +1911,7 @@ fn parse_uuid(value: String) -> Result<Uuid, HistoryError> {
         .map_err(|_| HistoryError::Invalid("stored history identity"))
 }
 
-fn history_identity(row: &AnyRow) -> Result<HistoryIdentity, HistoryError> {
+pub(super) fn history_identity(row: &AnyRow) -> Result<HistoryIdentity, HistoryError> {
     Ok(HistoryIdentity {
         tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
         key_id: parse_uuid(row.try_get("key_id")?)?,
