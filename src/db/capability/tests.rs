@@ -94,11 +94,11 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
     .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        db.validate_legacy163_startup(CapabilityRole::Gateway),
+        db.verify_startup_capabilities(CapabilityRole::Gateway),
     )
     .await
     .expect("legacy planner must never attempt recursive exclusive DDL")
-    .unwrap();
+    .unwrap_err();
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
             .fetch_all(&db.pool)
@@ -272,7 +272,7 @@ async fn postgres_capability_startup_rejects_absent_and_below_floor_ledger() {
 }
 
 #[tokio::test]
-async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
+async fn postgres_serving_roles_require_migration_before_startup() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PG contract requires PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
@@ -286,23 +286,19 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
     db.close().await;
 
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
-    let outcome = db
-        .verify_startup_capabilities(CapabilityRole::Control)
-        .await
-        .unwrap_err();
-    assert!(
-        outcome
-            .to_string()
-            .contains("requires verified operator human grants schema 172")
-    );
-    assert_eq!(
-        db.verify_startup_capabilities(CapabilityRole::Worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .track,
-        SchemaTrack::StartedDuty { generation: 171 }
-    );
+    let roles = [
+        CapabilityRole::Gateway,
+        CapabilityRole::Control,
+        CapabilityRole::Worker,
+    ];
+    for role in roles {
+        let outcome = db.verify_startup_capabilities(role).await.unwrap_err();
+        assert!(
+            outcome
+                .to_string()
+                .contains("migrate to the current schema")
+        );
+    }
     let ledger = sqlx::query_scalar::<_, String>(
         "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations ORDER BY version",
     )
@@ -325,7 +321,7 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
         .await
         .unwrap()
     );
-    for role in [CapabilityRole::Control, CapabilityRole::Worker] {
+    for role in roles {
         let report = db.verify_startup_capabilities(role).await.unwrap().unwrap();
         assert_eq!(report.track, SchemaTrack::StartedDuty { generation: 178 });
         assert!(

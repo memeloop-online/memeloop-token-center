@@ -392,9 +392,7 @@ impl Database {
         &self,
         archives: bool,
     ) -> Result<(), AppError> {
-        if self.legacy163_mode()? {
-            return Ok(());
-        }
+        self.require_current_schema()?;
         let deferred = self.can_drain_deferred_terminal_events();
         // Bound each scan on its pending index before ranking. Rank zero keeps
         // the full FIFO batch; equal ranks share the live batch across sources
@@ -492,7 +490,7 @@ impl Database {
         identity: super::TerminalRecoveryIdentity,
         events_only: bool,
     ) -> Result<ExactEventStep, AppError> {
-        if !self.can_drain_deferred_terminal_events() || self.legacy163_mode()? {
+        if !self.can_drain_deferred_terminal_events() {
             return Ok(ExactEventStep::Clear);
         }
         // Use the writer's own gate, including an archive-only tail after
@@ -1571,7 +1569,7 @@ impl Database {
         let (pending_started, prepared) = if defer_notification {
             (None, None)
         } else {
-        let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, &request_id, !self.legacy163_mode()?).await?;
+        let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, &request_id, true).await?;
         timings.enter(StatsWriteStage::EventPrepare);
         let prepared = Some(crate::db::history_immutable_outbox::EventDraft::from_row(&draft_row)?
             .prepare(&mut transaction)

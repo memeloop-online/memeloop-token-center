@@ -507,13 +507,13 @@ mod tests {
             .unwrap();
         db.close().await;
         let old = Database::connect(&url).await.unwrap();
-        assert!(old.legacy163_mode().is_err());
+        assert!(old.require_current_schema().is_err());
         let error = old.migrate().await.unwrap_err();
         assert!(
             matches!(error, sqlx::Error::Protocol(ref message) if message == "SQLite runtime started index differs"),
             "upgrade must reject the missing started index: {error}"
         );
-        assert!(old.legacy163_mode().is_err());
+        assert!(old.require_current_schema().is_err());
         old.close().await;
         assert!(Database::connect(&url).await.is_err());
     }
@@ -526,11 +526,11 @@ mod tests {
         );
         let db = Database::connect(&url).await.unwrap();
         assert!(
-            db.legacy163_mode().is_err(),
+            db.require_current_schema().is_err(),
             "empty DB cannot authorize runtime"
         );
         db.migrate().await.unwrap();
-        assert!(!db.legacy163_mode().unwrap());
+        db.require_current_schema().unwrap();
         // AppState legitimately records its Rust conversion after SQL migration.
         db.convert_sealed_state(b"sqlite-runtime-test-pepper")
             .await
@@ -538,8 +538,8 @@ mod tests {
         db.close().await;
         let reopened = Database::connect(&url).await.unwrap();
         let independent = Database::connect(&url).await.unwrap();
-        assert!(!reopened.legacy163_mode().unwrap());
-        assert!(!independent.legacy163_mode().unwrap());
+        reopened.require_current_schema().unwrap();
+        independent.require_current_schema().unwrap();
         reopened
             .publish_pending_proxy_started_events()
             .await
@@ -560,12 +560,12 @@ mod tests {
             .unwrap();
         assert!(Database::connect(&url).await.is_err());
         let repair = Database::connect_for_migration(&url, 1).await.unwrap();
-        assert!(repair.legacy163_mode().is_err());
+        assert!(repair.require_current_schema().is_err());
         repair.migrate().await.unwrap();
-        assert!(!repair.legacy163_mode().unwrap());
+        repair.require_current_schema().unwrap();
         repair.close().await;
         let repaired = Database::connect(&url).await.unwrap();
-        assert!(!repaired.legacy163_mode().unwrap());
+        repaired.require_current_schema().unwrap();
         repaired.close().await;
         let receipt_name: String =
             sqlx::query_scalar("SELECT name FROM schema_migrations WHERE version=142")

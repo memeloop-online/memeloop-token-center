@@ -103,7 +103,7 @@ pub(super) async fn record(
 }
 
 impl Database {
-    pub(crate) fn supports_quota_history(&self) -> bool {
+    pub(super) fn supports_quota_history(&self) -> bool {
         self.schema_track
             .get()
             .is_some_and(|track| track.linear_generation() >= 178)

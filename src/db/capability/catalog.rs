@@ -6,55 +6,18 @@ fn drift(message: &str) -> sqlx::Error {
     sqlx::Error::Protocol(format!("capability catalog rejected: {message}"))
 }
 
-const RETIREMENT_COLUMN: &str = "EXISTS (SELECT 1 FROM pg_attribute a
-    WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement'
-    AND a.atttypid='text'::regtype AND NOT a.attnotnull AND NOT a.attisdropped)";
-const CONTEXT_COLUMN: &str = "EXISTS (SELECT 1 FROM pg_attribute a
-    WHERE a.attrelid=to_regclass('model_routes') AND a.attname='context_window'
-    AND a.atttypid='bigint'::regtype AND NOT a.attnotnull AND NOT a.atthasdef AND NOT a.attisdropped)";
-
-// Use the startup requirements in a single query, not a round trip for each
-// privilege on every health probe. An absent relation or NULL must fail closed.
-pub(in crate::db) async fn recheck_prior_service(
-    c: &mut AnyConnection,
-    track: SchemaTrack,
-    role: CapabilityRole,
-) -> Result<(), sqlx::Error> {
-    let mut required = permissions::requirements_at(role, track.linear_generation());
-    if role == CapabilityRole::Worker {
-        required.push(permissions::RelationOperations {
-            table: "conversation_projection_outbox",
-            operations: &["SELECT", "UPDATE"],
-        });
-    }
-    if matches!(track, SchemaTrack::StartedDuty { .. }) {
-        required.extend(permissions::started_duty_requirements(role));
-    }
-    let ok: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT {RETIREMENT_COLUMN} AND {CONTEXT_COLUMN} AND NOT EXISTS (
-            SELECT 1 FROM jsonb_array_elements($1::text::jsonb) AS req(item)
-            CROSS JOIN LATERAL jsonb_array_elements_text(item->'operations') AS ops(privilege)
-            LEFT JOIN pg_class c ON c.oid=to_regclass(item->>'table')
-            WHERE c.oid IS NULL OR c.relkind NOT IN ('r','p')
-              OR has_table_privilege(c.oid, ops.privilege) IS NOT TRUE)"
-    )))
-    .bind(serde_json::to_string(&required).map_err(|_| drift("invalid service capabilities"))?)
-    .fetch_one(c)
-    .await?;
-    if !ok {
-        return Err(drift("service relation or permission changed"));
-    }
-    Ok(())
-}
-
 async fn verify_postgres_historical_staging_column(
     c: &mut AnyConnection,
 ) -> Result<(), sqlx::Error> {
-    let valid: bool =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {RETIREMENT_COLUMN}")))
-            .fetch_one(c)
-            .await?;
-    if !valid {
+    let retirement_column = sqlx::query(
+        "SELECT format_type(a.atttypid,a.atttypmod) AS typ,a.attnotnull FROM pg_attribute a WHERE a.attrelid=to_regclass('archive_staging_attempts') AND a.attname='historical_retirement' AND NOT a.attisdropped",
+    )
+    .fetch_optional(&mut *c)
+    .await?
+    .ok_or_else(|| drift("historical retirement column missing"))?;
+    if retirement_column.try_get::<String, _>("typ")? != "text"
+        || retirement_column.try_get::<bool, _>("attnotnull")?
+    {
         return Err(drift("historical retirement column signature differs"));
     }
     Ok(())
@@ -247,10 +210,13 @@ pub(in crate::db) async fn inspect(
         });
     }
     if last >= 177 {
-        let valid: bool =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT {CONTEXT_COLUMN}")))
-                .fetch_one(&mut *c)
-                .await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid=to_regclass('model_routes') AND attname='context_window'
+               AND atttypid='bigint'::regtype AND NOT attnotnull AND NOT atthasdef AND NOT attisdropped)",
+        )
+        .fetch_one(&mut *c)
+        .await?;
         if !valid {
             return Err(drift("model route context window column signature differs"));
         }
@@ -392,27 +358,19 @@ impl Database {
         }
     }
 
-    pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
-        self.schema_track
+    pub(crate) fn require_current_schema(&self) -> Result<(), sqlx::Error> {
+        let current = POSTGRES_MIGRATIONS
+            .last()
+            .expect("migration catalog")
+            .version;
+        let track = self
+            .schema_track
             .get()
-            .map(|track| track.linear_generation() == 163)
-            .ok_or_else(|| drift("runtime schema capability has not been verified"))
-    }
-
-    /// Explicit compatibility startup. This never substitutes for `migrate`:
-    /// operators requesting a linear upgrade retain the original resume path.
-    pub async fn validate_legacy163_startup(
-        &self,
-        role: CapabilityRole,
-    ) -> Result<CapabilityReport, sqlx::Error> {
-        let report = self
-            .verify_capabilities(role)
-            .await?
-            .ok_or_else(|| drift("legacy startup requires an existing verified database"))?;
-        if report.track.linear_generation() != 163 {
-            return Err(drift("legacy startup requires exact163"));
+            .ok_or_else(|| drift("runtime schema capability has not been verified"))?;
+        if track.linear_generation() != current {
+            return Err(drift("migrate to the current schema before startup"));
         }
-        Ok(report)
+        Ok(())
     }
 
     pub async fn verify_startup_capabilities(
@@ -420,39 +378,14 @@ impl Database {
         role: CapabilityRole,
     ) -> Result<Option<CapabilityReport>, sqlx::Error> {
         let report = self.verify_capabilities(role).await?;
-        if matches!(self.backend, DatabaseBackend::PostgreSql) && report.is_none() {
-            return Err(drift(
-                "PostgreSQL startup requires a proven supported schema",
-            ));
-        }
+        self.require_current_schema()?;
         if matches!(self.backend, DatabaseBackend::PostgreSql)
-            && matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)
-            && report.as_ref().is_some_and(|r| {
-                r.track.linear_generation() >= 164
-                    && !matches!(r.track, SchemaTrack::StartedDuty { .. })
-            })
+            && !matches!(
+                report.as_ref().map(|r| r.track),
+                Some(SchemaTrack::StartedDuty { .. })
+            )
         {
             return Err(drift("PostgreSQL started duty forward migration required"));
-        }
-        if role == CapabilityRole::Control
-            && self
-                .schema_track
-                .get()
-                .is_none_or(|track| track.linear_generation() < 172)
-        {
-            return Err(drift(
-                "Control requires verified operator human grants schema 172",
-            ));
-        }
-        if matches!(role, CapabilityRole::Gateway | CapabilityRole::Control)
-            && self
-                .schema_track
-                .get()
-                .is_none_or(|track| track.linear_generation() < 177)
-        {
-            return Err(drift(
-                "Gateway and Control require verified model route context window schema 177",
-            ));
         }
         self.verify_generation_receipt_capture().await?;
         Ok(report)

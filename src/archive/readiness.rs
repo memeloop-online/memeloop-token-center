@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use futures_util::TryStreamExt;
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 
 use super::ArchiveStore;
@@ -36,7 +35,7 @@ const READINESS_FAILURE_GRACE: Duration = Duration::from_secs(3 * 60);
 const READINESS_DEADLINE: Duration = Duration::from_secs(5);
 const READINESS_CANARY: &[u8] = b"memeloop-token-center/archive-readiness/v1";
 const CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
-const CANARY_STAGE_COUNT: usize = 12;
+const CANARY_STAGE_COUNT: usize = 11;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -52,7 +51,6 @@ enum CanaryStage {
     MultipartPart = 8,
     MultipartComplete = 9,
     Abort = 10,
-    Head = 11,
 }
 
 impl CanaryStage {
@@ -68,7 +66,6 @@ impl CanaryStage {
             8 => Self::MultipartPart,
             9 => Self::MultipartComplete,
             10 => Self::Abort,
-            11 => Self::Head,
             _ => Self::Start,
         }
     }
@@ -86,7 +83,6 @@ impl CanaryStage {
             Self::MultipartPart => "multipart_part",
             Self::MultipartComplete => "multipart_complete",
             Self::Abort => "abort",
-            Self::Head => "head",
         }
     }
 }
@@ -391,43 +387,6 @@ impl ArchiveStore {
         .await
     }
 
-    pub(crate) async fn reader_readiness_check(&self) -> Result<(), AppError> {
-        let progress = CanaryProgress::new();
-        self.cached_readiness(
-            &self.reader_readiness,
-            self.readiness_deadline,
-            progress.clone(),
-            async {
-                // Never create a canary on behalf of a reader. A missing
-                // random key alone cannot distinguish a missing bucket.
-                let found = canary_operation(
-                    &progress,
-                    &self.readiness_metrics,
-                    CanaryStage::Head,
-                    async {
-                        match self.inner.head(&self.readiness_path).await {
-                            Ok(_) => Ok(true),
-                            Err(object_store::Error::NotFound { .. }) => Ok(false),
-                            Err(error) => Err(error),
-                        }
-                    },
-                )
-                .await?;
-                if !found {
-                    canary_operation(
-                        &progress,
-                        &self.readiness_metrics,
-                        CanaryStage::List,
-                        self.inner.list(Some(&self.readiness_path)).try_next(),
-                    )
-                    .await?;
-                }
-                Ok(())
-            },
-        )
-        .await
-    }
-
     async fn readiness_check_with<F>(
         &self,
         deadline: Duration,
@@ -437,18 +396,7 @@ impl ArchiveStore {
     where
         F: Future<Output = Result<(), CanaryFailure>>,
     {
-        self.cached_readiness(&self.readiness, deadline, progress, canary)
-            .await
-    }
-
-    async fn cached_readiness(
-        &self,
-        cache: &tokio::sync::Mutex<super::ReadinessCache>,
-        deadline: Duration,
-        progress: CanaryProgress,
-        canary: impl Future<Output = Result<(), CanaryFailure>>,
-    ) -> Result<(), AppError> {
-        let mut cache = cache.lock().await;
+        let mut cache = self.readiness.lock().await;
         let now = tokio::time::Instant::now();
         if let Some(result) = cache.cached_result(now) {
             self.readiness_metrics
@@ -464,11 +412,8 @@ impl ArchiveStore {
         let elapsed = completed_at.duration_since(now);
         match check {
             Ok(()) => {
-                let stage = match progress.current() {
-                    stage @ (CanaryStage::Head | CanaryStage::List) => stage,
-                    _ => CanaryStage::Content,
-                };
-                self.readiness_metrics.observe(stage, 0, elapsed);
+                self.readiness_metrics
+                    .observe(CanaryStage::Content, 0, elapsed);
                 tracing::info!(
                     canary_stage = "complete",
                     elapsed_ms = elapsed.as_millis() as u64,
@@ -659,47 +604,6 @@ mod tests {
                 std::future::pending().await
             } else {
                 Ok(())
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn reader_canary_rejects_denied_reads_and_unconfirmed_missing_keys() {
-        use object_store::aws::AmazonS3Builder;
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
-
-        for head in [403, 404] {
-            let server = MockServer::start().await;
-            Mock::given(method("HEAD"))
-                .respond_with(ResponseTemplate::new(head))
-                .mount(&server)
-                .await;
-            Mock::given(method("GET"))
-                .respond_with(ResponseTemplate::new(403))
-                .mount(&server)
-                .await;
-            let mut store = memory_store();
-            store.inner = Arc::new(
-                AmazonS3Builder::new()
-                    .with_bucket_name("legacy")
-                    .with_endpoint(server.uri())
-                    .with_allow_http(true)
-                    .with_skip_signature(true)
-                    .build()
-                    .unwrap(),
-            );
-            assert!(store.reader_readiness_check().await.is_err());
-            let calls = server.received_requests().await.unwrap();
-            assert_eq!(calls.len(), if head == 403 { 1 } else { 2 });
-            assert_eq!(calls[0].method.as_str(), "HEAD");
-            if head == 404 {
-                assert_eq!(calls[1].method.as_str(), "GET");
-                assert!(
-                    calls[1]
-                        .url
-                        .query_pairs()
-                        .any(|(k, v)| k == "prefix" && v == "readiness/unit-test.bin/")
-                );
             }
         }
     }
@@ -932,7 +836,6 @@ mod tests {
             readiness: Arc::new(tokio::sync::Mutex::new(
                 super::super::ReadinessCache::default(),
             )),
-            reader_readiness: Arc::default(),
             readiness_path: archive_path("readiness/unit-test.bin").expect("readiness path"),
             readiness_deadline: READINESS_DEADLINE,
             readiness_metrics: Arc::default(),
@@ -999,7 +902,6 @@ mod tests {
             assert!(matches!(
                 CanaryStage::from_u8(value).as_str(),
                 "start"
-                    | "head"
                     | "list"
                     | "put"
                     | "get"

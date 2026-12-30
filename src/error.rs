@@ -1618,10 +1618,6 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "此模型的上游暂时受额度和限流约束",
             "This model is temporarily unavailable due to upstream quota and rate limits",
         ),
-        "quota_history_migration_required" => (
-            "数据库升级后才能查看上游额度历史，当前额度仍可查询",
-            "Upstream quota history requires a database upgrade. Current balances are still available",
-        ),
         "database_storage_full" => (
             "数据库存储已满，暂时不能写入。请联系服务操作员。服务凭据不需要重新填写",
             "Database storage is full. Database writes are unavailable; contact the service operator. Service credentials do not need to be re-entered",

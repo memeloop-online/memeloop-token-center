@@ -650,21 +650,13 @@ impl Database {
         &self,
         progress: &DatabaseReadinessProgress,
     ) -> Result<(), DatabaseReadinessError> {
-        self.readiness_for_service(progress, None).await
-    }
-
-    pub(crate) async fn readiness_for_service(
-        &self,
-        progress: &DatabaseReadinessProgress,
-        prior_role: Option<crate::config::RuntimeRole>,
-    ) -> Result<(), DatabaseReadinessError> {
         let mut connection = self
             .acquire_readiness_connection(progress, DatabaseReadinessStage::Ping)
             .await
             .map_err(AppError::from)?;
         let result = async {
             let schema = self
-                .readiness_schema_and_archive(&mut connection, progress, prior_role)
+                .readiness_schema_and_archive(&mut connection, progress)
                 .await
                 .map_err(AppError::from)?;
             if !schema.is_ready() {

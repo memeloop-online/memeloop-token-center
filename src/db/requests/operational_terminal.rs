@@ -418,7 +418,7 @@ impl Database {
                     let pending_started = super::lifecycle::prepare_pending_started_in_transaction(
                         &mut tx,
                         &claim.request_id.to_string(),
-                        !self.legacy163_mode()?,
+                        true,
                     )
                     .await?;
                     let finished = crate::db::history_immutable_outbox::EventDraft {
