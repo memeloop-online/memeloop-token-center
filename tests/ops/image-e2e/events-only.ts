@@ -185,6 +185,7 @@ async function pilot(streams: Stream[], times: Row[]) {
       'fact',md5((to_jsonb(f)-'session_id')::text),'session',f.session_id,
       'matches',f.cost_micros=4 AND f.input_tokens=2 AND f.output_tokens=1,
       'pending',o.finished_event_pending,'envelope',o.finished_event_envelope_json IS NOT NULL,
+      'started_duty',EXISTS(SELECT FROM request_started_event_duties d WHERE d.request_id=r.id),
       'tail',p.finished_event_envelope_json IS NOT NULL,'archive',p.archive_event_envelope_json IS NOT NULL,
       'archive_digest',md5(p.archive_event_envelope_json),
       'body',c.projected_at,'outcome',c.statistics_outcome,
@@ -254,6 +255,12 @@ async function pilot(streams: Stream[], times: Row[]) {
   // Both are eligible. Put only the later one in the manifest; a dynamic
   // time-window selector (or refilling an already_done slot) hits the other.
   const b = before[1]!;
+  const prior = b.events.map((e:Row)=>e[0]);
+  assert.deepEqual(prior,['started','archive_bound']);
+  assert(b.pending===1 && b.envelope && !b.tail && !b.archive && !b.started_duty && b.archive_digest===null);
+  assert(b.events.every((e:Row)=>e[4]));
+  evidence({phase:'p1_window',prior,operational:b.pending,locator_finished:b.tail,
+    archive_pending:b.archive,started_duty:b.started_duty});
   await withManifest(b, lo, async recover => {
     const preview = await recover('preview');
     assert.deepEqual(schema177(), migrations);
@@ -276,12 +283,13 @@ async function pilot(streams: Stream[], times: Row[]) {
     assert.deepEqual(after[0], before[0]);
     const r = after[1]!;
     assert(r.projected && r.body === null && r.free && r.charged);
-    assert(b.archive && b.archive_digest);
     assert.deepEqual(r, { ...b, attempts: b.attempts + 1, projected: r.projected, pending: 0,
-      envelope: false, tail: false, archive: false, archive_digest:null, pending_payload: r.pending_payload, events: r.events });
+      envelope: false, tail: false, pending_payload: r.pending_payload, events: r.events });
     const events: [string, string, number, boolean, boolean][] = r.events;
     const kinds = events.map(e => e[0]);
-    assert.deepEqual(kinds.filter(k => !['archive_bound', 'archive_gap'].includes(k)), ['started', 'finished', 'projected']);
+    assert.deepEqual(events.slice(0,2),b.events);
+    assert.deepEqual(kinds,['started','archive_bound','finished','projected']);
+    evidence({phase:'p1_events',prior_unchanged:true,added:kinds.slice(2)});
     assert.equal(new Set(events.map(e => e[1])).size, events.length);
     assert(events.every(e => e[4] && e[2] >= b.at));
     for (const prior of b.events) assert(events.some(e => e[1] === prior[1] && e[0] === prior[0] && e[2] === prior[2]));
@@ -307,15 +315,15 @@ async function pilot(streams: Stream[], times: Row[]) {
     const lost = snapshot(copy);
     assert.deepEqual(lost[0], before[0]);
     const pending = lost[1]!;
-    // The frozen archive is ordered AFTER finished. Losing this reply must
-    // leave that exact obligation untouched, unlike a successful CLI exit.
+    // The existing archive receipt must survive even a lost finished ACK.
     const order=pending.events.map((e:Row)=>e[0]);
     evidence({phase:'lost_boundary',started:order.filter((k:string)=>k==='started').length,
       finished:order.filter((k:string)=>k==='finished').length,archive_pending:pending.archive,
       same_archive:pending.archive_digest===b.archive_digest,projected:pending.projected!==null});
     assert.deepEqual(pending,{ ...b, pending:0, envelope:false, tail:false,
       pending_payload:r.pending_payload,events:pending.events });
-    assert.deepEqual(order,['started','finished']);
+    assert.deepEqual(order,['started','archive_bound','finished']);
+    assert.deepEqual(pending.events.slice(0,2),b.events);
     assert(pending.events.every((e:Row)=>e[4] && e[2]>=b.at));
     assert.equal(new Set(pending.events.map((e:Row)=>e[1])).size,pending.events.length);
     for (const e of b.events) assert(pending.events.some((p:Row)=>p[1]===e[1] && p[0]===e[0] && p[2]===e[2]));
@@ -359,6 +367,57 @@ async function history(rows: Row[]) {
   return true;
 }
 
+// Use the real old producer and its original background publisher. Keep the
+// mock upstream open until both request objects have actually been bound.
+// No terminal can be consumed by this worker: stop it before returning any SSE.
+async function priorArchiveStreams() {
+  assert.equal(process.env.IMAGE_PRIOR_ARCHIVE,'true');
+  const name='image-e2e-initial-worker';
+  const ctl=(...args:string[])=>{
+    const r=spawnSync('docker',args,{encoding:'utf8',timeout:20_000});
+    assert.equal(r.status,0);
+    return r.stdout.trim();
+  };
+  ctl('start',name);
+  await until(60,async()=>{
+    const r=await fetch('http://127.0.0.1:18084/readyz',{signal:AbortSignal.timeout(2000)}).catch(()=>null);
+    await r?.body?.cancel();
+    return r?.status===200;
+  });
+  const barrier=async (action:string)=>{
+    const response=await fetch('http://127.0.0.1:18082/healthz',
+      {headers:{'x-prior-archive':action},signal:AbortSignal.timeout(2000)});
+    await response.body?.cancel();
+    assert.equal(response.status,200);
+    const gate=JSON.parse(response.headers.get('x-prior-archive')!);
+    assert(gate.required===3 && gate.failure===null && gate.released===(action==='release'));
+    return gate.admitted;
+  };
+  const ready=()=>query(`SELECT json_build_object('n',count(*)) FROM request_records r
+    JOIN request_record_locators l ON l.id=r.id AND l.created_at=r.created_at AND l.tenant_id=r.tenant_id AND l.key_id=r.key_id
+    WHERE r.completed_at IS NULL AND l.archive_event_envelope_json IS NULL AND l.finished_event_envelope_json IS NULL
+      AND NOT EXISTS (SELECT FROM proxy_operational_terminals o WHERE o.request_id=r.id)
+      AND NOT EXISTS (SELECT FROM request_started_event_duties d WHERE d.request_id=r.id)
+      AND EXISTS (SELECT FROM request_archive_spools s WHERE s.request_id=r.id AND s.tenant_id=r.tenant_id
+          AND s.reservation_id=r.reservation_id AND s.state='bound' AND s.bound_locator IS NOT NULL)
+      AND (SELECT array_agg(e.event_kind::text ORDER BY e.event_at,e.event_id) FROM request_events e
+        WHERE e.request_id=r.id AND e.tenant_id=r.tenant_id AND e.key_id=r.key_id)=ARRAY['started','archive_bound']`)[0]!.n===2;
+  assert.equal(await barrier('arm'),0);
+  const [first,second]=await Promise.all([
+    sendImageStream(),
+    sendImageStream({beforeStream:()=>until(10,async()=>await barrier('observe')===1)}),
+    (async()=>{
+      await until(15,async()=>await barrier('observe')===2 && ready());
+      ctl('stop','-t','10',name);
+      assert.equal(ctl('inspect','-f','{{.State.Status}}:{{.State.ExitCode}}',name),'exited:0');
+      assert(ready());
+      evidence({phase:'before_sse',bound:2,terminal:0,seed_worker_exited:true});
+      assert.equal(await barrier('release'),3);
+    })(),
+  ]);
+  return [first,second];
+}
+
 export async function runEventsOnly() {
   assert.equal(process.env.GITHUB_ACTIONS, 'true');
   assert.equal(process.env.IMAGE_EVENTS_ONLY, 'true');
@@ -369,7 +428,7 @@ export async function runEventsOnly() {
   evidence({ phase: 'original_writer', schema: initial.version, shadow: initial.shadow, indexes: initial.indexes,
     missing_indexes: 6, non_superuser: initial.non_superuser, cas_only: true });
   await start('control', 18081);
-  const streams = [await sendImageStream(), await sendImageStream()];
+  const streams = await priorArchiveStreams();
   onceUpstream(streams);
   const keys = list(streams.map(s => s.requestId));
   let times: Row[] = [];

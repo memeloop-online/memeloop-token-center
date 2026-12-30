@@ -5,6 +5,15 @@ const {server,state}=createStagingMock();
 const traffic: Record<string, number> = {};
 let firstChat = 0, lastChat = 0, completedChat = 0;
 server.prependListener('request',(req,res)=>{
+ if(process.env.IMAGE_PRIOR_ARCHIVE==='true' && req.url==='/healthz' && req.headers['x-prior-archive']){
+  const action=req.headers['x-prior-archive'];
+  if(action==='arm') state.armStreamStartBarrier(3,30_000);
+  const gate=state.streamStartBarrier!;
+  const prior=gate.evidence();
+  // Two real streams and a driver signal, never a third request.
+  if(action==='release' && prior.admitted===2 && !prior.released) void gate.arrive();
+  res.setHeader('x-prior-archive',JSON.stringify(gate.evidence()));
+ }
  // Observe before the shared mock strips /scenario/normal. Never expose raw
  // paths, query strings, credentials or request contents in the histogram.
  if (process.env.IMAGE_WAVE === '64') {

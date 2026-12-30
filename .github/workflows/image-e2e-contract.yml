@@ -15,6 +15,7 @@ jobs:
     env:
       IMAGE_EVENTS_ONLY: 'true'
       IMAGE_WAVE: events-only
+      IMAGE_PRIOR_ARCHIVE: 'true'
       INPUT_HEAD: 2c15f687f1bf1fc5ea879d78cc88d6936323674e
       INPUT_BASE: be86f870b0d7ad1b665aab12798b81c7bf50045a
       INPUT_TREE: 462915bcf90fffb61efe297d80883d387070bd15
@@ -158,6 +159,10 @@ jobs:
               -e "${prefix}_ACCESS_KEY=rustfs-test-fixture" -e "${prefix}_SECRET_KEY=$E2E_S3_PASSWORD")
           done
           docker run --rm "${fixture[@]}" "$SOURCE@$OLD_DIGEST" migrate >"$RUNNER_TEMP/migrate.log" 2>&1
+          docker create --name image-e2e-initial-worker "${fixture[@]}" \
+            -e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=off \
+            -e MTC_LISTEN=127.0.0.1:18084 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
+            "$SOURCE@$OLD_DIGEST" serve --role worker
           docker run -d --name image-e2e-service "${fixture[@]}" \
             -e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal_and_archive \
             -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
@@ -167,12 +172,14 @@ jobs:
       - name: Enable history capture with the original writer only
         run: |
           docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history start >"$RUNNER_TEMP/history-install.log" 2>&1
-      - name: One PR manifest on 177, cursor rollback, lost acknowledgement and original Worker
+      - name: Already published archive, pending operational finished only, one PR manifest on 177
         run: |
           set -euo pipefail
           node tests/ops/image-e2e/burst.ts | tee "$RUNNER_TEMP/events-one.jsonl"
-          jq -es 'map(select(.phase=="lost_boundary")) == [
-            {phase:"lost_boundary",started:1,finished:1,archive_pending:true,same_archive:true,projected:false}]' \
+          jq -es 'map(select(.phase=="p1_window" or .phase=="p1_events" or .phase=="lost_boundary")) == [
+            {phase:"p1_window",prior:["started","archive_bound"],operational:1,locator_finished:false,archive_pending:false,started_duty:false},
+            {phase:"p1_events",prior_unchanged:true,added:["finished","projected"]},
+            {phase:"lost_boundary",started:1,finished:1,archive_pending:false,same_archive:true,projected:false}]' \
             "$RUNNER_TEMP/events-one.jsonl"
           jq -es 'map(select(.phase=="wire_apply" or .phase=="wire_lost" or .phase=="lost_reply_readback")) == [
             {phase:"wire_apply", cursor_rollbacks:1, finished_commits:1, lost_commit_replies:0, post_loss_commands:0},
