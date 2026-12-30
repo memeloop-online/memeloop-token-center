@@ -360,7 +360,7 @@ function coverage(id: string, key: string) {
       AND s->'semantic_coverage_pending'->>'tenant_id'=tenant_id::text
       AND s->'semantic_coverage_pending'->>'request_id'=request_id::text
       AND s->'semantic_coverage_pending'->>'format_version'='2'
-      AND (s->'semantic_coverage_pending'->>'archive_format_version')::int>0,
+      AND (s->'semantic_coverage_pending'->>'projection_version')::int>0,
     'state',state,'hold',CASE WHEN historical_retirement IS NULL THEN 'none'
       WHEN historical_retirement LIKE 'verified:%' THEN 'verified' ELSE 'protected' END,
     'pointed',pointed,'other_references',
