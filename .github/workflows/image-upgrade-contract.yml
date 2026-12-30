@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'bare-staging-178-f44ab: isolated 177→178, lost request staging ACK; CI test only'
+        description: 'prepare-178-pr1853: isolated old writer, prebuild, upgrade and lost staging ACK'
         required: true
         type: string
 permissions:
@@ -11,19 +11,18 @@ permissions:
   actions: read
 jobs:
   exact-image-e2e:
-    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/forward-177-178-1839-1229'
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/prepare-178-1853-1230' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       READER: 'true'
       BARE_STAGING: 'true'
-      INPUT_SHA: f44ab7f28ab4fe30885b04f28398736f587eb8b9
-      INPUT_HEAD: 4f58fae5ec246d28c7b34bfe8bdf66191e5a7909
-      INPUT_BASE: 1a5414ce9f1dc4a13307a372dc5ec7af1aa90dda
-      INPUT_TREE: 990b4697cc6e55f014b23a9101d26c1af5029d8f
-      INPUT_RUN: '52689804972'
-      RELEASE_INDEX: sha256:adae4b939695f9d75d62b422a018d7657076a4c8f46a261fd7d37d77c4c1d396
-      RELEASE_AMD64: sha256:494d3f9844c16c35227557f1fb63765161ae34d1b57f840fe93ca8bdd3e4932d
+      PREPARE_ON_177: 'true'
+      INPUT_SHA: 2b3e5296532294ad5900787d42c48e6ed48f272e
+      INPUT_HEAD: 852b86abaeb55151b5d1b8dbf51c12f7cd758b97
+      INPUT_BASE: a31d2dfd881347724ad9bc9c374482181bbd4b4a
+      INPUT_TREE: c2807911c54a1f9d8500525c3f7ff0fe5afb58f4
+      INPUT_RUN: '52724098099'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -31,25 +30,25 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify signed master tree, successful hosted producer and release verification
+      - name: Verify same-repository PR, signed merge tree and successful hosted producer
         id: producer
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          test "$PLAN" = bare-staging-178-f44ab
+          test "$PLAN" = prepare-178-pr1853
           gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
             .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA
-              and .status=="completed" and .conclusion=="success"
-              and .event == "push" and .run_attempt == 1 and .repository.id == 1332761055
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD
+              and .event == "pull_request" and .run_attempt == 1 and .repository.id == 1332761055
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_branch == "master" and .head_repository.id == 1332761055'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163063606560" |
-            jq -e '.id == 163063606560 and .run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_SHA
+              and .head_branch == "perf/history-capture-page-1230" and .head_repository.id == 1332761055
+              and any(.pull_requests[]; .number==1853 and .base.sha==env.INPUT_BASE and .head.sha==env.INPUT_HEAD)'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163176892665" |
+            jq -e '.id == 163176892665 and .run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_HEAD
               and .name == "memory-binary" and .labels == ["ubuntu-latest"] and .conclusion == "success"
               and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
               and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
@@ -57,29 +56,11 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts?name=memory-binary-$INPUT_SHA" |
             jq -er 'select(.total_count == 1 and (.artifacts|length)==1) | .artifacts[0]
               | select(.expired==false and .name==("memory-binary-"+env.INPUT_SHA)
-                and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_SHA
+                and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
                 and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-                and .id==18216437127 and .size_in_bytes==115437250
-                and .digest=="sha256:6cce73f298f04ed4ac4f90be48deb772d265421fc0828af73d7a78ac0bdaccfc")
+                and .id==18229238727 and .size_in_bytes==115503983
+                and .digest=="sha256:6409becfe4967ab513d3128d5c3d742bb67850becc49c32855479db68b6ae893")
               | "artifact_id=\(.id)\nartifact_digest=\(.digest)"' | tee -a "$GITHUB_OUTPUT"
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163079638838" |
-            jq -e '.id==163079638838 and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1
-              and .head_sha==env.INPUT_SHA and .name=="verify-ghcr-release" and .conclusion=="success"
-              and any(.steps[]; .name=="Verify the complete release set by immutable digest" and .conclusion=="success")
-              and any(.steps[]; .name=="Upload the complete immutable release manifest" and .conclusion=="success")'
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18216399175" |
-            jq -e '.id==18216399175 and .expired==false and .name==("ghcr-release-"+env.INPUT_SHA)
-              and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_SHA
-              and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-              and .digest=="sha256:f8e8e98d25088022e4e9a452d3bda531d7e00cda517b9e2d66ad6b6ec242ba6b"'
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          artifact-ids: '18216399175'
-          merge-multiple: true
-          digest-mismatch: error
-          run-id: ${{ env.INPUT_RUN }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/verified-release
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           artifact-ids: ${{ steps.producer.outputs.artifact_id }}
@@ -95,21 +76,7 @@ jobs:
           jq -e --slurpfile release "$dir/release-service-input.json" '
             .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
             and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
-      - name: Bind the published Linux AMD64 image and compare its binary byte for byte
-        run: |
-          set -euo pipefail
-          repo=ghcr.io/memeloop-online/memeloop-token-center
-          jq -e --arg repo "$repo" '[.[]|select(.image==$repo)] | length==1 and
-            .[0].revision==env.INPUT_SHA and .[0].tag==("sha-"+env.INPUT_SHA) and .[0].digest==env.RELEASE_INDEX' \
-            "$RUNNER_TEMP/verified-release/release-manifest.json"
-          docker pull --platform linux/amd64 "$repo@$RELEASE_INDEX"
-          docker pull --platform linux/amd64 "$repo@$RELEASE_AMD64"
-          image=$(docker image inspect -f '{{.Id}}' "$repo@$RELEASE_AMD64")
-          test "$image" = "$(docker image inspect -f '{{.Id}}' "$repo@$RELEASE_INDEX")"
-          docker create --name sealed-service "$image"
-          docker cp sealed-service:/usr/local/bin/memeloop-token-center "$RUNNER_TEMP/service.binary"
-          cmp "$RUNNER_TEMP/service.binary" "$RUNNER_TEMP/release-service-input/memeloop-token-center"
-          docker tag "$image" reader-control:verified
+          chmod 0555 "$dir"/{memeloop-token-center,install-plugin-oci,cosign}
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
@@ -156,12 +123,28 @@ jobs:
             -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
           for n in $(seq 1 60); do curl -fsS http://127.0.0.1:8123/ping && exit 0; sleep 1; done
           exit 1
-      - name: Rehearse the pinned reader upgrade and recover a real pending settlement
+      - name: Prepare on live 177, migrate offline, recover and reread after restart
+        id: rehearsal
         if: env.READER == 'true'
         env:
           IMAGE_READER_HANDOFF: 'true'
           IMAGE_DRAIN_FIRST: 'true'
-        run: node tests/ops/image-e2e/reader-handoff.ts
+          INPUT_ARTIFACT: ${{ steps.producer.outputs.artifact_id }}
+          INPUT_DIGEST: ${{ steps.producer.outputs.artifact_digest }}
+        run: |
+          set -euo pipefail
+          node tests/ops/image-e2e/reader-handoff.ts |
+            jq -c --unbuffered 'select(.phase != null)' | tee "$RUNNER_TEMP/prepare-178.jsonl"
+          jq -es '([.[]|select(.phase=="accepted")]|length)==1 and
+            (last | .phase=="accepted" and .next==env.INPUT_SHA and .live_prepare and
+            .reused_six_indexes and .replayed==0 and .usage_entries==4)' "$RUNNER_TEMP/prepare-178.jsonl"
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: ${{ !cancelled() && (steps.rehearsal.outcome == 'success' || steps.rehearsal.outcome == 'failure') }}
+        with:
+          name: prepare-178-${{ env.INPUT_SHA }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/prepare-178.jsonl
+          if-no-files-found: error
+          retention-days: 3
       - name: Migrate using the currently deployed image
         if: env.READER != 'true'
         run: |
