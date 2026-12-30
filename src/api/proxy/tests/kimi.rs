@@ -52,38 +52,40 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
         ),
     ];
     for protocol in [Protocol::OpenAiChat, Protocol::OpenAiResponses] {
-        for (label, content_type, body, expected_reason) in &cases {
-            let upstream = MockServer::start().await;
+        let upstream = MockServer::start().await;
+        let fixture = response_usage_fixture("kimi-errors", &upstream, 0).await;
+        let client = reqwest::Client::new();
+        let key = fixture
+            .state
+            .db
+            .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+            .await
+            .unwrap();
+        let price = fixture
+            .state
+            .db
+            .upsert_model_price_tier(
+                &fixture.model,
+                "USD",
+                "default",
+                Decimal::ONE,
+                Decimal::ONE,
+                Decimal::ONE,
+                Decimal::ONE,
+                false,
+            )
+            .await
+            .unwrap();
+        for (index, (label, content_type, body, expected_reason)) in cases.iter().enumerate() {
             Mock::given(method("POST"))
+                .and(wiremock::matchers::path(format!("/{label}")))
                 .respond_with(ResponseTemplate::new(403).set_body_raw(body.clone(), content_type))
                 .expect(1)
                 .mount(&upstream)
                 .await;
-            let fixture = response_usage_fixture(label, &upstream, 0).await;
-            let raw = reqwest::Client::new()
-                .post(upstream.uri())
+            let raw = client
+                .post(format!("{}/{label}", upstream.uri()))
                 .send()
-                .await
-                .unwrap();
-            let key = fixture
-                .state
-                .db
-                .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
-                .await
-                .unwrap();
-            let price = fixture
-                .state
-                .db
-                .upsert_model_price_tier(
-                    &fixture.model,
-                    "USD",
-                    "default",
-                    Decimal::ONE,
-                    Decimal::ONE,
-                    Decimal::ONE,
-                    Decimal::ONE,
-                    false,
-                )
                 .await
                 .unwrap();
             let request_id = Uuid::now_v7();
@@ -134,7 +136,7 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                 .await
                 .unwrap();
             assert_eq!(bytes.as_ref(), body.as_bytes(), "{label}");
-            wait_for_request_settlement(&fixture, 1).await;
+            wait_for_request_settlement(&fixture, index + 1).await;
             drain_completed_response_archive(&fixture).await;
             let records = fixture
                 .state
@@ -142,8 +144,12 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                 .list_requests(fixture.key_id, 10)
                 .await
                 .unwrap();
-            assert_eq!(records.len(), 1);
-            let record = &records[0];
+            assert_eq!(records.len(), index + 1, "{label}");
+            let record = records
+                .iter()
+                .find(|row| row.request_id == request_id)
+                .expect("current rejection must have its own record");
+            assert_eq!(record.protocol, protocol.name());
             assert_eq!(record.status_code, Some(403));
             assert_eq!(record.error_code.as_deref(), Some("http_403"));
             assert_eq!(
@@ -238,8 +244,8 @@ async fn kimi_error_envelopes_preserve_original_bytes_and_safe_internal_classifi
                 *expected_reason,
                 "{label}"
             );
-            upstream.verify().await;
         }
+        upstream.verify().await;
     }
 }
 
