@@ -154,6 +154,8 @@ pub enum InitializationError {
     Database(crate::error::AppError),
     #[error("archive initialization failed")]
     Archive,
+    #[error("a Control reader cannot migrate the shared database on startup")]
+    ReaderMigration,
     #[error("legacy root bridge requires an empty, readable Control spool")]
     ControlSpool,
     #[error("plugin initialization failed")]
@@ -322,7 +324,13 @@ impl AppState {
         let mut responses_request_spool = gateway_body::request_spool::RequestSpoolAdmission::new(
             config.responses_request_spool_path.clone().into(),
         );
+        let archive = ArchiveStore::from_config(&config)
+            .await
+            .map_err(|_| InitializationError::Archive)?;
         if config.run_migrations_on_start {
+            if runtime_role == Some(config::RuntimeRole::Control) && archive.legacy_root_bridge() {
+                return Err(InitializationError::ReaderMigration);
+            }
             let migration_db = Database::connect_for_migration(
                 &config.database_url,
                 config.database_max_connections,
@@ -419,9 +427,6 @@ impl AppState {
         {
             tracing::error!(%error, "converting sealed gateway state failed; serving existing rows");
         }
-        let archive = ArchiveStore::from_config(&config)
-            .await
-            .map_err(|_| InitializationError::Archive)?;
         let db = db.with_archive(archive.clone());
         responses_request_spool = responses_request_spool
             .with_archive(archive.clone())

@@ -7,12 +7,16 @@ async fn check_database_readiness(
     database: &crate::db::Database,
     serve: &crate::db::Database,
     progress: &crate::db::DatabaseReadinessProgress,
+    control_reader: bool,
 ) -> (
     Result<Result<(), crate::db::DatabaseReadinessError>, tokio::time::error::Elapsed>,
     crate::db::DatabaseReadinessSnapshot,
 ) {
-    let result =
-        tokio::time::timeout(CHECK_TIMEOUT, database.readiness_check_observed(progress)).await;
+    let result = tokio::time::timeout(
+        CHECK_TIMEOUT,
+        database.readiness_for_service(progress, control_reader),
+    )
+    .await;
     if !matches!(result, Ok(Ok(()))) {
         // The probe can use the observation pool, but service-status reports
         // writes committed through the serving pool, including after a timeout.
@@ -124,7 +128,7 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
                 observation.as_ref()
             };
             let ((database, snapshot), archive) = tokio::join!(
-                check_database_readiness(database, &serve, &progress),
+                check_database_readiness(database, &serve, &progress, reader),
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
                     async {
@@ -175,6 +179,9 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
         })
         .await;
     let (status, mut body) = readiness_contract(database_ready, archive_ready);
+    if reader && database_ready.is_ready() && !state.db.supports_quota_history() {
+        body["checks"]["upstream_quota_history"] = json!({"status": "migration_required"});
+    }
     #[cfg(feature = "experimental-plugin-revisions")]
     if let Some(authority) = &state.application_plugins {
         // Optional application runtime refresh does not determine whether the
@@ -555,7 +562,8 @@ mod tests {
                 let check_serve = serve.clone();
                 let check_progress = progress.clone();
                 let check = tokio::spawn(async move {
-                    check_database_readiness(&check_database, &check_serve, &check_progress).await
+                    check_database_readiness(&check_database, &check_serve, &check_progress, false)
+                        .await
                 });
                 tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
                     .await
@@ -589,7 +597,8 @@ mod tests {
             }
         }
         let progress = DatabaseReadinessProgress::new();
-        let (result, snapshot) = check_database_readiness(&database, &serve, &progress).await;
+        let (result, snapshot) =
+            check_database_readiness(&database, &serve, &progress, false).await;
         assert!(
             matches!(result, Ok(Ok(()))),
             "cancelled checks release their connections"
@@ -651,7 +660,7 @@ mod tests {
         let check_database = database.clone();
         let check_progress = progress.clone();
         let check = tokio::spawn(async move {
-            check_database_readiness(&check_database, &check_database, &check_progress).await
+            check_database_readiness(&check_database, &check_database, &check_progress, false).await
         });
         tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
             .await

@@ -643,13 +643,21 @@ impl Database {
         &self,
         progress: &DatabaseReadinessProgress,
     ) -> Result<(), DatabaseReadinessError> {
+        self.readiness_for_service(progress, false).await
+    }
+
+    pub(crate) async fn readiness_for_service(
+        &self,
+        progress: &DatabaseReadinessProgress,
+        control_reader: bool,
+    ) -> Result<(), DatabaseReadinessError> {
         let mut connection = self
             .acquire_readiness_connection(progress, DatabaseReadinessStage::Ping)
             .await
             .map_err(AppError::from)?;
         let result = async {
             let schema = self
-                .readiness_schema_and_archive(&mut connection, progress)
+                .readiness_schema_and_archive(&mut connection, progress, control_reader)
                 .await
                 .map_err(AppError::from)?;
             if !schema.is_ready() {

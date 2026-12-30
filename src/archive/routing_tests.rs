@@ -261,6 +261,17 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     super::backend::set_backend_defaults_for_test(&mut config, true, true);
     let mut rules: serde_json::Value =
         serde_json::from_str(config.archive_response_write_rules.as_ref().unwrap()).unwrap();
+    let mut bridge = config.clone();
+    let mut bridge_rules = rules.clone();
+    bridge_rules["staging_rollout"] = "reader".into();
+    bridge_rules["defaults"]["legacy_root_writes"] = true.into();
+    bridge.archive_response_write_rules = Some(bridge_rules.to_string());
+    bridge.run_migrations_on_start = true;
+    bridge.database_url = "invalid://must-not-open".into();
+    assert!(matches!(
+        crate::AppState::initialize_for_role(bridge, crate::config::RuntimeRole::Control).await,
+        Err(crate::InitializationError::ReaderMigration)
+    ));
     rules["staging_rollout"] = "frozen_reader".into();
     config.archive_response_write_rules = Some(rules.to_string());
     let frozen = super::ArchiveStore::from_config(&config).await.unwrap();

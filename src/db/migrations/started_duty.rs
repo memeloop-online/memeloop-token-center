@@ -182,19 +182,61 @@ fn check_catalog(rows: &[sqlx::any::AnyRow]) -> Result<bool, sqlx::Error> {
 pub(super) async fn readiness(
     c: &mut AnyConnection,
     progress: &crate::db::DatabaseReadinessProgress,
+    prior_reader: Option<crate::db::capability::SchemaTrack>,
 ) -> Result<crate::db::DatabaseSchemaStatus, sqlx::Error> {
     use crate::db::{
         DatabaseReadinessPhase, DatabaseReadinessStage, archive_staging::ARCHIVE_SHAPE,
     };
 
+    let extra = if prior_reader.is_some() {
+        ", json_agg(name ORDER BY version)::text AS names, to_regclass('upstream_quota_history') IS NULL AS history_absent"
+    } else {
+        ""
+    };
     let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "SELECT COALESCE(json_agg(version ORDER BY version)::text, '[]') AS versions FROM schema_migrations; {CATALOG}"
+        "SELECT COALESCE(json_agg(version ORDER BY version)::text, '[]') AS versions{extra} FROM schema_migrations; {CATALOG}"
     ))).fetch_all(&mut *c).await?;
     let (ledger, catalog) = rows.split_first().ok_or_else(rejected)?;
     let versions: Vec<i64> =
         serde_json::from_str(ledger.try_get("versions")?).map_err(|_| rejected())?;
     let installed = check_catalog(catalog)?;
-    let status = super::migration_status(super::POSTGRES_MIGRATIONS, &versions, installed);
+    let required = if let Some(track) = prior_reader {
+        // A reader that started before quota history was installed can only
+        // serve its verified catalog. Never infer this mode from a missing row
+        // on a current deployment, or carry it across another schema change.
+        let (last, prior) = super::POSTGRES_MIGRATIONS
+            .split_last()
+            .ok_or_else(rejected)?;
+        let names: Vec<String> =
+            serde_json::from_str(ledger.try_get("names")?).map_err(|_| rejected())?;
+        if last.version != super::UPSTREAM_QUOTA_HISTORY.version
+            || prior.last().map(|m| m.version) != Some(track.linear_generation())
+            || versions.last().copied() != Some(track.linear_generation())
+            || installed
+                != matches!(
+                    track,
+                    crate::db::capability::SchemaTrack::StartedDuty { .. }
+                )
+            || !ledger.try_get::<bool, _>("history_absent")?
+            || versions.len() != names.len()
+            || versions.iter().zip(&names).any(|(&v, name)| {
+                !super::is_data_conversion_receipt(v, name)
+                    && !super::forward_114::is_receipt(v, name)
+                    && !prior
+                        .binary_search_by_key(&v, |m| m.version)
+                        .is_ok_and(|i| prior[i].name == name.as_str())
+            })
+        {
+            return Err(sqlx::Error::Protocol(
+                "control reader schema changed; restart required".into(),
+            ));
+        }
+        crate::db::capability::catalog::recheck_control_reader(c, track).await?;
+        prior
+    } else {
+        super::POSTGRES_MIGRATIONS
+    };
+    let status = super::migration_status(required, &versions, installed);
     if status.is_ready() {
         progress
             .enter(
@@ -267,7 +309,7 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
     db.migrate().await.unwrap();
     let progress = DatabaseReadinessProgress::new();
     let mut c = db.pool.acquire().await.unwrap();
-    assert!(readiness(&mut c, &progress).await.unwrap().is_ready());
+    assert!(readiness(&mut c, &progress, None).await.unwrap().is_ready());
     drop(c);
     for mutation in [
         "DROP TABLE request_started_duty_scan",
@@ -282,14 +324,17 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
             .execute(&mut *tx)
             .await
             .unwrap();
-        assert!(readiness(&mut tx, &progress).await.is_err(), "{mutation}");
+        assert!(
+            readiness(&mut tx, &progress, None).await.is_err(),
+            "{mutation}"
+        );
         tx.rollback().await.unwrap();
     }
     let mut tx = db.pool.begin().await.unwrap();
     sqlx::raw_sql("DROP TABLE request_started_duty_receipt, request_started_event_duties, request_started_duty_scan")
         .execute(&mut *tx).await.unwrap();
     assert_eq!(
-        readiness(&mut tx, &progress)
+        readiness(&mut tx, &progress, None)
             .await
             .unwrap()
             .missing_migration_count,
@@ -299,8 +344,68 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
         .execute(&mut *tx)
         .await
         .unwrap();
-    assert!(readiness(&mut tx, &progress).await.unwrap().is_ready());
+    assert!(
+        readiness(&mut tx, &progress, None)
+            .await
+            .unwrap()
+            .is_ready()
+    );
     tx.rollback().await.unwrap();
+    // Start a fresh pool against the exact prior catalog. A current pool
+    // losing a migration must not silently turn into a reader.
+    sqlx::raw_sql(
+        "DROP TABLE upstream_quota_history; DELETE FROM schema_migrations WHERE version=178",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO schema_migrations(version,name,applied_at) VALUES($1,$2,0) ON CONFLICT DO NOTHING")
+        .bind(super::plaintext_sweep::SWEEP_VERSION)
+        .bind(super::plaintext_sweep::SWEEP_NAME)
+        .execute(&db.pool).await.unwrap();
+    assert!(db.readiness_for_service(&progress, true).await.is_err());
+    let reader = Database::connect_with_max(isolated.url(), 2).await.unwrap();
+    let report = reader
+        .verify_startup_capabilities(crate::db::capability::CapabilityRole::Control)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.track.linear_generation(), 177);
+    assert!(!reader.supports_quota_history());
+    assert!(reader.readiness_check_observed(&progress).await.is_err());
+    reader.readiness_for_service(&progress, true).await.unwrap();
+    let observation = reader.observation_reader();
+    observation
+        .readiness_for_service(&progress, true)
+        .await
+        .unwrap();
+    observation.close().await;
+    for mutation in [
+        "CREATE TABLE upstream_quota_history (unexpected int)",
+        "UPDATE schema_migrations SET name='wrong' WHERE version=177",
+        "UPDATE schema_migrations SET name='wrong' WHERE version=142",
+        "ALTER TABLE model_routes ALTER COLUMN context_window SET DEFAULT 0",
+        "ALTER TABLE archive_staging_attempts RENAME COLUMN historical_retirement TO renamed",
+        "ALTER TABLE operator_human_grants RENAME TO unavailable_grants",
+        "INSERT INTO schema_migrations(version,name,applied_at) VALUES(178,'upstream_quota_history',0)",
+        "DELETE FROM schema_migrations WHERE version=176",
+        "ALTER TABLE archive_staging_attempts RENAME COLUMN backend_identity TO renamed",
+        "DELETE FROM request_started_duty_scan",
+    ] {
+        let mut tx = reader.pool.begin().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(mutation))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            !readiness(&mut tx, &progress, Some(report.track))
+                .await
+                .is_ok_and(|status| status.is_ready()),
+            "{mutation}"
+        );
+        tx.rollback().await.unwrap();
+    }
+    reader.close().await;
     db.close().await;
     isolated.cleanup().await;
 }
