@@ -7767,24 +7767,28 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
     let mut history_reads = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
         let state = world.state.as_ref().expect("state");
-        let inspection = AnyPool::connect(&state.config.database_url)
+        // A single observer never needs a pool checkout or a health query on
+        // each poll. Do not compete with the service for a writer connection.
+        let mut inspection = AnyConnection::connect(&state.config.database_url)
             .await
-            .expect("connect settled request inspection pool");
+            .expect("connect settled request observer");
         let key = world.stable_key_id.expect("settled key id").to_string();
         let mut delay = Duration::from_millis(10);
         loop {
             // Don't repeatedly authenticate and hydrate request history while
             // the terminal writer is still committing this credential's usage.
-            let (finished, pending): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(completed_at),
-                        (SELECT COUNT(*) FROM terminal_projection_outbox WHERE key_id=$1 AND projected_at IS NULL)
-                 FROM request_records WHERE key_id=$1",
+            let snapshot: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(completed_at) FROM request_records WHERE key_id=$1),
+                        COUNT(*), COUNT(CASE WHEN attempts > 0 THEN 1 END),
+                        COUNT(lease_owner), COUNT(account_projected_at), COUNT(statistics_outcome)
+                 FROM terminal_projection_outbox WHERE key_id=$1 AND projected_at IS NULL",
             )
             .bind(&key)
-            .fetch_one(&inspection)
+            .fetch_one(&mut inspection)
             .await
             .expect("pending account and statistics buckets");
-            progress = Some((finished, pending));
+            let (finished, pending, ..) = snapshot;
+            progress = Some(snapshot);
             if finished < expected as i64 || pending != 0 {
                 pause_archive_poll(&mut delay).await;
                 continue;
@@ -7811,12 +7815,12 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
             }
             pause_archive_poll(&mut delay).await;
         }
-        inspection.close().await;
+        inspection.close().await.expect("close settled request observer");
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending)={progress:?}, history_reads={history_reads}"
+            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending,attempted,leased,accounted,stats_decided)={progress:?}, history_reads={history_reads}"
         )
     });
     let response = world
