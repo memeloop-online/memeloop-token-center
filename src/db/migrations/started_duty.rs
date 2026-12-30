@@ -231,6 +231,7 @@ pub(super) async fn readiness(
                 "control reader schema changed; restart required".into(),
             ));
         }
+        crate::db::capability::catalog::recheck_control_reader(c, track).await?;
         prior
     } else {
         super::POSTGRES_MIGRATIONS
@@ -383,6 +384,9 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
         "CREATE TABLE upstream_quota_history (unexpected int)",
         "UPDATE schema_migrations SET name='wrong' WHERE version=177",
         "UPDATE schema_migrations SET name='wrong' WHERE version=142",
+        "ALTER TABLE model_routes ALTER COLUMN context_window SET DEFAULT 0",
+        "ALTER TABLE archive_staging_attempts RENAME COLUMN historical_retirement TO renamed",
+        "ALTER TABLE operator_human_grants RENAME TO unavailable_grants",
         "INSERT INTO schema_migrations(version,name,applied_at) VALUES(178,'upstream_quota_history',0)",
         "DELETE FROM schema_migrations WHERE version=176",
         "ALTER TABLE archive_staging_attempts RENAME COLUMN backend_identity TO renamed",
