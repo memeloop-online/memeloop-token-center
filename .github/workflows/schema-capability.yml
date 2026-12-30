@@ -5,7 +5,67 @@ on:
 permissions:
   contents: read
 jobs:
+  source-ab:
+    if: github.ref == 'refs/heads/experiment/arc-source-delta-1230' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      REVIEWED: ad314ff9ba707db909f30e614c7b2ecf4eec7b0c
+      SUBJECT: a26c2e8d3a67049ce957f792dc508c3475c0125e
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: harness
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24.18.0
+      - name: Isolate the unmodified reviewed checkout
+        run: |
+          test "$(git -C harness rev-parse HEAD^)" = "$REVIEWED"
+          git -C harness worktree add --detach "$RUNNER_TEMP/reviewed" "$REVIEWED"
+          cd "$RUNNER_TEMP/reviewed"
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check out the fixed merge as data only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: subject
+          ref: ${{ env.SUBJECT }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Same merge, two object lists, isolated receivers
+        id: comparison
+        run: |
+          cd "$RUNNER_TEMP/reviewed"
+          node "$GITHUB_WORKSPACE/harness/tests/ops/arc-source-ab.ts"
+      - name: Exercise the pinned suite checkout after missing alternate
+        if: steps.comparison.outputs.missing == 'rejected'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SUBJECT }}
+          path: fallback
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/vendor/oci-client/tests/fixtures/blob.tar.gz
+            !/docs/screenshots/
+            !/docs/public/images/
+      - name: Require exact fallback HEAD and tree
+        run: |
+          test "$(git -C fallback rev-parse HEAD)" = "$SUBJECT"
+          test "$(git -C fallback rev-parse 'HEAD^{tree}')" = "$(git -C subject rev-parse 'HEAD^{tree}')"
+          test -f fallback/Cargo.toml
+      - name: Reviewed release packaging contract
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP/reviewed"
+          test "$(git rev-parse HEAD)" = "$REVIEWED"
+          node --test tests/ops/release-packaging-contract.test.ts
+
   postgres-contract:
+    if: github.ref != 'refs/heads/experiment/arc-source-delta-1230'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
