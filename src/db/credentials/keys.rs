@@ -1888,6 +1888,18 @@ mod tests {
             .unwrap();
         let later = unix_millis() + 8 * 86_400_000;
         assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
+        // The reserved subscription fills the first page but cannot renew.
+        let second = database
+            .create_key(request("second-weekly", Decimal::ZERO), pepper)
+            .await
+            .unwrap();
+        assert_eq!(
+            database
+                .renew_weekly_budgets_paged::<1>(later)
+                .await
+                .unwrap(),
+            1
+        );
         database
             .settle_usage(&reservation, 0, 5_000_000)
             .await
@@ -1909,13 +1921,12 @@ mod tests {
 
         // The first renewal removes its row from the due set. The next page
         // must still reach the second key in this tick, not skip it via OFFSET.
-        let second = database
-            .create_key(request("second-weekly", Decimal::ZERO), pepper)
-            .await
-            .unwrap();
         let next = later + 8 * 86_400_000;
         assert_eq!(
-            database.renew_weekly_budgets_paged(next, 1).await.unwrap(),
+            database
+                .renew_weekly_budgets_paged::<1>(next)
+                .await
+                .unwrap(),
             2
         );
         assert_eq!(database.renew_weekly_budgets(next).await.unwrap(), 0);
