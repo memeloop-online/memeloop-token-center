@@ -21,6 +21,8 @@ jobs:
       INPUT_BASE: 1a5414ce9f1dc4a13307a372dc5ec7af1aa90dda
       INPUT_TREE: 990b4697cc6e55f014b23a9101d26c1af5029d8f
       INPUT_RUN: '52689804972'
+      RELEASE_INDEX: sha256:adae4b939695f9d75d62b422a018d7657076a4c8f46a261fd7d37d77c4c1d396
+      RELEASE_AMD64: sha256:494d3f9844c16c35227557f1fb63765161ae34d1b57f840fe93ca8bdd3e4932d
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -28,7 +30,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify signed master tree and successful hosted producer (not a release gate)
+      - name: Verify signed master tree, successful hosted producer and release verification
         id: producer
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,6 +43,7 @@ jobs:
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
             jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA
+              and .status=="completed" and .conclusion=="success"
               and .event == "push" and .run_attempt == 1 and .repository.id == 1332761055
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
               and .head_branch == "master" and .head_repository.id == 1332761055'
@@ -58,6 +61,24 @@ jobs:
                 and .id==18216437127 and .size_in_bytes==115437250
                 and .digest=="sha256:6cce73f298f04ed4ac4f90be48deb772d265421fc0828af73d7a78ac0bdaccfc")
               | "artifact_id=\(.id)\nartifact_digest=\(.digest)"' | tee -a "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163079638838" |
+            jq -e '.id==163079638838 and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1
+              and .head_sha==env.INPUT_SHA and .name=="verify-ghcr-release" and .conclusion=="success"
+              and any(.steps[]; .name=="Verify the complete release set by immutable digest" and .conclusion=="success")
+              and any(.steps[]; .name=="Upload the complete immutable release manifest" and .conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18216399175" |
+            jq -e '.id==18216399175 and .expired==false and .name==("ghcr-release-"+env.INPUT_SHA)
+              and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_SHA
+              and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
+              and .digest=="sha256:f8e8e98d25088022e4e9a452d3bda531d7e00cda517b9e2d66ad6b6ec242ba6b"'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: '18216399175'
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: ${{ env.INPUT_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/verified-release
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           artifact-ids: ${{ steps.producer.outputs.artifact_id }}
@@ -73,18 +94,21 @@ jobs:
           jq -e --slurpfile release "$dir/release-service-input.json" '
             .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
             and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
-      - uses: ./.github/actions/setup-hosted-buildx
-      - name: Package the verified binary locally without compiling or pushing
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
-        with:
-          context: .
-          file: Dockerfile.release
-          platforms: linux/amd64
-          load: true
-          tags: reader-control:verified
-          labels: org.opencontainers.image.revision=${{ env.INPUT_SHA }}
-          build-contexts: |
-            release-input=${{ runner.temp }}/release-service-input
+      - name: Bind the published Linux AMD64 image and compare its binary byte for byte
+        run: |
+          set -euo pipefail
+          repo=ghcr.io/memeloop-online/memeloop-token-center
+          jq -e --arg repo "$repo" '[.[]|select(.image==$repo)] | length==1 and
+            .[0].revision==env.INPUT_SHA and .[0].tag==("sha-"+env.INPUT_SHA) and .[0].digest==env.RELEASE_INDEX' \
+            "$RUNNER_TEMP/verified-release/release-manifest.json"
+          docker pull --platform linux/amd64 "$repo@$RELEASE_INDEX"
+          docker pull --platform linux/amd64 "$repo@$RELEASE_AMD64"
+          image=$(docker image inspect -f '{{.Id}}' "$repo@$RELEASE_AMD64")
+          test "$image" = "$(docker image inspect -f '{{.Id}}' "$repo@$RELEASE_INDEX")"
+          docker create --name sealed-service "$image"
+          docker cp sealed-service:/usr/local/bin/memeloop-token-center "$RUNNER_TEMP/service.binary"
+          cmp "$RUNNER_TEMP/service.binary" "$RUNNER_TEMP/release-service-input/memeloop-token-center"
+          docker tag "$image" reader-control:verified
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
