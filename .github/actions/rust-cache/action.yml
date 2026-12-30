@@ -8,9 +8,7 @@ inputs:
 outputs:
   index-key:
     description: Run-specific index key after the trusted writer's locked refresh
-    value: >-
-      ${{ steps.fetch.outcome == 'success' &&
-          format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}
+    value: ${{ steps.fetch.outcome == 'success' && steps.index.outputs.cache-primary-key || '' }}
 runs:
   using: composite
   steps:
@@ -27,10 +25,12 @@ runs:
         const home = process.env.CARGO_HOME || `${process.env.HOME}/.cargo`;
         const config = [`${home}/config`, `${home}/config.toml`].find(file => fs.existsSync(file));
         const source = config ? process.getBuiltinModule('node:crypto').createHash('sha256').update(fs.readFileSync(config)).digest('hex') : 'default';
+        const registry = `sparse-arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`;
         const version = process.getBuiltinModule('node:child_process').execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
         process.getBuiltinModule('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, [
           "writer=${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}",
-          `registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`,
+          `registry=${registry}`,
+          `seed=${registry}${{ hashFiles('Cargo.lock') }}-`,
           `host=${version.match(/^host: (\S+)/m)[1]}\n`
         ].join('\n'));
     # All ARC jobs share the sparse index; Cargo owns the crate downloads.
@@ -41,15 +41,15 @@ runs:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
       with:
         path: ~/.cargo/registry/index
-        key: sparse-${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
-        # Prefer the same lock's completed writes over newer cross-lock seeds.
-        # Run-specific saves avoid abandoned reservations on the legacy key.
+        # The old unsuffixed exact key shadows every newer seed, even when
+        # its download fails. Prefer this attempt, then the latest same lock.
+        key: ${{ steps.arc.outputs.seed }}${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |-
-          sparse-${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}-
-          sparse-${{ steps.arc.outputs.registry }}
-    # Both the legacy exact key and a completed same-lock seed skip refresh.
+          ${{ steps.arc.outputs.seed }}
+          ${{ steps.arc.outputs.registry }}
+    # Only a restored run-specific same-lock seed can suppress the refresh.
     - id: fetch
-      if: steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key)
+      if: steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.arc.outputs.seed)
       shell: node {0}
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });
