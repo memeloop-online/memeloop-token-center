@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 
 const STAGE: &str = "audio_http_rejection";
 
+// The HTTP library also accepts informational and nonstandard 6xx–9xx
+// statuses. Neither is a terminal rejection in the settlement contract.
+pub(crate) fn is_audio_rejection_status(status: i64) -> bool {
+    (300..=599).contains(&status)
+}
+
 // A v1 token receipt cannot authorize a metered settlement. Keep the original
 // reservation and the exact admitted seconds, without retaining either body.
 #[derive(Clone, Serialize, Deserialize)]
@@ -61,7 +67,7 @@ impl Snapshot {
             && self.first_output_ms.is_none()
             && self.duration_ms >= 0
             && self.generation_duration_ms.is_some_and(|ms| ms >= 0)
-            && (300..=599).contains(&self.status_code)
+            && is_audio_rejection_status(self.status_code)
             && self.error_code.as_deref() == Some(format!("http_{}", self.status_code).as_str())
             && self.operational_fields_match()
             && self
