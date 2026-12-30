@@ -176,7 +176,8 @@ const controls = [
 
 // Only shared buffers are cold after the restart, not the hosted VM cache.
 async function coldStart() {
-  assert.equal(run('docker', 'restart', '--time', '30', container), container);
+  run('docker', 'restart', '--timeout', '30', container);
+  assert.equal(run('docker', 'inspect', '--format', '{{.Id}}', container), container);
   for (let i = 0; i < 80; i++) {
     try {
       run('docker', 'exec', container, 'pg_isready', '-q', '-U', 'postgres',
