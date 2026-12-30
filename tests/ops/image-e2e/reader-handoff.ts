@@ -3,21 +3,21 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { evidence, runImageContract, sha256 } from './image-contract.ts';
+import { evidence, HttpFailure, runImageContract, sha256 } from './image-contract.ts';
 import { readerIdentity } from './retirement-contract.ts';
 
 assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && readerIdentity);
 const { E2E_PG_PASSWORD: pg, E2E_S3_PASSWORD: s3, E2E_KEY_PEPPER: pepper, E2E_SERVICE_TOKEN: service } = process.env;
 assert(pg && s3 && service && pepper && /^[a-f0-9]{40}$/.test(pg));
 const old = '9d5ff3ef94e7d86ab1823f2f82f3965380d50539';
-const next = 'c09094ca004bcf13aeae9b2e36861a7a9960f9f9';
+const next = 'f44ab7f28ab4fe30885b04f28398736f587eb8b9';
 const registry = 'ghcr.io/memeloop-online/memeloop-token-center@sha256:';
-const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084 };
+const ports = { gateway: 18080, control: 18081, worker: 18083, 'gateway-2': 18084, 'gateway-incident-surge': 18085 };
 const forward = next === process.env.INPUT_SHA;
 type Role = keyof typeof ports;
 type ProcessRole = Role | 'history';
 const drainFirst = process.env.IMAGE_DRAIN_FIRST === 'true';
-const plan = 'drain-before-178-standard';
+const plan = 'drain-before-178-cas-only-shadow';
 const running = new Map<ProcessRole, string>();
 const psql = ['image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test'];
 let phase = 'input';
@@ -151,19 +151,21 @@ async function probe(role: Role) {
   }
 }
 
-function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history', detachMigration = false) {
+function launch(id: string, candidate: boolean, role: Role | 'migrate' | 'history', detachMigration = false) {
+  const gateway = role.startsWith('gateway');
   const env: NodeJS.ProcessEnv = {
     MTC_DATABASE_URL: `postgres://mtc_fixture:${pg}@127.0.0.1:5432/token_center_test`,
     MTC_SERVICE_TOKEN: service, MTC_KEY_PEPPER: pepper, MTC_ALLOW_OAUTH_LOOPBACK: 'true',
     MTC_RESPONSES_REQUEST_SPOOL_PATH: '/tmp/spool',
-    MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_TERMINAL_PROJECTION_ENABLED: 'true',
-    MTC_DEFERRED_REQUEST_EVENTS: 'terminal_and_archive', MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123',
-    MTC_ARCHIVE_BACKEND: 's3', MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({
-      version: 1, rules: [], ...(bridge ? { staging_rollout: 'standard' } : {}),
-      defaults: { cas_backend_identity: readerIdentity,
-        ...(bridge ? { staging_backend_identity: readerIdentity } : {}) },
-    }),
+    MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_TERMINAL_PROJECTION_ENABLED: role === 'control' ? 'false' : 'true',
+    MTC_DATABASE_MAX_CONNECTIONS: '32', MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS: '12',
+    MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123', MTC_ARCHIVE_BACKEND: 's3',
+    MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED: 'true', MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED: 'true',
   };
+  if (gateway) env.MTC_DEFERRED_REQUEST_EVENTS = 'terminal_and_archive';
+  if (role !== 'control') env.MTC_ARCHIVE_RESPONSE_WRITE_RULES = JSON.stringify({
+    version: 1, rules: [], defaults: { cas_backend_identity: readerIdentity },
+  });
   for (const [prefix, bucket] of Object.entries(buckets)) {
     Object.assign(env, { [`${prefix}_ENDPOINT`]: 'http://127.0.0.1:19001', [`${prefix}_BUCKET`]: bucket,
       [`${prefix}_REGION`]: 'us-east-1', [`${prefix}_ALLOW_HTTP`]: 'true',
@@ -171,26 +173,25 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history',
   }
   if (role !== 'migrate' && role !== 'history') env.MTC_LISTEN = `127.0.0.1:${ports[role]}`;
   if (phase === 'worker-only-recovery' && role === 'worker') env.RUST_LOG = 'info';
-  if (role === 'conversation-projector') Object.assign(env, {
-    MTC_DATABASE_MAX_CONNECTIONS: '4', MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS: '2',
-    MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1', MTC_PROJECTION_BATCH_LIMIT: '4',
+  if (role === 'worker') Object.assign(env, {
+    MTC_CONVERSATION_PROJECTION_CONCURRENCY: '2', MTC_PROJECTION_BATCH_LIMIT: '4',
   });
-  if (forward && bridge && role === 'migrate') env.MTC_DATABASE_MAX_CONNECTIONS = '2';
+  if (candidate && role === 'migrate') env.MTC_DATABASE_MAX_CONNECTIONS = '2';
   const args = role === 'migrate' ? (detachMigration ? ['-d', '--name', 'image-e2e-migrate'] : ['--rm'])
     : ['-d', '--name', name(role)];
   const command = role === 'migrate' ? ['migrate'] : role === 'history'
     ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16']
-    : ['serve', '--role', role];
+    : ['serve', '--role', gateway ? 'gateway' : role];
   // Control checks that the directory exists and is empty before opening
   // journals. A fresh anonymous disk volume models its private emptyDir.
-  if (bridge && role === 'control') args.push('--mount', 'type=volume,dst=/tmp/spool,volume-nocopy');
+  if (role === 'control') args.push('--mount', 'type=volume,dst=/tmp/spool,volume-nocopy');
   if (role !== 'migrate') running.set(role, id);
   docker(['run', '--network=host', ...args,
     ...Object.keys(env).flatMap(key => ['-e', key]), id, ...command],
     env, role === 'migrate' ? 180_000 : 15_000);
 }
-async function start(id: string, bridge: boolean, role: Role) {
-  launch(id, bridge, role);
+async function start(id: string, candidate: boolean, role: Role) {
+  launch(id, candidate, role);
   let previous = '';
   await until(75, async () => {
     const status = await probe(role);
@@ -202,7 +203,7 @@ async function start(id: string, bridge: boolean, role: Role) {
     if (status.category === 'database_schema_outdated') throw new Error('missing migration');
     return status.category === 'ready';
   });
-  evidence({ phase, ready: role, rules: bridge ? 'standard-active-pair' : 'original-cas', separate_cache: false });
+  evidence({ phase, ready: role, candidate, rules: role === 'control' ? 'none' : 'cas-only', separate_cache: false });
 }
 function stop(role: Role | 'history', fault = false) {
   const container = name(role);
@@ -376,29 +377,12 @@ function recoveryState(id: string, key: string) {
 }
 
 const trafficUrl = 'http://127.0.0.1:19001/__test__/receipt-traffic';
-async function placement(stage: 'retain' | 'takeover' | 'fresh' | 'counts') {
+async function placement(stage: 'original' | 'takeover' | 'fresh' | 'counts') {
   const response = await fetch(`http://127.0.0.1:19001/__test__/placement/${stage}`, {
     method: stage === 'counts' ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(2000),
   });
   assert.equal(response.status, stage === 'counts' ? 200 : 204);
   return stage === 'counts' ? await response.json() : null;
-}
-
-// The old gateway has already sealed its raw CAS. Its leftover scratch may be
-// reaped at Worker startup. Read the exact original *before* handing it over;
-// do not count this independent verifier as a Worker GET.
-let bareVerified = false;
-function bareResponse(id: string, body: Buffer) {
-  assert(uuid.test(id));
-  const candidates = storage('list-objects-v2', buckets.MTC_S3, `staging/proxy/${id}/response/`)
-    .filter(o => o.Size === body.length && /^staging\/proxy\/[a-f0-9-]{36}\/response\/[a-f0-9-]{36}\/carrier-[a-f0-9-]{36}$/.test(o.Key));
-  if (candidates.length !== 1) return null;
-  const entry = candidates[0]!;
-  const read = spawnSync('curl', ['--silent', '--fail', '--max-time', '10', '--max-filesize', '524288',
-    '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', `rustfs-test-fixture:${s3}`, '-H', `If-Match: ${entry.ETag}`,
-    `http://127.0.0.1:19000/${buckets.MTC_S3}/${entry.Key}`], { timeout: 15000, maxBuffer: 524288 });
-  assert(read.status === 0 && read.stdout.equals(body));
-  return entry;
 }
 
 async function recoveryProbe(id: string, key: string, started: number, stage: string) {
@@ -440,7 +424,7 @@ async function published(id: string, key: string) {
     FROM expected e LEFT JOIN request_history_identities h ON h.source=e.source AND h.request_id=e.id
       AND h.tenant_id=e.tenant_id AND h.key_id=e.key_id AND h.created_at=e.created_at
       AND h.head_revision=h.acknowledged_revision AND h.head_revision>0
-    WHERE (SELECT mode FROM request_history_state WHERE id=1)='clickhouse' ORDER BY e.source`);
+    WHERE (SELECT mode FROM request_history_state WHERE id=1)='shadow' ORDER BY e.source`);
   if (!read) return null;
   const rows = read.split('\n').map(line => JSON.parse(line));
   assert(rows.length <= 2);
@@ -477,14 +461,19 @@ async function prepare(oldImage: string, candidate: string) {
   const base = schema(177);
   await start(oldImage, false, 'gateway');
   const install = spawnSync(process.execPath, ['tests/ops/projector-delivery-reader/install.ts'], {
-    timeout: 180_000, env: { PATH: process.env.PATH, GITHUB_ACTIONS: 'true', E2E_HISTORY_IMAGE: '1', E2E_PG_PASSWORD: pg },
+    timeout: 180_000, env: { PATH: process.env.PATH, GITHUB_ACTIONS: 'true', E2E_HISTORY_IMAGE: '1', IMAGE_READER_HANDOFF: 'true', E2E_PG_PASSWORD: pg },
   });
   assert.equal(install.status, 0);
+  assert.equal(sql('SELECT mode FROM request_history_state WHERE id=1'), 'shadow');
   launch(oldImage, false, 'history');
   await start(oldImage, false, 'control');
   await start(oldImage, false, 'worker');
+  await start(oldImage, false, 'gateway-2');
+  await start(oldImage, false, 'gateway-incident-surge');
   const original = await runImageContract({ verifyPublished: true, stagingWriter: 'legacy' });
   const baseline = await checkpoint(original);
+  stop('gateway-incident-surge');
+  stop('gateway-2');
   stop('worker');
   const prior = [{ stream: original, proof: baseline }];
   if (drainFirst) {
@@ -545,20 +534,18 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
   return runImageContract({
     verifyPublished: true,
     stagingWriter: 'legacy',
-    standardPublication: true, exerciseStaging: true,
+    primaryRetirement: true, exerciseStaging: true,
     beforeStream: async () => {
       stop('control');
       release = await holdBilling();
-      await placement('retain');
+      await placement('original');
     },
-    afterStream: async (id, key, body) => {
+    afterStream: async (id, key) => {
       assert(release);
       const proof = await interrupt(id, key);
       await placement('takeover');
       await release();
       release = undefined;
-      const bare = bareResponse(id, body);
-      evidence({ phase, bare_response_bytes: bare?.Size ?? null, exact: !!bare });
       phase = 'migrate-178';
       assert.deepEqual(schema(177), base);
       if (forward) await migrateAcrossSnapshot(candidate);
@@ -569,9 +556,8 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       assert.deepEqual(schema(178), upgraded);
       await drained();
       assert.deepEqual(durable(id, key), proof);
-      const after = bareResponse(id, body);
-      bareVerified = !!bare && !!after && bare.Key === after.Key && !!bare.ETag && bare.ETag === after.ETag;
-      evidence({ phase, bare_response_exact_after_upgrade: bareVerified, verifier: 's3-get' });
+      assert.equal(sql('SELECT mode FROM request_history_state WHERE id=1'), 'shadow');
+      evidence({ phase, history_mode: 'shadow', old_writer_connections: 0 });
       phase = 'worker-only-recovery';
       evidence({ phase, stage: 'before_launch', db: recoveryState(id, key) });
       const armed = await fetch(trafficUrl, { method: 'POST', headers: { 'x-fixture-receipt': proof.receipt },
@@ -606,8 +592,9 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       evidence({ phase, recovered: 1, original_receipt: true, usage_entries: 1, cost_micros: 4 });
       phase = 'reader-on-178';
       launch(candidate, true, 'history');
-      await start(candidate, true, 'conversation-projector');
       await start(candidate, true, 'control');
+      await start(candidate, true, 'gateway-incident-surge');
+      await start(candidate, true, 'gateway-2');
       await start(candidate, true, 'gateway');
       assert.deepEqual(settled(id, key), recovered);
     },
@@ -629,7 +616,7 @@ async function main() {
     // and one unbilled successor for the same replacement, then read both back.
     phase = 'old-settled-backlog';
     const backlog = await runImageContract({
-      verifyPublished: true, stagingWriter: 'legacy', standardPublication: true,
+      verifyPublished: true, stagingWriter: 'legacy', primaryRetirement: true,
       afterStream: async (id, key) => {
         await until(60, () => {
           if (!settled(id, key)) return false;
@@ -651,19 +638,21 @@ async function main() {
     await takeOver();
   }
   phase = 'restart';
-  stop('conversation-projector');
   stop('worker');
   await start(candidate, true, 'worker');
-  await start(candidate, true, 'conversation-projector');
   // Require real post-restart work, not merely a second readiness response.
   await placement('fresh');
-  const fresh = await runImageContract({ verifyPublished: true, stagingWriter: 'reader',
-    standardPublication: true, exerciseStaging: true });
+  const fresh = await runImageContract({ verifyPublished: true, stagingWriter: 'legacy',
+    primaryRetirement: true, exerciseStaging: true });
   prior.push({ stream: fresh, proof: await checkpoint(fresh) });
-  for (const { stream, proof } of prior) {
-    assert(stream.rereadPublished);
+  for (const [index, { stream, proof }] of prior.entries()) {
+    phase = ['original-published', 'original-recovered', 'original-backlog', 'new-request'][index]!;
+    assert(stream.rereadPublished && stream.readControl);
     await stream.rereadPublished();
+    await stream.readControl();
     assert.deepEqual(await checkpoint(stream), proof);
+    evidence({ phase, self_body: true, control_dialogue: true, billing_micros: 4, unique_charge: true,
+      finished_unchanged: true, history_pair_verified: true });
   }
   assert.equal(new Set(prior.map(row => row.stream.requestId)).size, 4);
   assert.equal(new Set(prior.map(row => row.proof.event)).size, 4);
@@ -675,19 +664,30 @@ async function main() {
   phase = 'placement';
   const traffic = await placement('counts');
   evidence({ phase, ...traffic });
-  assert(bareVerified);
-  for (const sample of [traffic.takeover, traffic.fresh]) {
-    assert.equal(sample.old_staging_write + sample.old_cas_write + sample.old_root_write
-      + sample.old_other_write + sample.historical_write, 0);
+  for (const sample of [traffic.original, traffic.takeover, traffic.fresh]) {
+    assert.equal(sample.historical_write, 0);
+    assert.equal(sample.active_staging, 0);
   }
-  assert(traffic.retain.old_staging_write > 0 && traffic.takeover.old_receipt_get > 0
+  assert(traffic.original.old_staging_write > 0 && traffic.takeover.old_receipt_get > 0
     && traffic.takeover.old_root_get > 0 && traffic.takeover.old_cas_get > 0);
-  assert(traffic.fresh.active_staging > 0 && traffic.fresh.active_cas > 0 && traffic.fresh.active_raw >= 2
-    && traffic.fresh.active_semantic > 0 && traffic.fresh.active_receipt > 0);
+  assert(traffic.fresh.old_staging_write > 0 && traffic.fresh.active_cas > 0 && traffic.fresh.active_raw >= 2);
+  assert(traffic.fresh.old_paths.publication > 0 && traffic.fresh.old_paths.coverage > 0);
   const primary = storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/');
-  for (const { stream } of prior.slice(1)) {
-    assert(primary.some(o => o.Key.includes(`/semantic/v2/requests/${stream.requestId}/`) && o.Size > 0));
+  const legacy = storage('list-objects-v2', buckets.MTC_S3, 'tenants/');
+  for (const { stream } of prior) {
+    const prefix = `/semantic/v2/requests/${stream.requestId}/`;
+    for (const suffix of [/\/\d+\.json$/, /\/\d+-coverage\.json$/]) {
+      assert(legacy.some(o => o.Key.includes(prefix) && suffix.test(o.Key) && o.Size > 0));
+      assert(!primary.some(o => o.Key.includes(prefix) && suffix.test(o.Key)));
+    }
   }
+  for (const side of ['request', 'response']) {
+    const suffix = `/raw/v1/${fresh.requestId}/${side}.json`;
+    assert(primary.some(o => o.Key.endsWith(suffix) && o.Size > 0));
+    assert(!legacy.some(o => o.Key.endsWith(suffix)));
+  }
+  evidence({ phase, legacy_publication_pairs: 4, fresh_primary_sides: 2,
+    original_staging_keys_read: traffic.takeover.original_staging_keys_read, physical_route_changed: true });
   if (forward) {
     phase = 'final-readiness';
     checkProcesses();
@@ -702,7 +702,8 @@ async function main() {
   }
   assert.equal(schema(178).prefix, base.prefix);
   evidence({ phase: 'accepted', plan, old, next, upgrade: '177->178', indexes: forward ? 6 : 5, recovered: 1,
-    streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0 });
+    streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0,
+    history_mode: 'shadow', control_dialogues: 4, old_store_still_writable_required: true });
 }
 
 main().catch(async (error: unknown) => {
@@ -712,7 +713,7 @@ main().catch(async (error: unknown) => {
     : null;
   const windows = await placement('counts').catch(() => null);
   if (windows) evidence({ phase: 'placement-at-failure', ...windows });
-  evidence({ phase, plan, next, roles: [...running.keys()].map(state),
+  evidence({ phase, plan, next, roles: [...running.keys()].map(state), http: error instanceof HttpFailure ? error.status : null,
     accepted: false, check: location ? `${location[1]}:${location[2]}` : 'unknown' });
   process.exitCode = 1;
 });

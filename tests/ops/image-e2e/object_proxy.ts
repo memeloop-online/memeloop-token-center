@@ -62,12 +62,33 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
   let mode: Mode = 'normal';
   let faults = 0;
   let traffic: ReturnType<typeof receiptTraffic> | undefined;
-  let window: 'off' | 'retain' | 'takeover' | 'fresh' = 'off';
-  const counts = () => ({ old_probe_put: 0, old_staging_get: 0, old_staging_delete_fault: 0,
+  let window: 'off' | 'original' | 'takeover' | 'fresh' = 'off';
+  const originalStaging = new Set<string>();
+  const observedStaging = new Set<string>();
+  const counts = () => ({ old_probe_put: 0, old_staging_get: 0, original_staging_keys_read: 0,
     old_root_get: 0, old_cas_get: 0, old_receipt_get: 0, old_delete: 0, old_receipt_retirement: 0,
     old_staging_write: 0, old_cas_write: 0, old_root_write: 0, old_other_write: 0, historical_write: 0,
-    active_staging: 0, active_cas: 0, active_root: 0, active_raw: 0, active_semantic: 0, active_receipt: 0 });
-  const placement = { retain: counts(), takeover: counts(), fresh: counts() };
+    active_staging: 0, active_cas: 0, active_root: 0, active_raw: 0, active_semantic: 0, active_receipt: 0,
+    old_paths: {} as Record<string, number>, active_paths: {} as Record<string, number> });
+  const placement = { original: counts(), takeover: counts(), fresh: counts() };
+  function family(path: string) {
+    if (path.startsWith('readiness/')) return 'probe';
+    if (path.startsWith('staging/')) return 'staging';
+    if (path.startsWith('carrier-owners/')) return 'owner';
+    if (path.startsWith('carrier-releases/')) return 'release';
+    if (path.startsWith('terminal-receipts/')) return 'terminal';
+    if (path.startsWith('request-source-recovery/')) return 'source_recovery';
+    if (path.startsWith('raw-cache/')) return 'raw_cache';
+    if (/^tenants\/[^/]+\/cas\//.test(path)) return 'cas';
+    if (path.includes('/raw/v1/')) return 'raw';
+    if (path.includes('/history/v1/')) return 'history';
+    if (path.includes('/semantic/v2/requests/')) {
+      if (path.endsWith('-coverage.json')) return 'coverage';
+      if (path.includes('/retired-')) return 'retired';
+      if (/\/\d+\.json$/.test(path)) return 'publication';
+    }
+    return 'other';
+  }
   const server = createServer((incoming, outgoing) => {
     const controller = new AbortController();
     let upstream: ReturnType<typeof request> | undefined;
@@ -93,8 +114,8 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
           if (method === 'GET' && selected === 'counts') {
             outgoing.writeHead(200); outgoing.end(JSON.stringify(placement)); return;
           }
-          if (method === 'POST' && ((window === 'off' && selected === 'retain')
-            || (window === 'retain' && selected === 'takeover') || (window === 'takeover' && selected === 'fresh'))) {
+          if (method === 'POST' && ((window === 'off' && selected === 'original')
+            || (window === 'original' && selected === 'takeover') || (window === 'takeover' && selected === 'fresh'))) {
             window = selected;
             outgoing.writeHead(204); outgoing.end(); return;
           }
@@ -126,16 +147,16 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         const cas = /^tenants\/[^/]+\/cas\//.test(key);
         const probe = key.startsWith('readiness/');
         const receipt = key.startsWith('terminal-receipts/');
-        // Leave the last old writer's real scratch object behind at the crash.
-        // Never acknowledge a deletion we didn't execute. No fault survives drain.
-        if (window === 'retain' && old && staging && method === 'DELETE' && !new URLSearchParams(query).has('uploadId')) {
-          sample.old_staging_delete_fault++;
-          incoming.resume(); outgoing.writeHead(503); outgoing.end(); return;
-        }
         outgoing.once('finish', () => {
           if (outgoing.statusCode < 200 || outgoing.statusCode >= 300) return;
           if (old && method === 'GET') {
-            if (staging) sample.old_staging_get++;
+            if (staging) {
+              sample.old_staging_get++;
+              if (sample === placement.takeover && originalStaging.has(key)) {
+                observedStaging.add(key);
+                sample.original_staging_keys_read = observedStaging.size;
+              }
+            }
             else if (cas) sample.old_cas_get++;
             else if (receipt) sample.old_receipt_get++;
             else if (key.startsWith('tenants/')) sample.old_root_get++;
@@ -144,7 +165,13 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
           const params = new URLSearchParams(query);
           if (method !== 'PUT' && !(method === 'POST' && params.has('uploadId'))) return;
           if (params.has('partNumber')) return;
+          const paths = old ? sample.old_paths : bucket === 'image-e2e-active' ? sample.active_paths : null;
+          if (paths) {
+            const kind = family(key.replace(/^archive-primary\/v1\//, ''));
+            paths[kind] = (paths[kind] ?? 0) + 1;
+          }
           if (old) {
+            if (sample === placement.original && staging) originalStaging.add(key);
             if (probe) sample.old_probe_put++;
             else if (staging) sample.old_staging_write++;
             else if (cas) sample.old_cas_write++;

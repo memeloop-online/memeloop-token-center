@@ -73,8 +73,8 @@ export async function runImageContract(options: {
   messages?: (nonce: string) => Value[];
   linkedSession?: boolean;
   beforeStream?: () => Promise<void>;
-  afterStream?: (requestId: string, keyId: string, body: Buffer) => Promise<void>;
-  standardPublication?: boolean;
+  afterStream?: (requestId: string, keyId: string) => Promise<void>;
+  primaryRetirement?: boolean;
   exerciseStaging?: boolean;
   verifyPublished?: boolean;
   /** Gateway that staged the originals, not the Worker that later published the manifest. */
@@ -114,7 +114,7 @@ export async function runImageContract(options: {
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
   if (options.exerciseStaging) assert(body.length > 256 * 1024);
-  if (options.afterStream) await options.afterStream(requestId, issued.key_id, body);
+  if (options.afterStream) await options.afterStream(requestId, issued.key_id);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
   let record: Value | undefined;
   for (let attempt = 0; attempt < 90; attempt++) {
@@ -161,6 +161,7 @@ export async function runImageContract(options: {
   }
   if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
   let rereadPublished: (() => Promise<void>) | undefined;
+  let readControl: (() => Promise<void>) | undefined;
   if (retired.length || options.verifyPublished) {
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
     assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
@@ -173,7 +174,30 @@ export async function runImageContract(options: {
     expected.push({ role: 'assistant', text: assistant });
     const read = () => verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
     await read();
-    if (handoff) rereadPublished = read;
+    if (handoff) {
+      rereadPublished = read;
+      readControl = async () => {
+        const params = new URLSearchParams({ tenant_external_id: tenant });
+        const detail = object((await control.request(`/internal/v1/requests/${requestId}?${params}`)).raw);
+        const self = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
+        for (const row of [self, detail]) {
+          assert(row.request_id === requestId && row.status_code === 200 && row.completed_at);
+          assert(row.billing?.billable === true && row.billing.currency === 'USD'
+            && typeof row.billing.cost === 'string' && /^0\.0000040*$/.test(row.billing.cost));
+          assert(row.usage.tokens.input_tokens === 2 && row.usage.tokens.output_tokens === 1);
+        }
+        assert(detail.credential_identity?.key_id === issued.key_id && detail.credential_identity.tenant_external_id === tenant);
+        assert(detail.session_context?.session_id === matched[0]);
+        params.set('key_id', issued.key_id);
+        const dialogue = object((await control.request(`/internal/v1/sessions/${segment(matched[0]!)}/requests/${requestId}/dialogue?${params}`)).raw);
+        assert(dialogue.request_id === requestId && dialogue.session_id === matched[0]);
+        for (const item of expected) {
+          const text = dialogue.turns.filter((turn: Value) => turn.role === item.role)
+            .flatMap((turn: Value) => turn.parts).map((part: Value) => part.text ?? '').join('');
+          assert(text === item.text && text.length > 0);
+        }
+      };
+    }
     evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
     if (retired.length) {
       // A side's 409 can precede the second root CAS and SQL acknowledgement.
@@ -185,15 +209,16 @@ export async function runImageContract(options: {
       const identity = fixtureIdentity(requestId, issued.key_id);
       const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
       const scope = { ...identity, revision, leaf, stagingWriter: options.stagingWriter, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
-      const publication = exactFixtureMetadata(`${prefix}${revision}.json`, options.standardPublication);
-      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`, options.standardPublication);
+      // Publication and coverage use inner. Only the retirement fence is a routed root.
+      const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
+      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
       const manifest = boundManifest(publication, scope);
-      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`, options.standardPublication), receipt, publication, manifest);
+      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`, options.primaryRetirement), receipt, publication, manifest);
       fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the receipts.
       evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
     }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
   return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives,
-    ...(rereadPublished ? { rereadPublished } : {}) };
+    ...(rereadPublished ? { rereadPublished } : {}), ...(readControl ? { readControl } : {}) };
 }

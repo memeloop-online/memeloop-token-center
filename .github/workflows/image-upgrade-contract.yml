@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'standard-178-c0909: isolated 177→178 with the sealed master input; CI test only'
+        description: 'cas-only-178-f44ab: isolated 177→178, unchanged placement settings; CI test only'
         required: true
         type: string
 permissions:
@@ -16,11 +16,11 @@ jobs:
     timeout-minutes: 30
     env:
       READER: 'true'
-      INPUT_SHA: c09094ca004bcf13aeae9b2e36861a7a9960f9f9
-      INPUT_HEAD: adc9fe7ea4457f4c22daf76bcd9940aaa4bef8e8
-      INPUT_BASE: 244d68bc2e974428fa6a2f3b74d9055f119bdb95
-      INPUT_TREE: 010adeb2ccd1993f322fb287cccee317a487c185
-      INPUT_RUN: '52586477661'
+      INPUT_SHA: f44ab7f28ab4fe30885b04f28398736f587eb8b9
+      INPUT_HEAD: 4f58fae5ec246d28c7b34bfe8bdf66191e5a7909
+      INPUT_BASE: 1a5414ce9f1dc4a13307a372dc5ec7af1aa90dda
+      INPUT_TREE: 990b4697cc6e55f014b23a9101d26c1af5029d8f
+      INPUT_RUN: '52689804972'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -35,7 +35,7 @@ jobs:
           PLAN: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          test "$PLAN" = standard-178-c0909
+          test "$PLAN" = cas-only-178-f44ab
           gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
             .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
@@ -44,8 +44,8 @@ jobs:
               and .event == "push" and .run_attempt == 1 and .repository.id == 1332761055
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
               and .head_branch == "master" and .head_repository.id == 1332761055'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162728756139" |
-            jq -e '.id == 162728756139 and .run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_SHA
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163063606560" |
+            jq -e '.id == 163063606560 and .run_id == (env.INPUT_RUN|tonumber) and .run_attempt == 1 and .head_sha == env.INPUT_SHA
               and .name == "memory-binary" and .labels == ["ubuntu-latest"] and .conclusion == "success"
               and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
               and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
@@ -55,8 +55,8 @@ jobs:
               | select(.expired==false and .name==("memory-binary-"+env.INPUT_SHA)
                 and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_SHA
                 and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-                and .id==18174772447 and .size_in_bytes==115445644
-                and .digest=="sha256:2e5afb289887b5ed71c986c226723d140b687da328f854f20147604f7c565ae9")
+                and .id==18216437127 and .size_in_bytes==115437250
+                and .digest=="sha256:6cce73f298f04ed4ac4f90be48deb772d265421fc0828af73d7a78ac0bdaccfc")
               | "artifact_id=\(.id)\nartifact_digest=\(.digest)"' | tee -a "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
@@ -108,7 +108,7 @@ jobs:
           echo "E2E_S3_PASSWORD=$s3pass" >> "$GITHUB_ENV"
       - name: Start isolated PostgreSQL
         run: |
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine
+          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine -c max_connections=300
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
       - name: Start isolated synthetic mock
