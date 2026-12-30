@@ -105,8 +105,9 @@ async fn request_history_real_services_acceptance_worker_and_pinned_share_delive
     let stale = db.history_pending_scoped(2, None, None).await.unwrap();
     assert_eq!(stale.len(), 2);
     let stale_db = db.history_delivery_pool();
+    let binding = stale_db.history_check_export_target(&client).await.unwrap();
     let mut stale_lease = stale_db
-        .history_delivery_lease(None)
+        .history_delivery_lease(&binding)
         .await
         .unwrap()
         .unwrap();
@@ -161,7 +162,11 @@ async fn request_history_real_services_acceptance_worker_and_pinned_share_delive
     let mut older = pinned.clone();
     older.revision = 19;
     freeze(&pool, &older).await;
-    let mut lease = exact.history_delivery_lease(None).await.unwrap().unwrap();
+    let mut lease = exact
+        .history_delivery_lease(&binding)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         Database::history_claim_delivery(&mut lease, &[older], &[0], true)
             .await
@@ -181,6 +186,47 @@ async fn request_history_real_services_acceptance_worker_and_pinned_share_delive
         head[0].acknowledged_hash,
         Some(canonical_hash(&pinned).unwrap())
     );
+
+    // The ordinary exporter must use the same finite SQL/lock limits as
+    // scoped delivery. A competing DELETE lock outlives the ACK timeout.
+    let blocked = batchable_snapshot(24, 0);
+    freeze(&pool, &blocked).await;
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT revision FROM request_history_immutable_outbox WHERE revision=24 FOR UPDATE",
+    )
+    .fetch_one(&mut *blocker)
+    .await
+    .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        migration::export_page(&db, &client, 1),
+    )
+    .await
+    .expect("ordinary ACK exceeded the dedicated lock budget");
+    let Err(HistoryError::Sql(error)) = result else {
+        panic!("expected PostgreSQL lock timeout");
+    };
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+    assert_eq!(calls.try_recv().unwrap(), [24]);
+    assert_eq!(db.history_pending_count().await.unwrap(), 1);
+    let mut lease = exact
+        .history_delivery_lease(&binding)
+        .await
+        .unwrap()
+        .unwrap();
+    let claimed = Database::history_claim_delivery(&mut lease, &[blocked], &[0], false)
+        .await
+        .unwrap();
+    assert!(
+        claimed.contains(&0),
+        "failed ACK retained its advisory lock"
+    );
+    lease.rollback().await.unwrap();
+    blocker.rollback().await.unwrap();
 
     // All ACK statements succeed, then PostgreSQL rejects COMMIT. The caller
     // cannot count the provisional DELETEs or retry the POST in this invocation.
@@ -204,7 +250,7 @@ async fn request_history_real_services_acceptance_worker_and_pinned_share_delive
         Some("P0001")
     );
     assert_eq!(calls.try_recv().unwrap(), [23]);
-    assert_eq!(db.history_pending_count().await.unwrap(), 1);
+    assert_eq!(db.history_pending_count().await.unwrap(), 2);
     freeze(&pool, &batchable_snapshot(22, 0)).await;
     assert!(matches!(
         migration::export_page(&db, &client, 1).await,
@@ -212,14 +258,42 @@ async fn request_history_real_services_acceptance_worker_and_pinned_share_delive
     ));
     assert_eq!(calls.try_recv().unwrap(), [22]);
     assert!(calls.try_recv().is_err());
-    assert_eq!(db.history_pending_count().await.unwrap(), 2);
+    assert_eq!(db.history_pending_count().await.unwrap(), 3);
     let receipts: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM request_history_identities WHERE acknowledged_revision IN (22,23)",
+        "SELECT COUNT(*) FROM request_history_identities WHERE acknowledged_revision IN (22,23,24)",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(receipts, 0);
+
+    // Deterministically expose a new epoch at the first sub-batch's commit.
+    // Both owner and ceiling remain NULL, as after a fence/resume cycle.
+    sqlx::raw_sql(
+        "DROP TRIGGER reject_history_ack ON request_history_immutable_outbox;
+         CREATE FUNCTION next_history_epoch() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               UPDATE request_history_delivery_control SET epoch=epoch+1 WHERE id=1;
+               RETURN OLD;
+             END $$;
+         CREATE TRIGGER next_history_epoch AFTER DELETE ON request_history_immutable_outbox
+         FOR EACH ROW EXECUTE FUNCTION next_history_epoch()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for revision in [10, 11] {
+        freeze(&pool, &batchable_snapshot(revision, 600_000)).await;
+    }
+    let Err(failure) = migration::export_batch(&db, &exact, &client, 2).await else {
+        panic!("the second HTTP batch adopted a new fence");
+    };
+    assert_eq!(failure.stage, "lease_validate");
+    assert!(matches!(failure.error, HistoryError::Changed));
+    assert_eq!(failure.acked, Some(1));
+    assert_eq!(calls.try_recv().unwrap(), [10]);
+    assert!(calls.try_recv().is_err());
+    assert_eq!(db.history_pending_count().await.unwrap(), 4);
     server.abort();
     stale_db.close().await;
     exact.close().await;

@@ -7,6 +7,9 @@ impl Database {
             .clone()
             .with_auxiliary_pool_max_connections(1)
             .independent_persistence_pool();
+        if matches!(self.backend, DatabaseBackend::Sqlite) {
+            return database;
+        }
         // Do not inherit the ordinary Serve after_connect hook: it deliberately
         // resets statement/lock timeouts to zero. Every replacement connection
         // on this dedicated pool receives the finite delivery limits instead.

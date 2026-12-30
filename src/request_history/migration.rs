@@ -358,10 +358,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
             database.history_refresh().await?;
         }
         HistoryCommand::Backfill { page_size } => {
-            let lease_database = database
-                .clone()
-                .with_auxiliary_pool_max_connections(1)
-                .independent_persistence_pool();
+            let lease_database = database.history_delivery_pool();
             while !database.history_backfill_done().await? {
                 database.history_backfill_page(page_size).await?;
                 if export_page_with_lease(&database, &lease_database, &client, page_size).await?
@@ -399,10 +396,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
             } else {
                 1
             };
-            let lease_database = database
-                .clone()
-                .with_auxiliary_pool_max_connections(1)
-                .independent_persistence_pool();
+            let lease_database = database.history_delivery_pool();
             return Ok(
                 match export_batch_scoped(
                     &database,
@@ -449,10 +443,7 @@ pub async fn export_page(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<usize, HistoryError> {
-    let lease_database = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease_database = database.history_delivery_pool();
     export_page_with_lease(database, &lease_database, client, page_size).await
 }
 
@@ -549,14 +540,11 @@ async fn export_ordered(
     {
         return Err(failure("scope", HistoryError::Mismatch));
     }
-    database
+    let binding = lease_database
         .history_check_export_target(client)
         .await
         .map_err(|error| failure("target", error))?;
-    let ceiling = lease_database
-        .history_delivery_ceiling()
-        .await
-        .map_err(|error| failure("lease", error))?;
+    let ceiling = binding.ceiling;
     let selection_ms = started.elapsed().as_millis() as u64;
     let phase = std::time::Instant::now();
     let snapshots = if scopes.is_empty() {
@@ -614,7 +602,7 @@ async fn export_ordered(
         error,
     };
     // Validate the entire page before acquiring any delivery locks. Each
-    // bounded HTTP request independently rechecks the prepared ceiling.
+    // bounded HTTP request rechecks the original fence and target binding.
     let prepared = ClickHouse::prepare_append(&snapshots)
         .map_err(|error| failure("append", Some(0), error))?;
     let mut lease_ms = 0_u64;
@@ -625,7 +613,7 @@ async fn export_ordered(
     for mut batch in prepared {
         let phase = std::time::Instant::now();
         let mut lease = lease_database
-            .history_delivery_lease(ceiling)
+            .history_delivery_lease(&binding)
             .await
             .map_err(|error| failure("lease_validate", Some(acked), error))?;
         if let Some(transaction) = &mut lease {
@@ -707,10 +695,7 @@ pub async fn drain(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<(), HistoryError> {
-    let lease_database = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease_database = database.history_delivery_pool();
     while database.history_pending_count().await? != 0 {
         if export_page_with_lease(database, &lease_database, client, page_size).await? == 0 {
             // A durable fence may leave newer work intentionally undelivered.
@@ -731,10 +716,7 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
         }
     };
     let database = state.db.independent_persistence_pool();
-    let lease_database = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease_database = database.history_delivery_pool();
     let mut failure_buckets = BTreeMap::new();
     // Alternate attempts, not ACKs: a failing page must not pin both ends.
     let mut orders = [PageOrder::Newest, PageOrder::Oldest].into_iter().cycle();
