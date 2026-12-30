@@ -73,8 +73,11 @@ const scoped = confirmed
   .replace('AND t.key_id = $2)', () => 'AND t.key_id = $2 AND t.projected_at IS NULL AND t.statistics_outcome IS NULL)');
 assert.match(scoped, /SELECT TRUE\s+FROM terminal_projection_outbox/);
 assert.match(scoped, /AND t\.projected_at IS NULL AND t\.statistics_outcome IS NULL\)/);
-const indexes = expand(lab('indexes.sql')).match(/CREATE INDEX [^;]+;/g);
-assert.equal(indexes.length, 3);
+// Parse the names and the complete (possibly multiline) DDL before loading the fixture.
+const indexes = [...expand(lab('indexes.sql')).matchAll(/^CREATE INDEX (thread_[a-z_]+)\s+ON\b[^;]+;/gm)];
+assert.deepEqual(indexes.map(([, name]) => name), [
+  'thread_confirmed_observation_idx', 'thread_pending_settlement_idx', 'thread_pending_fact_idx',
+]);
 
 // As in the earlier PG16 lab, extract the participating tables only. Build
 // secondary indexes after the synthetic load to avoid incremental index churn.
@@ -243,8 +246,7 @@ function measure(label, raw) {
 
 const missingChecks = [];
 for (const [arm, query, additions] of arms) {
-  for (const ddl of additions) {
-    const name = ddl.match(/^CREATE INDEX ([a-z_]+) /)[1];
+  for (const [ddl, name] of additions) {
     const start = Date.now();
     const bytes = sql(`${ddl}\nSELECT pg_relation_size('${name}'::regclass);`);
     summary(`\n${arm}: \`${name}\` ${bytes} bytes, ${Date.now() - start} ms (offline build).`);
