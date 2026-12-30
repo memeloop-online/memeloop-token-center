@@ -1,21 +1,24 @@
 name: session-image-e2e
-run-name: "Codex history · sealed #1839 2c87076f10 · 32 streams"
+run-name: "Codex history · published ${{ inputs.revision }} · 32 streams"
 on:
   workflow_dispatch:
+    inputs:
+      revision: { type: string, required: true }
+      run: { type: string, required: true }
+      digest: { type: string, required: true }
 permissions:
   contents: read
   actions: read
 jobs:
   exact-image-e2e:
-    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/codex-thread-1839-52570123370'
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/signed-thread-stream-1230'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      SOURCE: 2c87076f10f44e81825d3779c5e974bceb52ba4e
-      MERGE_SHA: 58dce3d30b3223a309066261563082252bf936dd
-      PARENT: 9d0c6441e89f623bb1846b0536cc098f08a1c535
-      TREE: e9e8a94aa07c34b6ce74cc34938393265ba5dfde
-      ZIP_SHA256: ed5042b3b6769df84c48c2978e6d3f56a404c631e417407eed28cf3822c8630f
+      SOURCE: ${{ inputs.revision }}
+      FORMAL: ${{ inputs.run }}
+      DIGEST: ${{ inputs.digest }}
+      SERVICE: ghcr.io/memeloop-online/memeloop-token-center
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -25,47 +28,23 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Bind signed merge, source, producer and immutable artifact before extraction
+      - name: Bind master revision, verified release and service digest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD~1^2)" = "$SOURCE"
-          test "$(git rev-parse "$SOURCE^{tree}")" = "$TREE"
-          test "$(git diff --name-only "$SOURCE" HEAD)" = "$(printf '%s\n' .github/workflows/session-image-e2e.yml tests/ops/session-image-e2e/mixed.ts)"
+          [[ "$SOURCE" =~ ^[a-f0-9]{40}$ && "$FORMAL" =~ ^[0-9]+$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           repo="repos/$GITHUB_REPOSITORY"
-          gh api "$repo/git/commits/$MERGE_SHA" | jq -e '
-            .verification.verified and .sha==env.MERGE_SHA and .tree.sha==env.TREE and
-            [.parents[].sha]==[env.PARENT,env.SOURCE]'
-          gh api "$repo/actions/runs/52570123370" | jq -e '
-            .id==52570123370 and .run_attempt==1 and .event=="pull_request" and .path==".github/workflows/ci.yml" and
+          gh api "$repo/actions/runs/$FORMAL" | jq -e '
+            .event=="push" and .path==".github/workflows/ci.yml" and
             .repository.id==1332761055 and .head_repository.id==1332761055 and
-            .head_sha==env.SOURCE and .head_branch=="perf/archive-copy-batch" and
-            any(.pull_requests[]; .number==1839 and .head.sha==env.SOURCE and .base.sha==env.PARENT)'
-          gh api "$repo/actions/jobs/162659984904" | jq -e '
-            .run_id==52570123370 and .run_attempt==1 and .head_sha==env.SOURCE and
-            .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success" and
-            any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
-          gh api "$repo/actions/artifacts/18167775246" | jq -e '
-            .id==18167775246 and .expired==false and .name==("memory-binary-"+env.MERGE_SHA) and
-            .workflow_run.id==52570123370 and .workflow_run.head_sha==env.SOURCE and
-            .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055 and
-            .size_in_bytes==115423882 and .digest==("sha256:"+env.ZIP_SHA256)'
-          cd "$RUNNER_TEMP"
-          curl -fsSL --proto '=https' --max-time 180 -H "Authorization: Bearer $GH_TOKEN" \
-            "$GITHUB_API_URL/$repo/actions/artifacts/18167775246/zip" -o sealed.zip
-          echo "$ZIP_SHA256  sealed.zip" | sha256sum --check -
-      - name: Validate every sealed file and the gateway revision
-        run: |
-          set -euo pipefail
-          unzip -q "$RUNNER_TEMP/sealed.zip" -d "$RUNNER_TEMP/sealed"
-          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/sealed" "$MERGE_SHA"
-          cd "$RUNNER_TEMP/sealed"
-          jq -e --slurpfile release release-service-input.json '
-            .schema_version==1 and .revision==env.MERGE_SHA and .name=="memeloop-token-center" and
-            .sha256==$release[0].files["memeloop-token-center"]' memory-binary.json
-          chmod 0555 memeloop-token-center install-plugin-oci cosign
+            .head_sha==env.SOURCE and .head_branch=="master" and .conclusion=="success"'
+          gh api "$repo/actions/runs/$FORMAL/jobs?per_page=100" | jq -e '
+            any(.jobs[]; .name=="verify-ghcr-release" and .head_sha==env.SOURCE and .conclusion=="success")'
+          gh run download "$FORMAL" -n "ghcr-release-$SOURCE" -D "$RUNNER_TEMP/published"
+          jq -e '[.[]|select(.image==env.SERVICE)] | length==1 and .[0].revision==env.SOURCE and
+            .[0].tag==("sha-"+env.SOURCE) and .[0].digest==env.DIGEST' "$RUNNER_TEMP/published/release-manifest.json"
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
@@ -99,20 +78,17 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
-      - name: Serve the verified PR binary with its own web and runtime files
+      - name: Serve the exact published image
         run: |
           docker run -d --name image-e2e-service --network host \
-            --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
-            -v "$RUNNER_TEMP/sealed:/usr/local/bin:ro" \
-            -v "$RUNNER_TEMP/sealed/web:/usr/share/memeloop-token-center/web:ro" \
-            -e LD_LIBRARY_PATH=/usr/local/bin -e GLIBC_TUNABLES=glibc.malloc.mmap_threshold=65536 \
+            --cap-drop ALL --security-opt no-new-privileges \
             -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
             -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
             -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
             -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
             -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            --entrypoint /usr/local/bin/memeloop-token-center gcr.io/distroless/base-nossl-debian13:nonroot serve
+            "$SERVICE@$DIGEST"
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
           exit 1
       - name: Verify mixed streams, concurrent history, usage, contents and billing
