@@ -1249,6 +1249,7 @@ async fn postgres_identity_scheduler_bounds_pages_and_revisits_delayed_evidence(
 enum ArchiveBeforeTerminal {
     Pending,
     SourceRegistered,
+    LostSourceWithJournal,
     Bound,
     UnownedResponse,
 }
@@ -1379,13 +1380,17 @@ impl Fixture {
     }
 
     async fn new_with_config(
-        config: Config,
+        mut config: Config,
         inline_request: bool,
         protocol: Option<&str>,
         admission: Option<crate::gateway_body::request_spool::RequestSpoolAdmission>,
         archive_before_terminal: ArchiveBeforeTerminal,
         project_terminal: bool,
     ) -> Self {
+        let journal = archive_before_terminal == ArchiveBeforeTerminal::LostSourceWithJournal;
+        if journal {
+            config.terminal_stats_write_enabled = true;
+        }
         let mut state = AppState::initialize(config).await.unwrap();
         if let Some(admission) = admission {
             state.responses_request_spool = admission;
@@ -1473,8 +1478,11 @@ impl Fixture {
             upstream_account_id: None,
             model_route_id: None,
         };
+        let mut initial_owner = None;
+        let register_source =
+            journal || archive_before_terminal == ArchiveBeforeTerminal::SourceRegistered;
         let reservation = if let Some(source) = source.as_ref() {
-            if archive_before_terminal == ArchiveBeforeTerminal::SourceRegistered {
+            if register_source {
                 // Open the lazy archive connection before the writer's first attempt.
                 drop(state.db.hold_gateway_archive_connection_for_test().await);
             }
@@ -1493,6 +1501,7 @@ impl Fixture {
             .expect("source admission must not wait for the old archive queue")
             .unwrap();
             drop(held);
+            initial_owner = admitted.initial_owner;
             admitted.reservation
         } else {
             state.db.start_proxy_request(input).await.unwrap()
@@ -1502,7 +1511,7 @@ impl Fixture {
             tenant_id: key.tenant_id,
             reservation_id: reservation.id,
         };
-        if archive_before_terminal == ArchiveBeforeTerminal::SourceRegistered {
+        if register_source {
             // The first SQLite BEGIN must not race the fixture's terminal writes:
             // one busy retry already backs off for at least the entire assertion window.
             use std::time::Duration;
@@ -1536,40 +1545,89 @@ impl Fixture {
             serde_json::json!({})
         };
         let hints = ConversationHints::default();
-        state
-            .db
-            .finish_proxy_request_deferred(FinishProxyRequest {
-                terminal_cause: None,
-                usage_basis: None,
-                first_output_ms: None,
-                generation_duration_ms: None,
-                request_id,
-                tenant_id: key.tenant_id,
-                reservation: &reservation,
-                input_token_ceiling: 10,
-                output_token_ceiling: 10,
-                requested_service_tier: None,
-                status_code: 200,
-                duration_ms: 10,
-                usage: TokenUsage {
-                    input_tokens: 1,
-                    output_tokens: 1,
-                    ..TokenUsage::default()
-                },
-                error_code: None,
-                response_object: &response_locator,
-                routing_session_id: None,
-                routing_terminal_observed_at: None,
-                conversation: Some(ProxyConversationInput {
-                    key: &key,
-                    request_json: &request,
-                    hints: &hints,
-                    client_name: None,
-                    upstream_response_id: None,
-                }),
-            })
+        let mut finish = FinishProxyRequest {
+            terminal_cause: None,
+            usage_basis: None,
+            first_output_ms: None,
+            generation_duration_ms: None,
+            request_id,
+            tenant_id: key.tenant_id,
+            reservation: &reservation,
+            input_token_ceiling: 10,
+            output_token_ceiling: 10,
+            requested_service_tier: None,
+            status_code: 200,
+            duration_ms: 10,
+            usage: TokenUsage {
+                input_tokens: 1,
+                output_tokens: 1,
+                ..TokenUsage::default()
+            },
+            error_code: None,
+            response_object: &response_locator,
+            routing_session_id: None,
+            routing_terminal_observed_at: None,
+            conversation: Some(ProxyConversationInput {
+                key: &key,
+                request_json: &request,
+                hints: &hints,
+                client_name: None,
+                upstream_response_id: None,
+            }),
+        };
+        if journal {
+            use crate::proxy_lifecycle::pending_terminal::{OwnedConversation, Snapshot};
+            let owner = initial_owner.unwrap().0;
+            let claim = Box::pin(
+                state
+                    .db
+                    .claim_pending_proxy_settlement(&owner, 10, 10, None),
+            )
             .await
             .unwrap();
+            finish.usage_basis = Some(crate::model::RequestUsageBasis::ProviderReported);
+            let seed = OwnedConversation::capture(finish.conversation.take().unwrap());
+            let snapshot = Snapshot::capture(
+                finish,
+                ProxyRequestUpstreamAttribution::KeepSelected,
+                None,
+                false,
+                "buffered_response_ready",
+            );
+            state.pending_terminals.register_claim(claim, true);
+            let id =
+                state
+                    .pending_terminals
+                    .submit_with_preparation(snapshot, (), Some(seed), async { None });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if state.pending_terminals.contains_receipt_for_test(id)
+                        && sqlx::query(
+                            "SELECT 1 FROM pending_proxy_settlements p
+                            JOIN conversation_projection_outbox o ON o.request_id=p.request_id
+                            WHERE p.request_id=$1 AND p.receipt_id=$2 AND p.state='applied'",
+                        )
+                        .bind(request_id.to_string())
+                        .bind(id.to_string())
+                        .fetch_optional(&state.db.pool)
+                        .await
+                        .unwrap()
+                        .is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("live journal owns the missing original after settlement");
+        } else {
+            state
+                .db
+                .finish_proxy_request_deferred(finish)
+                .await
+                .unwrap();
+        }
         if project_terminal {
             // Request-source metadata is published independently and can enqueue
             // archive events after finish returns. Drive the same ordered event
@@ -3226,7 +3284,15 @@ async fn lost_source_writer_contract(database_url: String) {
     let store = MemoryObjectStore::new();
     let release = store.pause_next_write();
     let admission = RequestSpoolAdmission::new(std::path::PathBuf::new()).with_memory_store(store);
-    let mut fixture = Fixture::with_paused_source(database_url.clone(), admission).await;
+    let mut fixture = Fixture::new_with_source_order(
+        database_url.clone(),
+        true,
+        Some("openai"),
+        Some(admission),
+        ArchiveBeforeTerminal::LostSourceWithJournal,
+        true,
+    )
+    .await;
     let source = fixture.source.take().unwrap();
     let locator = source.object_locator().unwrap().to_owned();
     let live: i64 = sqlx::query_scalar(
@@ -3337,6 +3403,31 @@ async fn lost_source_writer_contract(database_url: String) {
             .unwrap();
     assert_eq!(state, "gap", "a fenced writer cannot resurrect the source");
 
+    let db = &fixture.state.db;
+    let financial = async || {
+        sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT receipt_id, receipt_digest, cost_micros,
+               (SELECT count(*) FROM ledger_entries l WHERE l.source=p.reservation_id AND l.kind='usage')
+             FROM pending_proxy_settlements p WHERE request_id=$1 AND reservation_id=$2 AND state='applied'",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(fixture.identity.reservation_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = financial().await;
+    assert_eq!((before.2, before.3), (2, 1));
+    let receipt = Uuid::parse_str(&before.0).unwrap();
+    let mut drain = Box::pin(fixture.state.drain_proxy_tasks());
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    assert!(
+        fixture
+            .state
+            .pending_terminals
+            .contains_receipt_for_test(receipt)
+    );
+
     // The independent recovery writer has the original bytes. Exercise both
     // orders: a receipt after the skip, and a stale skip after the receipt.
     let archive = &fixture.state.archive;
@@ -3353,11 +3444,34 @@ async fn lost_source_writer_contract(database_url: String) {
         )
         .await
         .unwrap();
-    let db = &fixture.state.db;
     let digest = *blake3::hash(&original).as_bytes();
     db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
         .await
         .unwrap();
+    assert!(!archive.source_object_exists(&locator).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(5), drain)
+        .await
+        .expect("the late bound CAS original must allow drain before another worker claim");
+    assert!(
+        !fixture
+            .state
+            .pending_terminals
+            .contains_receipt_for_test(receipt)
+    );
+    assert_eq!(financial().await, before);
+    let reopened: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_projection_outbox o
+         JOIN request_records r ON r.id=o.request_id AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
+         WHERE r.id=$1 AND r.request_object=$2 AND o.projected_at IS NULL
+           AND o.semantic_snapshot_json IS NULL AND o.semantic_payload_snapshot_json IS NULL
+           AND o.lease_owner='session-body-rebuild' AND o.terminal_lease_owner IS NULL",
+    )
+    .bind(fixture.request_id.to_string())
+    .bind(&locator)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(reopened, 1, "drain cannot consume the reopened work");
     let owner = fixture.claim_ready().await;
     db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
         .await
@@ -3382,6 +3496,7 @@ async fn lost_source_writer_contract(database_url: String) {
             .iter()
             .all(|task| task.request_id != fixture.request_id)
     );
+    assert_eq!(financial().await, before);
 }
 
 async fn source_failure_contract(database_url: String) {

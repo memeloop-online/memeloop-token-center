@@ -1278,6 +1278,32 @@ impl Database {
             .is_some())
     }
 
+    // The gateway receipt binds a staging pointer to logical bytes. A historical
+    // repair can publish those bytes directly to CAS without recreating staging.
+    pub(super) async fn terminal_bound_source<'e>(
+        executor: impl sqlx::Executor<'e, Database = Any>,
+        claim: &PendingProxySettlementClaim,
+        locator: &str,
+    ) -> Result<Option<(i64, String)>, AppError> {
+        if crate::gateway_body::request_spool::source_request_id(locator) != Some(claim.request_id)
+        {
+            return Ok(None);
+        }
+        Ok(sqlx::query_as(
+            "SELECT body_byte_count, body_blake3 FROM request_archive_spools
+             WHERE request_id=$1 AND tenant_id=$2 AND reservation_id=$3
+               AND state='bound' AND bound_locator=$4 AND cipher_bytes=0 AND chunk_count=0
+               AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL
+               AND body_byte_count>=0 AND length(body_blake3)=64",
+        )
+        .bind(claim.request_id.to_string())
+        .bind(claim.tenant_id.to_string())
+        .bind(claim.reservation_id.to_string())
+        .bind(locator)
+        .fetch_optional(executor)
+        .await?)
+    }
+
     /// Probe only the current locator observed under the operational receipt's
     /// identity. This is source evidence, not authorization to retire raw data.
     pub(crate) async fn terminal_original_exists(
@@ -1288,36 +1314,51 @@ impl Database {
     ) -> Result<bool, AppError> {
         let request = claim.request_id;
         let tenant = claim.tenant_id;
-        if let Some(owner) = crate::gateway_body::request_spool::source_request_id(locator) {
-            return if owner == request {
-                archive.source_object_exists(locator).await
+        let recovered =
+            if let Some(owner) = crate::gateway_body::request_spool::source_request_id(locator) {
+                if owner != request {
+                    return Ok(false);
+                }
+                if archive.source_object_exists(locator).await? {
+                    return Ok(true);
+                }
+                // Only a definite miss may use the exact late binding; never try
+                // another bucket's staging key on an unknown read outcome.
+                let Some(receipt) = Self::terminal_bound_source(&self.pool, claim, locator).await?
+                else {
+                    return Ok(false);
+                };
+                Some(receipt)
+            } else if crate::archive::is_tenant_cas_location(tenant, locator) {
+                None
+            } else if (locator.starts_with("staging/")
+                || locator.starts_with(crate::archive_staging::LEGACY_STAGING_PREFIX))
+                && let Some(stage) = self
+                    .inspect_legacy_staging(request, "request", locator, None)
+                    .await?
+                && stage.validates_owner(request)?
+            {
+                return archive.source_object_exists(locator).await;
             } else {
-                Ok(false)
-            };
-        }
-        if crate::archive::is_tenant_cas_location(tenant, locator) {
-            let Some(root) = archive
-                .raw_capture_reference(tenant, request, "request")
-                .await?
-            else {
                 return Ok(false);
             };
-            if root.object_locator != locator {
-                return Ok(false);
+        let Some(root) = archive
+            .raw_capture_reference(tenant, request, "request")
+            .await?
+        else {
+            return Ok(false);
+        };
+        let matches = match recovered {
+            Some((length, digest)) => {
+                u64::try_from(length).ok() == Some(root.size_bytes) && digest == root.blake3_digest
             }
-            archive.verify_tenant_content(tenant, &root).await?;
-            return Ok(true);
+            None => root.object_locator == locator,
+        };
+        if !matches {
+            return Ok(false);
         }
-        if (locator.starts_with("staging/")
-            || locator.starts_with(crate::archive_staging::LEGACY_STAGING_PREFIX))
-            && let Some(stage) = self
-                .inspect_legacy_staging(request, "request", locator, None)
-                .await?
-            && stage.validates_owner(request)?
-        {
-            return archive.source_object_exists(locator).await;
-        }
-        Ok(false)
+        archive.verify_tenant_content(tenant, &root).await?;
+        Ok(true)
     }
 
     async fn inspect_legacy_staging(

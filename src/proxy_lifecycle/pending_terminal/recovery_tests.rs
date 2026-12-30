@@ -643,6 +643,45 @@ async fn drain_requires_the_bound_original_but_not_a_future_coverage_ack() {
     assert!(!replay().await);
     bind(&current.object_locator).await;
     assert!(replay().await);
+    let missing_key = frozen
+        .select_staging_key(request_body_staging_key(&bare).unwrap())
+        .unwrap();
+    let missing = format!("{}/body.json", missing_key.canonical_prefix());
+    assert_ne!(missing, source);
+    bind(&missing).await;
+    assert!(!frozen.source_object_exists(&missing).await.unwrap());
+    assert!(
+        !replay().await,
+        "a published root alone cannot stand in for missing staging"
+    );
+    let identity = crate::db::ArchiveSpoolIdentity {
+        tenant_id: tenant,
+        request_id: request,
+        reservation_id: fixture.claim.reservation_id,
+    };
+    db.record_request_source(identity, &missing, 2, *blake3::hash(b"{}").as_bytes(), true)
+        .await
+        .unwrap();
+    assert!(replay().await);
+    let receipt_binding = async |locator: &str, length: i64, digest: &str| {
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        sqlx::query("UPDATE request_archive_spools SET bound_locator=$1,body_byte_count=$2,body_blake3=$3 WHERE request_id=$4")
+            .bind(locator).bind(length).bind(digest).bind(request.to_string())
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    receipt_binding(&source, 2, &current.blake3_digest).await;
+    assert!(
+        !replay().await,
+        "same path in the former cache is not the bound source"
+    );
+    receipt_binding(&missing, 3, &current.blake3_digest).await;
+    assert!(!replay().await, "wrong receipt length");
+    let wrong_digest = blake3::hash(b"[]").to_hex().to_string();
+    receipt_binding(&missing, 2, &wrong_digest).await;
+    assert!(!replay().await, "wrong receipt digest");
+    receipt_binding(&missing, 2, &current.blake3_digest).await;
+    assert!(replay().await);
     assert_eq!(fixture.financial().await, before);
     assert!(!db.conversation_source_archived(request).await.unwrap());
     assert_eq!(frozen.get(&source).await.unwrap().as_ref(), b"{}");
@@ -658,7 +697,18 @@ async fn drain_requires_the_bound_original_but_not_a_future_coverage_ack() {
     .await
     .unwrap();
     assert_eq!(count, 1, "the original body obligation survives drain");
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET semantic_snapshot_json=NULL WHERE request_id=$1",
+    )
+    .bind(request.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
+    assert!(
+        !replay().await,
+        "a NULL snapshot alone is not a reopened obligation"
+    );
 }
 
 fn legacy_v1(snapshot: &Snapshot, keep_selected: bool) -> serde_json::Value {
