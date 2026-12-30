@@ -327,10 +327,20 @@ function complete(rows: Row[]) {
   for (const r of rows) {
     assert(r.ack && r.stats === 'applied' && r.matches && r.body && r.projected && !r.pending &&
       !r.envelope && !r.tail && !r.archive && r.outcome === 'session_body');
-    for (const kind of ['finished', 'projected']) {
-      const events = r.events.filter((e: any[]) => e[0] === kind);
-      assert(events.length === 1 && events[0][4]);
-    }
+    // Both normal Workers publish projected twice. Bind each publication to
+    // its own ACK transaction and payload, not its position in the stream.
+    const events: [string, string, number, boolean, boolean, boolean, boolean, boolean][] = r.events;
+    const finished = events.filter(e => e[0] === 'finished');
+    const projected = events.filter(e => e[0] === 'projected');
+    const terminal = projected.filter(e => e[3] && !e[5]);
+    const body = projected.filter(e => e[5] && !e[3]);
+    evidence({ phase, finished: finished.length, projected_events: projected.length,
+      terminal_ack: terminal.length, body_ack: body.length,
+      finished_status: finished[0]?.[7], terminal_payload: terminal[0]?.[4], body_payload: body[0]?.[6] });
+    assert.equal(new Set(events.map(e => e[1])).size, events.length);
+    assert(finished.length === 1 && finished[0]![4] && finished[0]![7]);
+    assert(projected.length === 2 && terminal.length === 1 && body.length === 1);
+    assert(terminal[0]![4] && body[0]![6]);
   }
 }
 
@@ -486,6 +496,7 @@ try { await run(); } catch (error) {
       'financial',(SELECT count(*) FROM pending_proxy_settlements WHERE state='applied'),
       'debits',(SELECT count(*) FROM ledger_entries WHERE kind='usage'),
       'finished',(SELECT count(*) FROM request_events WHERE event_kind='finished'),
+      'projected_events',(SELECT count(*) FROM request_events WHERE event_kind='projected'),
       'statistics',(SELECT count(*) FROM request_stats_facts),
       'projected',(SELECT count(*) FROM terminal_projection_outbox WHERE projected_at IS NOT NULL),
       'bodies',(SELECT count(*) FROM conversation_projection_outbox WHERE statistics_outcome='session_body'))`);
