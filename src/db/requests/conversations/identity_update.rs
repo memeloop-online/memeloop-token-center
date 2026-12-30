@@ -5,6 +5,12 @@ const IDENTITY_HISTORY_PAGE: &str = "SELECT request_id FROM conversation_project
 const IDENTITY_LATEST_PAGE: &str =
     "SELECT request_id FROM conversation_projection_outbox ORDER BY request_id DESC LIMIT $1";
 
+fn trusted_thread(hints: &ConversationHints) -> bool {
+    super::super::session_attribution::captured_identity(hints)
+        .and_then(|identity| identity.thread_id)
+        .is_some_and(|id| Uuid::parse_str(&id).is_ok())
+}
+
 impl Database {
     /// Publish only the bounded identity already captured in the durable
     /// receipt. Missing/slow body archives must not erase a declared chat.
@@ -75,6 +81,7 @@ impl Database {
         };
         loop {
             let mut transaction = self.begin_write_transaction().await?;
+            let mut facts_first = false;
             let result: Result<bool, ConversationContentError> = async {
                 tracing::debug!(target: "mtc_identity_update", stage = "stats_lock_start",
                     %request_id, independent, "conversation identity progress");
@@ -100,6 +107,12 @@ impl Database {
                 let Some(row) = query.fetch_optional(&mut *transaction).await? else {
                     return Ok(false);
                 };
+                // Only the bounded identity page may run ahead of notification.
+                // Never borrow a body lease or restart this shortcut exclusively.
+                facts_first = owner.is_none()
+                    && row
+                        .try_get::<Option<i64>, _>("terminal_projected_at")?
+                        .is_none();
                 tracing::debug!(target: "mtc_identity_update", stage = "archive_start",
                     %request_id, independent, "conversation identity progress");
                 self.update_conversation_identity_row_in_transaction(
@@ -108,6 +121,7 @@ impl Database {
                     row,
                     paths,
                     independent,
+                    facts_first,
                 )
                 .await?;
                 Ok(true)
@@ -125,6 +139,11 @@ impl Database {
                     if independent
                         && matches!(other, Err(ConversationContentError::RequiresRebuild))
                     {
+                        if facts_first {
+                            // This receipt was checked. Leave a contested move
+                            // or a merge for the normal post-notification path.
+                            return Ok(true);
+                        }
                         independent = false;
                         continue;
                     }
@@ -279,12 +298,22 @@ impl Database {
     }
 
     async fn update_conversation_identity_ids(&self, ids: Vec<String>) -> bool {
+        // This is a cheap point prefilter only. The shared writer rechecks
+        // ownership and locks the matching settled fact before moving it.
+        let ready = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "(t.projected_at IS NOT NULL OR
+                (t.statistics_outcome='applied' AND t.account_projected_at IS NOT NULL
+                 AND t.lease_owner IS NULL AND t.session_id='unlinked:' || c.key_id))"
+            }
+            DatabaseBackend::Sqlite => "t.projected_at IS NOT NULL",
+        };
         let eligible = "c.projected_at IS NULL AND c.key_snapshot_json IS NOT NULL
-            AND t.projected_at IS NOT NULL AND t.tenant_id = c.tenant_id AND t.key_id = c.key_id
+            AND t.tenant_id = c.tenant_id AND t.key_id = c.key_id
             AND NOT EXISTS (SELECT 1 FROM conversation_observations o WHERE o.request_id = c.request_id)
             AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b WHERE b.scope = 'global' AND b.before_day > t.created_at / 86400000)";
         let row_sql = format!(
-            "SELECT c.tenant_id, c.key_id, c.principal_id, c.hints_json, c.key_snapshot_json, c.client_name, c.upstream_response_id, c.observed_at FROM conversation_projection_outbox c JOIN terminal_projection_outbox t ON t.request_id = c.request_id WHERE c.request_id = $1 AND {eligible}"
+            "SELECT c.tenant_id, c.key_id, c.principal_id, c.hints_json, c.key_snapshot_json, c.client_name, c.upstream_response_id, c.observed_at, t.projected_at AS terminal_projected_at FROM conversation_projection_outbox c JOIN terminal_projection_outbox t ON t.request_id = c.request_id WHERE c.request_id = $1 AND {ready} AND {eligible}"
         );
         for id in ids {
             let started = std::time::Instant::now();
@@ -308,6 +337,10 @@ impl Database {
                     .session_id
                     .as_deref()
                     .is_none_or(|session| session.trim().is_empty())
+                    || (row
+                        .try_get::<Option<i64>, _>("terminal_projected_at")?
+                        .is_none()
+                        && !trusted_thread(&hints))
                 {
                     return Ok("undeclared_identity");
                 }
@@ -363,10 +396,11 @@ impl Database {
         row: sqlx::any::AnyRow,
         prepared_paths: &prefix_storage::PreparedCandidatePaths,
         independent: bool,
+        facts_first: bool,
     ) -> Result<(), ConversationContentError> {
         let terminal = conversation_terminal_times(transaction, request_id).await?;
         if let Some((created_at, projected_at)) = terminal
-            && (projected_at.is_none()
+            && (projected_at.is_none() != facts_first
                 || super::super::terminal_stats_write::statistics_pruned_in_transaction(
                     transaction,
                     created_at,
@@ -378,7 +412,8 @@ impl Database {
         let hints: crate::conversation::ConversationHints =
             serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
                 .map_err(|_| AppError::internal("conversation_identity_hints"))?;
-        if hints.session_id.is_none() {
+        if hints.session_id.is_none() || (facts_first && (!independent || !trusted_thread(&hints)))
+        {
             // Never turn key ownership or a missing identity into a chat.
             return Ok(());
         }
@@ -418,7 +453,12 @@ impl Database {
         let response_id: Option<String> = row.try_get("upstream_response_id")?;
         if independent {
             let (at, _) = terminal.ok_or(ConversationContentError::RequiresRebuild)?;
-            if !independent_body::try_lock_membership(transaction, request_id, None, at).await? {
+            let mode = if facts_first {
+                independent_body::Membership::SettledIdentity(key.account_id)
+            } else {
+                independent_body::Membership::Identity
+            };
+            if !independent_body::try_lock_membership(transaction, request_id, mode, at).await? {
                 return Err(ConversationContentError::RequiresRebuild);
             }
         }

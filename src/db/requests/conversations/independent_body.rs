@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum Membership {
+    Body(Uuid),
+    Identity,
+    SettledIdentity(Uuid),
+}
+
 /// Permit same-session enrichment or the first move out of `unlinked`.
 /// Explicit sessions share the key scope; an unnamed archive owns it while
 /// matching candidates. Merges and replacement aggregates still require a
@@ -17,15 +24,33 @@ pub(super) async fn try_lock(
     let Some((created_at, Some(_))) = conversation_terminal_times(tx, request_id).await? else {
         return Ok(None);
     };
-    Ok(try_lock_membership(tx, request_id, Some(owner), created_at)
-        .await?
-        .then_some(created_at))
+    Ok(
+        try_lock_membership(tx, request_id, Membership::Body(owner), created_at)
+            .await?
+            .then_some(created_at),
+    )
 }
 
 // Plan-time pruning even with a generic plan. Only the UTC day is literal;
 // every execution still fences the exact millisecond on both r and t.
-fn membership_sql(created_at: i64) -> String {
+fn membership_sql(created_at: i64, facts_first: bool) -> String {
     let partition = Database::native_day_guard(created_at);
+    let (terminal, skip) = if facts_first {
+        (
+            "t.projected_at IS NULL AND t.statistics_outcome='applied'
+             AND t.account_projected_at IS NOT NULL AND t.lease_owner IS NULL
+             AND t.account_id=$4 AND r.reservation_id=t.reservation_id AND r.completed_at IS NOT NULL
+             AND o.id IS NULL AND EXISTS (SELECT 1 FROM request_record_locators l
+                 WHERE l.id=t.request_id AND l.created_at=t.created_at
+                   AND l.tenant_id=t.tenant_id AND l.key_id=t.key_id)
+             AND EXISTS (SELECT 1 FROM key_records owner
+                 WHERE owner.id=p.key_id AND owner.tenant_id=p.tenant_id
+                   AND owner.principal_id=p.principal_id AND owner.account_id=t.account_id)",
+            " SKIP LOCKED",
+        )
+    } else {
+        ("t.projected_at IS NOT NULL", "")
+    };
     format!(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
                   p.upstream_response_id,o.id AS observation_id,
@@ -39,11 +64,12 @@ fn membership_sql(created_at: i64) -> String {
            LEFT JOIN conversation_key_clusters k ON k.cluster_id=c.id AND k.key_id=p.key_id
                 AND k.explicit_session_id=o.explicit_session_id
            JOIN terminal_projection_outbox t ON t.request_id=p.request_id
-                AND t.tenant_id=p.tenant_id AND t.key_id=p.key_id AND t.projected_at IS NOT NULL
+                AND t.tenant_id=p.tenant_id AND t.key_id=p.key_id
            JOIN request_records r ON r.id=p.request_id AND r.created_at=t.created_at
                 AND r.created_at=$3{partition}
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
            WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
+             AND {terminal}
              AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
              AND (u.child_observation_id IS NULL OR
                   ($2 IS NOT NULL AND o.leaf_node_hash IS NULL AND o.upstream_response_id IS NULL
@@ -53,7 +79,7 @@ fn membership_sql(created_at: i64) -> String {
              AND ((o.id IS NULL AND r.conversation_cluster_id IS NULL
                    AND t.session_id='unlinked:' || p.key_id)
                OR (o.key_id=p.key_id AND k.cluster_id=t.session_id AND r.conversation_cluster_id=c.id))
-           FOR UPDATE OF p,r,t"#
+           FOR UPDATE OF p,r,t{skip}"#
     )
 }
 
@@ -62,16 +88,23 @@ fn membership_sql(created_at: i64) -> String {
 pub(super) async fn try_lock_membership(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
-    body_owner: Option<Uuid>,
+    mode: Membership,
     created_at: i64,
 ) -> Result<bool, ConversationContentError> {
     let request = request_id.to_string();
-    let row = sqlx::query(sqlx::AssertSqlSafe(membership_sql(created_at)))
+    let body_owner = match mode {
+        Membership::Body(owner) => Some(owner),
+        _ => None,
+    };
+    let facts_first = matches!(mode, Membership::SettledIdentity(_));
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(membership_sql(created_at, facts_first)))
         .bind(&request)
         .bind(body_owner.map(|owner| owner.to_string()))
-        .bind(created_at)
-        .fetch_optional(&mut **tx)
-        .await?;
+        .bind(created_at);
+    if let Membership::SettledIdentity(account) = mode {
+        query = query.bind(account.to_string());
+    }
+    let row = query.fetch_optional(&mut **tx).await?;
     let Some(row) = row else { return Ok(false) };
     let hints: ConversationHints = serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
         .map_err(|_| AppError::internal("conversation_prepare_hints"))?;
@@ -103,17 +136,33 @@ pub(super) async fn try_lock_membership(
         ));
     }
     // Stabilize the exact amount before computing the membership delta.
-    let fact_matches: Option<bool> = sqlx::query_scalar(
+    // The notification publisher must still be able to prove the exact
+    // original usage after the move. Only the session attribution changes.
+    let fact_sql = if facts_first {
+        use super::super::terminal_recovery::{NO_UNKNOWN_SETTLEMENT, SUCCESS_FACT_MATCH};
+        static SETTLED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "SELECT f.session_id=$2 AND f.tenant_id=$3 AND f.key_id=$4 AND f.created_at=$5
+             FROM terminal_projection_outbox t JOIN request_stats_facts f ON {SUCCESS_FACT_MATCH}
+             WHERE t.request_id=$1 AND {NO_UNKNOWN_SETTLEMENT}
+               AND NOT EXISTS (SELECT 1 FROM pending_proxy_settlements p
+                               WHERE p.request_id=t.request_id AND p.state='pending')
+             FOR UPDATE OF f SKIP LOCKED"
+            )
+        });
+        SETTLED.as_str()
+    } else {
         "SELECT session_id=$2 AND tenant_id=$3 AND key_id=$4 AND created_at=$5
-         FROM request_stats_facts WHERE request_id=$1 FOR UPDATE",
-    )
-    .bind(&request)
-    .bind(row.try_get::<String, _>("session_id")?)
-    .bind(&tenant)
-    .bind(&key)
-    .bind(row.try_get::<i64, _>("created_at")?)
-    .fetch_optional(&mut **tx)
-    .await?;
+         FROM request_stats_facts WHERE request_id=$1 FOR UPDATE"
+    };
+    let fact_matches: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(fact_sql))
+        .bind(&request)
+        .bind(row.try_get::<String, _>("session_id")?)
+        .bind(&tenant)
+        .bind(&key)
+        .bind(row.try_get::<i64, _>("created_at")?)
+        .fetch_optional(&mut **tx)
+        .await?;
     let pending_parent = row.try_get::<Option<String>, _>("parent_reference")?;
     if fact_matches == Some(false)
         || (fact_matches.is_none() && session.is_some() && attached.is_none())
@@ -191,10 +240,13 @@ pub(super) async fn try_lock_membership(
 
 #[test]
 fn membership_statement_is_shared_only_within_a_utc_day() {
-    assert_eq!(membership_sql(0), membership_sql(86_399_999));
-    assert_eq!(membership_sql(-86_400_000), membership_sql(-1));
-    assert_ne!(membership_sql(-1), membership_sql(0));
-    assert_ne!(membership_sql(86_399_999), membership_sql(86_400_000));
-    assert!(membership_sql(i64::MIN).contains(&i64::MIN.to_string()));
-    assert!(membership_sql(i64::MAX).contains(&i64::MAX.to_string()));
+    for facts_first in [false, true] {
+        let sql = |at| membership_sql(at, facts_first);
+        assert_eq!(sql(0), sql(86_399_999));
+        assert_eq!(sql(-86_400_000), sql(-1));
+        assert_ne!(sql(-1), sql(0));
+        assert_ne!(sql(86_399_999), sql(86_400_000));
+        assert!(sql(i64::MIN).contains(&i64::MIN.to_string()));
+        assert!(sql(i64::MAX).contains(&i64::MAX.to_string()));
+    }
 }
