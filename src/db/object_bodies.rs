@@ -1278,6 +1278,48 @@ impl Database {
             .is_some())
     }
 
+    /// Probe only the current locator observed under the operational receipt's
+    /// identity. This is source evidence, not authorization to retire raw data.
+    pub(crate) async fn terminal_original_exists(
+        &self,
+        archive: &ArchiveStore,
+        claim: &PendingProxySettlementClaim,
+        locator: &str,
+    ) -> Result<bool, AppError> {
+        let request = claim.request_id;
+        let tenant = claim.tenant_id;
+        if let Some(owner) = crate::gateway_body::request_spool::source_request_id(locator) {
+            return if owner == request {
+                archive.source_object_exists(locator).await
+            } else {
+                Ok(false)
+            };
+        }
+        if crate::archive::is_tenant_cas_location(tenant, locator) {
+            let Some(root) = archive
+                .raw_capture_reference(tenant, request, "request")
+                .await?
+            else {
+                return Ok(false);
+            };
+            if root.object_locator != locator {
+                return Ok(false);
+            }
+            archive.verify_tenant_content(tenant, &root).await?;
+            return Ok(true);
+        }
+        if (locator.starts_with("staging/")
+            || locator.starts_with(crate::archive_staging::LEGACY_STAGING_PREFIX))
+            && let Some(stage) = self
+                .inspect_legacy_staging(request, "request", locator, None)
+                .await?
+            && stage.validates_owner(request)?
+        {
+            return archive.source_object_exists(locator).await;
+        }
+        Ok(false)
+    }
+
     async fn inspect_legacy_staging(
         &self,
         request_id: Uuid,

@@ -73,7 +73,7 @@ async fn expired_owner_replay(fixture: Fixture) {
     };
     for _ in 0..2 {
         fixture.record(receipt, &terminal).await.unwrap();
-        db.enqueue_operational_conversation_archive(&fixture.claim, receipt, &input)
+        db.enqueue_operational_conversation_archive(&fixture.claim, receipt, &input, None)
             .await
             .unwrap();
     }
@@ -125,11 +125,11 @@ async fn enqueue_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
+            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation, None)
             .await
             .is_err()
     );
-    fixture
+    let ack = fixture
         .record(receipt, &fixture.operational(429))
         .await
         .unwrap();
@@ -138,7 +138,7 @@ async fn enqueue_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .enqueue_operational_conversation_archive(&forged, receipt, &conversation)
+            .enqueue_operational_conversation_archive(&forged, receipt, &conversation, None)
             .await
             .is_err()
     );
@@ -149,16 +149,24 @@ async fn enqueue_contract(fixture: Fixture) {
                 &fixture.claim,
                 Uuid::now_v7(),
                 &conversation,
+                None,
             )
             .await
             .is_err()
     );
     for _ in 0..2 {
+        let mut source = None;
         fixture
             .database
-            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
+            .enqueue_operational_conversation_archive(
+                &fixture.claim,
+                receipt,
+                &conversation,
+                Some((ack.request_created_at, &mut source)),
+            )
             .await
             .unwrap();
+        assert_eq!(source.as_deref(), Some("gap://operational/request"));
     }
     let owner = Uuid::now_v7();
     let tasks = fixture
@@ -187,7 +195,7 @@ async fn enqueue_contract(fixture: Fixture) {
     );
     fixture
         .database
-        .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
+        .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation, None)
         .await
         .unwrap();
     let remaining: i64 = sqlx::query_scalar(

@@ -28,6 +28,7 @@ struct Fixture {
     directory: tempfile::TempDir,
     database: Database,
     archive: crate::archive::ArchiveStore,
+    key: AuthenticatedKey,
     reservation: UsageReservation,
     claim: crate::db::PendingProxySettlementClaim,
 }
@@ -137,6 +138,7 @@ impl Fixture {
             directory,
             database,
             archive: crate::archive::ArchiveStore::memory_for_test(),
+            key,
             reservation,
             claim,
         }
@@ -513,6 +515,150 @@ fn provider_usage() -> TokenUsage {
         output_tokens: 7,
         ..TokenUsage::default()
     }
+}
+
+#[tokio::test]
+async fn drain_requires_the_bound_original_but_not_a_future_coverage_ack() {
+    use crate::gateway_body::request_spool::{request_body_object_key, request_body_staging_key};
+
+    let fixture = Fixture::new().await;
+    let db = &fixture.database;
+    let writer = crate::archive::ArchiveStore::writer_memory_for_test();
+    let request = fixture.claim.request_id;
+    let bare = request_body_object_key(&request.to_string()).unwrap();
+    let key = writer
+        .select_staging_key(request_body_staging_key(&bare).unwrap())
+        .unwrap();
+    let source = format!("{}/body.json", key.canonical_prefix());
+    assert_ne!(source, bare);
+    let bind = async |locator: &str| {
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        sqlx::query("UPDATE request_records SET request_object=$1 WHERE id=$2")
+            .bind(locator)
+            .bind(request.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+    writer.put(&bare, "wrong store".into()).await.unwrap();
+    let journal = Journal::with_background(
+        fixture.directory.path().join(CURRENT_NAMESPACE),
+        db.clone(),
+        writer.clone(),
+        Some(RuntimeRole::Gateway),
+    );
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    let seed = OwnedConversation::capture_owned(
+        &fixture.key,
+        serde_json::json!({}),
+        &Default::default(),
+        None,
+        None,
+    );
+    journal.register_claim(fixture.claim.clone(), true);
+    let id = journal.submit_with_preparation(snapshot, (), Some(seed), async { None });
+    let mut drain = Box::pin(journal.drain());
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let progress = journal.progress.notified();
+            {
+                let pending = journal.pending.lock().unwrap();
+                let entry = pending
+                    .get(&id)
+                    .expect("bare sibling cannot release the receipt");
+                if entry.applied
+                    && !entry.running
+                    && entry.durable
+                    && entry.published_revision == Some(entry.snapshot_revision)
+                {
+                    assert!(entry.conversation_pending && !entry.conversation_enqueued);
+                    break;
+                }
+            }
+            progress.await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(futures_util::poll!(&mut drain).is_pending());
+    let before = fixture.financial().await;
+    assert_eq!((before.3, before.4, before.5), (Some(12), 1, 1));
+    let (_, wire) = writer
+        .terminal_receipt_at(CURRENT_NAMESPACE, id)
+        .await
+        .unwrap()
+        .expect("missing original must retain durable evidence");
+    // The first operational ACK observed a gap. Do not pin it across retries.
+    writer.put(&source, "{}".into()).await.unwrap();
+    bind(&source).await;
+    tokio::time::timeout(Duration::from_secs(5), drain)
+        .await
+        .expect("exact source must release the journal without a coverage worker");
+    assert!(!journal.contains_receipt_for_test(id));
+    // Replay the actual pending wire after the write default moves. Only the
+    // operational transaction can supply the original cache identity again.
+    drop(journal);
+    let tenant = fixture.claim.tenant_id;
+    let old = writer
+        .put_tenant_content(tenant, "{}".into())
+        .await
+        .unwrap();
+    let frozen = writer.frozen_reader_for_test(true);
+    let replacement = Journal::with_background(
+        fixture.directory.path().join(CURRENT_NAMESPACE),
+        db.clone(),
+        frozen.clone(),
+        None,
+    );
+    let receipt: Snapshot = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(receipt.receipt_id, id);
+    assert!(matches!(
+        receipt.conversation_state,
+        ConversationState::Pending
+    ));
+    let replay = async || Box::pin(replacement.recover_one(db, receipt.clone(), Vec::new())).await;
+    assert!(replay().await);
+    // Promotion may replace the SQL locator while the receipt is outstanding.
+    // Equal bytes in another store do not prove this request's published root.
+    let current = frozen
+        .put_tenant_content(tenant, "{}".into())
+        .await
+        .unwrap();
+    assert_eq!(old.blake3_digest, current.blake3_digest);
+    assert_ne!(old.object_locator, current.object_locator);
+    frozen
+        .publish_raw_capture(tenant, request, "request", &current)
+        .await
+        .unwrap();
+    bind(&old.object_locator).await;
+    assert!(!replay().await);
+    bind(&current.object_locator).await;
+    assert!(replay().await);
+    assert_eq!(fixture.financial().await, before);
+    assert!(!db.conversation_source_archived(request).await.unwrap());
+    assert_eq!(frozen.get(&source).await.unwrap().as_ref(), b"{}");
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM conversation_projection_outbox
+         WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND projected_at IS NULL",
+    )
+    .bind(request.to_string())
+    .bind(fixture.claim.tenant_id.to_string())
+    .bind(fixture.claim.key_id.to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(count, 1, "the original body obligation survives drain");
+    tx.commit().await.unwrap();
 }
 
 fn legacy_v1(snapshot: &Snapshot, keep_selected: bool) -> serde_json::Value {

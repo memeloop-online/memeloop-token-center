@@ -677,6 +677,7 @@ impl Database {
         claim: &PendingProxySettlementClaim,
         receipt_id: Uuid,
         conversation: &ProxyConversationInput<'_>,
+        source: Option<(i64, &mut Option<String>)>,
     ) -> Result<(), AppError> {
         if conversation.key.tenant_id != claim.tenant_id
             || conversation.key.key_id != claim.key_id
@@ -685,8 +686,20 @@ impl Database {
             return Err(AppError::NotFound);
         }
         let mut transaction = self.begin_write_transaction().await?;
-        let observed_at: Option<i64> = sqlx::query_scalar(
-            r#"SELECT o.completed_at FROM proxy_operational_terminals o
+        // A gap can be filled, or staging promoted, after the operational ACK.
+        // Read the current binding with the same exact identity on each attempt.
+        // Pin the partition at plan time and never hold this transaction over IO.
+        let locator = match &source {
+            Some((created_at, _)) => format!(
+                "(SELECT r.request_object FROM request_records r
+                  WHERE r.id=o.request_id AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
+                    AND r.reservation_id=o.reservation_id AND r.created_at=o.request_created_at
+                    AND r.created_at={created_at})"
+            ),
+            None => "CAST(NULL AS TEXT)".into(),
+        };
+        let observation = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"SELECT o.completed_at, {locator} AS request_object FROM proxy_operational_terminals o
                JOIN pending_proxy_settlements p
                  ON p.request_id = o.request_id AND p.fence = o.fence
                 AND p.owner_token = o.owner_token AND p.contract_digest = o.contract_digest
@@ -694,7 +707,8 @@ impl Database {
                  AND o.account_id = $4 AND o.reservation_id = $5
                  AND o.owner_token = $6 AND o.fence = $7
                  AND o.contract_digest = $8 AND o.receipt_id = $9"#,
-        )
+        )))
+        .persistent(false)
         .bind(claim.request_id.to_string())
         .bind(claim.tenant_id.to_string())
         .bind(claim.key_id.to_string())
@@ -708,7 +722,13 @@ impl Database {
         .await?;
         // Runtime publication can race this background attempt. Absence is
         // retryable; it is not a conflicting financial receipt.
-        let observed_at = observed_at.ok_or(AppError::NotFound)?;
+        let observation = observation.ok_or(AppError::NotFound)?;
+        let observed_at = observation.try_get("completed_at")?;
+        // An observed original can still protect reconciliation if enqueue fails.
+        // It is never by itself an enqueue or financial ACK.
+        if let Some((_, out)) = source {
+            *out = observation.try_get("request_object")?;
+        }
         enqueue_conversation_archive_in_transaction(
             &mut transaction,
             ConversationArchiveEnqueueInput {
