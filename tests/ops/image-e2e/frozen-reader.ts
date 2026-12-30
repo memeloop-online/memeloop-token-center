@@ -3,30 +3,41 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createObjectProxy } from './object_proxy.ts';
-import { diagnosePublished, HttpFailure, object, prepareImageFixture, verifySingleDispatch, verifyStream } from './image-contract.ts';
+import { diagnosePublished, HttpFailure, object, prepareImageFixture, sha256, verifyImageReadback, verifySingleDispatch, verifyStream } from './image-contract.ts';
 import { blake3, fixtureIdentity, preciseJson } from './retirement-contract.ts';
+import { buckets } from './root-layout.ts';
+import { assertWave, waveSql } from './burst.ts';
+import { run64 } from './wave64.ts';
+import { business, history } from './standard-history.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
 assert.equal(process.env.LAB_RUNNER, 'github-hosted');
-assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/frozen-reader-rustfs-1230');
+assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/standard-1853-1230');
+assert.equal(process.env.IMAGE_ROOT_AUDIT, 'true');
+assert.equal(process.env.IMAGE_WAVE, '64');
 const binary = `${process.env.RUNNER_TEMP}/mtc`;
 const spool = mkdtempSync(`${process.env.RUNNER_TEMP}/request-spool-`);
 const url = 'http://127.0.0.1:18080';
 const endpoint = 'http://127.0.0.1:19001';
-const primary = 'image-e2e', cache = 'frozen-cache', active = 'frozen-active';
+const { legacy: primary, staging: cache, active, historical } = buckets;
+const allStores: string[] = [primary, cache, active, historical];
 const access = 'rustfs-test-fixture';
 const secret = () => randomBytes(32).toString('hex');
 const pgpass = secret(), password = secret(), pepper = secret(), token = secret();
 process.env.E2E_SERVICE_TOKEN = token;
+process.env.E2E_PG_PASSWORD = pgpass;
+process.env.E2E_S3_PASSWORD = password;
 const safeEnv = { PATH: process.env.PATH, LANG: 'C.UTF-8' };
 let phase = 'fixture';
 let service: ChildProcess | undefined;
+let delivery: ChildProcess | undefined;
+let historicalWriter = false;
 const log = (values: object) => console.log(JSON.stringify({ phase, ...values }));
 function run(cmd: string, args: string[], env = {}) {
   const result = spawnSync(cmd, args, { env: { ...safeEnv, ...env }, timeout: 120_000, maxBuffer: 2 ** 20 });
@@ -37,13 +48,14 @@ async function until(check: () => boolean | Promise<boolean>, seconds = 120) {
   const end = Date.now() + seconds * 1000;
   do {
     if (service) assert.equal(service.exitCode ?? service.signalCode, null);
+    if (delivery) assert.equal(delivery.exitCode ?? delivery.signalCode, null);
     if (await check()) return;
     await delay(500);
   } while (Date.now() < end);
   throw new Error('deadline');
 }
 function s3(bucket: string, key: string, create = false) {
-  assert([primary, cache, active].includes(bucket));
+  assert(allStores.includes(bucket));
   assert(!key.includes('..') && !key.startsWith('/'));
   if (create) assert.equal(phase, 'fixture');
   return run('curl', ['-fsS', '--max-time', '12', '--aws-sigv4', 'aws:amz:us-east-1:s3',
@@ -53,7 +65,13 @@ function s3(bucket: string, key: string, create = false) {
 async function dependencies() {
   run('docker', ['run', '-d', '--name', 'image-e2e-postgres', '-p', '127.0.0.1:5432:5432',
     '-e', 'POSTGRES_USER=token_center', '-e', 'POSTGRES_PASSWORD', '-e', 'POSTGRES_DB=token_center_test',
-    'postgres:16-alpine'], { POSTGRES_PASSWORD: pgpass });
+    'postgres:16-alpine', '-c', 'max_connections=300'], { POSTGRES_PASSWORD: pgpass });
+  run('docker', ['run', '-d', '--name', 'image-e2e-history', '-p', '127.0.0.1:8123:8123',
+    '-e', 'CLICKHOUSE_SKIP_USER_SETUP=1', 'clickhouse/clickhouse-server:25.8']);
+  await until(async () => {
+    try { return (await fetch('http://127.0.0.1:8123/ping', { signal: AbortSignal.timeout(3000) })).ok; }
+    catch { return false; }
+  });
   run('docker', ['run', '-d', '--name', 'image-e2e-rustfs', '-p', '127.0.0.1:19000:9000', '--memory', '1g',
     '-e', 'RUSTFS_ACCESS_KEY', '-e', 'RUSTFS_SECRET_KEY', '-e', 'RUSTFS_ADDRESS=:9000',
     '-e', 'RUSTFS_CONSOLE_ENABLE=false', '-e', 'RUSTFS_OBS_LOG_DIRECTORY=', '--entrypoint', '/usr/bin/rustfs',
@@ -63,7 +81,7 @@ async function dependencies() {
     try { run('docker', ['exec', 'image-e2e-postgres', 'pg_isready', '-U', 'token_center', '-d', 'token_center_test']); return true; }
     catch { return false; }
   });
-  for (const bucket of [primary, cache, active]) {
+  for (const bucket of allStores) {
     await until(() => { try { s3(bucket, '', true); return true; } catch { return false; } });
   }
 }
@@ -76,18 +94,31 @@ const attempts = { any: 0, put: 0, copy: 0, probe: 0, post: 0, delete: 0 };
 const rawActions: { key: string; method: string; conditional: boolean; status: number }[] = [];
 const successful: { bucket: string; key: string; method: string; frozen: boolean }[] = [];
 const relay = createObjectProxy();
+const standardRelay = createObjectProxy();
+async function audit(action: 'markers' | 'seed' | 'config' | 'verify') {
+  // Separate process: its signed marker GETs need the live event loop here.
+  const child = spawn(process.execPath, ['tests/ops/image-e2e/root-audit.ts', action], {
+    env: { ...safeEnv, GITHUB_ACTIONS: 'true', IMAGE_ROOT_AUDIT: 'true', E2E_S3_PASSWORD: password,
+      LAB_PID: String(service?.pid), RUNNER_TEMP: process.env.RUNNER_TEMP },
+    stdio: ['ignore', 'inherit', 'ignore'], timeout: 120000,
+  });
+  assert.deepEqual(await once(child, 'exit'), [0, null]);
+}
 const fence = createServer((req, res) => {
   const method = req.method ?? '';
   const deny = (status: number) => { req.resume(); res.writeHead(status); res.end(); };
+  if (frozen && method === 'GET' && req.url === '/__test__/roots') {
+    standardRelay.emit('request', req, res); return;
+  }
   let path: string;
   try { path = decodeURIComponent((req.url ?? '').split('?')[0]!); }
   catch { invalid++; return deny(403); }
   const [, bucket, ...parts] = path.split('/');
-  if (!bucket || ![primary, cache, active].includes(bucket) || parts.includes('..')) {
+  if (!bucket || !allStores.includes(bucket) || parts.includes('..') || req.headers.host !== '127.0.0.1:19001') {
     invalid++; return deny(403);
   }
   const key = parts.join('/');
-  if (frozen && bucket !== active && !['GET', 'HEAD'].includes(method)) {
+  if (frozen && (bucket === primary || bucket === historical) && !['GET', 'HEAD'].includes(method)) {
     attempts.any++;
     if (method === 'PUT') attempts.put++;
     if (method === 'POST') attempts.post++;
@@ -114,7 +145,7 @@ const fence = createServer((req, res) => {
       rawActions.push({ key, method, conditional: Boolean(req.headers['if-match']), status: res.statusCode });
     }
   });
-  relay.emit('request', req, res);
+  (frozen ? standardRelay : relay).emit('request', req, res);
 });
 function pushes(bucket: string, path: string, after: boolean) {
   return successful.filter(e => e.frozen === after && e.bucket === bucket && e.key.includes(path)
@@ -161,20 +192,24 @@ function observe(child: ChildProcess, events: ReturnType<typeof diagnostics>) {
   });
 }
 async function start() {
-  assert(!service);
-  const staging_rollout = frozen ? 'frozen_reader' : 'writer';
-  const defaults = frozen ? { cas_backend_identity: identity(active), staging_backend_identity: identity(active) }
+  assert(!service && !delivery);
+  const staging_rollout = frozen ? 'standard' : 'writer';
+  const defaults = frozen || historicalWriter
+    ? { cas_backend_identity: identity(frozen ? active : historical), staging_backend_identity: identity(cache) }
     : { staging_backend_identity: identity(cache) };
-  service = spawn(binary, ['serve', '--role', 'all'], { stdio: ['ignore', 'pipe', 'ignore'], env: {
+  const env = {
     ...safeEnv, MTC_LISTEN: '127.0.0.1:18080', MTC_ALLOW_OAUTH_LOOPBACK: 'true',
     MTC_DATABASE_URL: `postgres://token_center:${pgpass}@127.0.0.1:5432/token_center_test`,
     MTC_SERVICE_TOKEN: token, MTC_KEY_PEPPER: pepper, MTC_ARCHIVE_BACKEND: 's3',
     MTC_RESPONSES_REQUEST_SPOOL_PATH: spool,
-    MTC_RUN_MIGRATIONS_ON_START: frozen ? 'false' : 'true',
+    MTC_RUN_MIGRATIONS_ON_START: historicalWriter || frozen ? 'false' : 'true',
+    MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123', MTC_DEFERRED_REQUEST_EVENTS: 'terminal',
     ...backend('MTC_S3', primary), ...backend('MTC_ARCHIVE_STAGING_S3', cache),
-    ...(frozen ? backend('MTC_ARCHIVE_OBJECT_S3', active) : {}),
+    ...(frozen ? { ...backend('MTC_ARCHIVE_OBJECT_S3', active), ...backend('MTC_ARCHIVE_HISTORICAL_OBJECT_S3', historical) }
+      : historicalWriter ? backend('MTC_ARCHIVE_OBJECT_S3', historical) : {}),
     MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({ version: 1, staging_rollout, defaults, rules: [] }),
-  } });
+  };
+  service = spawn(binary, ['serve', '--role', 'all'], { stdio: ['ignore', 'pipe', 'ignore'], env });
   observe(service, drain = diagnostics());
   await until(async () => {
     try {
@@ -182,6 +217,15 @@ async function start() {
       await r.arrayBuffer(); return r.status === 200;
     } catch { return false; }
   }, 180);
+  if (frozen) await audit('config');
+  if (!historicalWriter && !frozen) {
+    const install = spawn(process.execPath, ['tests/ops/projector-delivery-reader/install.ts'], {
+      env: { ...env, E2E_BINARY: binary, E2E_PG_PASSWORD: pgpass }, stdio: 'ignore', timeout: 180000,
+    });
+    assert.deepEqual(await once(install, 'exit'), [0, null]);
+  }
+  delivery = spawn(binary, ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16'],
+    { env, stdio: 'ignore' });
   log({ staging_rollout, ready: true });
 }
 async function stop() {
@@ -200,6 +244,11 @@ async function stop() {
     report();
   }
   service = undefined;
+  assert(delivery && delivery.exitCode === null && delivery.signalCode === null);
+  const delivered = once(delivery, 'exit', { signal: AbortSignal.timeout(30000) });
+  assert(delivery.kill('SIGTERM'));
+  assert.deepEqual(await delivered, [0, null]);
+  delivery = undefined;
   await until(() => inFlight === 0, 20);
 }
 
@@ -281,14 +330,16 @@ function locations(sample: Sample, row: Record<string, any>) {
   const prefix = `tenants/${row.tenant}/semantic/v2/requests/${sample.id}/${row.pending.revision}`;
   return { root: prefix + '.json', proof: prefix + '-coverage.json' };
 }
-function publication(sample: Sample, row: Record<string, any>, fresh: boolean) {
+function publication(sample: Sample, row: Record<string, any>, kind: string) {
   const { root } = locations(sample, row);
-  const bucket = fresh ? active : primary;
-  const published = preciseJson(s3(bucket, (fresh ? overlay : '') + root).toString());
+  // Writer mode keeps the logical publication in legacy, but the second
+  // writer's content is qualified by the historical backend's identity.
+  const bucket = kind === 'new' ? active : kind === 'interrupted' ? historical : primary;
+  const published = preciseJson(s3(kind === 'new' ? active : primary, (kind === 'new' ? overlay : '') + root).toString());
   assert.deepEqual(published, row.pending);
   const ref = published.manifest;
   assert.match(ref.blake3_digest, /^[0-9a-f]{64}$/);
-  const qualified = fresh ? `stores/training/${identity(active)}/` : '';
+  const qualified = bucket === primary ? '' : `stores/training/${identity(bucket)}/`;
   const path = `tenants/${row.tenant}/cas/v1/blake3/${ref.blake3_digest.slice(0, 2)}/${ref.blake3_digest}`;
   assert.equal(ref.object_locator, qualified + path);
   const bytes = s3(bucket, path);
@@ -316,8 +367,9 @@ function publication(sample: Sample, row: Record<string, any>, fresh: boolean) {
 async function verify(sample: Sample, kind: 'old' | 'interrupted' | 'new') {
   const { fixture, id, body } = sample;
   const row = await waitAck(sample);
+  await history([sample]);
   const { proof } = locations(sample, row);
-  const manifest = publication(sample, row, kind === 'new');
+  const manifest = publication(sample, row, kind);
   const receipt = preciseJson(s3(kind === 'old' ? primary : active, (kind === 'old' ? '' : overlay) + proof).toString());
   assert.equal(receipt.format_version, 2);
   assert.deepEqual(receipt.publication, row.pending);
@@ -388,8 +440,7 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
   assert(pending || owner === null);
   assert.equal(flags.retirementPending, pending);
   log({ kind, ...flags, actions });
-  // The loopback lab never installs a formal history reader. No explicit
-  // Shadow/review proof means we cannot attribute a retained duty to Shadow.
+  // A retained source is not itself evidence of a completed retirement.
   const held = flags.shadow || flags.reviewed || flags.protected;
   if (held || flags.spooling || flags.writing) assert(pending);
   if (!pending) {
@@ -397,15 +448,18 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
     fixtureIdentity(id, sample.fixture.issued.key_id);
   }
   const { tenant, leaf, pending: publicationRef } = binding;
-  const manifest = publication(sample, binding, kind === 'new');
+  const manifest = publication(sample, binding, kind);
   const hex = BigInt(publicationRef.revision).toString(16).padStart(32, '0');
   const generation = `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
-  const roots = frozen ? [[active, overlay], [primary, '']] : [[primary, '']];
-  const stores = roots.map(([bucket, prefix]) => ({ bucket, prefix, objects: inventory(bucket!) }));
+  const roots = frozen ? [[active, overlay], [historical, overlay], [primary, '']] : [[primary, '']];
   const metadata = (key: string) => {
-    for (const { bucket, prefix, objects } of stores) {
-      const full = prefix + key;
-      if (objects.some(item => item!.includes(`<Key>${full}</Key>`))) return preciseJson(s3(bucket!, full).toString());
+    for (const [bucket, prefix] of roots) {
+      const result = run('curl', ['-sS', '--max-time', '12', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+        '--user', `${access}:${password}`, '-w', '%{http_code}',
+        `http://127.0.0.1:19000/${bucket}/${prefix}${key}`]).toString();
+      if (result.endsWith('404')) continue;
+      assert(result.endsWith('200'));
+      return preciseJson(result.slice(0, -3));
     }
     return null;
   };
@@ -435,6 +489,7 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
 
 async function handoff() {
   await dependencies();
+  await audit('markers');
   fence.listen(19001, '127.0.0.1');
   await once(fence, 'listening');
   phase = 'writer-start';
@@ -442,6 +497,12 @@ async function handoff() {
   phase = 'old-session';
   const old = await submit(true);
   const previous = await verify(old, 'old');
+  phase = 'stop-legacy';
+  await stop();
+  retirement(old, 'old', previous);
+  phase = 'start-historical';
+  historicalWriter = true;
+  await start();
   phase = 'withhold-coverage';
   interruptExcept = locations(old, previous).proof;
   const pending = await submit();
@@ -451,17 +512,19 @@ async function handoff() {
   assert.deepEqual(state(pending), obligation);
   const { proof } = locations(pending, obligation);
   assert.deepEqual([...withheld], [proof]);
-  publication(pending, obligation, false);
-  const oldObjects = inventory(primary), cacheObjects = inventory(cache);
+  publication(pending, obligation, 'interrupted');
+  const oldObjects = inventory(primary), historyObjects = inventory(historical);
   assert(oldObjects.length > 0 && !oldObjects.some(x => x!.includes(proof)));
-  assert.equal(inventory(active).length, 0);
-  retirement(old, 'old', previous);
+  assert(historyObjects.length > 0);
+  assert.equal(inventory(active).length, 1); // only the original routing marker
   log({ stopped: true, withheld: rejectedCoverage, persistedObligation: true,
-    oldCount: oldObjects.length, cacheCount: cacheObjects.length });
+    oldCount: oldObjects.length, historicalCount: historyObjects.length });
 
   frozen = true;
   interruptExcept = '';
-  phase = 'frozen-start';
+  phase = 'inventory-baseline';
+  await audit('seed');
+  phase = 'standard-start';
   await start();
   phase = 'recover-coverage';
   const recovered = await verify(pending, 'interrupted');
@@ -474,32 +537,54 @@ async function handoff() {
   const fresh = await submit(true);
   const current = await verify(fresh, 'new');
   assert.equal(new Set([old.id, pending.id, fresh.id]).size, 3);
-  phase = 'restart-frozen';
+  phase = 'standard-64';
+  const prior = [old, pending, fresh];
+  const wave = await run64(waveSql, assertWave, service!.pid!, prior);
+  const all = [...prior, ...wave];
+  assert.equal(new Set(all.map(x => x.fixture.issued.key_id)).size, 67);
+  phase = 'before-restart';
+  const baseline = await business(all, phase);
+  phase = 'restart-standard';
   await stop();
+  const restart = successful.length;
   await start();
   for (const [sample, kind, row] of [[old, 'old', previous], [pending, 'interrupted', recovered], [fresh, 'new', current]] as const) {
     phase = `restart-read-${kind}`;
     assert.deepEqual(await verify(sample, kind), row);
   }
-  phase = 'stop-frozen';
+  phase = 'restart-read-wave';
+  for (let i = 0; i < wave.length; i += 2) {
+    await Promise.all(wave.slice(i, i + 2).map(async ({ fixture, id, body }) => {
+      verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
+      await verifyImageReadback(fixture, { verifyPublished: true, waveSnapshot: true }, id, body);
+    }));
+  }
+  phase = 'after-restart';
+  assert.deepEqual(await business(all, phase), baseline);
+  phase = 'stop-standard';
   await stop();
   phase = 'audit';
-  assert.deepEqual(inventory(primary), oldObjects);
-  assert.deepEqual(inventory(cache), cacheObjects);
+  assert.deepEqual(await business(all, 'stopped'), baseline);
+  const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').trim().split('\n').map(l => JSON.parse(l).marker_sha256);
+  assert.deepEqual(observed.sort(), all.map(x => sha256(`synthetic image e2e ${x.fixture.nonce}`)).sort());
+  await audit('verify');
   const target = locations(fresh, current);
   const counts = {
     oldCacheStage: pushes(cache, `staging/proxy/${old.id}/`, false),
-    newStage: pushes(active, `staging/proxy/${fresh.id}/`, true),
+    newStage: pushes(cache, `staging/proxy/${fresh.id}/`, true),
+    cacheReady: pushes(cache, 'readiness/', true),
     newReadiness: pushes(active, `${overlay}readiness/`, true),
     newRoot: pushes(active, overlay + target.root, true),
     newCoverage: pushes(active, overlay + target.proof, true),
     resumedCoverage: pushes(active, overlay + proof, true),
-    oldRead: successful.filter(e => e.frozen && e.bucket === primary && e.method === 'GET'
+    oldRead: successful.slice(restart).filter(e => e.bucket === primary && e.method === 'GET'
       && e.key.startsWith(`tenants/${previous.tenant}/cas/v1/`)).length,
-    newRead: successful.filter(e => e.frozen && e.bucket === active && e.method === 'GET'
+    historyRead: successful.slice(restart).filter(e => e.bucket === historical && e.method === 'GET'
+      && e.key.startsWith(`tenants/${recovered.tenant}/cas/v1/`)).length,
+    newRead: successful.slice(restart).filter(e => e.bucket === active && e.method === 'GET'
       && e.key.startsWith(`tenants/${current.tenant}/cas/v1/`)).length,
   };
-  log({ ...counts, oldObjectsUnchanged: true, cacheUnchanged: true, attempts, invalid });
+  log({ ...counts, bothOldInventoriesUnchanged: true, attempts, invalid });
   assert.equal(invalid, 0);
   assert.equal(attempts.any, 0);
   assert(Object.values(counts).every(n => n > 0));
@@ -508,17 +593,17 @@ async function handoff() {
     retirement(pending, 'interrupted', recovered),
     retirement(fresh, 'new', current),
   ].filter(Boolean).length;
-  log({ frozenHandoffVerified: true, exactSessionsAfterRestart: 3, coverageAcknowledged: 3,
-    usageCharges: 3, rawRetirementOutstanding: outstanding, deletionAuthorized: false });
+  log({ standardHandoffVerified: true, exactSessionsAfterRestart: all.length, faultFixtureCoverage: prior.length,
+    historyFinal: baseline.length, usageCharges: all.length, faultFixtureRetirementOutstanding: outstanding, deletionAuthorized: false });
 }
 
 try { await handoff(); }
 catch (error) {
-  const line = error instanceof Error ? error.stack?.match(/(?:frozen-reader|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+  const line = error instanceof Error ? error.stack?.match(/(?:frozen-reader|standard-history|wave64|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
   log({ accepted: false, line, status: error instanceof HttpFailure ? error.status : undefined,
     attempts, invalid, rejectedCoverage, serviceExit: service?.exitCode,
     oldReady: pushes(primary, 'readiness/', false), oldCache: pushes(cache, 'staging/', false),
-    activeReady: pushes(active, 'readiness/', true), activeStage: pushes(active, 'staging/', true) });
+    activeReady: pushes(active, 'readiness/', true), newCache: pushes(cache, 'staging/', true) });
   process.exitCode = 1;
 } finally {
   // A failed assertion is not a source handoff. Keep the fenced S3 path
@@ -544,6 +629,12 @@ catch (error) {
         child.unref();
       }
     }
+  }
+  if (delivery && delivery.exitCode === null && delivery.signalCode === null) {
+    process.exitCode = 1;
+    const exited = once(delivery, 'exit', { signal: AbortSignal.timeout(30000) });
+    delivery.kill('SIGTERM');
+    try { await exited; } catch { delivery.kill('SIGKILL'); }
   }
   fence.close();
   fence.closeAllConnections();

@@ -3,61 +3,23 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: Exact candidate image digest
+        description: 'standard-1853: isolated four-store handoff with the pinned PR test merge'
         required: true
         type: string
 permissions:
   contents: read
+  actions: read
 jobs:
-  frozen-reader:
-    if: github.ref == 'refs/heads/experiment/frozen-reader-rustfs-1230' && inputs.image == 'memory-binary-bf432529be37a3386cabcb151da4fe16dd3b4013'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 18
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: 24.18.0
-      - name: Verify the PR test merge, parents and sealed CI binary (isolated experiment only)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          revision=bf432529be37a3386cabcb151da4fe16dd3b4013
-          base=a31d2dfd881347724ad9bc9c374482181bbd4b4a
-          head=c027a18748746afc1b3d1a4cabfe6e728b78a3a8
-          tree=ad567c76e8db0721119b26eb8646d861ab776033
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$revision" --jq '[.tree.sha,.parents[].sha]|@tsv')" = "$(printf '%s\t%s\t%s' "$tree" "$base" "$head")"
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/52715634858" --jq '[.event,.path,.head_sha,.run_attempt]|@tsv')" = "$(printf 'pull_request\t.github/workflows/ci.yml\t%s\t1' "$head")"
-          artifact="repos/$GITHUB_REPOSITORY/actions/artifacts/18226747148"
-          test "$(gh api "$artifact" --jq '[.name,.workflow_run.id,.workflow_run.head_sha,.expired]|@tsv')" = "$(printf 'memory-binary-%s\t52715634858\t%s\tfalse' "$revision" "$head")"
-          gh api "$artifact/zip" > "$RUNNER_TEMP/binary.zip"
-          echo "b161ba34dfd53f5525f433ae8b11743405b12e6243202e967f700b467289a782  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
-          unzip -q "$RUNNER_TEMP/binary.zip" memory-binary.json memeloop-token-center -d "$RUNNER_TEMP/verified-input"
-          node scripts/ci/install-memory-binary.ts "$RUNNER_TEMP/verified-input" "$revision" "$RUNNER_TEMP/mtc"
-          echo "30b59d51fadc62c887be3943088ed7b8174a7a723f54ffb841dd60bd0743d9dd  $RUNNER_TEMP/mtc" | sha256sum --strict -c -
-      - name: Start isolated dependencies
-        run: |
-          if ! command -v b3sum; then
-            sudo apt-get -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y b3sum
-          fi
-          node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
-          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:18082/healthz -o /dev/null
-      - name: Verify real writer to frozen_reader handoff on loopback PG16 and RustFS
-        env:
-          LAB_RUNNER: ${{ runner.environment }}
-        run: node tests/ops/image-e2e/frozen-reader.ts
-
-  exact-image-e2e:
-    if: github.ref != 'refs/heads/experiment/frozen-reader-rustfs-1230'
+  standard-handoff:
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/standard-1853-1230' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      INPUT_SHA: 2b3e5296532294ad5900787d42c48e6ed48f272e
+      INPUT_HEAD: 852b86abaeb55151b5d1b8dbf51c12f7cd758b97
+      INPUT_BASE: a31d2dfd881347724ad9bc9c374482181bbd4b4a
+      INPUT_TREE: c2807911c54a1f9d8500525c3f7ff0fe5afb58f4
+      INPUT_RUN: '52724098099'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -65,100 +27,65 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Install trusted BLAKE3 fixture oracle
+      - name: Verify PR 1853 test merge and exact hosted producer; download once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLAN: ${{ inputs.image }}
         run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum
-          b3sum --version
-      - name: Generate isolated credentials
+          set -euo pipefail
+          test "$PLAN" = standard-1853
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
+            .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
+            [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
+          # The nested pull_request.head.sha moves after push. Pin the run's
+          # own SHA and the signed merge parents, not today's PR tip.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" | jq -e '
+            .id==(env.INPUT_RUN|tonumber) and .head_sha==env.INPUT_HEAD
+            and .event=="pull_request" and .run_attempt==1 and .repository.id==1332761055
+            and .path==".github/workflows/ci.yml" and .head_repository.full_name==env.GITHUB_REPOSITORY
+            and .head_branch=="perf/history-capture-page-1230" and .head_repository.id==1332761055
+            and any(.pull_requests[]; .number==1853 and .base.repo.id==1332761055 and .base.ref=="master"
+              and .head.repo.id==1332761055 and .head.ref=="perf/history-capture-page-1230")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163176892665" | jq -e '
+            .id==163176892665 and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1 and .head_sha==env.INPUT_HEAD
+            and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
+            and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
+            and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
+            and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts?name=memory-binary-$INPUT_SHA" | jq -e '
+            .total_count==1 and (.artifacts|length)==1 and (.artifacts[0] |
+              .expired==false and .name==("memory-binary-"+env.INPUT_SHA)
+              and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
+              and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
+              and .id==18229238727 and .size_in_bytes==115503983
+              and .digest=="sha256:6409becfe4967ab513d3128d5c3d742bb67850becc49c32855479db68b6ae893")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18229238727/zip" > "$RUNNER_TEMP/binary.zip"
+          echo "6409becfe4967ab513d3128d5c3d742bb67850becc49c32855479db68b6ae893  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
+      - name: Validate sealed manifests before invoking any binary
         run: |
-          service_token=$(openssl rand -hex 32)
-          pepper=$(openssl rand -hex 32)
-          pgpass=$(openssl rand -hex 20)
-          s3pass=$(openssl rand -hex 20)
-          echo "::add-mask::$service_token"
-          echo "::add-mask::$pepper"
-          echo "::add-mask::$pgpass"
-          echo "::add-mask::$s3pass"
-          echo "E2E_SERVICE_TOKEN=$service_token" >> "$GITHUB_ENV"
-          echo "E2E_KEY_PEPPER=$pepper" >> "$GITHUB_ENV"
-          echo "E2E_PG_PASSWORD=$pgpass" >> "$GITHUB_ENV"
-          echo "E2E_S3_PASSWORD=$s3pass" >> "$GITHUB_ENV"
-      - name: Start isolated PostgreSQL
+          set -euo pipefail
+          dir="$RUNNER_TEMP/release-service-input"
+          unzip -q "$RUNNER_TEMP/binary.zip" -d "$dir"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
+          node scripts/ci/install-memory-binary.ts "$dir" "$INPUT_SHA" "$RUNNER_TEMP/mtc"
+          sha256sum "$RUNNER_TEMP/mtc"
+      - name: Start only the synthetic loopback upstream
+        env:
+          IMAGE_WAVE: '64'
         run: |
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine
-          for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
-          exit 1
-      - name: Start isolated synthetic mock
-        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y b3sum postgresql-client
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
-          for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
-          exit 1
-      - name: Start isolated object store
-        run: |
-          export RUSTFS_ACCESS_KEY=rustfs-test-fixture RUSTFS_SECRET_KEY="$E2E_S3_PASSWORD"
-          docker run -d --name image-e2e-rustfs -p 127.0.0.1:19000:9000 --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false --env RUSTFS_OBS_LOG_DIRECTORY= --entrypoint /usr/bin/rustfs rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
-          for n in $(seq 1 60); do curl -fsS --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" -X PUT http://127.0.0.1:19000/image-e2e && exit 0; sleep 2; done
-          exit 1
-      - name: Start loopback fault proxy
-        run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
-      - name: Migrate using the currently deployed image
-        run: |
-          docker run --rm --network host \
-            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
-            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_ALLOW_HTTP=true \
-            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            ghcr.io/memeloop-online/memeloop-token-center@sha256:18db7198ca41a501ca9165881b04bfe97218a144ef607d0c8dba8c4b0530be5d migrate
-          test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc 'SELECT max(version) FROM schema_migrations')" = 163
-      - name: Start exact candidate
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:18082/healthz -o /dev/null
+      - name: Prove Standard placement, failure recovery, history and same-ID reads after restart
         env:
-          IMAGE: ${{ inputs.image }}
+          LAB_RUNNER: ${{ runner.environment }}
+          IMAGE_ROOT_AUDIT: 'true'
+          IMAGE_WAVE: '64'
         run: |
-          [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
-          docker run -d --name image-e2e-service --network host \
-            -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
-            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
-            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
-            -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
-            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            "$IMAGE"
-          for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
-          docker logs --tail 40 image-e2e-service
-          exit 1
-      - name: Verify in-place migration and replay
-        run: |
-          test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc 'SELECT max(version) FROM schema_migrations')" = 165
-          test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc 'SELECT count(*) FROM schema_migrations WHERE version IN (164,165)')" = 2
-          docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc "SELECT 1 FROM information_schema.columns WHERE table_name='request_records' AND column_name='started_event_pending'" | grep -x 1
-      - name: Verify deployed image remains ready after schema upgrade
-        run: |
-          docker run -d --name image-e2e-rollback --network host \
-            -e MTC_LISTEN=127.0.0.1:18084 -e MTC_RUN_MIGRATIONS_ON_START=false \
-            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
-            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_ALLOW_HTTP=true \
-            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            ghcr.io/memeloop-online/memeloop-token-center@sha256:18db7198ca41a501ca9165881b04bfe97218a144ef607d0c8dba8c4b0530be5d
-          for n in $(seq 1 60); do if curl -fsS http://127.0.0.1:18084/readyz; then docker rm -f image-e2e-rollback; exit 0; fi; sleep 2; done
-          docker logs --tail 20 image-e2e-rollback
-          exit 1
-      - name: Verify stream, request, usage, session and both archives
-        run: |
-          set -o pipefail
-          node tests/ops/image-e2e/verify.ts | tee "$RUNNER_TEMP/image-upgrade-request.jsonl"
-          rid=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["request_id"])' "$RUNNER_TEMP/image-upgrade-request.jsonl")
-          [[ "$rid" =~ ^[0-9a-f-]{36}$ ]]
-          test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc "SELECT count(*) FROM request_records WHERE id='$rid' AND started_event_pending IN (0,1)")" = 1
-      - name: Verify slow object publication preserves complete stream
-        env:
-          E2E_FAULT_MODE: slow
-        run: node tests/ops/image-e2e/verify.ts
-      - name: Verify unavailable object publication preserves complete stream
-        env:
-          E2E_FAULT_MODE: fail
-        run: node tests/ops/image-e2e/verify.ts
-      - name: Safe diagnostics
-        if: failure()
-        run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'
+          set -euo pipefail
+          node tests/ops/image-e2e/frozen-reader.ts | tee "$RUNNER_TEMP/standard.jsonl"
+          jq -se '([.[] | select(.standardHandoffVerified==true)]|length)==1 and last.standardHandoffVerified==true' "$RUNNER_TEMP/standard.jsonl"

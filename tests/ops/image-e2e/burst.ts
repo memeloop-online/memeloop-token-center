@@ -1,84 +1,21 @@
 /** Explicit manual image exercise. Use the same synthetic identity and readback contract as single requests. */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { evidence, runImageContract, verifySafely } from './image-contract.ts';
+import { evidence } from './image-contract.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.E2E_REQUIRE_RETIRED, undefined);
 assert.equal(process.env.E2E_FAULT_MODE, undefined);
-const size = process.env.IMAGE_WAVE || '16';
-assert(['16', '64'].includes(size));
-if (size === '64') {
-  const { run64 } = await import('./wave64.ts');
-  await verifySafely(() => run64(waveSql, assertWave));
-} else {
-  await run16();
-}
+assert.equal(process.env.LAB_RUNNER, 'github-hosted');
+assert.equal(process.env.IMAGE_WAVE, '64');
 
-async function run16() {
-const concurrency = 16;
-const barrier = Promise.withResolvers<void>();
-let ready = 0;
-let start = 0;
-const streams = new Map<string, number>();
-const elapsed = () => Math.round(performance.now() - start);
-
-const results = await Promise.allSettled(Array.from({ length: concurrency }, async () => {
-  try {
-    const { requestId, keyId } = await runImageContract({
-      verifyPublished: true,
-      beforeStream: async () => {
-        if (++ready === concurrency) {
-          start = performance.now();
-          barrier.resolve();
-        }
-        await barrier.promise;
-        assert(start > 0, 'burst cancelled before all identities were ready');
-      },
-      captured: id => {
-        assert(!streams.has(id), 'duplicate stream identity');
-        streams.set(id, elapsed());
-      },
-    });
-    return { requestId, keyId, verifiedMs: elapsed() };
-  } catch (error) {
-    // Do not emit a partial wave or leave peers parked if any fixture cannot be provisioned.
-    if (!start) barrier.resolve();
-    throw error;
-  }
-}));
-
-const complete = results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []);
-function latency(times: number[]) {
-  times.sort((a, b) => a - b);
-  return { p95: times[Math.ceil(times.length * 0.95) - 1] ?? null, max: times.at(-1) ?? null };
-}
-evidence({ phase: 'burst', concurrency, ready, streams: streams.size, verified: complete.length,
-  stream_ms: latency([...streams.values()]), verified_ms: latency(complete.map(row => row.verifiedMs)) });
-
-// Inspect the exact wave, including streams whose later readback failed. No request replay.
-if (streams.size) {
-  const ids = [...streams.keys()];
-  const sql = waveSql(ids);
-  const read = spawnSync('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
-    '-U', 'token_center', '-d', 'token_center_test', '-c', sql], { encoding: 'utf8', timeout: 15_000 });
-  assert.equal(read.status, 0, read.stderr.slice(0, 240));
-  const rows = read.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  assertWave(ids, complete, rows);
-}
-const failure = results.find(r => r.status === 'rejected');
-if (failure) throw failure.reason;
-assert.equal(streams.size, concurrency);
-assert.equal(new Set(complete.map(r => r.keyId)).size, concurrency);
-}
-
-function waveSql(ids: string[]) {
+export function waveSql(ids: string[]) {
   assert(ids.length > 0 && ids.length <= 64);
   for (const id of ids) assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
   return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
-      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'settled_at',u.settled_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
+      'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,
+      'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL,
       'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
       'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
       'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',
@@ -118,15 +55,11 @@ function waveSql(ids: string[]) {
     WHERE r.id IN ('${ids.join("','")}'); ROLLBACK;`;
 }
 
-function assertWave(ids: string[], complete: { requestId: string; keyId: string }[], rows: Record<string, any>[], phase = 'burst_readback') {
+export function assertWave(ids: string[], complete: { requestId: string; keyId: string }[], rows: Record<string, any>[], phase = 'burst_readback') {
   for (const row of rows) {
-    if (size === '16') evidence({ phase, ...row });
-    else {
-      const { stats, finished, body, usage, history_ack, protected: protectedCount, event_pending, leases_clear } = row;
-      evidence({ phase, lane: ids.indexOf(row.request_id), stats, finished, body, charged_once: usage === true, history_ack,
-        pending_cleanup: row.pending_cleanup,
-        protected: protectedCount, event_pending, leases_clear });
-    }
+    const { stats, finished, body, usage, history_ack, protected: protectedCount, event_pending, leases_clear } = row;
+    evidence({ phase, lane: ids.indexOf(row.request_id), stats, finished, body, billed_once: usage, history_ack,
+      protected: protectedCount, pending_cleanup: row.pending_cleanup, event_pending, leases_clear });
   }
   assert.equal(rows.length, ids.length);
   assert.deepEqual(new Set(rows.map(r => r.request_id)), new Set(ids));

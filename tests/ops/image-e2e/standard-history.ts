@@ -1,0 +1,89 @@
+// Reuse the original settlement proof and the two-source FINAL comparison.
+// Only the 67 in-memory synthetic identities can enter this observer.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { assertWave, waveSql } from './burst.ts';
+
+type Scope = { id: string; fixture: { issued: Record<string, any> } };
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+async function pg(sql: string) {
+  const { stdout } = await promisify(execFile)('psql', ['-h', '127.0.0.1', '-U', 'token_center',
+    '-d', 'token_center_test', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-c', sql], {
+    encoding: 'utf8', timeout: 12000, env: { PATH: process.env.PATH, PGPASSWORD: process.env.E2E_PG_PASSWORD,
+      PGOPTIONS: '-c default_transaction_read_only=on -c statement_timeout=5000' },
+  });
+  return stdout.trim().split('\n').filter(Boolean).map(s => JSON.parse(s));
+}
+
+export async function history(scope: Scope[]) {
+  const ids = scope.map(x => x.id);
+  assert(ids.length > 0 && ids.length <= 67 && ids.every(id => uuid.test(id)));
+  assert(scope.every(x => uuid.test(x.fixture.issued.key_id)));
+  assert.equal(new Set(ids).size, ids.length);
+  const keys = new Map(scope.map(x => [x.id, x.fixture.issued.key_id]));
+  const query = `WITH verified AS (
+    SELECT r.id,r.tenant_id,r.key_id,r.created_at,r.reservation_id FROM request_records r
+    JOIN request_record_locators l ON l.id=r.id AND l.created_at=r.created_at AND l.key_id=r.key_id AND l.tenant_id=r.tenant_id
+    JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.request_created_at=r.created_at
+      AND o.tenant_id=r.tenant_id AND o.key_id=r.key_id AND o.reservation_id=r.reservation_id
+    WHERE r.id IN ('${ids.join("','")}') AND r.status_code=200 AND r.completed_at IS NOT NULL
+      AND o.finished_event_pending=0 AND l.finished_event_envelope_json IS NULL AND l.archive_event_envelope_json IS NULL
+  ), expected AS (
+    SELECT 'native' AS source,id AS original,id,tenant_id,key_id,created_at,reservation_id FROM verified
+    UNION ALL SELECT 'event',v.id,e.event_id,e.tenant_id,e.key_id,e.event_at,v.reservation_id FROM request_events e
+      JOIN verified v ON e.tenant_id=v.tenant_id AND e.key_id=v.key_id AND e.request_id=v.id WHERE e.event_kind='finished'
+  ) SELECT json_build_object('original',e.original,'reservation',e.reservation_id,'id',e.id,'source',e.source,
+    'tenant',e.tenant_id,'key',e.key_id,'ts',e.created_at::text,'rev',h.head_revision::text,'hash',h.acknowledged_hash)
+    FROM expected e LEFT JOIN request_history_identities h ON h.source=e.source AND h.request_id=e.id
+      AND h.tenant_id=e.tenant_id AND h.key_id=e.key_id AND h.created_at=e.created_at
+      AND h.head_revision>0 AND h.head_revision=h.acknowledged_revision
+    WHERE (SELECT mode FROM request_history_state WHERE id=1)='clickhouse' ORDER BY e.source,e.id`;
+  const deadline = Date.now() + 120_000;
+  do {
+    const rows = await pg(query);
+    const seen = new Set<string>();
+    for (const row of rows) {
+      assert(keys.has(row.original) && keys.get(row.original) === row.key);
+      const label = row.source + ':' + row.original;
+      assert(!seen.has(label) && uuid.test(row.id) && uuid.test(row.reservation));
+      assert(row.source === 'event' || (row.source === 'native' && row.id === row.original));
+      seen.add(label);
+    }
+    if (rows.length !== ids.length * 2 || rows.some(r => !r.hash)) { await delay(1000); continue; }
+    assert(rows.every(r => /^[a-f0-9]{64}$/.test(r.hash) && /^[1-9]\d*$/.test(r.rev)));
+    assert.equal(new Set(rows.map(r => r.reservation)).size, ids.length);
+    assert.equal(new Set(rows.map(r => r.id)).size, rows.length);
+    const response = await fetch('http://127.0.0.1:8123/', { method: 'POST', redirect: 'error',
+      signal: AbortSignal.timeout(10000), body: `SELECT toString(request_id) AS id,source,toString(tenant_id) AS tenant,
+        toString(key_id) AS key,toString(created_at) AS ts,toString(revision) AS rev,snapshot_hash AS hash
+        FROM request_history_v1 FINAL WHERE deleted=0 AND source IN ('native','event')
+        AND request_id IN ('${rows.map(r => r.id).join("','")}') ORDER BY source,id FORMAT JSONEachRow` });
+    assert.equal(response.status, 200);
+    const actual = (await response.text()).trim().split('\n').map(s => JSON.parse(s));
+    assert.deepEqual(actual, rows.map(({ original, reservation, ...record }) => record));
+    return rows;
+  } while (Date.now() < deadline);
+  throw new Error('history ACK deadline');
+}
+
+export async function business(scope: Scope[], phase: string) {
+  assert.equal(scope.length, 67);
+  const rows = await history(scope);
+  for (const group of [scope.slice(0, 3), scope.slice(3)]) {
+    const ids = group.map(x => x.id);
+    const facts = await pg(waveSql(ids));
+    assertWave(ids, group.map(x => ({ requestId: x.id, keyId: x.fixture.issued.key_id })), facts,
+      phase + (ids.length === 64 ? '-wave' : '-handoff'));
+    assert(facts.every(r => r.reservation_id === rows.find(h => h.original === r.request_id)?.reservation));
+    if (ids.length === 64) assert(facts.every(r => r.leases_clear && r.protected === 0 && r.pending_cleanup === 0));
+  }
+  const [totals] = await pg(`SELECT json_build_object(
+    'requests',(SELECT count(*) FROM request_records),
+    'finished',(SELECT count(*) FROM request_events WHERE event_kind='finished'),
+    'charges',(SELECT count(*) FROM ledger_entries WHERE kind='usage'))`);
+  assert.deepEqual(totals, { requests: 67, finished: 67, charges: 67 });
+  console.log(JSON.stringify({ phase, ...totals, historyFinal: rows.length }));
+  return rows;
+}
