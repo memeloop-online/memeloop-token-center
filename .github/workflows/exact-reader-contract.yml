@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - pg-http1-cancel
           - arc-helm168
           - arc-duration-compat
           - request-events-997
@@ -39,6 +40,58 @@ on:
 permissions:
   contents: read
 jobs:
+  pg-http1-cancel:
+    if: >-
+      github.repository == 'memeloop-online/memeloop-token-center' &&
+      github.ref == 'refs/heads/experiment/http1-cancel-pg-1230' &&
+      github.run_attempt == '1' && inputs.contract == 'pg-http1-cancel' &&
+      inputs.source_revision == '6aa19a66e1ac25dbfa7f7b824bd431dfb1a3f9ad'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+          POSTGRES_DB: token_center_test
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd "pg_isready -U token_center -d token_center_test" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_revision }}
+          persist-credentials: false
+      - run: |
+          test '${{ runner.environment }}' = github-hosted
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = ebdc165789b3598f9acfcce6889ab40c1effdcec
+        env:
+          SOURCE_SHA: ${{ inputs.source_revision }}
+      - uses: ./.github/actions/checkout-plugin-examples
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - name: Require both exact HTTP/1 PostgreSQL and TCP cases
+        env:
+          MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/token_center_test
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          : "${MTC_TEST_POSTGRES_URL:?missing isolated PostgreSQL fixture}"
+          docker exec "$PG_SERVICE" psql -XAt -v ON_ERROR_STOP=1 -U token_center -d token_center_test \
+            -c "SELECT current_setting('server_version_num')::int / 10000 = 16 AND current_setting('track_activities') = 'on' AND (rolcreatedb OR rolsuper) FROM pg_roles WHERE rolname=current_user" | grep -Fx t
+          pg=db::request_pool::http1_cancel_tests::postgres_http1_browser_leave_closes_both_blocked_list_backends
+          tcp=server::tests::http1_browser_leave_drops_list_read_but_preserves_upload_response
+          log="$RUNNER_TEMP/http1-cancel.log"
+          cargo test --locked --all-features --lib -- --exact "$pg" "$tcp" --test-threads=1 --format=pretty --color=never 2>&1 | tee "$log"
+          grep -Fx "test $pg ... ok" "$log"
+          grep -Fx "test $tcp ... ok" "$log"
+          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured;' "$log"
   arc-duration-compat:
     if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && inputs.contract == 'arc-duration-compat' && inputs.source_revision == '001fd63a90979e737fa86973fb9fcd6017b46f24'
     runs-on: k3s-staging-runner
