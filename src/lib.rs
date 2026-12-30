@@ -290,6 +290,9 @@ impl AppState {
         let mut responses_request_spool = gateway_body::request_spool::RequestSpoolAdmission::new(
             config.responses_request_spool_path.clone().into(),
         );
+        let archive = ArchiveStore::from_config(&config)
+            .await
+            .map_err(|_| InitializationError::Archive)?;
         if config.run_migrations_on_start {
             let migration_db = Database::connect_for_migration(
                 &config.database_url,
@@ -375,9 +378,6 @@ impl AppState {
         {
             tracing::error!(%error, "converting sealed gateway state failed; serving existing rows");
         }
-        let archive = ArchiveStore::from_config(&config)
-            .await
-            .map_err(|_| InitializationError::Archive)?;
         let db = db.with_archive(archive.clone());
         responses_request_spool = responses_request_spool
             .with_archive(archive.clone())
