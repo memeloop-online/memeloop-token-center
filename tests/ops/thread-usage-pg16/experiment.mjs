@@ -52,8 +52,7 @@ const origins = read('src/conversation.rs').match(/const THREAD_ID_SOURCES:[^=]+
 const sources = [...origins.matchAll(/"([a-z:._-]+)"/g)].map(m => `'${m[1]}'`);
 assert.equal(sources.length, 4);
 assert.match(binder, /first_thread = if usage_only \{ 7 \}/);
-const expand = text => text.replaceAll('__identity_source__', () => expression)
-  .replaceAll('__trusted__', () => sources.join(','));
+const expand = text => text.replaceAll('__identity_source__', () => expression);
 const fragment = name => read(`src/db/session_tasks/${name}.sql`);
 const baseline = expand(fragment('thread_usage_scoped')
   .replace('__eligible_request__', () => fragment('eligible_request'))
@@ -61,23 +60,19 @@ const baseline = expand(fragment('thread_usage_scoped')
   .replace('__usage_totals__', () => fragment('usage_totals'))
   .replaceAll('__threads__', () => '$7'));
 assert.doesNotMatch(baseline, /__[a-z_]+__/);
-// A generic plan cannot assume $3..$6 imply the partial predicate. Substitute
-// only the closed source policy, never caller-controlled tenant/key/thread IDs.
-const confirmed = baseline.replace('IN ($3,$4,$5,$6)', () => `IN (${sources.join(',')})`)
-  .replaceAll('$7', () => '$3');
-assert.doesNotMatch(confirmed, /\$[4-7]/);
-// Equivalent for missing or matched rows: only TRUE withholds the fact.
-// Expose both predicates in WHERE so the partial index is legal for PG.
-const scoped = confirmed
-  .replace('SELECT t.projected_at IS NULL AND t.statistics_outcome IS NULL', 'SELECT TRUE')
-  .replace('AND t.key_id = $2)', () => 'AND t.key_id = $2 AND t.projected_at IS NULL AND t.statistics_outcome IS NULL)');
-assert.match(scoped, /SELECT TRUE\s+FROM terminal_projection_outbox/);
-assert.match(scoped, /AND t\.projected_at IS NULL AND t\.statistics_outcome IS NULL\)/);
-// Parse the names and the complete (possibly multiline) DDL before loading the fixture.
-const indexes = [...expand(lab('indexes.sql')).matchAll(/^CREATE INDEX (thread_[a-z_]+)\s+ON\b[^;]+;/gm)];
-assert.deepEqual(indexes.map(([, name]) => name), [
-  'thread_confirmed_observation_idx', 'thread_pending_settlement_idx', 'thread_pending_fact_idx',
-]);
+// Same seven binds, no additional indexes. B keeps the uncorrelated set
+// predicate out of semi-join pull-up. C probes the exact cluster keys per hit.
+const membership = 'i.cluster_id IN (SELECT cluster_id FROM authorized)';
+assert.ok(baseline.includes(membership));
+const setCheck = baseline.replace(membership, `(${membership}) IS TRUE`);
+const authStart = baseline.indexOf('), candidates AS MATERIALIZED');
+const authEnd = baseline.indexOf('), eligible AS MATERIALIZED');
+const guardStart = baseline.indexOf('(SELECT c.tenant_id', authStart);
+assert.ok(authStart > 0 && authStart < guardStart && guardStart < authEnd);
+const perHit = (baseline.slice(0, authStart) + baseline.slice(authEnd))
+  .replace(membership, () => baseline.slice(guardStart, authEnd).trim().replaceAll('d.cluster_id', 'i.cluster_id'))
+  .replace('(SELECT COUNT(*) FROM authorized)', 'COUNT(DISTINCT e.cluster_id)');
+assert.doesNotMatch(perHit, /authorized|candidates AS MATERIALIZED/);
 
 // As in the earlier PG16 lab, extract the participating tables only. Build
 // secondary indexes after the synthetic load to avoid incremental index churn.
@@ -191,11 +186,19 @@ async function coldStart() {
   throw new Error('Isolated PostgreSQL service did not return');
 }
 const flatten = node => [node, ...(node.Plans ?? []).flatMap(flatten)];
+function shape(label, root) {
+  console.log('SHAPE', label, JSON.stringify(flatten(root).map(n => ({
+    node: n['Node Type'], join: n['Join Type'], name: n['Subplan Name'] ?? n['CTE Name'] ?? n['Relation Name'],
+    alias: n.Alias, est: n['Plan Rows'], rows: n['Actual Rows'], loops: n['Actual Loops'],
+    match: n['Join Filter'] ?? n['Hash Cond'] ?? (n['CTE Name'] && n.Filter),
+    removed: n['Rows Removed by Join Filter'],
+  }))));
+}
 const attempts = [];
 const arms = [
-  ['A', baseline, []],
-  ['B', confirmed, indexes.slice(0, 1)],
-  ['C', scoped, indexes.slice(1)],
+  ['A', baseline],
+  ['B', setCheck],
+  ['C', perHit],
 ];
 
 // Retain an over-budget measurement and continue to the next arm. Never
@@ -225,6 +228,7 @@ function measure(label, raw) {
   const [report] = JSON.parse(raw);
   const root = report.Plan;
   assert.equal(root['Actual Rows'], 1);
+  shape(label, root);
   const nodes = flatten(root);
   const scans = nodes.filter(n => n['Relation Name'] || n['Index Name']).map(n => ({
     table: n['Relation Name'], index: n['Index Name'], kind: n['Node Type'],
@@ -245,13 +249,8 @@ function measure(label, raw) {
 }
 
 const missingChecks = [];
-for (const [arm, query, additions] of arms) {
-  for (const [ddl, name] of additions) {
-    const start = Date.now();
-    const bytes = sql(`${ddl}\nSELECT pg_relation_size('${name}'::regclass);`);
-    summary(`\n${arm}: \`${name}\` ${bytes} bytes, ${Date.now() - start} ms (offline build).`);
-  }
-  const literals = arm === 'A' ? sources : [];
+for (const [arm, query] of arms) {
+  const literals = sources;
   const execute = (tenant, key, id) => {
     const args = [`:'${tenant}'`, `:'${key}'`, ...literals, `:'${id}'`];
     return `EXECUTE usage_lab(${args.join(',')});`;
@@ -265,6 +264,12 @@ for (const [arm, query, additions] of arms) {
     const { results, counters } = batch(prepare, [explain, target, explain, target]);
     const [custom, generic] = counters;
     assert.ok(mode === 'custom' ? custom > 0 && generic === 0 : generic > 0 && custom === 0);
+    // Preserve the planned shape even if EXPLAIN ANALYZE could not finish.
+    const [estimate] = JSON.parse(sql(`${prepare}
+SET default_transaction_read_only=on;
+SET statement_timeout='4500ms';
+EXPLAIN (FORMAT JSON) ${target}`));
+    shape(`${arm}/${mode}/planned`, estimate.Plan);
     for (const [i, cache] of ['first', 'repeat'].entries()) {
       const label = `${arm}/${mode}/${cache}`;
       const plan = results[i * 2];
@@ -287,7 +292,7 @@ for (const [arm, query, additions] of arms) {
 }
 assert.equal(attempts.length, 12);
 summary(`
-A: unmodified query; B: source cover; C: B plus scoped settlement and projection indexes.
+A: unmodified query; B: uncorrelated membership test; C: exact point checks per hit. No added indexes.
 First after PostgreSQL restart (OS cache retained); repeat after full readback.
 31,073 observations / 14,004 clusters / ${n} eligible / 1 failed unknown.
 SQL only, 4500ms per statement. Exact readback is checked independently.
