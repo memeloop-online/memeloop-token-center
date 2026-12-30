@@ -34,6 +34,8 @@ threads-required = 4
 # budgets even with a saturated archive queue or concurrent file writes.
 # Keep the 3s unknown-receipt and 5s original-writer recovery checks clear
 # of unrelated fixture I/O, without serializing the writers inside each case.
+# The truncated 402 keeps its owner through the operational and unknown
+# writes. Keep the adjacent 11- and 12-database matrices out of its 3s window.
 # Interrupted resize also drains a real journal after the PostgreSQL commit.
 # Keep these before the broader memory_admission and SQLite overrides (first match).
 [[profile.default.overrides]]
@@ -60,6 +62,7 @@ or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
 or test(=api::proxy::tests::supplier_quota::stream::two_candidates_deliver_first_event_before_release_and_keep_the_selected_stream)
+or test(=api::proxy::tests::upstream_error_details::compatible_http_rejection_keeps_status_when_the_supplier_body_is_truncated)
 or test(=api::proxy::tests::pending_delivery::runtime_ack_survives_unknown_annotation_failure_before_journal_publication)
 or test(=api::proxy::tests::pending_delivery::second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack)
 or test(=api::proxy::tests::pending_delivery::streaming_delivery_queues_operational_observation_without_waiting_for_its_writer)
