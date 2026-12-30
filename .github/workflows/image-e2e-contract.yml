@@ -2,23 +2,29 @@ name: image-e2e-contract
 on:
   workflow_dispatch:
 concurrency:
-  group: maintenance-events-177-707-1230
+  group: control-reader-177-1230
   cancel-in-progress: false
 permissions:
   contents: read
   actions: read
 jobs:
   exact-image-e2e:
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/control-reader-177-1230' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     env:
       IMAGE_EVENTS_ONLY: 'true'
       IMAGE_WAVE: events-only
-      INPUT_SHA: 707db68648669c1745052c5ebebb53c1fe5199a4
-      INPUT_RUN: '52747182434'
+      INPUT_HEAD: bf39e51710a1dd64db6c4fc1e06d7bd4f8bf0a18
+      INPUT_BASE: be86f870b0d7ad1b665aab12798b81c7bf50045a
+      INPUT_TREE: dd9d8e9145d21fe0aaafb645af0bde6df9089fa1
+      INPUT_SHA: e59ad894bcb942b553f6ad1a467d62cde3d9f6bb
+      INPUT_RUN: '52777309380'
+      VERIFY_JOB: '163357002246'
+      RELEASE_ID: '18253460952'
+      RELEASE_DIGEST: sha256:266bcc921a5ba0aa222d19f054c74d222afdb3188241756967a3302bfb80f2b0
       SOURCE: ghcr.io/memeloop-online/memeloop-token-center
       OLD_DIGEST: sha256:b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d
-      INDEX_DIGEST: sha256:76b7c4ac17d8c8a3fec6a5cb8f37937724550946ca9a6936bc87b54cf883aced
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,47 +32,56 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Check the producer and verified release manifest
+      - name: Check the same-repository test merge and exact hosted producer (not a release)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == memeloop-online/memeloop-token-center ]]
-          [[ "$GITHUB_REF" == refs/heads/experiment/maintenance-events-177-707-1230 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$INPUT_SHA" =~ ^[a-f0-9]{40}$ && "$INPUT_RUN" =~ ^[1-9][0-9]*$ ]]
+          [[ "$VERIFY_JOB" =~ ^[1-9][0-9]*$ && "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$RELEASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/pulls/1859" |
+            jq -e '.state=="open" and .merged==false and .merge_commit_sha==env.INPUT_SHA
+              and .head.repo.id==1332761055 and .head.sha==env.INPUT_HEAD and .head.ref=="fix/control-reader-schema-contract-1230"
+              and .base.repo.id==1332761055 and .base.ref=="master" and .base.sha==env.INPUT_BASE'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" |
+            jq -e '.verification.verified and .tree.sha==env.INPUT_TREE and [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_HEAD" | jq -e '.tree.sha==env.INPUT_TREE'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "push" and .run_attempt == 1
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .event == "pull_request" and .run_attempt == 1
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_branch == "master" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163273731187" |
-            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .run_attempt == 1
-              and .name == "verify-ghcr-release" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18241930880" |
-            jq -e '.workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
-              and .name == ("ghcr-release-" + env.INPUT_SHA) and .expired == false
-              and .digest == "sha256:1aa60a616ee002976f20ec9b7e783270d93b203d4a8d66b088385f425d162b6f"'
+              and .head_branch == "fix/control-reader-schema-contract-1230"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$VERIFY_JOB" |
+            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .run_attempt == 1
+              and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
+              and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
+              and any(.steps[]; .name=="Seal the binary identity for same-run acceptance" and .conclusion=="success")
+              and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
+              and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ID" |
+            jq -e '.workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_HEAD
+              and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
+              and .name == ("memory-binary-" + env.INPUT_SHA) and .expired == false and .size_in_bytes==115525126
+              and .digest == env.RELEASE_DIGEST'
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          artifact-ids: '18241930880'
+          artifact-ids: ${{ env.RELEASE_ID }}
           merge-multiple: true
           digest-mismatch: error
           run-id: ${{ env.INPUT_RUN }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/verified-release
-      - name: Resolve the unique linux amd64 child of the signed service index
-        working-directory: ${{ runner.temp }}/verified-release
+      - name: Verify the sealed binary and full service manifests without another build
         run: |
           set -euo pipefail
-          echo '5001cd4132cec87fcb7b5622ce2ede08e9ddb5303f974d38249f12fadfbe3c20  release-manifest.json' | sha256sum -c -
-          jq -e '[.[] | select(.image == env.SOURCE and .revision == env.INPUT_SHA
-            and .tag == ("sha-" + env.INPUT_SHA)) | .digest] == [env.INDEX_DIGEST]' release-manifest.json
-          docker buildx imagetools inspect "$SOURCE@$INDEX_DIGEST" --raw > service-index.json
-          echo "${INDEX_DIGEST#sha256:}  service-index.json" | sha256sum -c -
-          AMD_DIGEST=$(jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")]
-            | select(length == 1) | .[0].digest | select(test("^sha256:[a-f0-9]{64}$"))' service-index.json)
-          docker pull --platform linux/amd64 "$SOURCE@$AMD_DIGEST"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$SOURCE@$AMD_DIGEST")" = "$INPUT_SHA"
-          echo "AMD_DIGEST=$AMD_DIGEST" >> "$GITHUB_ENV"
-          echo "signed amd64 child $AMD_DIGEST"
+          dir="$RUNNER_TEMP/verified-release"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
+          node scripts/ci/install-memory-binary.ts "$dir" "$INPUT_SHA" "$RUNNER_TEMP/mtc"
+          sha256sum "$RUNNER_TEMP/mtc"
       - name: Pin the original schema 177 migrator and fixture writer
         run: |
           docker pull --platform linux/amd64 "$SOURCE@$OLD_DIGEST"
@@ -97,7 +112,7 @@ jobs:
           set -euo pipefail
           export POSTGRES_PASSWORD=$(openssl rand -hex 32)
           echo "::add-mask::$POSTGRES_PASSWORD"
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=token_center_test postgres:16-alpine
+          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD -e POSTGRES_DB=token_center_test postgres:17-alpine
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -h 127.0.0.1 -U postgres -d token_center_test && break; sleep 1; done
           docker exec -i image-e2e-postgres psql -Xq -U postgres -d token_center_test -v ON_ERROR_STOP=1 <<SQL
           CREATE ROLE token_center LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$E2E_PG_PASSWORD';
@@ -118,7 +133,7 @@ jobs:
           status=$(curl "${s3[@]}" --retry 30 --retry-all-errors --retry-delay 2 --retry-max-time 75 \
             --write-out '%{http_code}' http://127.0.0.1:19000/)
           [[ "$status" == 200 ]]
-          for bucket in image-e2e image-e2e-active image-e2e-old; do
+          for bucket in image-e2e image-e2e-active image-e2e-old image-e2e-stage; do
             curl "${s3[@]}" -X PUT "http://127.0.0.1:19000/$bucket"
           done
       - name: Start loopback fault proxy
@@ -137,6 +152,7 @@ jobs:
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test
             -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN"
             -e MTC_ARCHIVE_BACKEND=s3 -e MTC_TERMINAL_PROJECTION_ENABLED=true
+            -e MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED=true -e MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED=true
             -e MTC_ARCHIVE_RESPONSE_WRITE_RULES="{\"version\":1,\"rules\":[],\"defaults\":{\"cas_backend_identity\":\"$E2E_ACTIVE_IDENTITY\"}}"
           )
           for spec in MTC_S3:image-e2e MTC_ARCHIVE_OBJECT_S3:image-e2e-active MTC_ARCHIVE_HISTORICAL_OBJECT_S3:image-e2e-old; do
@@ -155,26 +171,13 @@ jobs:
       - name: Enable history capture with the original writer only
         run: |
           docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history start >"$RUNNER_TEMP/history-install.log" 2>&1
-      - name: Signed 707 events-only on 177 then original Worker compatibility
+      - name: Read the original two turns through the candidate Control and roll back only Control
         run: |
           set -euo pipefail
-          node tests/ops/image-e2e/burst.ts | tee "$RUNNER_TEMP/events-one.jsonl"
-          jq -es 'map(select(.phase == "events_only_window")) |
-            . == [{phase:"events_only_window", usage_recorded:2, finished_pending:2, terminal:0, body:0}]' \
-            "$RUNNER_TEMP/events-one.jsonl"
-          jq -es 'map(select(.phase == "maintenance_preview_177")) |
-            length == 1 and .[0] == {phase:"maintenance_preview_177", schema:177, migration_unchanged:true,
-              examined:1, eligible:1, events_pending:1, applied:0, busy:0, conflicts:0, snapshot_unchanged:true}' \
-            "$RUNNER_TEMP/events-one.jsonl"
-          jq -es 'map(select(.phase == "events_only_177_accepted")) |
-            length == 1 and .[0] == {phase:"events_only_177_accepted", schema:177, migration_unchanged:true,
-              applied:1, second_examined:1, second_apply:0, finished:1, projected:1, single_charge:true,
-              ledger_unchanged:true, fact_unchanged:true, replay_unchanged:true, same_window_neighbor_unchanged:true, upstream_calls:2}' \
-            "$RUNNER_TEMP/events-one.jsonl"
-          jq -es 'map(select(.phase == "old_worker_177_accepted")) |
-            . == [{phase:"old_worker_177_accepted", schema:177, shadow:true, finished:2, bodies:2,
-              pg_ch_pairs:2, upstream_calls:2, debits:2, total_micros:8, ledger_unchanged:true, target_ack_unchanged:true}]' \
-            "$RUNNER_TEMP/events-one.jsonl"
+          node tests/ops/image-e2e/control-reader.ts | tee "$RUNNER_TEMP/control-reader.jsonl"
+          jq -es 'last == {phase:"accepted", pg:17, schema:177, shadow:true, bodies:2, tokens:6,
+            upstream_calls:2, debits:2, ledger_unchanged:true, catalog_unchanged:true,
+            foreign:403, anonymous:401, quota:"migration_required", old_control_restarted:true}' "$RUNNER_TEMP/control-reader.jsonl"
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'

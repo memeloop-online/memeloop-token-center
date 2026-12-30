@@ -100,7 +100,7 @@ export async function prepareImageFixture(options: ImageOptions = {}) {
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
-  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
+  return { http, nonce, session, issued, key, messages, requestWire, requireRetired, tenant, upstream: upstream.id };
 }
 
 export async function runImageContract(options: ImageOptions = {}) {
@@ -108,15 +108,15 @@ export async function runImageContract(options: ImageOptions = {}) {
   return verifyImageReadback(fixture, options, requestId, body);
 }
 
-export async function sendImageStream(options: ImageOptions = {}) {
-  const fixture = await prepareImageFixture(options);
+export async function sendImageStream(options: ImageOptions = {}, prepared?: Fixture) {
+  const fixture = prepared ?? await prepareImageFixture(options);
   const { nonce, session, key, requestWire } = fixture;
   const fault = client('http://127.0.0.1:19001', '');
   const mode = process.env.E2E_FAULT_MODE ?? 'normal';
   if (mode !== 'normal') await fault.request(`/__test__/${mode}`);
   await options.beforeStream?.();
   // This is the real authenticated HTTP request, not a fabricated archive row.
-  const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'x-mtc-conversation-id': session, 'accept-encoding': 'identity' }, body: requestWire, signal: AbortSignal.timeout(60_000) });
+  const response = await fetch('http://127.0.0.1:18080/v1/chat/completions', { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', [prepared ? 'thread-id' : 'x-mtc-conversation-id']: session, 'accept-encoding': 'identity' }, body: requestWire, signal: AbortSignal.timeout(60_000) });
   const requestId = response.headers.get('x-mtc-request-id'); const body = Buffer.from(await response.arrayBuffer());
   assert.equal(response.status, 200); assert(requestId); verifyStream(body);
   if (mode !== 'normal') {
@@ -152,7 +152,7 @@ async function matchingSession(fixture: Fixture, options: ImageOptions, requestI
   return { matched, sessionStatus };
 }
 
-function expectedContents(fixture: Fixture, body: Buffer) {
+export function expectedContents(fixture: Fixture, body: Buffer) {
   const expected = fixture.messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
   const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
   expected.push({ role: 'assistant', text: assistant });

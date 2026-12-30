@@ -9,6 +9,7 @@ import { diagnosePublished, evidence, sendImageStream, sha256 } from './image-co
 
 type Row = Record<string, any>;
 type Stream = Awaited<ReturnType<typeof sendImageStream>>;
+export { query, until, schema177, onceUpstream, start, history, list };
 const service = ['image-e2e-service', '/usr/local/bin/memeloop-token-center'];
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const list = (ids: string[]) => {
@@ -139,16 +140,11 @@ function report(text: string) {
   return JSON.parse(rows[0]!);
 }
 
-function pilot(streams: Stream[], times: Row[]) {
+export function settlementSnapshot(streams: Stream[], times: Row[]) {
   const ids = times.map(r => r.id);
   assert.equal(new Set(ids).size, 2);
   assert(times.every(r => Number.isSafeInteger(r.at)));
-  const lo = times[0]!.at, hi = times[1]!.at + 1;
-  assert(lo < times[1]!.at);
-  const scope = `created_at >= ${lo} AND created_at < ${hi}`;
-  const window = () => assert.deepEqual(query(`SELECT json_build_object('id',id,'at',created_at)
-    FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 3`), times);
-  const snapshot = () => {
+  return () => {
     const rows = query(`SELECT json_build_object(
       'id',r.id,'at',r.created_at,'key',r.key_id,'reservation',u.id,'tenant',r.tenant_id,'account',u.account_id,
       'settled',u.settled_at IS NOT NULL AND u.status='settled' AND u.actual_micros=r.cost_micros
@@ -196,6 +192,16 @@ function pilot(streams: Stream[], times: Row[]) {
     return rows;
   };
 
+}
+
+function pilot(streams: Stream[], times: Row[]) {
+  const snapshot = settlementSnapshot(streams, times);
+  const ids = times.map(r => r.id);
+  const lo = times[0]!.at, hi = times[1]!.at + 1;
+  assert(lo < times[1]!.at);
+  const scope = `created_at >= ${lo} AND created_at < ${hi}`;
+  const window = () => assert.deepEqual(query(`SELECT json_build_object('id',id,'at',created_at)
+    FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 3`), times);
   function oldStats(row: Row, apply: boolean) {
     window();
     const args = [...service, 'terminal-projection', 'recover-batch',
