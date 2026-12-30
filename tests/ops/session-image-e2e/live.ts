@@ -30,8 +30,15 @@ const proxy = createObjectProxy({
 const bounded = <T>(work: Promise<T>) => Promise.race([work,
   delay(15_000, undefined, { ref: false }).then((): never => { throw new Error('missing fixture boundary'); })]);
 
-async function observe<T extends { turn: Turn; eof: number }>(page: Page, t: Thread, send: () => Promise<T>) {
+async function observe<T extends { turn: Turn; eof: number }>(page: Page, t: Thread, send: () => Promise<T>,
+  history: () => Promise<{ request_id: string; session_context?: { association: string; session_id: string } }[]>) {
   await leave(page);
+  // Reuse the read-only login. Prewarm away from the list so the publication
+  // barrier never waits for another sign-in or a refresh of the original tab.
+  const reader = await page.context().newPage();
+  reader.setDefaultTimeout(15_000);
+  assert.equal((await reader.goto('/', { waitUntil: 'domcontentloaded' }))?.status(), 200);
+  await leave(reader);
   const document = await page.evaluate(() => performance.timeOrigin);
   const reads = observeReads(page);
   const surface = page.locator('.request-page-surface');
@@ -68,21 +75,49 @@ async function observe<T extends { turn: Turn; eof: number }>(page: Page, t: Thr
     await row.locator('.request-token-total > span').filter({ hasText: /^3$/ }).waitFor();
     const terminalMs = elapsed(result.eof);
     assert.equal(await row.locator('.request-token-pending').count(), 0);
-    await row.locator('[data-open-session]').waitFor();
-    const session = await row.locator('[data-open-session]').getAttribute('data-open-session');
-    assert(session && uuid.test(session));
-    result.turn.session = session;
-    assert.equal(await bounded(publication.promise), id);
-    assert.equal(await row.locator('.request-session-identity code').getAttribute('title'), t.thread);
-    evidence({ phase: 'live_terminal', sameRow: true, terminalMs, confirmedMs: elapsed(result.eof) });
-    await recover(page, t, result.turn, tenant);
-    assert.equal(await rows.count(), 1);
+    assert.equal(reads.queries.length, 1);
     assert.equal(await page.evaluate(() => performance.timeOrigin), document);
-    assert.equal(reads.queries.filter(q => !q.postDataJSON().ast.conditions.length).length, 1);
-    return result;
+    evidence({ phase: 'live_terminal', sameRow: true, terminalMs, listReads: reads.queries.length });
+
+    // The finished-event read can predate association. Do not make the PUT
+    // depend on a subsequent event reaching that tab.
+    assert.equal(await bounded(publication.promise), id);
+    const requests = await bounded(history());
+    assert(requests.length === 1 && requests[0]?.request_id === id);
+    const context = requests[0].session_context;
+    assert(context?.association === 'confirmed' && uuid.test(context.session_id));
+    result.turn.session = context.session_id;
+    evidence({ phase: 'live_identity', independentlyConfirmed: true, confirmedMs: elapsed(result.eof) });
+    const [snapshot] = await Promise.all([
+      reader.waitForResponse(r => new URL(r.url()).pathname === list),
+      reader.locator(nav).click(),
+    ]);
+    assert.equal(snapshot.status(), 200);
+    assert.equal(snapshot.request().postDataJSON().tenant_external_id, tenant);
+    const items = (await snapshot.json()).requests;
+    assert.equal(items.length, 1);
+    const [item] = items;
+    assert(item.request_id === id && item.session_context?.session_id === context.session_id &&
+      item.session_context.association === 'confirmed' && item.session_context.captured?.thread_id === t.thread &&
+      item.credential_identity?.key_id === t.fixture.issued.key_id && item.credential_identity.tenant_external_id === tenant);
+    await recover(reader, t, result.turn, tenant);
+
+    // After the automatic published read, the original live tab still owes
+    // the same entry without a reload. Keep billing and disconnect evidence
+    // even when this independent product check fails.
+    const entry = row.locator(`[data-open-session="${context.session_id}"]`);
+    await entry.waitFor().catch(error => { if (error.name !== 'TimeoutError') throw error; });
+    const linked = await entry.isVisible() &&
+      await row.locator('.request-session-identity code').getAttribute('title') === t.thread &&
+      await row.getByRole('button', { name: 'Conversation history', exact: true }).isVisible();
+    const sameDocument = await page.evaluate(() => performance.timeOrigin) === document;
+    const original = linked && sameDocument && await rows.count() === 1 && reads.queries.length === 1;
+    evidence({ phase: 'live_original', linked, sameDocument, listReads: reads.queries.length, original });
+    return { ...result, original };
   } finally {
     reply.resolve();
     release.resolve();
+    await reader.close();
   }
 }
 

@@ -426,7 +426,8 @@ try {
       const before = billing();
       assert.equal(before.reservations, 0);
       assert.equal(before.debits, 0);
-      const { turn, bytes, sent } = await live.observe(page, current, () => dispatch(current, 1));
+      const { turn, bytes, sent, original } = await live.observe(page, current, () => dispatch(current, 1),
+        async () => (await history(current)).requests);
       const formal = await verifyImageReadback(sent, { linkedSession: true, verifyPublished: true }, turn.id!, bytes);
       assert.equal(formal.sessionId, turn.session);
       exactUsage(current, (await resolve(current)).thread_usage, 1);
@@ -441,6 +442,8 @@ try {
       await live.cancelOnLeave(page);
       assert.deepEqual(billing(), paid);
       assert.equal(hits.get(turn.question), 1);
+      evidence({ phase: 'live_billing', unchanged: true, debits: paid.debits, upstream: hits.get(turn.question) });
+      assert(original, 'original live page did not acquire the confirmed session automatically');
     });
     for (const n of [upstream, allUpstream, completed, hits.size]) assert.equal(n, 1);
     assert.equal(errors, 0);
