@@ -59,7 +59,7 @@ function inventory(role: Store) {
 function checkConfiguration() {
   const expected = new Map([['MTC_ARCHIVE_BACKEND', 's3'], ['MTC_ARCHIVE_RESPONSE_WRITE_RULES', JSON.stringify(rules)]]);
   const compression = process.env.LAB_COMPRESSION;
-  assert(compression === 'false' || compression === '1');
+  assert(compression === 'false' || compression === 'true');
   expected.set('MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED', compression);
   const prefixes = { legacy: 'MTC_S3', active: 'MTC_ARCHIVE_OBJECT_S3',
     historical: 'MTC_ARCHIVE_HISTORICAL_OBJECT_S3', staging: 'MTC_ARCHIVE_STAGING_S3' };

@@ -13,7 +13,7 @@ import { blake3, fixtureIdentity, preciseJson, verifyPublishedContents } from '.
 import { buckets, placement, stores } from './root-layout.ts';
 import { roleMeter, type Role } from './role-meter.ts';
 import { checkObject, checkStream, large, small } from './compression.ts';
-import { business, history, projection } from './standard-history.ts';
+import { business, cleanup, history, projection } from './standard-history.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
@@ -137,7 +137,7 @@ async function audit(action: 'markers' | 'seed' | 'config' | 'verify', role?: Ro
   // Separate process: its signed marker GETs need the live event loop here.
   const child = spawn(process.execPath, ['tests/ops/image-e2e/root-audit.ts', action], {
     env: { ...safeEnv, GITHUB_ACTIONS: 'true', IMAGE_ROOT_AUDIT: 'true', E2E_S3_PASSWORD: password,
-      LAB_COMPRESSION: compression ? '1' : 'false', LAB_PID: role ? String(processes.get(role)?.pid) : '', LAB_ROLE: role, RUNNER_TEMP: process.env.RUNNER_TEMP },
+      LAB_COMPRESSION: String(compression), LAB_PID: role ? String(processes.get(role)?.pid) : '', LAB_ROLE: role, RUNNER_TEMP: process.env.RUNNER_TEMP },
     stdio: ['ignore', 'inherit', 'ignore'], timeout: 120000,
   });
   assert.deepEqual(await once(child, 'exit'), [0, null]);
@@ -248,7 +248,7 @@ async function start() {
     ...safeEnv, MTC_LISTEN: '127.0.0.1:18080', MTC_ALLOW_OAUTH_LOOPBACK: 'true',
     MTC_DATABASE_URL: `postgres://token_center:${pgpass}@127.0.0.1:5432/token_center_test`,
     MTC_SERVICE_TOKEN: token, MTC_KEY_PEPPER: pepper, MTC_ARCHIVE_BACKEND: 's3',
-    MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED: compression ? '1' : 'false',
+    MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED: String(compression),
     MTC_RESPONSES_REQUEST_SPOOL_PATH: spool,
     MTC_RUN_MIGRATIONS_ON_START: historicalWriter || frozen ? 'false' : 'true',
     MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123', MTC_DEFERRED_REQUEST_EVENTS: 'terminal',
@@ -661,6 +661,11 @@ async function group(fault = false) {
   }));
   assert.equal(new Set(samples.map(x => x.id)).size, plan.length);
   const times = await projection(samples);
+  for (const [lane, sample] of samples.entries()) {
+    log({ measured: true, lane, compression, fault, textBytes: sample.bytes, rawBytes: sample.body.length,
+      startOffsetMs: sample.started - samples[0]!.started, firstBodyMs: sample.first - sample.started,
+      streamMs: sample.eof - sample.started, eofToProjectionMs: times.get(sample.id)! - sample.eof });
+  }
   // Neither verification hashes nor semantic HTTP reads run during the timed window.
   const results = [];
   for (const [lane, sample] of samples.entries()) {
@@ -686,10 +691,7 @@ async function group(fault = false) {
         && e.upload === rejected!.upload && e.at >= rejected!.at));
       assert(rejected.at <= committed.at);
     }
-    log({ lane, compression, fault, textBytes: sample.bytes, rawBytes: sample.body.length,
-      startOffsetMs: sample.started - samples[0]!.started, firstBodyMs: sample.first - sample.started,
-      streamMs: sample.eof - sample.started, eofToCasMs: committed.at - sample.eof,
-      eofToProjectionMs: binding.projected - sample.eof, cacheFullReads: stages.length,
+    log({ lane, compression, fault, eofToCasMs: committed.at - sample.eof, cacheFullReads: stages.length,
       matchedCacheBytes: stages[0]!.bytes, abortedFailedUpload: fault, retryAfter403: fault, casCompletions: commits.length });
     results.push({ sample, binding, path, key, digest, fault, lane });
   }
@@ -761,6 +763,8 @@ async function handoff() {
   const all = [old, pending, ...measured.map(x => x.sample)];
   assert.equal(new Set(all.map(x => x.fixture.issued.key_id)).size, 13);
   assert.equal(new Set(all.map(x => x.id)).size, 13);
+  phase = 'cache-cleanup';
+  await cleanup(measured.map(x => x.sample));
   phase = 'before-restart';
   const baseline = await business(all, phase);
   phase = 'restart-standard';

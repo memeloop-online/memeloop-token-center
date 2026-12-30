@@ -89,6 +89,33 @@ export async function projection(scope: Scope[]) {
   throw new Error('projection deadline');
 }
 
+// Reuse the former wave's single 180s budget. The product reaper must
+// observe a stable empty prefix twice, at least 60s apart, before 'cleaned'.
+export async function cleanup(scope: Scope[]) {
+  const ids = scope.map(x => x.id);
+  assert(ids.length === 11 && new Set(ids).size === 11 && ids.every(id => uuid.test(id)));
+  const start = Date.now();
+  let last = '';
+  do {
+    const [state] = await pg(`SELECT json_build_object(
+      'bodies', count(*), 'leased', count(*) FILTER (WHERE c.lease_owner IS NOT NULL OR c.terminal_lease_owner IS NOT NULL),
+      'pending', (SELECT count(*) FROM archive_staging_attempts WHERE owner_kind='proxy_request'
+        AND owner_id IN ('${ids.join("','")}') AND state IS DISTINCT FROM 'cleaned'),
+      'protected', (SELECT count(*) FROM archive_staging_attempts WHERE owner_kind='proxy_request'
+        AND owner_id IN ('${ids.join("','")}') AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%'))
+      FROM conversation_projection_outbox c WHERE c.request_id IN ('${ids.join("','")}')
+        AND c.projected_at IS NOT NULL AND c.statistics_outcome='session_body'`);
+    assert.equal(state.bodies, ids.length);
+    if (last !== JSON.stringify(state)) {
+      last = JSON.stringify(state);
+      console.log(JSON.stringify({ phase: 'cache_cleanup', elapsedMs: Date.now() - start, ...state }));
+    }
+    if (state.leased === 0 && state.pending === 0 && state.protected === 0) return;
+    await delay(2000);
+  } while (Date.now() - start < 180_000);
+  throw new Error('cache cleanup deadline');
+}
+
 export async function business(scope: Scope[], phase: string) {
   assert.equal(scope.length, 13);
   const rows = await history(scope);
@@ -98,11 +125,7 @@ export async function business(scope: Scope[], phase: string) {
     assertWave(ids, group.map(x => ({ requestId: x.id, keyId: x.fixture.issued.key_id })), facts,
       phase + (ids.length === 11 ? '-responses' : '-handoff'));
     assert(facts.every(r => r.reservation_id === rows.find(h => h.original === r.request_id)?.reservation));
-    // Unlike the old tiny wave, a spilled body can carry a historical hold.
-    // Verify both raw roots and that exact protection again in retirement().
-    if (ids.length === 11) assert(facts.every(r => r.protected > 0
-      ? r.cleanup_stage === 'semantic-raw-retire-v1'
-      : r.leases_clear && r.pending_cleanup === 0));
+    if (ids.length === 11) assert(facts.every(r => r.protected === 0 && r.leases_clear && r.pending_cleanup === 0));
   }
   const [totals] = await pg(`SELECT json_build_object(
     'requests',(SELECT count(*) FROM request_records),
