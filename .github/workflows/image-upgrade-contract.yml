@@ -42,7 +42,7 @@ jobs:
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
           # The nested pull_request.head.sha moves after push. Pin the run's
           # own SHA and the signed merge parents, not today's PR tip.
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" | jq -e '
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/attempts/1" | jq -e '
             .id==(env.INPUT_RUN|tonumber) and .head_sha==env.INPUT_HEAD
             and .event=="pull_request" and .run_attempt==1 and .repository.id==1332761055
             and .path==".github/workflows/ci.yml" and .head_repository.full_name==env.GITHUB_REPOSITORY
