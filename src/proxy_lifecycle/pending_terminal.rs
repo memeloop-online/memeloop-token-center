@@ -19,6 +19,7 @@ use crate::{
     model::{AuthenticatedKey, TokenUsage, UsageReservation},
 };
 
+mod audio_rejection;
 #[cfg(test)]
 mod recovery_tests;
 
@@ -249,6 +250,8 @@ async fn conversation_source(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_rejection: Option<audio_rejection::AudioRejection>,
     pub(crate) receipt_id: Uuid,
     pub(crate) request_id: Uuid,
     tenant_id: Uuid,
@@ -313,6 +316,7 @@ impl Snapshot {
         };
         Self {
             version: 1,
+            audio_rejection: None,
             receipt_id: Uuid::now_v7(),
             request_id: input.request_id,
             tenant_id: input.tenant_id,
@@ -439,7 +443,7 @@ impl Snapshot {
                 ))
             })
             .transpose()?;
-        if self.version != 1
+        if !self.valid_financial_contract()
             || self
                 .input_token_ceiling
                 .checked_add(self.output_token_ceiling)
@@ -2948,6 +2952,9 @@ impl Journal {
         snapshot: Snapshot,
         copies: ReceiptCopies,
     ) -> bool {
+        if !snapshot.valid_financial_contract() {
+            return false;
+        }
         let digest = serde_json::to_vec(&snapshot)
             .ok()
             .map(|bytes| *blake3::hash(&bytes).as_bytes());
@@ -3438,6 +3445,10 @@ impl Journal {
                                 Err(error) => Err(error),
                             }
                         }
+                    } else if let Some(rejection) = &snapshot.audio_rejection {
+                        Box::pin(rejection.reconcile(&database, &snapshot))
+                            .await
+                            .map(Some)
                     } else {
                         finish_proxy_request_with_retry(&database, input, None, attribution)
                             .await

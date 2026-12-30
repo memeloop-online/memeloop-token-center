@@ -579,6 +579,7 @@ pub struct FinishProxyRequest<'a> {
 }
 
 /// Terminal contract paired with [`StartMeteredSynchronousRequest`].
+#[derive(Clone, Copy)]
 pub struct FinishMeteredSynchronousRequest<'a> {
     pub request_id: Uuid,
     pub tenant_id: Uuid,
@@ -590,6 +591,31 @@ pub struct FinishMeteredSynchronousRequest<'a> {
     pub duration_ms: i64,
     pub error_code: Option<&'a str>,
     pub response_object: &'a str,
+}
+
+impl<'a> FinishMeteredSynchronousRequest<'a> {
+    pub(crate) fn as_proxy(&self) -> FinishProxyRequest<'a> {
+        FinishProxyRequest {
+            terminal_cause: None,
+            usage_basis: None,
+            first_output_ms: None,
+            generation_duration_ms: self.generation_duration_ms,
+            request_id: self.request_id,
+            tenant_id: self.tenant_id,
+            reservation: &self.reservation.reservation,
+            input_token_ceiling: 0,
+            output_token_ceiling: 0,
+            requested_service_tier: None,
+            status_code: self.status_code,
+            duration_ms: self.duration_ms,
+            usage: TokenUsage::default(),
+            error_code: self.error_code,
+            response_object: self.response_object,
+            routing_session_id: None,
+            routing_terminal_observed_at: None,
+            conversation: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1920,28 +1946,8 @@ impl Database {
                 "metered request usage exceeds its admitted unit ceiling".into(),
             ));
         }
-        let proxy_input = FinishProxyRequest {
-            terminal_cause: None,
-            usage_basis: None,
-            first_output_ms: None,
-            generation_duration_ms: input.generation_duration_ms,
-            request_id: input.request_id,
-            tenant_id: input.tenant_id,
-            reservation: &input.reservation.reservation,
-            input_token_ceiling: 0,
-            output_token_ceiling: 0,
-            requested_service_tier: None,
-            status_code: input.status_code,
-            duration_ms: input.duration_ms,
-            usage: TokenUsage::default(),
-            error_code: input.error_code,
-            response_object: input.response_object,
-            routing_session_id: None,
-            routing_terminal_observed_at: None,
-            conversation: None,
-        };
         self.finish_proxy_request_inner(
-            proxy_input,
+            input.as_proxy(),
             None,
             None,
             ProxyRequestUpstreamAttribution::KeepSelected,
@@ -1951,6 +1957,63 @@ impl Database {
             None,
         )
         .await
+    }
+
+    // A missing commit ACK is not a reason to write a second terminal. Check
+    // both halves of the original metered transaction, not just the HTTP code.
+    pub(crate) async fn audio_rejection_committed(
+        &self,
+        input: FinishMeteredSynchronousRequest<'_>,
+    ) -> Result<bool, AppError> {
+        let owner = &input.reservation.reservation;
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT CASE
+                WHEN r.completed_at IS NULL AND r.status_code IS NULL
+                 AND u.status='reserved' AND u.actual_micros IS NULL THEN 'pending'
+                WHEN r.completed_at IS NOT NULL AND u.status='settled' AND u.actual_micros=0
+                 AND r.cost_micros=0 AND r.billed_units=0 AND r.billing_unit='second'
+                 AND r.status_code=$11 AND r.error_code=$12 AND r.duration_ms=$13
+                 AND r.generation_duration_ms=$14 THEN 'confirmed'
+                ELSE 'conflict' END
+             FROM request_record_locators l
+             JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at
+              AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id
+             JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
+             WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND r.reservation_id=$4
+               AND r.protocol='audio-transcription' AND u.account_id=$5
+               AND u.reserved_tokens=0 AND u.billing_unit='second' AND u.reserved_units=$6
+               AND u.micros_per_unit=$7 AND u.reserved_micros=$8
+               AND u.enforcement_mode=$9 AND u.rate_window_start=$10
+               AND u.status=(
+                   SELECT CASE WHEN COUNT(*)=0 THEN 'reserved'
+                               WHEN COUNT(*)=1 AND MAX(e.amount_micros)=0 THEN 'settled' END
+                   FROM ledger_entries e WHERE e.account_id=u.account_id AND e.key_id=u.key_id
+                     AND e.source=u.id AND e.kind='usage'
+               )",
+        )
+        .bind(input.request_id.to_string())
+        .bind(input.tenant_id.to_string())
+        .bind(owner.key_id.to_string())
+        .bind(owner.id.to_string())
+        .bind(owner.account_id.to_string())
+        .bind(input.unit_ceiling)
+        .bind(input.reservation.micros_per_unit)
+        .bind(owner.reserved_micros)
+        .bind(owner.enforcement_mode.as_str())
+        .bind(owner.rate_window_start)
+        .bind(input.status_code)
+        .bind(input.error_code)
+        .bind(input.duration_ms)
+        .bind(input.generation_duration_ms)
+        .fetch_optional(&self.pool)
+        .await?;
+        match outcome.as_deref() {
+            Some("confirmed") => Ok(true),
+            Some("pending") => Ok(false),
+            _ => Err(AppError::Conflict(
+                "audio rejection ownership or outcome changed".into(),
+            )),
+        }
     }
 
     /// Commits a terminal proxy response and its durable staging binding as a
