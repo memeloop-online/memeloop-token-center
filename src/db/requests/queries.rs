@@ -1668,6 +1668,19 @@ fn push_identity_filter_joins(
     source_alias: &str,
     filter: &RequestListFilter,
 ) {
+    // request_id is unique. Both supported comparisons (=, <>) exclude
+    // absent/NULL observations. An inner join allows the explicit-session
+    // index to drive a sparse page instead of probing once per historical row.
+    if filters_client_session(filter) {
+        let id = match source_alias {
+            "r" => "r.id",
+            "u" => "u.archive_request_id",
+            _ => unreachable!("generation jobs have no client session"),
+        };
+        query.push(&format!(
+            " JOIN conversation_observations session_match ON session_match.request_id = {id} AND session_match.key_id = {source_alias}.key_id AND session_match.cluster_id = {source_alias}.conversation_cluster_id"
+        ));
+    }
     // Key scope suppresses display enrichment; the UUID is unused by this join helper.
     // Keeping ORDER/LIMIT inside the derived source prevents the planner from expanding
     // every historical request through identity, observation and spool joins first.
@@ -1947,17 +1960,7 @@ fn push_typed_filters(
                 RequestSourceKind::Generation => "CAST(NULL AS TEXT)".to_owned(),
                 _ => format!("{source_alias}.conversation_cluster_id"),
             },
-            TypedFilterField::ClientSessionId => match source {
-                RequestSourceKind::Generation => "CAST(NULL AS TEXT)".to_owned(),
-                _ => {
-                    let id_column = if source == RequestSourceKind::Archive {
-                        "archive_request_id"
-                    } else {
-                        "id"
-                    };
-                    format!("(SELECT session_observation.explicit_session_id FROM conversation_observations session_observation WHERE session_observation.request_id = {source_alias}.{id_column} AND session_observation.key_id = {source_alias}.key_id AND session_observation.cluster_id = {source_alias}.conversation_cluster_id LIMIT 1)")
-                }
-            },
+            TypedFilterField::ClientSessionId => "session_match.explicit_session_id".to_owned(),
             TypedFilterField::SessionAssociation => match source {
                 RequestSourceKind::Generation => "'unlinked'".to_owned(),
                 _ => format!("(CASE WHEN {source_alias}.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END)"),
@@ -2241,11 +2244,19 @@ fn filter_uses_principal(filter: &RequestListFilter) -> bool {
             .is_some_and(|ast| ast.uses_field(TypedFilterField::Principal))
 }
 
-fn generation_branch_can_match(filter: &RequestListFilter) -> bool {
+fn filters_client_session(filter: &RequestListFilter) -> bool {
     filter
-        .protocol
-        .as_deref()
-        .is_none_or(|protocol| protocol == "generation")
+        .typed_ast
+        .as_ref()
+        .is_some_and(|ast| ast.uses_field(TypedFilterField::ClientSessionId))
+}
+
+fn generation_branch_can_match(filter: &RequestListFilter) -> bool {
+    !filters_client_session(filter)
+        && filter
+            .protocol
+            .as_deref()
+            .is_none_or(|protocol| protocol == "generation")
 }
 
 fn archive_branch_can_match(filter: &RequestListFilter) -> bool {

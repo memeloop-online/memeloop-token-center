@@ -605,6 +605,8 @@ impl<'pool> Executor<'pool> for &'pool RequestPool {
 }
 
 #[cfg(test)]
+mod http1_cancel_tests;
+#[cfg(test)]
 mod summary_tests;
 
 #[cfg(test)]
