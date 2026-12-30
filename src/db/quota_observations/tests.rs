@@ -428,6 +428,7 @@ async fn verify(config: Config) {
         .await
         .unwrap();
     assert!(metadata[0].windows.is_empty());
+    assert!(db.supports_quota_history());
     verify_scoped_supplier_usage_recovery(db, &tenant, state.config.key_pepper.as_bytes()).await;
 }
 
@@ -472,7 +473,11 @@ async fn record_closed_week(
     tx.commit().await.unwrap();
 }
 
-async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepper: &[u8]) {
+pub(in crate::db) async fn verify_scoped_supplier_usage_recovery(
+    db: &Database,
+    tenant: &str,
+    pepper: &[u8],
+) {
     use crate::upstream_quota::observations::OrdinaryCodeAllowance;
     let account = db
         .create_upstream_account(
@@ -693,6 +698,45 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .unwrap();
         assert_eq!(retained, failures);
         raced.rollback().await.unwrap();
+    }
+    if db.original_worker_schema() {
+        assert!(!db.supports_quota_history());
+        db.finish_quota_observation(&target, lease, Some(&value), now + 10_000)
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "SELECT observation_json FROM upstream_quota_observations
+             WHERE upstream_account_id=$1 AND tenant_id=$2 AND lease_id IS NULL",
+        )
+        .bind(account.id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, serde_json::to_string(&value).unwrap());
+        let cleared: Vec<String> = sqlx::query_scalar(
+            "SELECT upstream_model FROM upstream_supplier_availability
+             WHERE upstream_account_id=$1 AND failure_kind='available'",
+        )
+        .bind(account.id.to_string())
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(cleared, ["covered"]);
+        assert_eq!(
+            db.list_authorized_upstream_candidates_with_hint(
+                key.key_id,
+                tenant_id,
+                "quota-recovery-contract",
+                "openai",
+                selection,
+            )
+            .await
+            .unwrap()
+            .len(),
+            1
+        );
+        return;
     }
     // Publication and both recovery fields share the caller transaction.
     // Aborting after every mutation must retain the original lease and blockers.

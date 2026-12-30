@@ -65,6 +65,39 @@ fn invalid() -> AppError {
     AppError::storage("archive_backend_reference_invalid")
 }
 
+impl crate::config::Config {
+    // Shared physical layout only. Control has no write rules, while the
+    // original worker must have exactly one active CAS default.
+    pub(crate) fn original_archive_layout(&self) -> bool {
+        if self.run_migrations_on_start
+            || self.archive_backend != crate::config::ArchiveBackend::S3
+            || self.archive_staging_s3.is_some()
+        {
+            return false;
+        }
+        let (Some(endpoint), Some(bucket), Some(active)) = (
+            self.s3_endpoint.as_deref(),
+            self.s3_bucket.as_deref(),
+            self.archive_object_s3.as_ref(),
+        ) else {
+            return false;
+        };
+        let distinct = |store: &crate::config::ArchiveObjectS3Config| {
+            !store.bucket.trim().is_empty()
+                && !store.endpoint.trim().is_empty()
+                && (store.bucket != bucket
+                    || store.endpoint.trim_end_matches('/') != endpoint.trim_end_matches('/'))
+        };
+        !endpoint.trim().is_empty()
+            && !bucket.trim().is_empty()
+            && distinct(active)
+            && self
+                .archive_historical_object_s3
+                .as_ref()
+                .is_none_or(distinct)
+    }
+}
+
 impl ArchiveStore {
     pub(crate) fn legacy_staging_frozen(&self) -> bool {
         self.legacy_staging.is_some()
@@ -252,14 +285,40 @@ impl ArchiveStore {
     }
 
     pub(crate) fn legacy_root_bridge(&self) -> bool {
-        self.write_rules.defaults.legacy_root_writes
+        self.write_rules.staging_rollout == StagingRollout::Reader
+            && self.write_rules.defaults.legacy_root_writes
+    }
+
+    // Only bound during validated 177 Worker startup. Do not enable the
+    // reader-only canary, disable journal recovery, or change staged placement.
+    pub(crate) fn pin_original_worker_roots(&mut self) -> Result<(), AppError> {
+        let rules = &self.write_rules;
+        if self.staging_objects.is_some()
+            || self.legacy_staging.is_some()
+            || rules.staging_rollout != StagingRollout::Standard
+            || self.cas_backend_identity()?.is_none()
+            || rules.defaults.staging_backend_identity.is_some()
+            || !rules.rules.is_empty()
+            || rules.historical_staging_cleanup_identity.is_some()
+        {
+            return Err(AppError::storage("archive_write_rules_invalid"));
+        }
+        Arc::make_mut(&mut self.write_rules)
+            .defaults
+            .legacy_root_writes = true;
+        Ok(())
+    }
+
+    pub(crate) fn original_worker_roots(&self) -> bool {
+        self.write_rules.staging_rollout == StagingRollout::Standard
+            && self.write_rules.defaults.legacy_root_writes
     }
 
     // Old readers understand qualified CAS locators, but look up roots only in inner.
     pub(super) fn root_backend_identity(&self) -> Result<Option<&str>, AppError> {
         Ok(self
             .cas_backend_identity()?
-            .filter(|_| !self.legacy_root_bridge()))
+            .filter(|_| !self.write_rules.defaults.legacy_root_writes))
     }
 
     #[cfg(test)]

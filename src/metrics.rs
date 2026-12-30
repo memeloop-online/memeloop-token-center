@@ -65,6 +65,7 @@ struct MetricsInner {
     archive_ready: AtomicI64,
     readiness: ReadinessChecks,
     reader_readiness: ReadinessChecks,
+    worker_readiness: ReadinessChecks,
     process_started: Instant,
 }
 
@@ -97,6 +98,7 @@ impl Default for MetricsInner {
             archive_ready: AtomicI64::new(0),
             readiness: ReadinessChecks::default(),
             reader_readiness: ReadinessChecks::default(),
+            worker_readiness: ReadinessChecks::default(),
             process_started: Instant::now(),
         }
     }
@@ -683,7 +685,7 @@ impl Metrics {
     /// failures quickly enough for endpoint removal.
     pub(crate) async fn readiness<F, Fut>(
         &self,
-        reader: bool,
+        prior_role: Option<crate::config::RuntimeRole>,
         check: F,
     ) -> (DatabaseReadiness, bool)
     where
@@ -691,12 +693,12 @@ impl Metrics {
         Fut: Future<Output = (DatabaseReadiness, bool)>,
     {
         const TTL: Duration = Duration::from_secs(5);
-        // A read-only observation must never satisfy a writer, even when
-        // routers share an AppState and one check is still in flight.
-        let checks = if reader {
-            &self.inner.reader_readiness
-        } else {
-            &self.inner.readiness
+        // Keep the two prior-schema contracts separate from each other and
+        // from full-schema roles, including in-flight checks on shared states.
+        let checks = match prior_role {
+            Some(crate::config::RuntimeRole::Control) => &self.inner.reader_readiness,
+            Some(crate::config::RuntimeRole::Worker) => &self.inner.worker_readiness,
+            _ => &self.inner.readiness,
         };
         let Ok(mut cached) = checks.cached.try_lock() else {
             // Never let a probe burst build a waiter queue while one dependency
@@ -1687,13 +1689,13 @@ mod tests {
         let metrics = Metrics::default();
         let calls = AtomicUsize::new(0);
         let first = metrics
-            .readiness(false, || async {
+            .readiness(None, || async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 (DatabaseReadiness::Ready, true)
             })
             .await;
         let second = metrics
-            .readiness(false, || async {
+            .readiness(None, || async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 (DatabaseReadiness::Unavailable, false)
             })
@@ -1701,6 +1703,19 @@ mod tests {
         assert_eq!(first, (DatabaseReadiness::Ready, true));
         assert_eq!(second, (DatabaseReadiness::Ready, true));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        for role in [
+            crate::config::RuntimeRole::Control,
+            crate::config::RuntimeRole::Worker,
+        ] {
+            let prior = metrics
+                .readiness(Some(role), || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    (DatabaseReadiness::Unavailable, false)
+                })
+                .await;
+            assert_eq!(prior, (DatabaseReadiness::Unavailable, false));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -1725,7 +1740,7 @@ mod tests {
         let _singleflight = metrics.inner.readiness.cached.lock().await;
 
         let result = metrics
-            .readiness(false, || async { (DatabaseReadiness::Ready, true) })
+            .readiness(None, || async { (DatabaseReadiness::Ready, true) })
             .await;
 
         assert_eq!(result, (schema_outdated, true));

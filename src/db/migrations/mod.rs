@@ -1934,11 +1934,20 @@ fn migration_status(
 }
 
 impl Database {
+    pub(crate) fn original_worker_schema(&self) -> bool {
+        matches!(self.backend, DatabaseBackend::PostgreSql)
+            && matches!(
+                self.schema_track.get(),
+                Some(super::capability::SchemaTrack::StartedDuty { generation })
+                    if *generation == MODEL_ROUTE_CONTEXT_WINDOW.version
+            )
+    }
+
     pub(super) async fn readiness_schema_and_archive(
         &self,
         connection: &mut AnyConnection,
         progress: &DatabaseReadinessProgress,
-        control_reader: bool,
+        prior_role: Option<crate::config::RuntimeRole>,
     ) -> Result<DatabaseSchemaStatus, sqlx::Error> {
         if matches!(self.backend, DatabaseBackend::PostgreSql) && !self.legacy163_mode()? {
             // The ledger query itself proves connectivity on the acquired connection.
@@ -1948,9 +1957,23 @@ impl Database {
                     DatabaseReadinessPhase::Query,
                 )
                 .await;
-            let prior = self.schema_track.get().copied().filter(|track| {
-                control_reader && track.linear_generation() == MODEL_ROUTE_CONTEXT_WINDOW.version
-            });
+            use super::capability::CapabilityRole;
+            use crate::config::RuntimeRole;
+            let prior = self
+                .schema_track
+                .get()
+                .copied()
+                .and_then(|track| match prior_role {
+                    Some(RuntimeRole::Control)
+                        if track.linear_generation() == MODEL_ROUTE_CONTEXT_WINDOW.version =>
+                    {
+                        Some((track, CapabilityRole::Control))
+                    }
+                    Some(RuntimeRole::Worker) if self.original_worker_schema() => {
+                        Some((track, CapabilityRole::Worker))
+                    }
+                    _ => None,
+                });
             return started_duty::readiness(connection, progress, prior).await;
         }
         sqlx::query("SELECT 1").execute(&mut *connection).await?;
@@ -2007,6 +2030,14 @@ impl Database {
         &self,
         _wait_for_parent: bool,
     ) -> Result<(), sqlx::Error> {
+        self.migrate_inner(false).await
+    }
+
+    pub(crate) async fn migrate_on_start(&self) -> Result<(), sqlx::Error> {
+        self.migrate_inner(true).await
+    }
+
+    async fn migrate_inner(&self, on_start: bool) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
         let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
@@ -2031,6 +2062,21 @@ impl Database {
             let mut inspection = connection.begin().await?;
             let rows =
                 operator_identity_convergence::read_ledger(&mut inspection, self.backend).await?;
+            // A serving binary must not upgrade an existing 177 deployment
+            // behind its old writers. Check under the same migration lock,
+            // before any online preparation. Only explicit migrate may cross.
+            if on_start
+                && rows
+                    .iter()
+                    .any(|(v, _)| *v == MODEL_ROUTE_CONTEXT_WINDOW.version)
+                && !rows.iter().any(|(v, name)| {
+                    *v == UPSTREAM_QUOTA_HISTORY.version && name == UPSTREAM_QUOTA_HISTORY.name
+                })
+            {
+                return Err(sqlx::Error::Protocol(
+                    "PostgreSQL 177 requires an explicit migration".into(),
+                ));
+            }
             let identity = match rows.iter().find(|(version, _)| *version == 169) {
                 Some((_, name)) if name == "operator_identity_links" => Some(
                     operator_identity_convergence::inspect_locked(

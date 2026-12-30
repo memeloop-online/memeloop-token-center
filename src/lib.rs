@@ -156,6 +156,8 @@ pub enum InitializationError {
     Archive,
     #[error("a Control reader cannot migrate the shared database on startup")]
     ReaderMigration,
+    #[error("PostgreSQL 177 background consumers require the dedicated Worker role")]
+    WorkerRole,
     #[error("legacy root bridge requires an empty, readable Control spool")]
     ControlSpool,
     #[error("plugin initialization failed")]
@@ -324,7 +326,7 @@ impl AppState {
         let mut responses_request_spool = gateway_body::request_spool::RequestSpoolAdmission::new(
             config.responses_request_spool_path.clone().into(),
         );
-        let archive = ArchiveStore::from_config(&config)
+        let mut archive = ArchiveStore::from_config(&config)
             .await
             .map_err(|_| InitializationError::Archive)?;
         if config.run_migrations_on_start {
@@ -338,7 +340,7 @@ impl AppState {
             .await
             .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db
-                .migrate()
+                .migrate_on_start()
                 .await
                 .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db.close().await;
@@ -371,6 +373,15 @@ impl AppState {
                     .verify_startup_capabilities(role)
                     .await
                     .map_err(|error| InitializationError::Database(error.into()))?;
+                // All and ConversationProjector also request Worker capabilities.
+                // Neither may start consumers without the dedicated root pin and
+                // readiness checks below, even if /readyz would stay red.
+                if role == db::capability::CapabilityRole::Worker
+                    && runtime_role != Some(config::RuntimeRole::Worker)
+                    && db.original_worker_schema()
+                {
+                    return Err(InitializationError::WorkerRole);
+                }
                 let legacy = report
                     .as_ref()
                     .is_some_and(|r| r.track == db::capability::SchemaTrack::Legacy163);
@@ -404,6 +415,31 @@ impl AppState {
         if effective != defaults {
             db.close().await;
             db = connect(effective.0, effective.1).await?;
+        }
+        // A Worker starts its consumers independently of /readyz. Validate the
+        // final pool before any background work and pin roots before cloning
+        // the archive into journals, persistence pools or recovery workers.
+        if runtime_role == Some(config::RuntimeRole::Worker) && db.original_worker_schema() {
+            if !config.original_archive_layout() {
+                return Err(InitializationError::Archive);
+            }
+            archive
+                .pin_original_worker_roots()
+                .map_err(|_| InitializationError::Archive)?;
+            db.readiness_for_service(&db::DatabaseReadinessProgress::new(), runtime_role)
+                .await
+                .map_err(|error| {
+                    InitializationError::Database(match error {
+                        db::DatabaseReadinessError::Dependency(error) => error,
+                        db::DatabaseReadinessError::SchemaOutdated(_) => {
+                            error::AppError::storage("worker_schema_not_ready")
+                        }
+                    })
+                })?;
+            archive
+                .readiness_check()
+                .await
+                .map_err(|_| InitializationError::Archive)?;
         }
         if background || projector {
             runtime_settings.start_refresh(&db);

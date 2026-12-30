@@ -125,6 +125,76 @@ async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generatio
 }
 
 #[tokio::test]
+async fn original_worker_pins_only_roots_and_keeps_bare_staging_recoverable()
+-> Result<(), crate::error::AppError> {
+    let current = super::ArchiveStore::bound_object_memory_for_test();
+    let mut worker = current.clone();
+    let tenant = Uuid::now_v7();
+    let id = Uuid::now_v7();
+    let bytes = Bytes::from_static(b"content");
+    let attempt = current.new_response_staging_key(id, None)?;
+    assert!(attempt.backend_identity_text().is_none());
+    let mut upload = current
+        .start_writer(&format!("{}/body", attempt.canonical_prefix()))
+        .await?;
+    upload.write(bytes.clone()).await?;
+    let staged = upload.finish_staged().await?;
+
+    worker.pin_original_worker_roots()?;
+    assert!(worker.original_worker_roots());
+    assert!(!worker.legacy_root_bridge());
+    assert!(Arc::ptr_eq(&worker.root_writer()?, &worker.inner));
+    assert!(current.root_backend_identity()?.is_some());
+    assert!(
+        worker
+            .new_response_staging_key(id, None)?
+            .backend_identity_text()
+            .is_none()
+    );
+    let promoted = worker.promote_staged_text_to_cas(tenant, &staged).await?;
+    assert!(super::routing::split(&promoted.object_locator)?.is_none());
+    let body = worker.put_tenant_content(tenant, bytes.clone()).await?;
+    let (identity, _) = super::routing::split(&body.object_locator)?.unwrap();
+    assert_eq!(Some(identity), current.cas_backend_identity()?);
+
+    worker
+        .publish_raw_capture(tenant, id, "request", &body)
+        .await?;
+    let root = format!("tenants/{tenant}/raw/v1/{id}/request.json");
+    let label = worker
+        .put_terminal_receipt("old", id, bytes.clone())
+        .await?;
+    assert_eq!(label, format!("terminal-receipts/v1/old/{id}.json"));
+    for key in [&root, &label] {
+        let path = Path::from(key.as_str());
+        worker.inner.head(&path).await?;
+        assert!(matches!(
+            current.root_writer()?.head(&path).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+    let mut control = current;
+    control.write_rules = Arc::default();
+    assert_eq!(
+        control.terminal_receipt_at("old", id).await?,
+        Some((label, bytes))
+    );
+    assert_eq!(
+        control.raw_capture_reference(tenant, id, "request").await?,
+        Some(body)
+    );
+    assert!(control.pin_original_worker_roots().is_err());
+    assert!(
+        super::ArchiveStore::writer_memory_for_test()
+            .pin_original_worker_roots()
+            .is_err()
+    );
+    worker.set_write_defaults_for_test(None, Some(true));
+    assert!(worker.pin_original_worker_roots().is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn bridge_control_health_cannot_satisfy_a_writer_probe() {
     use crate::config::{Config, RuntimeRole};
     use axum::{body::Body, http::Request};
