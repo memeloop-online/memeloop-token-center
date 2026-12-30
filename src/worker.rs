@@ -1599,6 +1599,7 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
 }
 
 enum ArchiveRefill {
+    Tick,
     Available,
     Committed(i64),
 }
@@ -1606,7 +1607,7 @@ enum ArchiveRefill {
 impl ArchiveRefill {
     fn limit(&self, available: i64) -> i64 {
         match self {
-            Self::Available => available,
+            Self::Tick | Self::Available => available,
             Self::Committed(count) => available.min(*count),
         }
     }
@@ -1625,14 +1626,14 @@ async fn next_archive_refill(
                 _ = wait_for_shutdown(shutdown) => return None,
                 Some(result) = running.join_next(), if !running.is_empty() => result,
                 _ = ready.notified() => return Some(ArchiveRefill::Available),
-                _ = ticks.tick() => return Some(ArchiveRefill::Available),
+                _ = ticks.tick() => return Some(ArchiveRefill::Tick),
             }
         } else {
             // A stream of successes must not starve slots waiting for backoff.
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown(shutdown) => return None,
-                _ = ticks.tick() => return Some(ArchiveRefill::Available),
+                _ = ticks.tick() => return Some(ArchiveRefill::Tick),
                 Some(result) = running.join_next(), if !running.is_empty() => result,
             }
         };
@@ -1659,6 +1660,51 @@ async fn next_archive_refill(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ArchiveClaimSchedule {
+    pub(crate) turn: usize,
+    warm: bool,
+}
+
+impl ArchiveClaimSchedule {
+    // Includes pool checkout and commit. A cold second turn must also
+    // suppress acceleration on the next tick. Never cancel a transaction.
+    const WARM_BUDGET: Duration = Duration::from_millis(20);
+
+    fn can_extend(&self, idle_tick: Option<&watch::Receiver<bool>>, elapsed: Duration) -> bool {
+        self.warm
+            && elapsed < Self::WARM_BUDGET
+            && idle_tick
+                .is_some_and(|stop| matches!(stop.has_changed(), Ok(false)) && !*stop.borrow())
+    }
+
+    // At most two ordinary turns per idle tick. Keep their original lane
+    // budgets and advance the turn only after each separate commit.
+    pub(crate) async fn claim(
+        &mut self,
+        db: &crate::db::Database,
+        owner: Uuid,
+        limit: i64,
+        idle_tick: Option<&watch::Receiver<bool>>,
+    ) -> Result<Vec<crate::db::ConversationArchiveTask>, AppError> {
+        let start = tokio::time::Instant::now();
+        let (mut tasks, advanced) = db
+            .claim_conversation_archive_page(owner, limit, self.turn)
+            .await
+            .inspect_err(|_| self.warm = false)?;
+        self.turn = self.turn.wrapping_add(limit as usize);
+        if tasks.is_empty() && advanced && self.can_extend(idle_tick, start.elapsed()) {
+            self.warm = false;
+            tasks = db
+                .claim_conversation_archive_tasks_from_turn(owner, limit, self.turn)
+                .await?;
+            self.turn = self.turn.wrapping_add(limit as usize);
+        }
+        self.warm = start.elapsed() < Self::WARM_BUDGET;
+        Ok(tasks)
+    }
+}
+
 async fn run_conversation_archive_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
@@ -1666,7 +1712,7 @@ async fn run_conversation_archive_with_limits(
 ) {
     let dedicated = archive_ready.is_none();
     let mut running = JoinSet::new();
-    let mut claim_turn = 0usize;
+    let mut claims = ArchiveClaimSchedule::default();
     let mut ticks = tokio::time::interval(WRITE_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while let Some(refill) =
@@ -1678,13 +1724,10 @@ async fn run_conversation_archive_with_limits(
             continue;
         }
         let owner = Uuid::now_v7();
-        match state
-            .db
-            .claim_conversation_archive_tasks_from_turn(owner, limit, claim_turn)
-            .await
-        {
+        let idle_tick =
+            (running.is_empty() && matches!(refill, ArchiveRefill::Tick)).then_some(&shutdown);
+        match claims.claim(&state.db, owner, limit, idle_tick).await {
             Ok(tasks) => {
-                claim_turn = claim_turn.wrapping_add(limit as usize);
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
@@ -2332,6 +2375,22 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn only_a_warm_idle_archive_tick_can_extend_before_shutdown() {
+        let (stop, shutdown) = watch::channel(false);
+        let mut claims = ArchiveClaimSchedule::default();
+        assert!(!claims.can_extend(Some(&shutdown), Duration::ZERO));
+        claims.warm = true;
+        assert!(claims.can_extend(Some(&shutdown), Duration::ZERO));
+        assert!(!claims.can_extend(None, Duration::ZERO));
+        assert!(!claims.can_extend(Some(&shutdown), ArchiveClaimSchedule::WARM_BUDGET));
+        stop.send(true).unwrap();
+        assert!(!claims.can_extend(Some(&shutdown), Duration::ZERO));
+        let (stop, shutdown) = watch::channel(false);
+        drop(stop);
+        assert!(!claims.can_extend(Some(&shutdown), Duration::ZERO));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dedicated_archive_replaces_only_the_committed_slot_without_waiting_for_a_tick() {
         let (stop, mut shutdown) = watch::channel(false);
@@ -2340,6 +2399,7 @@ mod tests {
         let first = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
             .await
             .unwrap();
+        assert!(matches!(first, ArchiveRefill::Tick));
         assert_eq!(first.limit(2), 2);
         let start = tokio::time::Instant::now();
         // A slow sibling must not prevent more than one batch of fast bodies.
@@ -2350,6 +2410,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(running.len(), 1);
+            assert!(matches!(refill, ArchiveRefill::Committed(1)));
             assert_eq!(
                 refill.limit(2),
                 1,
@@ -2437,13 +2498,19 @@ mod tests {
         let refill = next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown)
             .await
             .unwrap();
+        assert!(matches!(refill, ArchiveRefill::Available));
         assert_eq!(refill.limit(3), 3);
         ready.notify_one();
         let notified = next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown)
             .await
             .unwrap();
+        assert!(matches!(notified, ArchiveRefill::Available));
         assert_eq!(notified.limit(3), 3);
         assert_eq!(now.elapsed(), Duration::ZERO);
+        assert!(matches!(
+            next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown).await,
+            Some(ArchiveRefill::Tick)
+        ));
     }
 
     #[tokio::test]

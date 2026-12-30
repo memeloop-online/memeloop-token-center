@@ -1261,6 +1261,7 @@ impl Database {
         // Explicit callers may need to prepare a body before statistics commit.
         self.claim_conversation_archive_batch(lease_owner, limit, 0, false)
             .await
+            .map(|(tasks, _)| tasks)
     }
 
     pub(crate) async fn claim_conversation_archive_tasks_from_turn(
@@ -1269,6 +1270,18 @@ impl Database {
         limit: i64,
         turn: usize,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+        self.claim_conversation_archive_page(lease_owner, limit, turn)
+            .await
+            .map(|(tasks, _)| tasks)
+    }
+
+    /// The hint is local to this committed, empty PG poll. It grants no lease.
+    pub(crate) async fn claim_conversation_archive_page(
+        &self,
+        lease_owner: Uuid,
+        limit: i64,
+        turn: usize,
+    ) -> Result<(Vec<ConversationArchiveTask>, bool), AppError> {
         self.claim_conversation_archive_batch(lease_owner, limit, turn, true)
             .await
     }
@@ -1279,7 +1292,7 @@ impl Database {
         limit: i64,
         turn: usize,
         worker: bool,
-    ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+    ) -> Result<(Vec<ConversationArchiveTask>, bool), AppError> {
         // A worker would only roll back at terminal_pending and immediately
         // reclaim the same body. Filter before the claim LIMIT in every lane, including
         // overflow. Keep the commit-time check for concurrent terminal writes.
@@ -1503,6 +1516,7 @@ impl Database {
             }
         }
         transaction.commit().await?;
+        let mut advanced = false;
         if !advances.is_empty() {
             let mut scans = self
                 .archive_writers
@@ -1511,18 +1525,28 @@ impl Database {
                 .unwrap_or_else(|e| e.into_inner());
             for (index, previous, next) in advances {
                 if scans[index] == previous {
+                    // Only a full due page proves forward progress. A one-row
+                    // recent probe, a prefix revisit, a wrap or future leases
+                    // alone must never buy another round of index reads.
+                    advanced |= isolated.is_none()
+                        && rows.is_empty()
+                        && index != 3
+                        && previous.forward != next.forward
+                        && next.forward.as_ref().is_some_and(|key| key.due <= now);
                     scans[index] = next;
                 }
             }
         }
-        rows.into_iter()
+        let tasks = rows
+            .into_iter()
             .map(|row| {
                 Ok(ConversationArchiveTask {
                     request_id: parse_uuid(row.try_get("request_id")?)?,
                     observed_at: row.try_get("observed_at")?,
                 })
             })
-            .collect()
+            .collect::<Result<_, AppError>>()?;
+        Ok((tasks, advanced))
     }
 
     /// 读取这条请求上的原始请求 JSON locator 和原始返回 JSON locator。
