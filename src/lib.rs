@@ -156,6 +156,8 @@ pub enum InitializationError {
     Archive,
     #[error("a Control reader cannot migrate the shared database on startup")]
     ReaderMigration,
+    #[error("PostgreSQL 177 background consumers require the dedicated Worker role")]
+    WorkerRole,
     #[error("legacy root bridge requires an empty, readable Control spool")]
     ControlSpool,
     #[error("plugin initialization failed")]
@@ -371,6 +373,15 @@ impl AppState {
                     .verify_startup_capabilities(role)
                     .await
                     .map_err(|error| InitializationError::Database(error.into()))?;
+                // All and ConversationProjector also request Worker capabilities.
+                // Neither may start consumers without the dedicated root pin and
+                // readiness checks below, even if /readyz would stay red.
+                if role == db::capability::CapabilityRole::Worker
+                    && runtime_role != Some(config::RuntimeRole::Worker)
+                    && db.original_worker_schema()
+                {
+                    return Err(InitializationError::WorkerRole);
+                }
                 let legacy = report
                     .as_ref()
                     .is_some_and(|r| r.track == db::capability::SchemaTrack::Legacy163);

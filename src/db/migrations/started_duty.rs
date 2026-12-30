@@ -393,6 +393,18 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
     );
     config.run_migrations_on_start = false;
     assert!(matches!(
+        Box::pin(crate::AppState::initialize(config.clone())).await,
+        Err(crate::InitializationError::WorkerRole)
+    ));
+    assert!(matches!(
+        Box::pin(crate::AppState::initialize_for_role(
+            config.clone(),
+            RuntimeRole::ConversationProjector
+        ))
+        .await,
+        Err(crate::InitializationError::WorkerRole)
+    ));
+    assert!(matches!(
         Box::pin(crate::AppState::initialize_for_role(
             config,
             RuntimeRole::Worker
