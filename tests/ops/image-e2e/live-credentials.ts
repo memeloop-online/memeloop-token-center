@@ -25,13 +25,14 @@ export async function prepareLiveCredentials() {
         currency: 'USD', initial_balance: '100', creation_source: 'manual', route_ids: [route.id], policy };
       let stage = 'create';
       let create_ms: number | undefined;
-      const start = Date.now(), began = performance.now();
-      evidence({ phase: 'wave_credential_start', trigger, triggered_at, start });
       try {
         const during = overlap();
+        const start = Date.now(), began = performance.now();
         const response = await http.request('/internal/v1/keys', 'POST', body, undefined, 15_000, principal);
-        const end = Date.now(), issuedAt = performance.now(), reads = during();
+        const end = Date.now(), issuedAt = performance.now();
         create_ms = issuedAt - began;
+        const reads = during();
+        evidence({ phase: 'wave_credential_start', trigger, triggered_at, start });
         const issued = object(response.raw);
         assert(response.status === 201 && typeof issued.key === 'string' && issued.key.length > 0
           && issued.key_id && issued.account_id && issued.credential_generation === 1
@@ -77,7 +78,7 @@ export async function prepareLiveCredentials() {
           readback_ms: performance.now() - issuedAt });
       } catch (error) {
         failed = true;
-        evidence({ phase: 'wave_credential_failure', trigger, stage, create_ms, elapsed_ms: performance.now() - began,
+        evidence({ phase: 'wave_credential_failure', trigger, stage, create_ms, elapsed_ms: performance.now() - queued,
           status: error instanceof HttpFailure ? error.status : undefined });
       }
     });
@@ -90,15 +91,21 @@ export async function prepareLiveCredentials() {
     for (const { start, end, ...sample } of samples) {
       // Same-host wall-clock marks, not commit times. Exclude clock-tick ties.
       const marks = settledAt.filter(t => t > start && t < end).length;
+      const next = settledAt.filter(t => t > start);
       if (sample.trigger === 'first_stats') withStats = sample.stats_reads > 0;
       if (sample.trigger === 'first_settlement') withSettlements = marks > 0;
       evidence({ phase: 'wave_credential', ...sample, unique: true, limits: true, authorized: true,
-        start, end, settlement_marks_during_create: marks });
+        start, end, settlement_marks_during_create: marks, next_mark_ms: next.length ? Math.min(...next) - start : null });
     }
     const created = !failed && samples.length === 2 && keys.size === 2 && accounts.size === 2;
     evidence({ phase: 'wave_credential_coverage', created, withStats, withSettlements });
     assert(created, 'incomplete live credential creation');
     assert(withStats && withSettlements, 'missing credential pressure overlap');
   }
-  return { submit, stop, verify, readyForSettlement: () => !failed && samples.length === 1 };
+  // Pace only the observer, after all first-key checks. Never pad either POST.
+  function settlementWindowMs() {
+    if (failed || stopped || samples.length !== 1 || samples[0]!.trigger !== 'first_stats') return;
+    return Math.max(60, Math.min(200, Math.ceil(samples[0]!.create_ms)));
+  }
+  return { submit, stop, verify, settlementWindowMs };
 }
