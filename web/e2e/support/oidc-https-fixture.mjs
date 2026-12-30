@@ -91,6 +91,7 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
       json(response, 404, { error: 'not_found' });
     } catch { json(response, 400, { error: 'invalid_synthetic_oidc_request' }); }
   });
+  let watchRead;
   const operator = createServer(tls, (request, response) => {
     const proxy = httpRequest({ hostname: '127.0.0.1', port: controlPort, path: request.url, method: request.method, headers: request.headers }, async upstream => {
       // Withhold only real control replies selected by an isolated cancellation test.
@@ -110,7 +111,13 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
       upstream.pipe(response);
     });
     // Forward a real browser disconnect even before Control has sent headers.
-    response.once('close', () => { if (!response.writableFinished) proxy.destroy(); });
+    const trace = watchRead?.(request, proxy);
+    response.once('close', () => {
+      if (!response.writableFinished) {
+        proxy.destroy();
+        if (trace) trace.destroyCalled = true;
+      }
+    });
     proxy.on('error', () => {
       if (response.destroyed) return;
       if (!response.headersSent) response.writeHead(502);
@@ -126,6 +133,33 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
   const issuer = `https://127.0.0.1:${idp.address().port}/`;
   return {
     origin, issuer, chromiumHome, ca, receipts,
+    // Observe just the two blocked reads. Socket references stay inside the fixture.
+    watchCancellation() {
+      const browser = {}, control = {}, reads = {};
+      watchRead = (request, proxy) => {
+        const path = new URL(request.url, origin).pathname;
+        const role = request.method === 'POST' && path === '/internal/v1/requests/query' ? 'requests'
+          : request.method === 'GET' && path === '/internal/v1/upstreams' ? 'upstreams' : null;
+        if (!role) return;
+        if (reads[role]) { reads[role].count++; return; }
+        browser[role] = request.socket;
+        const trace = reads[role] = { count: 1, browserHttp: request.httpVersion, destroyCalled: false, controlReused: null };
+        proxy.once('socket', socket => {
+          control[role] = socket;
+          trace.controlReused = proxy.reusedSocket;
+        });
+        return trace;
+      };
+      return () => {
+        watchRead = undefined;
+        const same = sockets => sockets.requests && sockets.upstreams ? sockets.requests === sockets.upstreams : null;
+        for (const [role, trace] of Object.entries(reads)) {
+          trace.browserClosed = browser[role].closed;
+          trace.controlClosed = control[role]?.closed ?? null;
+        }
+        return { reads, sameBrowserSocket: same(browser), sameControlSocket: same(control) };
+      };
+    },
     environment: { MTC_OPERATOR_ORIGIN: `${origin}/`, MTC_OPERATOR_OIDC_ISSUER: issuer, MTC_OPERATOR_OIDC_CLIENT_ID: clientId, MTC_OPERATOR_OIDC_CLIENT_SECRET: clientSecret, MTC_OPERATOR_OIDC_GROUP_IDS_CLAIM: 'mtc_group_ids', MTC_OPERATOR_OIDC_ROLE_IDS_CLAIM: 'mtc_role_ids', SSL_CERT_FILE: ca, NODE_EXTRA_CA_CERTS: ca },
     async close() { await Promise.all([close(operator), close(idp)]); },
   };

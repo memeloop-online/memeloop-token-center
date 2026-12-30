@@ -439,7 +439,7 @@ try {
       assert.equal(paid.debits, 1);
       assert.equal(paid.settled, 1);
       assert.equal(paid.ledger, before.ledger + 1);
-      await live.cancelOnLeave(page);
+      await live.cancelOnLeave(page, oidc.watchCancellation);
       assert.deepEqual(billing(), paid);
       assert.equal(hits.get(turn.question), 1);
       evidence({ phase: 'live_billing', unchanged: true, debits: paid.debits, upstream: hits.get(turn.question) });

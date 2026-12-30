@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Page, Request } from '../../../web/node_modules/playwright/index.d.ts';
 import { evidence } from '../image-e2e/image-contract.ts';
 import { createObjectProxy } from '../image-e2e/object_proxy.ts';
-import { readTurn } from './browser.ts';
+import { liveStep, readTurn, type Oidc } from './browser.ts';
 import type { Thread, Turn } from './mixed.ts';
 import { leave, observeReads } from './paged.ts';
 
@@ -195,7 +195,8 @@ async function until(check: () => boolean, start = performance.now()) {
 
 // No traffic remains except reads of this isolated fixture. Keep the same gate
 // closed until both *original* blocked backends have disappeared, not just gone idle.
-async function cancelOnLeave(page: Page) {
+async function cancelOnLeave(page: Page, watchCancellation: Oidc['watchCancellation']) {
+  liveStep('gate');
   await leave(page);
   const document = await page.evaluate(() => performance.timeOrigin);
   const reads = observeReads(page);
@@ -210,6 +211,8 @@ async function cancelOnLeave(page: Page) {
       AND a.state='idle in transaction' AND l.mode='AccessExclusiveLock' AND l.granted
       AND l.relation IN ('session_archive_unlinked_requests'::regclass, 'upstream_accounts'::regclass)
     GROUP BY a.pid HAVING count(*)=2`;
+  const transport = watchCancellation();
+  let pg: { blockerHeld: boolean; bothAbsent: boolean; requests: string; upstreams: string; sampledMs: number } | null = null;
   try {
     gate.stdin.write(`BEGIN; SET LOCAL lock_timeout='2s'; SET LOCAL idle_in_transaction_session_timeout='30s';
       LOCK TABLE ONLY session_archive_unlinked_requests, ONLY upstream_accounts IN ACCESS EXCLUSIVE MODE;\n`);
@@ -218,6 +221,7 @@ async function cancelOnLeave(page: Page) {
       pid = Number(sql(holder));
       return Number.isSafeInteger(pid) && pid > 0;
     });
+    liveStep('blocked');
     await page.locator(nav).click();
     await page.locator('.request-page-surface').waitFor();
     let pair: [boolean, number][] = [];
@@ -235,21 +239,44 @@ async function cancelOnLeave(page: Page) {
     const pending = [reads.queries[0]!, reads.upstreams[0]!];
     assert(pending.every(r => r && !aborted.has(r)));
     assert.deepEqual(pending[0]!.postDataJSON().ast.conditions, []);
+    // Keep the original PID absence test. Only the two role states leave this poll.
+    const state = (upstream: boolean) => `coalesce((SELECT status FROM observed
+      WHERE pid=${pair.find(([role]) => role === upstream)![1]}), 'exited')`;
+    const check = `WITH observed AS MATERIALIZED (
+      SELECT pid, CASE
+        WHEN wait_event_type='Lock' THEN CASE WHEN ${pid}=ANY(pg_blocking_pids(pid)) THEN 'gate-lock' ELSE 'other-lock' END
+        WHEN state='idle' THEN 'idle'
+        WHEN state LIKE 'idle in transaction%' THEN 'idle-tx'
+        WHEN state='active' THEN 'active' ELSE 'unknown' END AS status
+      FROM pg_stat_activity WHERE pid IN (${pids.join(',')}))
+      SELECT json_build_object('blockerHeld', ((${holder})=${pid}) IS TRUE,
+        'bothAbsent', NOT EXISTS(SELECT 1 FROM observed), 'requests', ${state(false)}, 'upstreams', ${state(true)})`;
+    liveStep('leave');
     const start = performance.now();
     await leave(page);
     await until(() => pending.every(r => aborted.has(r)), start);
     evidence({ phase: 'live_aborted', pgBlockedBeforeLeave: pair.length, cancelled: pending.length, elapsedMs: elapsed(start) });
-    await until(() => sql(`SELECT (${holder})=${pid} AND NOT EXISTS(
-      SELECT 1 FROM pg_stat_activity WHERE pid IN (${pids.join(',')}))`) === 't', start);
+    liveStep('pg-exit');
+    await until(() => {
+      const { blockerHeld, bothAbsent, requests, upstreams } = JSON.parse(sql(check));
+      pg = { blockerHeld, bothAbsent, requests, upstreams, sampledMs: elapsed(start) };
+      return blockerHeld === true && bothAbsent === true;
+    }, start);
     const elapsedMs = elapsed(start);
+    liveStep('read-counts');
     assert.equal(await page.evaluate(() => performance.timeOrigin), document);
     assert.equal(reads.queries.length, 1);
     assert.equal(reads.upstreams.length, 1);
-    evidence({ phase: 'live_cancel', cancelled: 2, pgExited: 2, blockerHeld: true, elapsedMs });
+    evidence({ phase: 'live_cancel', cancelled: 2, pgExited: 2, blockerHeld: true, elapsedMs, pg, transport: transport() });
+  } catch (error) {
+    // Capture before releasing the blocker. Never poll again to explain a timeout.
+    evidence({ phase: 'browser_failure', step: liveStep(), pg, transport: transport() });
+    throw error;
   } finally {
     gate.stdin.end('ROLLBACK;\n');
     assert.equal(await closed, 0);
   }
+  liveStep('billing');
 }
 
 export const live = process.env.SIGNED_LIVE === 'true' ? {

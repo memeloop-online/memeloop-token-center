@@ -12,7 +12,7 @@ import type { Browser, Page, Locator } from '../../../web/node_modules/playwrigh
 const { chromium } = createRequire(new URL('../../../web/package.json', import.meta.url))('playwright');
 const reader = (i: number) => `image-reader-${i}`;
 const scopes = ['requests:read', 'providers:read'];
-type Oidc = Awaited<ReturnType<typeof startOidcHttpsFixture>>;
+export type Oidc = Awaited<ReturnType<typeof startOidcHttpsFixture>>;
 
 export async function serve(width: number) {
   const env = process.env;
@@ -48,6 +48,11 @@ export async function serve(width: number) {
 const owner = (t: Thread) => `image-e2e-${t.fixture.nonce}`;
 const elapsed = (start: number) => Math.round(performance.now() - start);
 let step = 'launch';
+
+export function liveStep(stage?: 'gate' | 'blocked' | 'leave' | 'pg-exit' | 'read-counts' | 'billing') {
+  if (stage) step = `live-${stage}`;
+  return step;
+}
 
 async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread | undefined,
   paged: boolean, live?: (page: Page) => Promise<void>) {
@@ -138,6 +143,7 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
 }
 
 export async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
+  const previous = step;
   assert(turn.id && turn.reply);
   assert.equal(await dialog.locator('select').inputValue(), turn.id);
   for (const [role, content] of [['user', turn.question], ['assistant', turn.reply]] as const) {
@@ -152,6 +158,7 @@ export async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
     assert((await text.textContent())?.trim() === content);
     assert.equal(await more.count(), 0);
   }
+  step = previous;
 }
 
 async function readRequests(page: Page, pair: Thread[], lane: number, paged: boolean) {
