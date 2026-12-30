@@ -112,10 +112,14 @@ jobs:
         run: |
           export RUSTFS_ACCESS_KEY=rustfs-test-fixture RUSTFS_SECRET_KEY="$E2E_S3_PASSWORD"
           docker run -d --name image-e2e-rustfs -p 127.0.0.1:19000:9000 --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false --env RUSTFS_OBS_LOG_DIRECTORY= --entrypoint /usr/bin/rustfs rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
+          # Docker can accept the connection before RustFS serves HTTP (curl 52).
+          # Only retry the signed read against this empty disposable store.
+          s3=(--aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" --max-time 10 -fsS -o /dev/null)
+          status=$(curl "${s3[@]}" --retry 30 --retry-all-errors --retry-delay 2 --retry-max-time 75 \
+            --write-out '%{http_code}' http://127.0.0.1:19000/)
+          [[ "$status" == 200 ]]
           for bucket in image-e2e image-e2e-active image-e2e-old; do
-            curl -fsS --retry 30 --retry-connrefused --retry-delay 2 --max-time 10 \
-              --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
-              -X PUT "http://127.0.0.1:19000/$bucket" -o /dev/null
+            curl "${s3[@]}" -X PUT "http://127.0.0.1:19000/$bucket"
           done
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
