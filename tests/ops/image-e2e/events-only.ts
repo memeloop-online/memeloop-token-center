@@ -1,11 +1,13 @@
-/** Only the original image migrates. The signed candidate previews, applies and replays one pinned event manifest. */
+/** Only the original image migrates. Exercise the sealed PR binary on one pinned event manifest. */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { diagnosePublished, evidence, sendImageStream, sha256 } from './image-contract.ts';
+import { exercise } from './event-cursor-wire.ts';
 
 type Row = Record<string, any>;
 type Stream = Awaited<ReturnType<typeof sendImageStream>>;
@@ -22,14 +24,15 @@ function docker(args: string[], timeout = 15_000): string {
   return run.stdout.trim();
 }
 
-function read(sql: string): Row[] {
+const main='token_center_test', copy='token_center_reply_loss';
+function read(sql: string, db=main): Row[] {
   return docker(['image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
-    '-U', 'token_center', '-d', 'token_center_test', '-c', sql])
+    '-U', 'token_center', '-d', db, '-c', sql])
     .split('\n').filter(Boolean).map(line => JSON.parse(line));
 }
 
-function query(sql: string): Row[] {
-  return read(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout='5s'; ${sql}; ROLLBACK;`);
+function query(sql: string, db=main): Row[] {
+  return read(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout='5s'; ${sql}; ROLLBACK;`,db);
 }
 
 async function until(seconds: number, check: () => boolean | Promise<boolean>) {
@@ -59,7 +62,7 @@ function onceUpstream(streams: Stream[]) {
   assert.deepEqual(markers.sort(), streams.map(s => sha256(`synthetic image e2e ${s.fixture.nonce}`)).sort());
 }
 
-function schema177() {
+function schema177(db=main) {
   const [row] = query(`SELECT json_build_object(
     'version', max(version), 'last', (array_agg(name ORDER BY version DESC))[1],
     'ledger', json_agg(row_to_json(m) ORDER BY version),
@@ -72,35 +75,30 @@ function schema177() {
     'indexes', (SELECT count(to_regclass(idx)) FROM unnest(ARRAY[
       'terminal_pending_fact_order_idx','terminal_projection_session_idx','conversation_semantic_retirement_due_idx',
       'conversation_semantic_coverage_order_idx','archive_staging_eligible_cleanup_idx','archive_staging_writing_owner_idx']) AS names(idx)))
-    FROM schema_migrations m`);
+    FROM schema_migrations m`,db);
   assert(row && row.version === 177 && row.last === 'model_route_context_window' && row.shadow === true);
   assert.match(row.started, /^[0-9a-f]{64}$/);
   assert(row.quota === false && row.indexes === 0 && row.non_superuser === true);
   return row;
 }
 
-type Phase = 'preview' | 'apply' | 'repeat';
-function withManifest(r: Row, lo: number, verify: (recover: (phase: Phase) => Row) => void) {
+type Phase = 'preview' | 'apply' | 'repeat' | 'lost';
+async function withManifest(r: Row, lo: number, verify: (recover: (phase: Phase) => Promise<Row>) => Promise<void>) {
   assert([r.id, r.tenant, r.key, r.account, r.reservation].every(v => typeof v === 'string' && uuid.test(v)));
   const manifest = JSON.stringify([{ request_id: r.id, tenant_id: r.tenant, key_id: r.key, account_id: r.account,
     reservation_id: r.reservation, created_at: r.at }]) + '\n';
   const dir = mkdtempSync(join(tmpdir(), 'image-events-'));
   const file = join(dir, 'identities.json');
-  const target = '/reviewed-events/identities.json';
-  assert.equal(process.env.INPUT_SHA, '707db68648669c1745052c5ebebb53c1fe5199a4');
-  assert.equal(process.env.SOURCE, 'ghcr.io/memeloop-online/memeloop-token-center');
-  assert.match(process.env.AMD_DIGEST!, /^sha256:[a-f0-9]{64}$/);
-  const image = `${process.env.SOURCE}@${process.env.AMD_DIGEST}`;
+  assert.equal(process.env.INPUT_SHA, 'e8a0c16e63719817089ebe549c96cc8a9667afaa');
+  const binary=join(process.env.RUNNER_TEMP!, 'mtc');
   try {
-    // Only this synthetic file is mounted, from a private host directory.
     writeFileSync(file, manifest, { flag: 'wx', mode: 0o444 });
     const identity = process.env.E2E_ACTIVE_IDENTITY!;
     assert.match(identity, /^[0-9a-f]{64}$/);
     const env: NodeJS.ProcessEnv = {
-      MTC_DATABASE_URL: `postgres://token_center:${process.env.E2E_PG_PASSWORD}@127.0.0.1:5432/token_center_test`,
       MTC_SERVICE_TOKEN: process.env.E2E_SERVICE_TOKEN, MTC_KEY_PEPPER: process.env.E2E_KEY_PEPPER,
       MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_TERMINAL_PROJECTION_ENABLED: 'true',
-      MTC_DATABASE_MAX_CONNECTIONS: '2', MTC_RESPONSES_REQUEST_SPOOL_PATH: '/tmp/spool',
+      MTC_DATABASE_MAX_CONNECTIONS: '2', MTC_RESPONSES_REQUEST_SPOOL_PATH: join(process.env.RUNNER_TEMP!,'cli-spool'),
       MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123', MTC_ARCHIVE_BACKEND: 's3',
       MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({ version: 1, rules: [], defaults: { cas_backend_identity: identity } }),
     };
@@ -110,15 +108,33 @@ function withManifest(r: Row, lo: number, verify: (recover: (phase: Phase) => Ro
         [`${prefix}_REGION`]: 'us-east-1', [`${prefix}_ALLOW_HTTP`]: 'true',
         [`${prefix}_ACCESS_KEY`]: 'rustfs-test-fixture', [`${prefix}_SECRET_KEY`]: process.env.E2E_S3_PASSWORD });
     }
-    const command = ['run', '--pull=never', '--rm', '--network=host', '--read-only',
-      '--tmpfs', '/tmp:rw,size=64m,mode=1777', '--mount', `type=bind,source=${file},target=${target},readonly`,
-      ...Object.keys(env).flatMap(k => ['-e', k]), image, 'terminal-projection', 'recover-batch',
+    const command = ['terminal-projection', 'recover-batch',
       '--from-created-at', String(lo), '--to-created-at', String(r.at + 1), '--limit', '1',
-      '--events-only', '--manifest', target, '--manifest-sha256', sha256(manifest)];
-    verify(phase => {
+      '--events-only', '--manifest', file, '--manifest-sha256', sha256(manifest)];
+    await verify(async phase => {
       assert.equal(readFileSync(file, 'utf8'), manifest);
-      const result = spawnSync('docker', phase === 'preview' ? command : [...command, '--apply'],
-        { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 60_000 });
+      const invoke=async (port:number)=>{
+        const db=phase==='lost'?copy:main;
+        const url=`postgres://token_center:${process.env.E2E_PG_PASSWORD}@127.0.0.1:${port}/${db}?sslmode=disable`;
+        const p=spawn(binary,phase==='preview'?command:[...command,'--apply'],
+          {env:{PATH:process.env.PATH,...env,MTC_DATABASE_URL:url},timeout:60_000});
+        let stdout='',stderr='';
+        p.stdout.on('data',b=>{stdout+=b});
+        p.stderr.on('data',b=>{stderr+=b});
+        const [status,signal]=await once(p,'close');
+        assert.equal(signal,null);
+        return {status,stdout,stderr};
+      };
+      const run=phase==='apply'||phase==='lost'
+        ? await exercise(phase==='apply'?'retry':'lost',invoke)
+        : {result:await invoke(5432),counts:null};
+      const {result,counts}=run;
+      if (counts) evidence({phase:'wire_'+phase,...counts});
+      if (phase==='lost') {
+        assert(result.status!==0 && (result.stderr+result.stdout).includes('terminal_recovery_failed'));
+        assert(!result.stdout.includes('"examined"'));
+        return {};
+      }
       if (result.status !== 0) evidence({ phase, cli_exit: result.status, initialization_failed:
         (result.stderr + result.stdout).includes('terminal_recovery_initialization_failed') });
       assert.equal(result.status, 0);
@@ -139,7 +155,7 @@ function report(text: string) {
   return JSON.parse(rows[0]!);
 }
 
-function pilot(streams: Stream[], times: Row[]) {
+async function pilot(streams: Stream[], times: Row[]) {
   const ids = times.map(r => r.id);
   assert.equal(new Set(ids).size, 2);
   assert(times.every(r => Number.isSafeInteger(r.at)));
@@ -148,7 +164,7 @@ function pilot(streams: Stream[], times: Row[]) {
   const scope = `created_at >= ${lo} AND created_at < ${hi}`;
   const window = () => assert.deepEqual(query(`SELECT json_build_object('id',id,'at',created_at)
     FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 3`), times);
-  const snapshot = () => {
+  const snapshot = (db=main) => {
     const rows = query(`SELECT json_build_object(
       'id',r.id,'at',r.created_at,'key',r.key_id,'reservation',u.id,'tenant',r.tenant_id,'account',u.account_id,
       'settled',u.settled_at IS NOT NULL AND u.status='settled' AND u.actual_micros=r.cost_micros
@@ -187,7 +203,7 @@ function pilot(streams: Stream[], times: Row[]) {
       JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.tenant_id=r.tenant_id AND c.key_id=r.key_id
       LEFT JOIN request_stats_facts f ON f.request_id=r.id AND f.tenant_id=r.tenant_id
         AND f.key_id=r.key_id AND f.created_at=r.created_at
-      WHERE r.created_at IN (${times.map(r => r.at).join(',')}) AND r.id IN (${list(ids)}) ORDER BY r.created_at,r.id`);
+      WHERE r.created_at IN (${times.map(r => r.at).join(',')}) AND r.id IN (${list(ids)}) ORDER BY r.created_at,r.id`,db);
     assert.deepEqual(rows.map(({ id, at }) => ({ id, at })), times);
     for (const r of rows) {
       assert(streams.some(s => s.requestId === r.id && s.fixture.issued.key_id === r.key));
@@ -237,16 +253,24 @@ function pilot(streams: Stream[], times: Row[]) {
   // Both are eligible. Put only the later one in the manifest; a dynamic
   // time-window selector (or refilling an already_done slot) hits the other.
   const b = before[1]!;
-  withManifest(b, lo, recover => {
-    const preview = recover('preview');
+  await withManifest(b, lo, async recover => {
+    const preview = await recover('preview');
     assert.deepEqual(schema177(), migrations);
     assert.deepEqual(snapshot(), before);
     const { examined, eligible, events_pending, applied, busy, conflicts } = preview;
     evidence({ phase: 'maintenance_preview_177', schema: migrations.version, migration_unchanged: true,
       examined, eligible, events_pending, applied, busy, conflicts, snapshot_unchanged: true });
 
+    // Keep the failure path in a second disposable database with exactly
+    // the same two synthetic records. No new requests and no forged receipts.
+    docker(['image-e2e-postgres','createdb','-U','postgres','-O','token_center',copy]);
+    docker(['image-e2e-postgres','sh','-ec',`set -o pipefail
+      pg_dump -U token_center -Fc --no-privileges ${main} |
+        pg_restore -U token_center --exit-on-error --no-owner --no-privileges -d ${copy}`],90_000);
+    assert.deepEqual(schema177(copy),migrations);
+    assert.deepEqual(snapshot(copy),before);
     window();
-    const first = recover('apply');
+    const first = await recover('apply');
     const after = snapshot();
     assert.deepEqual(after[0], before[0]);
     const r = after[1]!;
@@ -266,7 +290,7 @@ function pilot(streams: Stream[], times: Row[]) {
       events: kinds, ack_same_transaction: true, single_charge: r.charged, ledger_unchanged: true });
 
     window();
-    const second = recover('repeat');
+    const second = await recover('repeat');
     assert.deepEqual(snapshot(), after);
     assert.deepEqual(schema177(), migrations);
     onceUpstream(streams);
@@ -275,6 +299,24 @@ function pilot(streams: Stream[], times: Row[]) {
       finished: kinds.filter(k => k === 'finished').length, projected: kinds.filter(k => k === 'projected').length,
       single_charge: r.charged, ledger_unchanged: true, fact_unchanged: true, replay_unchanged: true,
       same_window_neighbor_unchanged: true, upstream_calls: streams.length });
+    // Only lose the server's *finished* COMMIT result. No operator retry or
+    // Worker is allowed on this fork, even after its state is known.
+    await recover('lost');
+    const lost = snapshot(copy);
+    assert.deepEqual(lost[0], before[0]);
+    const pending = lost[1]!;
+    assert.deepEqual(pending,{ ...b, pending:0, envelope:false, tail:false, archive:false,
+      pending_payload:pending.pending_payload,events:pending.events });
+    const delta = pending.events.filter((e:Row) => !b.events.some((prior:Row)=>prior[1]===e[1]));
+    assert.equal(delta.filter((e:Row)=>e[0]==='finished').length,1);
+    assert(delta.every((e:Row)=>e[4] && ['finished','archive_bound','archive_gap'].includes(e[0])));
+    assert.equal(new Set(pending.events.map((e:Row)=>e[1])).size,pending.events.length);
+    for (const e of b.events) assert(pending.events.some((p:Row)=>p[1]===e[1] && p[0]===e[0] && p[2]===e[2]));
+    assert.deepEqual(schema177(copy),migrations);
+    assert.deepEqual(snapshot(),after);
+    onceUpstream(streams);
+    evidence({phase:'lost_reply_readback',cli_failed:true,finished:1,projected:0,body:0,
+      neighbor_unchanged:true,ledger_unchanged:true,fact_unchanged:true,terminal_unchanged:true});
   });
   return { snapshot, beforeWorker: snapshot() };
 }
@@ -330,7 +372,7 @@ export async function runEventsOnly() {
       WHERE t.request_id IN (${keys}) AND t.completed_at IS NOT NULL ORDER BY t.created_at,t.request_id`);
     return times.length === 2;
   });
-  const proof = pilot(streams, times);
+  const proof = await pilot(streams, times);
   assert.deepEqual(schema177(), initial);
 
   // No ordinary consumer until after the entire single-manifest proof.

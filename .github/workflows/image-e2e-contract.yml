@@ -2,23 +2,29 @@ name: image-e2e-contract
 on:
   workflow_dispatch:
 concurrency:
-  group: maintenance-events-177-707-1230
+  group: events177-1862-1230
   cancel-in-progress: false
 permissions:
   contents: read
   actions: read
 jobs:
   exact-image-e2e:
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/events177-1862-1230' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       IMAGE_EVENTS_ONLY: 'true'
       IMAGE_WAVE: events-only
-      INPUT_SHA: 707db68648669c1745052c5ebebb53c1fe5199a4
-      INPUT_RUN: '52747182434'
+      INPUT_HEAD: 2c15f687f1bf1fc5ea879d78cc88d6936323674e
+      INPUT_BASE: be86f870b0d7ad1b665aab12798b81c7bf50045a
+      INPUT_TREE: 462915bcf90fffb61efe297d80883d387070bd15
+      INPUT_SHA: e8a0c16e63719817089ebe549c96cc8a9667afaa
+      INPUT_RUN: '52785633872'
+      VERIFY_JOB: '163385509275'
+      RELEASE_ID: '18255064144'
+      RELEASE_DIGEST: sha256:6b422491bd7069f2126d96ae3af70dc3efa48ba7db063d96d34ad44780d0fcf3
       SOURCE: ghcr.io/memeloop-online/memeloop-token-center
       OLD_DIGEST: sha256:b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d
-      INDEX_DIGEST: sha256:76b7c4ac17d8c8a3fec6a5cb8f37937724550946ca9a6936bc87b54cf883aced
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -26,47 +32,53 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Check the producer and verified release manifest
+      - name: Bind the original PR test merge and hosted producer, not a master release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == memeloop-online/memeloop-token-center ]]
-          [[ "$GITHUB_REF" == refs/heads/experiment/maintenance-events-177-707-1230 && "$GITHUB_RUN_ATTEMPT" == 1 ]]
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "push" and .run_attempt == 1
+          gh api "repos/$GITHUB_REPOSITORY/pulls/1862" |
+            jq -e '.merged==true and .merge_commit_sha=="ceb4de6316c2f4f2363e8c2f2ce4364007354e6a"
+              and .head.repo.id==1332761055 and .head.sha==env.INPUT_HEAD and .head.ref=="fix/terminal-recovery-diagnostics-1230"
+              and .base.repo.id==1332761055 and .base.ref=="master"'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" |
+            jq -e '.verification.verified and .tree.sha==env.INPUT_TREE and [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_HEAD" | jq -e '.tree.sha==env.INPUT_TREE'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/attempts/1" |
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .event == "pull_request" and .run_attempt == 1
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_branch == "master" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163273731187" |
-            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .run_attempt == 1
-              and .name == "verify-ghcr-release" and .conclusion == "success"'
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18241930880" |
-            jq -e '.workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
-              and .name == ("ghcr-release-" + env.INPUT_SHA) and .expired == false
-              and .digest == "sha256:1aa60a616ee002976f20ec9b7e783270d93b203d4a8d66b088385f425d162b6f"'
+              and .head_branch=="fix/terminal-recovery-diagnostics-1230" and .conclusion=="success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$VERIFY_JOB" |
+            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .run_attempt == 1
+              and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
+              and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
+              and any(.steps[]; .name=="Seal the binary identity for same-run acceptance" and .conclusion=="success")
+              and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
+              and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ID" |
+            jq -e '.workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_HEAD
+              and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
+              and .name == ("memory-binary-" + env.INPUT_SHA) and .expired == false and .size_in_bytes==115527469
+              and .digest == env.RELEASE_DIGEST'
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          artifact-ids: '18241930880'
+          artifact-ids: ${{ env.RELEASE_ID }}
           merge-multiple: true
           digest-mismatch: error
           run-id: ${{ env.INPUT_RUN }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/verified-release
-      - name: Resolve the unique linux amd64 child of the signed service index
-        working-directory: ${{ runner.temp }}/verified-release
+      - name: Verify both sealed manifests and install the original PR executable
         run: |
           set -euo pipefail
-          echo '5001cd4132cec87fcb7b5622ce2ede08e9ddb5303f974d38249f12fadfbe3c20  release-manifest.json' | sha256sum -c -
-          jq -e '[.[] | select(.image == env.SOURCE and .revision == env.INPUT_SHA
-            and .tag == ("sha-" + env.INPUT_SHA)) | .digest] == [env.INDEX_DIGEST]' release-manifest.json
-          docker buildx imagetools inspect "$SOURCE@$INDEX_DIGEST" --raw > service-index.json
-          echo "${INDEX_DIGEST#sha256:}  service-index.json" | sha256sum -c -
-          AMD_DIGEST=$(jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")]
-            | select(length == 1) | .[0].digest | select(test("^sha256:[a-f0-9]{64}$"))' service-index.json)
-          docker pull --platform linux/amd64 "$SOURCE@$AMD_DIGEST"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$SOURCE@$AMD_DIGEST")" = "$INPUT_SHA"
-          echo "AMD_DIGEST=$AMD_DIGEST" >> "$GITHUB_ENV"
-          echo "signed amd64 child $AMD_DIGEST"
+          dir="$RUNNER_TEMP/verified-release"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
+          node scripts/ci/install-memory-binary.ts "$dir" "$INPUT_SHA" "$RUNNER_TEMP/mtc"
+          sha256sum "$RUNNER_TEMP/mtc"
       - name: Pin the original schema 177 migrator and fixture writer
         run: |
           docker pull --platform linux/amd64 "$SOURCE@$OLD_DIGEST"
@@ -155,10 +167,16 @@ jobs:
       - name: Enable history capture with the original writer only
         run: |
           docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history start >"$RUNNER_TEMP/history-install.log" 2>&1
-      - name: Signed 707 events-only on 177 then original Worker compatibility
+      - name: One PR manifest on 177, cursor rollback, lost acknowledgement and original Worker
         run: |
           set -euo pipefail
           node tests/ops/image-e2e/burst.ts | tee "$RUNNER_TEMP/events-one.jsonl"
+          jq -es 'map(select(.phase=="wire_apply" or .phase=="wire_lost" or .phase=="lost_reply_readback")) == [
+            {phase:"wire_apply", cursor_rollbacks:1, finished_commits:1, lost_commit_replies:0, post_loss_commands:0},
+            {phase:"wire_lost", cursor_rollbacks:0, finished_commits:1, lost_commit_replies:1, post_loss_commands:0},
+            {phase:"lost_reply_readback",cli_failed:true,finished:1,projected:0,body:0,
+              neighbor_unchanged:true,ledger_unchanged:true,fact_unchanged:true,terminal_unchanged:true}]' \
+            "$RUNNER_TEMP/events-one.jsonl"
           jq -es 'map(select(.phase == "events_only_window")) |
             . == [{phase:"events_only_window", usage_recorded:2, finished_pending:2, terminal:0, body:0}]' \
             "$RUNNER_TEMP/events-one.jsonl"

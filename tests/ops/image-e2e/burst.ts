@@ -12,7 +12,7 @@ if (size === 'events-only') {
   const { runEventsOnly } = await import('./events-only.ts');
   try { await runEventsOnly(); }
   catch (error) {
-    const frame = error instanceof Error ? error.stack?.match(/(?:events-only|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    const frame = error instanceof Error ? error.stack?.match(/(?:event-cursor-wire|events-only|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
     throw new Error(`events-only acceptance failed at ${frame ?? 'unknown stage'}`);
   }
 } else if (size === '64') {
