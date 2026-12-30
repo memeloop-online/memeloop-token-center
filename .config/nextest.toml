@@ -74,6 +74,7 @@ or test(=api::proxy::tests::responses_transport::http_json_multi_agent_chat_actu
 or test(=db::requests::conversations::archive_readiness_tests::sqlite_source_failed_state_write_retries_and_lost_writer_converges)
 or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_preserve_prepaid_finance_and_recovery)
 or test(=db::tests::proxy_lifecycle::concurrent_proxy_starts_serialize_in_sqlite)
+or (binary(=archive_reaper) and test(=protected_and_first_empty_batches_drain_without_waiting_for_the_next_tick))
 '''
 threads-required = 4
 
