@@ -731,6 +731,8 @@ impl Database {
                FROM proxy_operational_terminals o
                LEFT JOIN pending_proxy_settlements p
                  ON p.request_id = o.request_id AND p.fence = o.fence
+                AND p.tenant_id = o.tenant_id AND p.key_id = o.key_id
+                AND p.account_id = o.account_id AND p.reservation_id = o.reservation_id
                 AND p.owner_token = o.owner_token AND p.contract_digest = o.contract_digest
                WHERE o.request_id = $1 AND o.tenant_id = $2 AND o.key_id = $3
                  AND o.account_id = $4 AND o.reservation_id = $5

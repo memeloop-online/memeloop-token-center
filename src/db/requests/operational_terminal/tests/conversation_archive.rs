@@ -151,6 +151,52 @@ async fn enqueue_contract(fixture: Fixture) {
         ));
         assert!(source.is_none());
     }
+    // A settlement mismatch invalidates enqueue authority, not the original receipt.
+    let claim = &fixture.claim;
+    for (field, original) in [
+        ("tenant_id", claim.tenant_id),
+        ("key_id", claim.key_id),
+        ("account_id", claim.account_id),
+        ("reservation_id", claim.reservation_id),
+        ("fence", claim.fence),
+    ] {
+        let set = async |value: Uuid| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE pending_proxy_settlements SET {field}=$1 WHERE request_id=$2"
+            )))
+            .bind(value.to_string())
+            .bind(claim.request_id.to_string())
+            .execute(&fixture.database.pool)
+            .await
+            .unwrap();
+        };
+        set(Uuid::now_v7()).await;
+        let mut source = None;
+        let result = fixture
+            .database
+            .enqueue_operational_conversation_archive(
+                claim,
+                receipt,
+                &conversation,
+                Some((ack.request_created_at, &mut source)),
+            )
+            .await;
+        assert!(matches!(result, Err(AppError::NotFound)), "{field}");
+        assert_eq!(
+            source.as_deref(),
+            Some("gap://operational/request"),
+            "{field}"
+        );
+        set(original).await;
+    }
+    let enqueued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(claim.request_id.to_string())
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(enqueued, 0);
     for _ in 0..2 {
         let mut source = None;
         fixture
@@ -203,27 +249,6 @@ async fn enqueue_contract(fixture: Fixture) {
     .await
     .unwrap();
     assert_eq!(remaining, 0, "replay must not resurrect consumed content");
-    // A real handoff invalidates enqueue authority, not the original receipt.
-    sqlx::query("UPDATE pending_proxy_settlements SET fence=$1 WHERE request_id=$2")
-        .bind(forged.fence.to_string())
-        .bind(fixture.claim.request_id.to_string())
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
-    let mut source = None;
-    assert!(matches!(
-        fixture
-            .database
-            .enqueue_operational_conversation_archive(
-                &fixture.claim,
-                receipt,
-                &conversation,
-                Some((ack.request_created_at, &mut source)),
-            )
-            .await,
-        Err(AppError::NotFound)
-    ));
-    assert_eq!(source.as_deref(), Some("gap://operational/request"));
     fixture.close().await;
 }
 
