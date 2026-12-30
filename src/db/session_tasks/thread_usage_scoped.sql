@@ -16,7 +16,9 @@ WITH hits AS MATERIALIZED (
 ), eligible AS MATERIALIZED (
     SELECT i.cluster_id, __eligible_request__
     FROM hits i
-    WHERE i.cluster_id IN (SELECT cluster_id FROM authorized)
+    -- Keep membership hashable as a subplan. With generic binds PostgreSQL
+    -- can otherwise estimate one hit and rescan the authorized set per hit.
+    WHERE (i.cluster_id IN (SELECT cluster_id FROM authorized)) IS TRUE
 )
 SELECT __threads__ AS explicit_session_id, $2 AS key_id,
        (SELECT COUNT(*) FROM authorized) AS clusters,
