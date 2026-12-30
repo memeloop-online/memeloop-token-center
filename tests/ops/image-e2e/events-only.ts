@@ -1,11 +1,11 @@
-/** The original 177 image owns the synthetic fixture. The signed candidate only previews. */
+/** Only the original image migrates. The signed candidate previews, applies and replays one pinned event manifest. */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { evidence, sendImageStream, sha256 } from './image-contract.ts';
+import { diagnosePublished, evidence, sendImageStream, sha256 } from './image-contract.ts';
 
 type Row = Record<string, any>;
 type Stream = Awaited<ReturnType<typeof sendImageStream>>;
@@ -40,10 +40,12 @@ async function until(seconds: number, check: () => boolean | Promise<boolean>) {
   }
 }
 
-async function startControl() {
-  const port = 18081;
+async function start(role: 'control' | 'worker', port: number) {
   docker(['-d', '-e', `MTC_LISTEN=127.0.0.1:${port}`, '-e', 'MTC_RUN_MIGRATIONS_ON_START=false',
-    ...service, 'serve', '--role', 'control']);
+    '-e', 'MTC_DEFERRED_REQUEST_EVENTS=off',
+    ...(role === 'control' ? ['-e', 'MTC_ARCHIVE_RESPONSE_WRITE_RULES={"version":1,"rules":[]}',
+      '-e', 'MTC_TERMINAL_PROJECTION_ENABLED=false'] : []),
+    ...service, 'serve', '--role', role]);
   await until(60, async () => {
     const response = await fetch(`http://127.0.0.1:${port}/readyz`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
     await response?.body?.cancel();
@@ -64,49 +66,67 @@ function schema177() {
     'started', (SELECT source_digest FROM request_started_duty_receipt WHERE singleton=1
       AND contract='proxy.started-duty.v1/replaces-164' AND NOT legacy_writers_active AND legacy_sweep_complete),
     'shadow', (SELECT mode='shadow' FROM request_history_state WHERE id=1),
+    'non_superuser', (SELECT current_user = 'token_center' AND NOT rolsuper AND NOT rolcreaterole
+      AND NOT rolcreatedb AND NOT rolreplication AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user),
     'quota', to_regclass('upstream_quota_history') IS NOT NULL,
     'indexes', (SELECT count(to_regclass(idx)) FROM unnest(ARRAY[
       'terminal_pending_fact_order_idx','terminal_projection_session_idx','conversation_semantic_retirement_due_idx',
-      'archive_staging_eligible_cleanup_idx','archive_staging_writing_owner_idx']) AS names(idx)))
+      'conversation_semantic_coverage_order_idx','archive_staging_eligible_cleanup_idx','archive_staging_writing_owner_idx']) AS names(idx)))
     FROM schema_migrations m`);
   assert(row && row.version === 177 && row.last === 'model_route_context_window' && row.shadow === true);
   assert.match(row.started, /^[0-9a-f]{64}$/);
-  assert(row.quota === false && row.indexes === 0);
+  assert(row.quota === false && row.indexes === 0 && row.non_superuser === true);
   return row;
 }
 
-function preview(r: Row) {
+type Phase = 'preview' | 'apply' | 'repeat';
+function withManifest(r: Row, lo: number, verify: (recover: (phase: Phase) => Row) => void) {
   assert([r.id, r.tenant, r.key, r.account, r.reservation].every(v => typeof v === 'string' && uuid.test(v)));
   const manifest = JSON.stringify([{ request_id: r.id, tenant_id: r.tenant, key_id: r.key, account_id: r.account,
     reservation_id: r.reservation, created_at: r.at }]) + '\n';
   const dir = mkdtempSync(join(tmpdir(), 'image-events-'));
   const file = join(dir, 'identities.json');
   const target = '/reviewed-events/identities.json';
+  assert.equal(process.env.INPUT_SHA, '707db68648669c1745052c5ebebb53c1fe5199a4');
+  assert.equal(process.env.SOURCE, 'ghcr.io/memeloop-online/memeloop-token-center');
+  assert.match(process.env.AMD_DIGEST!, /^sha256:[a-f0-9]{64}$/);
   const image = `${process.env.SOURCE}@${process.env.AMD_DIGEST}`;
-  assert.equal(image, 'ghcr.io/memeloop-online/memeloop-token-center@sha256:ccebf3042a3ffb9b305b8425a79cbb5a6096bce0980ee4f3811b9c86fa4665cd');
   try {
     // Only this synthetic file is mounted, from a private host directory.
     writeFileSync(file, manifest, { flag: 'wx', mode: 0o444 });
-    const env = {
+    const identity = process.env.E2E_ACTIVE_IDENTITY!;
+    assert.match(identity, /^[0-9a-f]{64}$/);
+    const env: NodeJS.ProcessEnv = {
       MTC_DATABASE_URL: `postgres://token_center:${process.env.E2E_PG_PASSWORD}@127.0.0.1:5432/token_center_test`,
       MTC_SERVICE_TOKEN: process.env.E2E_SERVICE_TOKEN, MTC_KEY_PEPPER: process.env.E2E_KEY_PEPPER,
       MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_TERMINAL_PROJECTION_ENABLED: 'true',
       MTC_DATABASE_MAX_CONNECTIONS: '2', MTC_RESPONSES_REQUEST_SPOOL_PATH: '/tmp/spool',
-      MTC_ARCHIVE_BACKEND: 's3', MTC_S3_BUCKET: 'image-e2e', MTC_S3_ENDPOINT: 'http://127.0.0.1:19001',
-      MTC_S3_REGION: 'us-east-1', MTC_S3_ALLOW_HTTP: 'true',
-      MTC_S3_ACCESS_KEY: 'rustfs-test-fixture', MTC_S3_SECRET_KEY: process.env.E2E_S3_PASSWORD,
+      MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123', MTC_ARCHIVE_BACKEND: 's3',
+      MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({ version: 1, rules: [], defaults: { cas_backend_identity: identity } }),
     };
-    const result = spawnSync('docker', ['run', '--pull=never', '--rm', '--network=host', '--read-only',
+    for (const [prefix, bucket] of Object.entries({ MTC_S3: 'image-e2e', MTC_ARCHIVE_OBJECT_S3: 'image-e2e-active',
+      MTC_ARCHIVE_HISTORICAL_OBJECT_S3: 'image-e2e-old' })) {
+      Object.assign(env, { [`${prefix}_ENDPOINT`]: 'http://127.0.0.1:19001', [`${prefix}_BUCKET`]: bucket,
+        [`${prefix}_REGION`]: 'us-east-1', [`${prefix}_ALLOW_HTTP`]: 'true',
+        [`${prefix}_ACCESS_KEY`]: 'rustfs-test-fixture', [`${prefix}_SECRET_KEY`]: process.env.E2E_S3_PASSWORD });
+    }
+    const command = ['run', '--pull=never', '--rm', '--network=host', '--read-only',
       '--tmpfs', '/tmp:rw,size=64m,mode=1777', '--mount', `type=bind,source=${file},target=${target},readonly`,
       ...Object.keys(env).flatMap(k => ['-e', k]), image, 'terminal-projection', 'recover-batch',
-      '--from-created-at', String(r.at), '--to-created-at', String(r.at + 1), '--limit', '1',
-      '--events-only', '--manifest', target, '--manifest-sha256', sha256(manifest)],
-      { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 60_000 });
-    assert.equal(result.status, 0);
-    const actual = report(result.stdout);
-    assert.deepEqual(actual, { examined: 1, eligible: 1, applied: 0, events_pending: 1,
-      busy: 0, conflicts: 0, next: [r.at, r.id] });
-    return actual;
+      '--from-created-at', String(lo), '--to-created-at', String(r.at + 1), '--limit', '1',
+      '--events-only', '--manifest', target, '--manifest-sha256', sha256(manifest)];
+    verify(phase => {
+      assert.equal(readFileSync(file, 'utf8'), manifest);
+      const result = spawnSync('docker', phase === 'preview' ? command : [...command, '--apply'],
+        { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', timeout: 60_000 });
+      if (result.status !== 0) evidence({ phase, cli_exit: result.status, initialization_failed:
+        (result.stderr + result.stdout).includes('terminal_recovery_initialization_failed') });
+      assert.equal(result.status, 0);
+      const actual = report(result.stdout);
+      assert.deepEqual(actual, { examined: 1, eligible: Number(phase !== 'repeat'), applied: Number(phase === 'apply'),
+        events_pending: Number(phase === 'preview'), busy: 0, conflicts: 0, next: [r.at, r.id] });
+      return actual;
+    });
   } finally {
     unlinkSync(file);
     rmdirSync(dir);
@@ -121,12 +141,13 @@ function report(text: string) {
 
 function pilot(streams: Stream[], times: Row[]) {
   const ids = times.map(r => r.id);
-  assert.equal(ids.length, 1);
+  assert.equal(new Set(ids).size, 2);
   assert(times.every(r => Number.isSafeInteger(r.at)));
-  const lo = times[0]!.at, hi = lo + 1;
+  const lo = times[0]!.at, hi = times[1]!.at + 1;
+  assert(lo < times[1]!.at);
   const scope = `created_at >= ${lo} AND created_at < ${hi}`;
   const window = () => assert.deepEqual(query(`SELECT json_build_object('id',id,'at',created_at)
-    FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 2`), times);
+    FROM request_records WHERE ${scope} ORDER BY created_at,id LIMIT 3`), times);
   const snapshot = () => {
     const rows = query(`SELECT json_build_object(
       'id',r.id,'at',r.created_at,'key',r.key_id,'reservation',u.id,'tenant',r.tenant_id,'account',u.account_id,
@@ -134,24 +155,28 @@ function pilot(streams: Stream[], times: Row[]) {
         AND r.cost_micros>0 AND r.usage_basis='provider_reported' AND r.completed_at IS NOT NULL
         AND r.status_code=200 AND o.status_code=200 AND t.status_code=200 AND t.cost_micros=r.cost_micros,
       'cost',r.cost_micros,'receipt',md5(to_jsonb(u)::text),
-      -- One disposable tenant: also catch an extra debit with a different source.
+      -- Check every ledger row, even a debit with a different source.
       'ledger',(SELECT json_agg(md5(to_jsonb(l)::text) ORDER BY l.id) FROM ledger_entries l),
+      'debits',(SELECT count(*) FROM ledger_entries WHERE kind='usage'),
       'charged',(SELECT count(*)=1 AND bool_and(l.source=u.id AND l.account_id=u.account_id AND l.key_id=r.key_id
           AND l.amount_micros=-r.cost_micros AND l.idempotency_key='metered-usage:'||u.id)
-        FROM ledger_entries l WHERE l.kind='usage'),
+        FROM ledger_entries l WHERE l.kind='usage' AND l.source=u.id),
       'lifetime',(SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=u.account_id),
       'ack',t.account_projected_at,'stats',t.statistics_outcome,'projected',t.projected_at,
       'attempts',t.attempts,'free',t.lease_owner IS NULL AND t.lease_expires_at IS NULL,
-      'terminal_row',md5(to_jsonb(t)::text),
+      'terminal_row',md5((to_jsonb(t)-'attempts'-'projected_at')::text),
       'pending_payload',md5(jsonb_build_array(o.finished_event_envelope_json,p.finished_event_envelope_json)::text),
       'fact',md5((to_jsonb(f)-'session_id')::text),'session',f.session_id,
+      'matches',f.cost_micros=4 AND f.input_tokens=2 AND f.output_tokens=1,
       'pending',o.finished_event_pending,'envelope',o.finished_event_envelope_json IS NOT NULL,
       'tail',p.finished_event_envelope_json IS NOT NULL,'archive',p.archive_event_envelope_json IS NOT NULL,
       'body',c.projected_at,'outcome',c.statistics_outcome,
-      'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at,e.event_kind='projected' AND e.xmin=t.xmin)
+      'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at,e.event_kind='projected' AND e.xmin=t.xmin,
+        (e.tenant_id,e.key_id)=(r.tenant_id,r.key_id) AND CASE WHEN e.event_kind='projected' THEN
+          (e.cost_micros,e.input_tokens,e.output_tokens,e.status_code)=(t.cost_micros,t.input_tokens,t.output_tokens,t.status_code)
+          ELSE true END)
         ORDER BY e.event_at,e.event_id),'[]') FROM request_events e
-        WHERE e.request_id=r.id AND e.key_id=r.key_id AND e.tenant_id=r.tenant_id
-          AND e.event_at >= ${lo - 60_000} AND e.event_at < ${hi + 86_400_000}))
+        WHERE e.request_id=r.id))
       FROM request_records r JOIN request_record_locators p ON p.id=r.id AND p.created_at=r.created_at
         AND p.key_id=r.key_id AND p.tenant_id=r.tenant_id
       JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
@@ -166,19 +191,19 @@ function pilot(streams: Stream[], times: Row[]) {
     assert.deepEqual(rows.map(({ id, at }) => ({ id, at })), times);
     for (const r of rows) {
       assert(streams.some(s => s.requestId === r.id && s.fixture.issued.key_id === r.key));
-      assert(r.settled && r.charged && r.free);
+      assert(r.settled && r.charged && r.free && r.debits === 2 && r.cost === 4);
     }
     return rows;
   };
 
-  function oldStats(apply: boolean) {
+  function oldStats(row: Row, apply: boolean) {
     window();
     const args = [...service, 'terminal-projection', 'recover-batch',
-      '--from-created-at', String(lo), '--to-created-at', String(hi), '--limit', '1'];
+      '--from-created-at', String(row.at), '--to-created-at', String(row.at + 1), '--limit', '1'];
     if (apply) args.push('--apply');
     // The old CLI has no `busy` field; only it is allowed to seed statistics.
     assert.deepEqual(report(docker(args, 60_000)), { examined: 1, eligible: 1, applied: Number(apply),
-      events_pending: Number(apply), conflicts: 0, next: [lo, ids[0]] });
+      events_pending: Number(apply), conflicts: 0, next: [row.at, row.id] });
   }
 
   const raw = snapshot();
@@ -187,14 +212,18 @@ function pilot(streams: Stream[], times: Row[]) {
     assert(r.pending === Number(r.envelope) && (r.envelope || r.tail));
     assert(!r.events.some(([kind]: string[]) => kind === 'finished' || kind === 'projected'));
   }
-  // Fixture setup only: the empty disposable database has exactly one new request.
-  oldStats(false);
-  assert.deepEqual(snapshot(), raw);
-  oldStats(true);
+  assert.notEqual(raw[0]!.account, raw[1]!.account);
+  for (const [i, row] of raw.entries()) {
+    const prior = snapshot();
+    oldStats(row, false);
+    assert.deepEqual(snapshot(), prior);
+    oldStats(row, true);
+    assert.deepEqual(snapshot()[1 - i], prior[1 - i]);
+  }
   const before = snapshot();
   for (const [i, r] of before.entries()) {
     const original = raw[i]!;
-    assert(r.ack && r.stats === 'applied' && r.fact && r.lifetime === (original.lifetime ?? 0) + r.cost);
+    assert(r.ack && r.stats === 'applied' && r.fact && r.matches && r.lifetime === (original.lifetime ?? 0) + r.cost);
     assert(r.projected === null && r.body === null && (r.envelope || r.tail));
     for (const field of ['reservation', 'receipt', 'ledger', 'pending', 'envelope', 'tail', 'pending_payload', 'events']) {
       assert.deepEqual(r[field], original[field]);
@@ -205,10 +234,80 @@ function pilot(streams: Stream[], times: Row[]) {
     terminal: before.filter(r => r.projected).length, body: before.filter(r => r.body).length });
   window();
   const migrations = schema177();
-  const actual = preview(before[0]!);
-  assert.deepEqual(schema177(), migrations);
-  assert.deepEqual(snapshot(), before);
-  return actual;
+  // Both are eligible. Put only the later one in the manifest; a dynamic
+  // time-window selector (or refilling an already_done slot) hits the other.
+  const b = before[1]!;
+  withManifest(b, lo, recover => {
+    const preview = recover('preview');
+    assert.deepEqual(schema177(), migrations);
+    assert.deepEqual(snapshot(), before);
+    const { examined, eligible, events_pending, applied, busy, conflicts } = preview;
+    evidence({ phase: 'maintenance_preview_177', schema: migrations.version, migration_unchanged: true,
+      examined, eligible, events_pending, applied, busy, conflicts, snapshot_unchanged: true });
+
+    window();
+    const first = recover('apply');
+    const after = snapshot();
+    assert.deepEqual(after[0], before[0]);
+    const r = after[1]!;
+    assert(r.projected && r.body === null && r.free && r.charged);
+    assert.deepEqual(r, { ...b, attempts: b.attempts + 1, projected: r.projected, pending: 0,
+      envelope: false, tail: false, archive: false, pending_payload: r.pending_payload, events: r.events });
+    const events: [string, string, number, boolean, boolean][] = r.events;
+    const kinds = events.map(e => e[0]);
+    assert.deepEqual(kinds.filter(k => !['archive_bound', 'archive_gap'].includes(k)), ['started', 'finished', 'projected']);
+    assert.equal(new Set(events.map(e => e[1])).size, events.length);
+    assert(events.every(e => e[4] && e[2] >= b.at));
+    for (const prior of b.events) assert(events.some(e => e[1] === prior[1] && e[0] === prior[0] && e[2] === prior[2]));
+    // Without a Worker, the only projected event must share the terminal ACK transaction.
+    assert.equal(events.at(-1)?.[3], true);
+    assert.deepEqual(schema177(), migrations);
+    evidence({ phase: 'events_apply_177', examined: first.examined, applied: first.applied, pending: first.events_pending,
+      events: kinds, ack_same_transaction: true, single_charge: r.charged, ledger_unchanged: true });
+
+    window();
+    const second = recover('repeat');
+    assert.deepEqual(snapshot(), after);
+    assert.deepEqual(schema177(), migrations);
+    onceUpstream(streams);
+    evidence({ phase: 'events_only_177_accepted', schema: migrations.version, migration_unchanged: true,
+      applied: first.applied, second_examined: second.examined, second_apply: second.applied,
+      finished: kinds.filter(k => k === 'finished').length, projected: kinds.filter(k => k === 'projected').length,
+      single_charge: r.charged, ledger_unchanged: true, fact_unchanged: true, replay_unchanged: true,
+      same_window_neighbor_unchanged: true, upstream_calls: streams.length });
+  });
+  return { snapshot, beforeWorker: snapshot() };
+}
+
+// One native and one finished event per request. The shadow reader does not
+// use ClickHouse for the HTTP detail, so compare the target independently.
+async function history(rows: Row[]) {
+  const expected = new Map<string, string[]>();
+  for (const r of rows) {
+    expected.set(r.id, ['native', r.tenant, r.key, String(r.at)]);
+    const finished = r.events.filter(([kind]: string[]) => kind === 'finished');
+    assert.equal(finished.length, 1);
+    const [, eventId, at] = finished[0];
+    expected.set(eventId, ['event', r.tenant, r.key, String(at)]);
+  }
+  assert.equal(expected.size, 4);
+  const keys = list([...expected.keys()]);
+  const pg = query(`SELECT json_build_object('id',request_id,'source',source,'tenant',tenant_id,'key',key_id,
+      'ts',created_at::text,'rev',head_revision::text,'hash',acknowledged_hash)
+    FROM request_history_identities WHERE request_id IN (${keys}) AND source IN ('native','event')
+      AND head_revision>0 AND head_revision=acknowledged_revision AND length(acknowledged_hash)=64
+      AND (SELECT mode FROM request_history_state WHERE id=1)='shadow' ORDER BY request_id`);
+  if (pg.length !== expected.size) return false;
+  assert.deepEqual(new Set(pg.map(r => r.id)), new Set(expected.keys()));
+  for (const r of pg) assert.deepEqual([r.source, r.tenant, r.key, r.ts], expected.get(r.id));
+  const ch = await fetch('http://127.0.0.1:8123/', { method: 'POST', signal: AbortSignal.timeout(5000),
+    body: `SELECT toString(request_id) AS id,source,toString(tenant_id) AS tenant,toString(key_id) AS key,
+      toString(created_at) AS ts,toString(revision) AS rev,snapshot_hash AS hash
+      FROM request_history_v1 FINAL WHERE deleted=0 AND request_id IN (${keys}) AND source IN ('native','event')
+      ORDER BY id FORMAT JSONEachRow` });
+  assert.equal(ch.status, 200);
+  assert.deepEqual((await ch.text()).trim().split('\n').map(line => JSON.parse(line)), pg);
+  return true;
 }
 
 export async function runEventsOnly() {
@@ -218,21 +317,54 @@ export async function runEventsOnly() {
   assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
   const initial = schema177();
   assert.deepEqual(query(`SELECT json_build_object('empty', NOT EXISTS (SELECT 1 FROM request_records))`), [{ empty: true }]);
-  evidence({ phase: 'original_writer', schema: initial.version, shadow: initial.shadow, indexes: initial.indexes });
-  await startControl();
-  const streams = [await sendImageStream()];
+  evidence({ phase: 'original_writer', schema: initial.version, shadow: initial.shadow, indexes: initial.indexes,
+    missing_indexes: 6, non_superuser: initial.non_superuser, cas_only: true });
+  await start('control', 18081);
+  const streams = [await sendImageStream(), await sendImageStream()];
   onceUpstream(streams);
   const keys = list(streams.map(s => s.requestId));
   let times: Row[] = [];
   await until(60, () => {
     times = query(`SELECT json_build_object('id',t.request_id,'at',t.created_at)
       FROM terminal_projection_outbox t JOIN conversation_projection_outbox c USING (request_id,tenant_id,key_id)
-      WHERE t.request_id IN (${keys}) AND t.completed_at IS NOT NULL`);
-    return times.length === 1;
+      WHERE t.request_id IN (${keys}) AND t.completed_at IS NOT NULL ORDER BY t.created_at,t.request_id`);
+    return times.length === 2;
   });
-  const { examined, eligible, events_pending, applied, busy, conflicts } = pilot(streams, times);
+  const proof = pilot(streams, times);
   assert.deepEqual(schema177(), initial);
+
+  // No ordinary consumer until after the entire single-manifest proof.
+  await start('worker', 18083);
+  evidence({ phase: 'old_worker_ready', schema: schema177().version });
+  await until(180, () => query(`SELECT json_build_object('done',count(*)) FROM conversation_projection_outbox c
+    JOIN terminal_projection_outbox t USING(request_id,tenant_id,key_id)
+    WHERE c.request_id IN (${keys}) AND t.projected_at IS NOT NULL
+      AND c.projected_at IS NOT NULL AND c.statistics_outcome='session_body'`)[0]!.done === 2);
+  for (const { fixture, requestId, body } of streams) {
+    await until(60, async () => {
+      const observed = await diagnosePublished(fixture, requestId, body);
+      if (!observed.revision || !observed.session) return false;
+      evidence({ phase: 'old_worker_readback', ...observed });
+      assert(observed.http === 200 && observed.identity && observed.completed && observed.tokens && observed.exact);
+      return true;
+    });
+  }
+  await until(120, async () => history(proof.snapshot()));
+  const final = proof.snapshot();
+  for (const [i, r] of final.entries()) {
+    const prev = proof.beforeWorker[i]!;
+    for (const field of ['id','at','tenant','key','account','reservation','receipt','cost','charged','debits',
+      'ledger','lifetime','fact','matches','ack','stats']) assert.deepEqual(r[field], prev[field]);
+    assert(r.projected && r.body && r.outcome === 'session_body' && !r.pending && !r.envelope && !r.tail && !r.archive);
+    if (i === 1) assert.deepEqual([r.projected, r.attempts], [prev.projected, prev.attempts]);
+    assert.equal(new Set(r.events.map((e: any[]) => e[1])).size, r.events.length);
+    for (const [kind,id,at] of prev.events) {
+      assert(r.events.some((e: any[]) => e[0] === kind && e[1] === id && e[2] === at));
+    }
+  }
+  assert(await history(final));
   onceUpstream(streams);
-  evidence({ phase: 'maintenance_preview_177', schema: initial.version, migration_unchanged: true,
-    examined, eligible, events_pending, applied, busy, conflicts, snapshot_unchanged: true });
+  assert.deepEqual(schema177(), initial);
+  evidence({ phase: 'old_worker_177_accepted', schema: 177, shadow: true, finished: 2, bodies: 2,
+    pg_ch_pairs: 2, upstream_calls: 2, debits: 2, total_micros: 8, ledger_unchanged: true, target_ack_unchanged: true });
 }
