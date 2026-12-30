@@ -742,15 +742,23 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
         }
+        self.verify_generation_receipt_capture_in(&mut tx).await?;
+        tx.commit().await
+    }
+
+    pub(super) async fn verify_generation_receipt_capture_in(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), sqlx::Error> {
         let mode: String = sqlx::query_scalar("SELECT mode FROM request_history_state WHERE id=1")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if mode != "off" {
             let definition = self
                 .generation_receipt_capture_definition(true)
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
             if !self
-                .update_capture_matches(&mut tx, &definition)
+                .update_capture_matches(tx, &definition)
                 .await
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
             {
@@ -759,7 +767,6 @@ impl Database {
                 ));
             }
         }
-        tx.commit().await?;
         Ok(())
     }
 
