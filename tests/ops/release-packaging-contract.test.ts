@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { packageDigest, packages, verifyDigest } from '../../.github/actions/signed-host-packages.ts';
@@ -689,6 +691,67 @@ test('same-run signed package digest covers receipts, documentation, components 
   assert.throws(digest);
 });
 
+test('gateway transport failure alone permits fallback; neither source can publish a different binary', t => {
+  const { runs } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  const checks = runs.steps.filter(step => step.env?.DOWNLOAD_OUTCOME);
+  assert.equal(checks.length, 1);
+  const { shell, run: script } = checks[0]!;
+  assert.equal(shell, 'bash');
+  assert.ok(script);
+  assert.doesNotMatch(script, /\$\{\{|ci-storage/);
+  const env = { PATH: '/usr/bin:/bin', LC_ALL: 'C' };
+  const binary = 'memeloop-token-center';
+  const build = Buffer.from('same-run gateway');
+  const other = Buffer.from('foreign gateway');
+  const pack = (input: Buffer) => execFileSync('xz', ['-c'], { input, env });
+  const sha = (input: Buffer) => createHash('sha256').update(input).digest('hex');
+  const archive = pack(build);
+  const foreign = pack(other);
+  const restore = (outcome: string, compressed: Buffer | undefined, full: Buffer | undefined,
+    error?: RegExp, expectedArchive: Buffer = archive) => {
+    const root = mkdtempSync(join(tmpdir(), 'restore-gateway-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const output = join(root, 'github-env');
+    writeFileSync(output, '');
+    mkdirSync(join(root, 'http-gateway'));
+    mkdirSync(join(root, 'gateway-fallback'));
+    if (compressed) writeFileSync(join(root, 'http-gateway', `${binary}.xz`), compressed);
+    if (full) writeFileSync(join(root, 'gateway-fallback', binary), full);
+    // Execute only the action's local verification step with GitHub's Bash flags.
+    const result = spawnSync(shell, ['--noprofile', '--norc', '-eo', 'pipefail', '-c', script], {
+      cwd: root, encoding: 'utf8', timeout: 5000, env: {
+        ...env, RUNNER_TEMP: root, GITHUB_ENV: output,
+        DOWNLOAD_OUTCOME: outcome, XZ_SHA256: sha(expectedArchive), GATEWAY_SHA256: sha(build),
+      },
+    });
+    const log = result.stdout + result.stderr;
+    const target = join(root, 'release-service-input', binary);
+    assert.equal(result.status, error ? 1 : 0, log);
+    if (error) {
+      assert.match(log, error);
+      assert.equal(readFileSync(output, 'utf8'), '');
+      assert.equal((statSync(target, { throwIfNoEntry: false })?.mode ?? 0) & 0o111, 0);
+    } else {
+      assert.deepEqual(readFileSync(target), build);
+      assert.equal(statSync(target).mode & 0o777, 0o755);
+      assert.equal(readFileSync(output, 'utf8'), `MTC_RELEASE_GATEWAY_BINARY=${target}\n`);
+    }
+  };
+  restore('success', archive, other);
+  restore('failure', undefined, build);
+  restore('failure', archive, undefined, /cp: .*No such file or directory/);
+  restore('failure', archive, other, /memeloop-token-center: FAILED/);
+  restore('success', undefined, build, /memeloop-token-center\.xz: FAILED/);
+  restore('success', archive, build, /memeloop-token-center\.xz: FAILED/, foreign);
+  restore('success', build, build, /xz: .*File format not recognized/, build);
+  // Pin the damaged stream itself: the transport digest passes, but the
+  // missing footer byte must stop publication even with a valid fallback.
+  const truncated = archive.subarray(0, -1);
+  restore('success', truncated, build, /memeloop-token-center\.xz: OK\s+xz: .*memeloop-token-center\.xz:/, truncated);
+  restore('success', foreign, build, /memeloop-token-center: FAILED/, foreign);
+  restore('skipped', archive, build, /^$/);
+});
+
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
   const action = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02';
   for (const value of [action, `${action} # v4`, './.github/actions/local']) {
@@ -871,15 +934,19 @@ test('release contains only runtime images and no retired migration delivery sur
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
   assert.equal(restoreGateway.steps.filter(step => step.uses?.startsWith('actions/download-artifact@')).length, 2);
   const [internal, downloadGateway, fallbackGateway, verifyGateway, seed] = restoreGateway.steps;
+  assert.equal(internal?.id, 'internal');
   assert.equal(internal?.if, "runner.environment == 'self-hosted'");
+  assert.equal(internal?.env?.XZ_SHA256, '${{ inputs.compressed-sha256 }}');
   assert.equal(internal?.['continue-on-error'], true);
   assert.match(internal?.run ?? '', /ci-storage\.sh get gateway\.xz gateway\.xz "\$XZ_SHA256"[\s\S]*sha256sum --check --strict/);
   assert.equal(downloadGateway?.id, 'gateway');
   assert.equal(downloadGateway?.if, "steps.internal.outcome != 'success'");
   assert.match(downloadGateway?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
   assert.equal(downloadGateway?.['continue-on-error'], true);
-  assert.equal(downloadGateway?.with?.name, gateway?.with?.name);
-  assert.equal(downloadGateway?.with?.path, '${{ runner.temp }}/http-gateway');
+  assert.deepEqual(downloadGateway?.with, {
+    name: gateway?.with?.name,
+    path: '${{ runner.temp }}/http-gateway',
+  });
   assert.equal(fallbackGateway?.if, "steps.gateway.outcome == 'failure'");
   assert.equal(fallbackGateway?.uses, downloadGateway?.uses);
   assert.deepEqual(fallbackGateway?.with, {
@@ -887,6 +954,7 @@ test('release contains only runtime images and no retired migration delivery sur
     path: '${{ runner.temp }}/gateway-fallback',
   });
   assert.equal(fallbackGateway?.['continue-on-error'], undefined);
+  assert.equal(verifyGateway?.shell, 'bash');
   assert.equal(verifyGateway?.if, undefined);
   assert.equal(verifyGateway?.['continue-on-error'], undefined);
   assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, "${{ steps.internal.outcome == 'success' && 'success' || steps.gateway.outcome }}");
