@@ -1036,6 +1036,16 @@ async fn postgres_terminal_ack_failure_recovers_across_pools_without_recharging(
 }
 
 async fn terminal_ack_failure_recovers_across_pools(url: &str) {
+    use crate::db::capability::CapabilityRole;
+
+    // SQLite verifies on connect; every replacement PG pool needs its own track.
+    let reconnect = |role| async move {
+        let db = Database::connect(url).await.unwrap();
+        if matches!(db.backend, DatabaseBackend::PostgreSql) {
+            db.verify_startup_capabilities(role).await.unwrap();
+        }
+        db
+    };
     let database = Database::connect(url).await.unwrap();
     database.migrate().await.unwrap();
     let (key, reservation, request_id) = admitted(&database, true).await;
@@ -1159,7 +1169,7 @@ async fn terminal_ack_failure_recovers_across_pools(url: &str) {
         .await
         .unwrap();
     database.close().await;
-    let database = Database::connect(url).await.unwrap();
+    let database = reconnect(CapabilityRole::Worker).await;
     // Reclaim from another pool without waiting for or simulating lease expiry.
     let recovery_owner = Uuid::now_v7();
     let claims = database
@@ -1193,7 +1203,7 @@ async fn terminal_ack_failure_recovers_across_pools(url: &str) {
     );
     assert_eq!(transfers() - before, 1, "only the statistics transaction");
     database.close().await;
-    let database = Database::connect(url).await.unwrap();
+    let database = reconnect(CapabilityRole::Gateway).await;
     assert!(matches!(
         database
             .finish_proxy_request_deferred(finish(&key, &reservation, request_id))
