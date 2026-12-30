@@ -107,7 +107,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
     assert_eq!(versions.last(), Some(&163));
     let marker:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='request_records'::regclass AND attname='started_event_pending' AND NOT attisdropped)").fetch_one(&db.pool).await.unwrap();
     assert!(!marker);
-    db.publish_pending_proxy_started_events().await.unwrap();
+    assert!(db.publish_pending_proxy_started_events().await.is_err());
     holder.rollback().await.unwrap();
     // Unknown partial objects cannot be silently promoted into capabilities.
     sqlx::query("ALTER TABLE request_records ADD COLUMN started_event_pending BIGINT")
@@ -145,6 +145,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
             .track,
         SchemaTrack::StartedDuty { generation: 178 }
     );
+    db.publish_pending_proxy_started_events().await.unwrap();
 }
 
 #[tokio::test]

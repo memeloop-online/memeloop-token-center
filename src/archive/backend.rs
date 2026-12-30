@@ -239,6 +239,15 @@ impl ArchiveStore {
                     .map(|url| url.trim_end_matches('/'))
                     == Some(s.endpoint.trim_end_matches('/'))
         };
+        if config.archive_staging_s3.as_ref().is_some_and(|s| {
+            config
+                .archive_object_s3
+                .iter()
+                .chain(&config.archive_historical_object_s3)
+                .any(|b| same_bucket(s, b))
+        }) {
+            return Err(AppError::storage("archive_split_backend_invalid"));
+        }
         let write_rules = if let Some(cache) = &staging_objects {
             super::routing::ArchiveWriteRules::parse_backends(rules, active, Some(&cache.identity))?
         } else {
@@ -251,14 +260,7 @@ impl ArchiveStore {
                 || config
                     .archive_historical_object_s3
                     .as_ref()
-                    .is_some_and(overlaps)
-                || config.archive_staging_s3.as_ref().is_some_and(|s| {
-                    config
-                        .archive_object_s3
-                        .iter()
-                        .chain(&config.archive_historical_object_s3)
-                        .any(|b| same_bucket(s, b))
-                }))
+                    .is_some_and(overlaps))
         {
             return Err(AppError::storage("archive_split_backend_invalid"));
         }
