@@ -97,7 +97,7 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
     await page.locator('.app-account').waitFor();
     assert.deepEqual(await session(), { status: 200, scope: 'tenant', tenant, scopes: [...scopes].sort() });
     step = 'requests';
-    const result = await readRequests(page, pair);
+    const result = await readRequests(page, pair, lane);
     step = 'foreign-body';
     const f = foreign.turns[0]!;
     const params = new URLSearchParams({ tenant_external_id: owner(foreign), key_id: foreign.fixture.issued.key_id });
@@ -107,6 +107,22 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
     assert.equal(blocked, 0);
     evidence({ phase: 'browser', lane, ok: true, threads: pair.length, turns: pair.flatMap(t => t.turns).length,
       callback: callback.status(), foreign: denied, blocked, ...result });
+  } catch (err) {
+    const page = context.pages()[0];
+    if (page && !page.isClosed()) {
+      const counts = await page.evaluate(() => {
+        const count = (selector: string) => document.querySelectorAll(selector).length;
+        return {
+          rows: count('.request-page-surface .request-table tr[data-request-id]'),
+          links: count('.request-page-surface .request-session-history'),
+          totals: count('.session-usage strong'), options: count('[role=dialog] select option'),
+          questions: count('[data-semantic-role=user]'), replies: count('[data-semantic-role=assistant]'),
+          fields: count('[data-semantic-field=text]'), alerts: count('[role=alert]'),
+        };
+      }).catch(() => null);
+      evidence({ phase: 'browser_failure', lane, step, blocked, counts });
+    }
+    throw err;
   } finally { await context.close(); }
 }
 
@@ -127,8 +143,11 @@ async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
   }
 }
 
-async function readRequests(page: Page, pair: Thread[]) {
-  const rows = page.locator('.request-table tbody tr[data-request-id]');
+async function readRequests(page: Page, pair: Thread[], lane: number) {
+  // The overview also renders these same IDs in a RequestTable, without session access.
+  const surface = page.locator('.request-page-surface');
+  const rows = surface.locator('.request-table tbody tr[data-request-id]');
+  assert.equal(await surface.count(), 0);
   const started = performance.now();
   const [[query, dispatched], first] = await Promise.all([
     page.waitForRequest(req => new URL(req.url()).pathname === '/internal/v1/requests/query' && req.method() === 'POST')
@@ -148,12 +167,15 @@ async function readRequests(page: Page, pair: Thread[]) {
   assert.deepEqual(result.requests.map((r: { request_id: string }) => r.request_id).sort(), ids);
   assert.equal(result.next_cursor, null);
   assert.deepEqual((await rows.evaluateAll(all => all.map(r => r.getAttribute('data-request-id')))).sort(), ids);
+  assert.equal(new URL(page.url()).pathname, '/requests');
   assert(first >= dispatched);
+  const timings = { firstRowMs: Math.round(first - started), queryToRowMs: Math.round(first - dispatched) };
+  evidence({ phase: 'browser_list', lane, ...timings, rows: ids.length, status: response.status() });
   const measurements = [];
   for (const t of pair) {
     step = 'open-history';
     const [older, latest] = t.turns;
-    const row = page.locator(`.request-table tr[data-request-id="${latest!.id}"]`);
+    const row = surface.locator(`.request-table tr[data-request-id="${latest!.id}"]`);
     assert.equal(await row.locator('.request-session-identity code').getAttribute('title'), t.thread);
     const dialog = page.getByRole('dialog', { name: 'Conversation history', exact: true });
     const click = performance.now();
@@ -162,7 +184,7 @@ async function readRequests(page: Page, pair: Thread[]) {
     const openMs = elapsed(click);
     step = 'thread-tokens';
     await dialog.locator('.session-usage').getByText(t.thread, { exact: true }).waitFor();
-    await dialog.getByText('Metered tokens for the whole thread: 6', { exact: true }).waitFor();
+    await dialog.getByText('Confirmed thread tokens: 6', { exact: true }).waitFor();
     await dialog.getByText('Input 4 (including cache) · Output 2', { exact: true }).waitFor();
     await dialog.getByText(/Linked: 2 · Counted: 2$/).waitFor();
     const tokensMs = elapsed(click);
@@ -180,7 +202,7 @@ async function readRequests(page: Page, pair: Thread[]) {
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     await dialog.waitFor({ state: 'hidden' });
   }
-  return { firstRowMs: Math.round(first - started), queryToRowMs: Math.round(first - dispatched), measurements };
+  return { ...timings, measurements };
 }
 
 export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[]) {
