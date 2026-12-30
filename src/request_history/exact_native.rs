@@ -47,6 +47,7 @@ pub(crate) async fn deliver_page(
         writer,
         scopes.len() as i64,
         scopes,
+        None,
     )
     .await
     .map_err(|failure| {
@@ -116,8 +117,15 @@ pub(super) async fn validate_prepared(
     Ok(())
 }
 
-/// The exact recovery caller supplies only the reviewed identity. Its current
-/// durable head, delivery ceiling and ACK authority remain product-owned.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchivePin<'a> {
+    pub revision: i64,
+    pub request: &'a str,
+    pub response: Option<&'a str>,
+}
+
+/// A pin can only narrow the current native head, never select an older
+/// snapshot. The delivery ceiling and ACK authority remain product-owned.
 /// A returned snapshot proves independent CH content readback, not retirement.
 pub(crate) async fn deliver(
     database: &Database,
@@ -125,6 +133,7 @@ pub(crate) async fn deliver(
     reader: &ClickHouse,
     identity: &HistoryIdentity,
     expected: Option<&super::HistoryTargetIdentity>,
+    pin: Option<ArchivePin<'_>>,
 ) -> Result<HistorySnapshot, HistoryError> {
     if identity.source != "native" {
         return Err(HistoryError::Invalid("exact native identity required"));
@@ -143,6 +152,9 @@ pub(crate) async fn deliver(
         return Err(HistoryError::Mismatch);
     }
     let before = head(database, identity).await?;
+    if pin.is_some_and(|pin| expected.is_none() || before.revision != pin.revision) {
+        return Err(HistoryError::Changed);
+    }
     let delivery = database.history_delivery_pool();
     if before.acknowledged_revision != Some(before.revision) {
         let scope = ExactHistoryExport {
@@ -156,6 +168,7 @@ pub(crate) async fn deliver(
             writer,
             1,
             std::slice::from_ref(&scope),
+            pin,
         )
         .await
         .map_err(|failure| failure.error)?;

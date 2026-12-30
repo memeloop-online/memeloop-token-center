@@ -106,6 +106,9 @@ enum Command {
         manifest_sha256: String,
         #[arg(long)]
         deliver_history: bool,
+        /// Deliver only this reviewed native head, never a newer revision.
+        #[arg(long, requires = "deliver_history", value_parser = clap::value_parser!(i64).range(1..))]
+        expected_revision: Option<i64>,
         /// Project only the verified request; keep the recorded response gap.
         #[arg(long, conflicts_with_all = ["deliver_history", "retire_staging_attempt"])]
         project_session: bool,
@@ -599,6 +602,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             manifest,
             manifest_sha256,
             deliver_history,
+            expected_revision,
             project_session,
             retire_staging_attempt,
         } => {
@@ -620,9 +624,15 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 println!("{}", serde_json::json!({"request_bound": bound}));
                 return Ok(());
             };
-            let (result, _) =
-                request_archive_copy::execute(&db, &archive, &exact, stage, retire_staging_attempt)
-                    .await?;
+            let (result, _) = request_archive_copy::execute(
+                &db,
+                &archive,
+                &exact,
+                stage,
+                retire_staging_attempt,
+                expected_revision,
+            )
+            .await?;
             println!("{result}");
         }
         Command::RecoverRequestArchiveCopyBatch {

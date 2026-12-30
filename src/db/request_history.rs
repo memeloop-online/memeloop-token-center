@@ -1344,15 +1344,45 @@ impl Database {
         snapshots: &[HistorySnapshot],
     ) -> Result<usize, HistoryError> {
         let snapshots = snapshots.iter().collect::<Vec<_>>();
-        self.history_acknowledge_refs(&snapshots).await
+        self.history_acknowledge_refs(&snapshots, None).await
     }
 
     pub(crate) async fn history_acknowledge_refs(
         &self,
         snapshots: &[&HistorySnapshot],
+        expected_native_head: Option<i64>,
     ) -> Result<usize, HistoryError> {
         let mut transaction = self.pool.begin().await?;
         let acknowledged = acknowledgement::remove_deliveries(&mut transaction, snapshots).await?;
+        // Keep the normal journal -> identity lock order. A source update can
+        // advance the head during CH I/O; roll back both journal removals if
+        // it won. Never hold the identity lock across a remote request.
+        if let Some(revision) = expected_native_head {
+            let [snapshot] = snapshots else {
+                return Err(HistoryError::Mismatch);
+            };
+            let id = &snapshot.identity;
+            if id.source != "native" || snapshot.revision != revision {
+                return Err(HistoryError::Mismatch);
+            }
+            let lock = match self.backend {
+                DatabaseBackend::PostgreSql => " FOR UPDATE NOWAIT",
+                DatabaseBackend::Sqlite => "",
+            };
+            let head = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT head_revision FROM request_history_identities WHERE source='native'
+                 AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4{lock}"
+            )))
+            .bind(id.request_id.to_string())
+            .bind(id.tenant_id.to_string())
+            .bind(id.key_id.to_string())
+            .bind(id.created_at)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if head != Some(revision) {
+                return Err(HistoryError::Changed);
+            }
+        }
         acknowledgement::record_receipts(&mut transaction, acknowledged.iter().copied()).await?;
         self.allocation_history_acknowledged(&mut transaction, acknowledged.iter().copied())
             .await?;

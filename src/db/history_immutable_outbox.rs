@@ -2677,6 +2677,36 @@ mod tests {
         let pending = db.history_pending(1).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].revision, 1);
+        // The source advanced after revision 1 was prepared. A pinned ACK
+        // must roll back deletion from both journals, unlike ordinary delivery.
+        sqlx::query(
+            "INSERT INTO request_history_identities
+             (source,request_id,tenant_id,key_id,created_at,head_revision)
+             VALUES ('native',$1,$2,$3,$4,$5)",
+        )
+        .bind(identity.request_id.to_string())
+        .bind(identity.tenant_id.to_string())
+        .bind(identity.key_id.to_string())
+        .bind(identity.created_at)
+        .bind(second.revision)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.history_acknowledge_refs(&[&first], Some(first.revision))
+                .await,
+            Err(crate::request_history::HistoryError::Changed)
+        ));
+        let untouched: (i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM request_history_export WHERE revision=1),
+                    (SELECT count(*) FROM request_history_immutable_outbox WHERE revision=1),
+                    acknowledged_revision FROM request_history_identities WHERE request_id=$1",
+        )
+        .bind(identity.request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(untouched, (1, 1, None));
         let mut wrong_tenant = first.clone();
         wrong_tenant.identity.tenant_id = Uuid::now_v7();
         db.history_acknowledge(&[wrong_tenant]).await.unwrap();

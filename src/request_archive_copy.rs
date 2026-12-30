@@ -126,6 +126,7 @@ pub(super) async fn execute(
     exact: &ExactRequestArchiveCopy,
     stage: Stage,
     attempt: Option<Uuid>,
+    expected_revision: Option<i64>,
 ) -> Result<(Value, bool), &'static str> {
     match stage {
         Stage::ProjectSession => {
@@ -136,9 +137,13 @@ pub(super) async fn execute(
             Ok((json!({"request_session_readable": projected}), projected))
         }
         Stage::DeliverHistory => {
-            let acknowledged = worker::deliver_exact_request_archive_copy(db, exact)
-                .await
-                .map_err(|_| "exact_request_archive_history_delivery_failed")?;
+            let acknowledged = worker::deliver_exact_request_archive_copy_at_revision(
+                db,
+                exact,
+                expected_revision,
+            )
+            .await
+            .map_err(|_| "exact_request_archive_history_delivery_failed")?;
             Ok((json!({"history_acknowledged": acknowledged}), acknowledged))
         }
         Stage::RetireStagingAttempt => {
@@ -176,7 +181,7 @@ pub(super) async fn batch(
         &items,
         digest,
         stage,
-        async |item| execute(&db, &archive, &item.exact, stage, item.attempt).await,
+        async |item| execute(&db, &archive, &item.exact, stage, item.attempt, None).await,
         || std::io::stdout().lock(),
     )
     .await
@@ -322,7 +327,19 @@ mod tests {
             .into_iter()
             .chain(args);
         assert!(Cli::try_parse_from(single.clone()).is_ok());
-        assert!(Cli::try_parse_from(single.chain(["--deliver-history"])).is_ok());
+        assert!(Cli::try_parse_from(single.clone().chain(["--expected-revision", "42"])).is_err());
+        let delivery = single.chain(["--deliver-history"]);
+        assert!(Cli::try_parse_from(delivery.clone()).is_ok());
+        assert!(Cli::try_parse_from(delivery.clone().chain(["--expected-revision", "0"])).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(delivery.chain(["--expected-revision", "42"]))
+                .unwrap()
+                .command,
+            crate::Command::RecoverRequestArchiveCopy {
+                expected_revision: Some(42),
+                ..
+            }
+        ));
     }
 
     #[test]

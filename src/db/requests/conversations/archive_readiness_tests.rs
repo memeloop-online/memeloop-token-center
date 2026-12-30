@@ -6040,6 +6040,7 @@ async fn historical_retirement_fixture(url: String) -> Fixture {
 
 async fn request_copy_pair(url: String) {
     use crate::worker::deliver_exact_request_archive_copy as deliver;
+    use crate::worker::deliver_exact_request_archive_copy_at_revision as pinned;
 
     let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
     assert!(std::env::var("MTC_REQUEST_HISTORY_URL").unwrap() == endpoint);
@@ -6098,11 +6099,17 @@ async fn request_copy_pair(url: String) {
     let pending = db.history_native_heads(&ids).await.unwrap();
     assert_eq!(pending.len(), 2);
     assert!(pending.iter().all(|h| h.acknowledged_revision.is_none()));
-    assert!(deliver(db, &a).await.unwrap());
+    let reviewed = pending[0].revision;
+    assert!(pinned(db, &a, Some(reviewed + 1)).await.is_err());
+    assert_eq!(db.history_native_heads(&ids).await.unwrap(), pending);
+    assert!(reader.baseline_snapshot(&ids[0]).await.unwrap().is_none());
+    assert!(pinned(db, &a, Some(reviewed)).await.unwrap());
     let partial = db.history_native_heads(&ids).await.unwrap();
     assert_eq!(partial[0].acknowledged_revision, Some(pending[0].revision));
     assert_eq!(partial[1], pending[1]);
     // Lost acknowledgement: re-enter the production readback without a new head.
+    assert!(pinned(db, &a, Some(reviewed + 1)).await.is_err());
+    assert!(pinned(db, &a, Some(reviewed)).await.unwrap());
     assert!(deliver(db, &a).await.unwrap());
     assert_eq!(db.history_native_heads(&ids).await.unwrap(), partial);
     assert!(deliver(db, &b).await.unwrap());
@@ -6118,6 +6125,50 @@ async fn request_copy_pair(url: String) {
             archive.get(&copy.request.object_locator).await.unwrap()
         );
     }
+    // Deterministically commit a source correction between preparation and
+    // ACK. The frozen row must remain pending, not become a stale receipt.
+    let advance = || async {
+        let id = a.request_id.to_string();
+        let mut tx = db.begin_write_transaction().await.unwrap();
+        sqlx::query(
+            "UPDATE request_records SET input_tokens=COALESCE(input_tokens,0)+1
+             WHERE id=$1 AND created_at=$2",
+        )
+        .bind(&id)
+        .bind(a.created_at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        crate::db::history_immutable_outbox::capture_native_in_transaction(&mut tx, &id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        db.history_native_heads(&ids).await.unwrap()
+    };
+    let scope = crate::request_history::ExactHistoryExport {
+        identity: ids[0].clone(),
+        revision: advance().await[0].revision,
+    };
+    let prepared = db
+        .history_pending_scoped(1, None, Some(&scope))
+        .await
+        .unwrap();
+    assert_eq!(prepared.len(), 1);
+    let advanced = advance().await;
+    assert!(advanced[0].revision > scope.revision);
+    assert!(matches!(
+        db.history_acknowledge_refs(&[&prepared[0]], Some(scope.revision))
+            .await,
+        Err(crate::request_history::HistoryError::Changed)
+    ));
+    assert!(pinned(db, &a, Some(scope.revision)).await.is_err());
+    assert_eq!(db.history_native_heads(&ids).await.unwrap(), advanced);
+    let retained = db
+        .history_pending_scoped(1, None, Some(&scope))
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert!(scope.matches(&retained[0]));
     second.state.db.close().await;
     db.close().await;
 }
@@ -6389,7 +6440,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
             let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
             let database_name = std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap();
             let (writer, reader) = crate::request_history::exact_native::fixture_roles(&endpoint, &database_name).await;
-            let delivered = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
+            let delivered = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None, None)
                 .await.unwrap();
             assert!(
                 writer.read_retirement_statistics(
@@ -6584,7 +6635,7 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 assert_eq!(reaper.reap_reviewed_staging(&exact, request).await.unwrap(),
                     ReviewedStagingCleanup::Protected, "a previous history ACK cannot release the new hold");
                 assert_eq!(archive.get(&bare).await.unwrap(), bytes);
-                let current = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
+                let current = crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None, None)
                     .await.unwrap();
                 assert!(current.revision > delivered.revision);
                 assert!(db.prepare_reviewed_staging_cleanup(&exact, request, None).await.unwrap().is_some());
@@ -7458,9 +7509,11 @@ async fn exact_request_archive_case(
                 request_id: rid,
                 created_at,
             };
-            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
-                .await
-                .unwrap();
+            crate::request_history::exact_native::deliver(
+                db, &writer, &reader, &identity, None, None,
+            )
+            .await
+            .unwrap();
             exact.expected_history_target = Some(reader.target_identity().await.unwrap());
             assert!(
                 db.confirm_request_copy_readback(&exact, &reader)
@@ -7726,10 +7779,11 @@ async fn exact_request_archive_case(
             request_id: rid,
             created_at,
         };
-        let delivered =
-            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
-                .await
-                .unwrap();
+        let delivered = crate::request_history::exact_native::deliver(
+            db, &writer, &reader, &identity, None, None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             delivered.read_model["archive"]["request_object"],
             candidate.object_locator
@@ -7907,10 +7961,11 @@ async fn exact_request_archive_case(
                 .is_none(),
             "an unacknowledged head cannot refresh the first observation"
         );
-        let advanced =
-            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
-                .await
-                .unwrap();
+        let advanced = crate::request_history::exact_native::deliver(
+            db, &writer, &reader, &identity, None, None,
+        )
+        .await
+        .unwrap();
         assert!(advanced.revision > delivered.revision);
         let read_marker = || async {
             sqlx::query_scalar::<_, String>(
@@ -7989,10 +8044,11 @@ async fn exact_request_archive_case(
             crate::archive_reaper::ReviewedStagingCleanup::Cleaned
         );
         advance_statistics().await;
-        let later =
-            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
-                .await
-                .unwrap();
+        let later = crate::request_history::exact_native::deliver(
+            db, &writer, &reader, &identity, None, None,
+        )
+        .await
+        .unwrap();
         assert!(later.revision > advanced.revision);
         assert_eq!(
             reaper
