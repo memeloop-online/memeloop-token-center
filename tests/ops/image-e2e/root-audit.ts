@@ -74,7 +74,7 @@ function checkConfiguration() {
   const lines = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
     .filter(line => expected.has(line.split('=', 1)[0]!));
   assert(lines.length === expected.size && [...expected].every(([key, value]) => lines.includes(`${key}=${value}`)));
-  console.log(JSON.stringify({ phase: 'root_configuration', matched: true, stores: stores.length }));
+  console.log(JSON.stringify({ phase: 'root_configuration', role: process.env.LAB_ROLE, matched: true, stores: stores.length }));
 }
 
 async function meter() {

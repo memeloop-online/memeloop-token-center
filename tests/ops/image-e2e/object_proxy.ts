@@ -79,7 +79,7 @@ function rootMeter() {
   };
 }
 
-export function createObjectProxy(options: { upstreamPort?: number; slowMillis?: number; onTransportError?: (kind: 'request' | 'response') => void } = {}) {
+export function createObjectProxy(options: { upstreamPort?: number; slowMillis?: number; denyFrozen?: boolean; onTransportError?: (kind: 'request' | 'response') => void } = {}) {
   const upstreamPort = options.upstreamPort ?? 19000;
   const slowMillis = options.slowMillis ?? 3000;
   let mode: Mode = 'normal';
@@ -108,6 +108,12 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
       if (meter && !(method === 'GET' && path.startsWith('/__test__/'))) {
         const finish = meter.observe(method, path, incoming.headers.host);
         if (finish) outgoing.once('finish', () => finish(outgoing.statusCode));
+      }
+      if (options.denyFrozen && method !== 'GET' && method !== 'HEAD') {
+        const bucket = decodeURIComponent(path.split('?', 1)[0]!).split('/')[1];
+        if (bucket !== buckets.active && bucket !== buckets.staging) {
+          incoming.resume(); outgoing.writeHead(403); outgoing.end(); return;
+        }
       }
       if (!methods.has(method)) { incoming.resume(); outgoing.writeHead(501); outgoing.end(); return; }
       if (path.startsWith('/__test__/')) {

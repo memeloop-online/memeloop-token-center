@@ -15,11 +15,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      INPUT_SHA: 2b3e5296532294ad5900787d42c48e6ed48f272e
-      INPUT_HEAD: 852b86abaeb55151b5d1b8dbf51c12f7cd758b97
+      INPUT_SHA: c718f3e387bf7f8afd846b7d581b25deeef20a09
+      INPUT_HEAD: ef8c3270033bd2ecd8ebef1039065d52c63fe79e
       INPUT_BASE: a31d2dfd881347724ad9bc9c374482181bbd4b4a
-      INPUT_TREE: c2807911c54a1f9d8500525c3f7ff0fe5afb58f4
-      INPUT_RUN: '52724098099'
+      INPUT_TREE: e7bb54b226269a0e1ec5d564d48df735464a09d8
+      INPUT_RUN: '52730743826'
+      INPUT_JOB: '163199366403'
+      INPUT_ID: '18233009608'
+      INPUT_DIGEST: 5d212a2f819f61d66a6a55591c477564c66cf94df97bdeb7fd1bfe5946d79bd9
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -46,10 +49,11 @@ jobs:
             and .head_branch=="perf/history-capture-page-1230" and .head_repository.id==1332761055
             and any(.pull_requests[]; .number==1853 and .base.repo.id==1332761055 and .base.ref=="master"
               and .head.repo.id==1332761055 and .head.ref=="perf/history-capture-page-1230")'
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/163176892665" | jq -e '
-            .id==163176892665 and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1 and .head_sha==env.INPUT_HEAD
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$INPUT_JOB" | jq -e '
+            .id==(env.INPUT_JOB|tonumber) and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1 and .head_sha==env.INPUT_HEAD
             and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
             and any(.steps[]; .name=="Build, runtime-smoke, and export the exact Docker-native service input" and .conclusion=="success")
+            and any(.steps[]; .name=="Seal the binary identity for same-run acceptance" and .conclusion=="success")
             and any(.steps[]; .name=="Seal the complete Docker-native service release input" and .conclusion=="success")
             and any(.steps[]; .name=="Upload the exact-revision memory acceptance binary" and .conclusion=="success")'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts?name=memory-binary-$INPUT_SHA" | jq -e '
@@ -57,10 +61,10 @@ jobs:
               .expired==false and .name==("memory-binary-"+env.INPUT_SHA)
               and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
               and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-              and .id==18229238727 and .size_in_bytes==115503983
-              and .digest=="sha256:6409becfe4967ab513d3128d5c3d742bb67850becc49c32855479db68b6ae893")'
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18229238727/zip" > "$RUNNER_TEMP/binary.zip"
-          echo "6409becfe4967ab513d3128d5c3d742bb67850becc49c32855479db68b6ae893  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
+              and .id==(env.INPUT_ID|tonumber) and .size_in_bytes==115503823
+              and .digest==("sha256:"+env.INPUT_DIGEST))'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID/zip" > "$RUNNER_TEMP/binary.zip"
+          echo "$INPUT_DIGEST  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
       - name: Validate sealed manifests before invoking any binary
         run: |
           set -euo pipefail
@@ -77,7 +81,7 @@ jobs:
           IMAGE_WAVE: '64'
         run: |
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y b3sum postgresql-client
+          sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y b3sum postgresql-client iproute2
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
           curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:18082/healthz -o /dev/null
       - name: Prove Standard placement, failure recovery, history and same-ID reads after restart

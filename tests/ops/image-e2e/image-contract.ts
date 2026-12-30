@@ -99,24 +99,25 @@ type ImageOptions = {
 
 export async function prepareImageRoute() {
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
-  const http = client('http://127.0.0.1:18080', service);
+  const gateway = client('http://127.0.0.1:18080', service);
+  const http = process.env.STANDARD_SPLIT === '1' ? client('http://127.0.0.1:18081', service) : gateway;
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`;
   const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
   const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
-  return { http, nonce, tenant, model, route };
+  return { http, gateway, nonce, tenant, model, route };
 }
 
 export async function prepareImageFixture(options: ImageOptions = {}) {
   const requireRetired = process.env.E2E_REQUIRE_RETIRED;
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
-  const { http, nonce, tenant, model, route } = await prepareImageRoute();
+  const { http, gateway, nonce, tenant, model, route } = await prepareImageRoute();
   const session = `${tenant}-session`;
   await http.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
   const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
-  return { http, nonce, session, issued, key, messages, requestWire, requireRetired };
+  return { http: gateway, nonce, session, issued, key, messages, requestWire, requireRetired };
 }
 
 export function verifySingleDispatch(content: string) {

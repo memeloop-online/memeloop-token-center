@@ -136,7 +136,7 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
 }
 
 // Host cgroup v2 counters cover all processes in each fixture container.
-function resources(servicePid: number) {
+function resources(roles: [string, number][]) {
   const names = ['postgres', 'history', 'rustfs'];
   const pids = execFileSync('docker', ['inspect', '--format', '{{.State.Pid}}',
     ...names.map(n => `image-e2e-${n}`)], { encoding: 'utf8', timeout: 5000 }).trim().split('\n');
@@ -156,21 +156,24 @@ function resources(servicePid: number) {
     };
   });
   const ticks = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }));
-  const proc = () => readFileSync(`/proc/${servicePid}/stat`, 'utf8').split(') ')[1]!.split(' ').map(Number);
-  const cpu = () => { const fields = proc(); return (fields[11]! + fields[12]!) * 1000 / ticks; };
-  const start = cpu();
-  let peak = 0;
-  return () => {
-    peak = Math.max(peak, Number(readFileSync(`/proc/${servicePid}/status`, 'utf8').match(/VmRSS:\s+(\d+)/)?.[1]) * 1024);
-    const cpu_ms = cpu() - start;
-    assert(Number.isFinite(cpu_ms) && peak > 0);
-    return { ...Object.fromEntries(readers.map(read => read())), service: { cpu_ms, sampled_rss_peak_bytes: peak } };
-  };
+  const services = roles.map(([name, pid]) => {
+    const proc = () => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]!.split(' ').map(Number);
+    const cpu = () => { const fields = proc(); return (fields[11]! + fields[12]!) * 1000 / ticks; };
+    const start = cpu();
+    let peak = 0;
+    return () => {
+      peak = Math.max(peak, Number(readFileSync(`/proc/${pid}/status`, 'utf8').match(/VmRSS:\s+(\d+)/)?.[1]) * 1024);
+      const cpu_ms = cpu() - start;
+      assert(Number.isFinite(cpu_ms) && peak > 0);
+      return [`service_${name}`, { cpu_ms, sampled_rss_peak_bytes: peak }];
+    };
+  });
+  return () => Object.fromEntries([...readers, ...services].map(read => read()));
 }
 
 export async function run64(waveSql: (ids: string[]) => string,
   assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void,
-  pid: number, prior: { fixture: Fixture; id: string }[]) {
+  roles: [string, number][], prior: { fixture: Fixture; id: string }[]) {
   assert.equal(prior.length, 3);
   const began = now();
   const fixtures: Fixture[] = [];
@@ -192,7 +195,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     await Promise.all(agents.map(agent => exchange(agent)));
     if (profile) resetProfile();
     const [idle] = await pg.query(connections);
-    const snapshot = resources(pid);
+    const snapshot = resources(roles);
     await gate('arm');
     const start = now();
     const samples: Row[] = [];

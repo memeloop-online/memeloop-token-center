@@ -10,7 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createObjectProxy } from './object_proxy.ts';
 import { diagnosePublished, HttpFailure, object, prepareImageFixture, sha256, verifyImageReadback, verifySingleDispatch, verifyStream } from './image-contract.ts';
 import { blake3, fixtureIdentity, preciseJson } from './retirement-contract.ts';
-import { buckets } from './root-layout.ts';
+import { buckets, placement, stores } from './root-layout.ts';
+import { roleMeter, type Role } from './role-meter.ts';
 import { assertWave, waveSql } from './burst.ts';
 import { run64 } from './wave64.ts';
 import { business, history } from './standard-history.ts';
@@ -23,6 +24,13 @@ assert.equal(process.env.IMAGE_ROOT_AUDIT, 'true');
 assert.equal(process.env.IMAGE_WAVE, '64');
 const binary = `${process.env.RUNNER_TEMP}/mtc`;
 const spool = mkdtempSync(`${process.env.RUNNER_TEMP}/request-spool-`);
+const paths = { gateway: spool, control: mkdtempSync(`${process.env.RUNNER_TEMP}/control-`),
+  worker: mkdtempSync(`${process.env.RUNNER_TEMP}/worker-`) };
+const ports = { gateway: 18080, control: 18081, worker: 18083 };
+const processes = new Map<Role, ChildProcess>();
+let meter = roleMeter(processes);
+let generation = 0;
+const reports: ReturnType<typeof meter.report>[] = [];
 const url = 'http://127.0.0.1:18080';
 const endpoint = 'http://127.0.0.1:19001';
 const { legacy: primary, staging: cache, active, historical } = buckets;
@@ -45,13 +53,14 @@ function run(cmd: string, args: string[], env = {}) {
   return result.stdout;
 }
 async function until(check: () => boolean | Promise<boolean>, seconds = 120) {
-  const end = Date.now() + seconds * 1000;
+  const end = performance.now() + seconds * 1000;
   do {
     if (service) assert.equal(service.exitCode ?? service.signalCode, null);
     if (delivery) assert.equal(delivery.exitCode ?? delivery.signalCode, null);
-    if (await check()) return;
+    for (const child of processes.values()) assert.equal(child.exitCode ?? child.signalCode, null);
+    if (await check() && performance.now() <= end) return;
     await delay(500);
-  } while (Date.now() < end);
+  } while (performance.now() < end);
   throw new Error('deadline');
 }
 function s3(bucket: string, key: string, create = false) {
@@ -63,13 +72,18 @@ function s3(bucket: string, key: string, create = false) {
     `http://127.0.0.1:19000/${bucket}${key ? '/' + key : ''}`]);
 }
 async function dependencies() {
+  const started = performance.now();
   run('docker', ['run', '-d', '--name', 'image-e2e-postgres', '-p', '127.0.0.1:5432:5432',
     '-e', 'POSTGRES_USER=token_center', '-e', 'POSTGRES_PASSWORD', '-e', 'POSTGRES_DB=token_center_test',
     'postgres:16-alpine', '-c', 'max_connections=300'], { POSTGRES_PASSWORD: pgpass });
   run('docker', ['run', '-d', '--name', 'image-e2e-history', '-p', '127.0.0.1:8123:8123',
     '-e', 'CLICKHOUSE_SKIP_USER_SETUP=1', 'clickhouse/clickhouse-server:25.8']);
   await until(async () => {
-    try { return (await fetch('http://127.0.0.1:8123/ping', { signal: AbortSignal.timeout(3000) })).ok; }
+    try {
+      const response = await fetch('http://127.0.0.1:8123/', { method: 'POST', body: 'SELECT 1',
+        redirect: 'error', signal: AbortSignal.timeout(3000) });
+      return response.ok && (await response.text()).trim() === '1';
+    }
     catch { return false; }
   });
   run('docker', ['run', '-d', '--name', 'image-e2e-rustfs', '-p', '127.0.0.1:19000:9000', '--memory', '1g',
@@ -78,12 +92,15 @@ async function dependencies() {
     'rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2', '/data'],
     { RUSTFS_ACCESS_KEY: access, RUSTFS_SECRET_KEY: password });
   await until(() => {
-    try { run('docker', ['exec', 'image-e2e-postgres', 'pg_isready', '-U', 'token_center', '-d', 'token_center_test']); return true; }
+    // The image's temporary init server may already answer on its Unix socket.
+    try { return run('psql', ['-h', '127.0.0.1', '-U', 'token_center', '-d', 'token_center_test', '-XqAtc', 'SELECT 1'],
+      { PGPASSWORD: pgpass, PGCONNECT_TIMEOUT: '3' }).toString().trim() === '1'; }
     catch { return false; }
   });
   for (const bucket of allStores) {
     await until(() => { try { s3(bucket, '', true); return true; } catch { return false; } });
   }
+  log({ dependenciesReadyMs: Math.round(performance.now() - started), pg: true, clickhouse: true, stores: allStores.length });
 }
 
 let frozen = false, interruptExcept = '', rejectedCoverage = 0, invalid = 0;
@@ -94,12 +111,12 @@ const attempts = { any: 0, put: 0, copy: 0, probe: 0, post: 0, delete: 0 };
 const rawActions: { key: string; method: string; conditional: boolean; status: number }[] = [];
 const successful: { bucket: string; key: string; method: string; frozen: boolean }[] = [];
 const relay = createObjectProxy();
-const standardRelay = createObjectProxy();
-async function audit(action: 'markers' | 'seed' | 'config' | 'verify') {
+const standardRelay = createObjectProxy({ denyFrozen: true });
+async function audit(action: 'markers' | 'seed' | 'config' | 'verify', role?: Role) {
   // Separate process: its signed marker GETs need the live event loop here.
   const child = spawn(process.execPath, ['tests/ops/image-e2e/root-audit.ts', action], {
     env: { ...safeEnv, GITHUB_ACTIONS: 'true', IMAGE_ROOT_AUDIT: 'true', E2E_S3_PASSWORD: password,
-      LAB_PID: String(service?.pid), RUNNER_TEMP: process.env.RUNNER_TEMP },
+      LAB_PID: role ? String(processes.get(role)?.pid) : '', LAB_ROLE: role, RUNNER_TEMP: process.env.RUNNER_TEMP },
     stdio: ['ignore', 'inherit', 'ignore'], timeout: 120000,
   });
   assert.deepEqual(await once(child, 'exit'), [0, null]);
@@ -118,6 +135,8 @@ const fence = createServer((req, res) => {
     invalid++; return deny(403);
   }
   const key = parts.join('/');
+  const markerRead = method === 'GET' && placement(key) === 'marker';
+  const identified = !frozen || markerRead || meter.observe(req, bucket, key);
   if (frozen && (bucket === primary || bucket === historical) && !['GET', 'HEAD'].includes(method)) {
     attempts.any++;
     if (method === 'PUT') attempts.put++;
@@ -125,8 +144,10 @@ const fence = createServer((req, res) => {
     if (method === 'DELETE') attempts.delete++;
     if (req.headers['x-amz-copy-source']) attempts.copy++;
     if (key.includes('readiness/')) attempts.probe++;
-    return deny(403);
+    // Include even denied operations in the root audit's independent meter.
+    standardRelay.emit('request', req, res); return;
   }
+  if (!identified) { invalid++; return deny(403); }
   if (interruptExcept && key !== interruptExcept && bucket === primary && method === 'PUT' && key.endsWith('-coverage.json')) {
     rejectedCoverage++;
     withheld.add(key);
@@ -192,7 +213,12 @@ function observe(child: ChildProcess, events: ReturnType<typeof diagnostics>) {
   });
 }
 async function start() {
-  assert(!service && !delivery);
+  assert(!service && !delivery && processes.size === 0);
+  if (frozen) {
+    generation++;
+    meter = roleMeter(processes);
+    process.env.STANDARD_SPLIT = '1';
+  }
   const staging_rollout = frozen ? 'standard' : 'writer';
   const defaults = frozen || historicalWriter
     ? { cas_backend_identity: identity(frozen ? active : historical), staging_backend_identity: identity(cache) }
@@ -209,15 +235,32 @@ async function start() {
       : historicalWriter ? backend('MTC_ARCHIVE_OBJECT_S3', historical) : {}),
     MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({ version: 1, staging_rollout, defaults, rules: [] }),
   };
-  service = spawn(binary, ['serve', '--role', 'all'], { stdio: ['ignore', 'pipe', 'ignore'], env });
-  observe(service, drain = diagnostics());
-  await until(async () => {
-    try {
-      const r = await fetch(`${url}/readyz`, { signal: AbortSignal.timeout(5000) });
-      await r.arrayBuffer(); return r.status === 200;
-    } catch { return false; }
-  }, 180);
-  if (frozen) await audit('config');
+  drain = diagnostics();
+  const launch = async (role: keyof typeof ports) => {
+    const actual = frozen ? role : 'all';
+    const started = performance.now();
+    const child = spawn(binary, ['serve', '--role', actual], { stdio: ['ignore', 'pipe', 'ignore'], env: {
+      ...env, MTC_LISTEN: `127.0.0.1:${ports[role]}`, MTC_RESPONSES_REQUEST_SPOOL_PATH: paths[role],
+      ...(role === 'control' ? { MTC_TERMINAL_PROJECTION_ENABLED: 'false' } : {}),
+    } });
+    if (role === 'gateway') service = child;
+    if (frozen) processes.set(role, child);
+    observe(child, drain);
+    let probes = 0, degraded = 0;
+    await until(async () => {
+      probes++;
+      try {
+        const r = await fetch(`http://127.0.0.1:${ports[role]}/readyz`, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+        const body = await r.json();
+        if (body.status === 'degraded') degraded++;
+        return r.status === 200 && body.status === 'ready' && body.checks?.database === 'ok' &&
+          body.checks?.database_schema?.status === 'ok' && body.checks?.archive === 'ok';
+      } catch { return false; }
+    }, 180);
+    log({ role: actual, generation, probes, degraded, readyMs: Math.round(performance.now() - started) });
+    if (frozen) await audit('config', role);
+  };
+  await launch('gateway');
   if (!historicalWriter && !frozen) {
     const install = spawn(process.execPath, ['tests/ops/projector-delivery-reader/install.ts'], {
       env: { ...env, E2E_BINARY: binary, E2E_PG_PASSWORD: pgpass }, stdio: 'ignore', timeout: 180000,
@@ -226,7 +269,13 @@ async function start() {
   }
   delivery = spawn(binary, ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16'],
     { env, stdio: 'ignore' });
-  log({ staging_rollout, ready: true });
+  if (frozen) {
+    processes.set('history', delivery);
+    await audit('config', 'history');
+    await launch('control');
+    await launch('worker');
+  }
+  log({ staging_rollout, generation, ready: true });
 }
 async function stop() {
   assert(service && service.exitCode === null && service.signalCode === null);
@@ -244,12 +293,32 @@ async function stop() {
     report();
   }
   service = undefined;
+  processes.delete('gateway');
+  if (frozen) {
+    for (const role of ['control', 'worker'] as const) {
+      const child = processes.get(role)!;
+      assert(child.exitCode === null && child.signalCode === null);
+      const began = performance.now();
+      const done = once(child, 'exit', { signal: AbortSignal.timeout(90000) });
+      assert(child.kill('SIGTERM'));
+      assert.deepEqual(await done, [0, null]);
+      processes.delete(role);
+      log({ role, generation, stopMs: Math.round(performance.now() - began) });
+    }
+  }
   assert(delivery && delivery.exitCode === null && delivery.signalCode === null);
   const delivered = once(delivery, 'exit', { signal: AbortSignal.timeout(30000) });
   assert(delivery.kill('SIGTERM'));
   assert.deepEqual(await delivered, [0, null]);
   delivery = undefined;
+  processes.delete('history');
   await until(() => inFlight === 0, 20);
+  assert.equal(drain.workerDeadline, 0);
+  if (frozen) {
+    log({ generation, storageByRole: meter.report() });
+    meter.verify();
+    reports.push(meter.report());
+  }
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -295,6 +364,7 @@ function state({ fixture, id }: Sample) {
   return raw ? preciseJson(raw) : undefined;
 }
 async function waitAck(sample: Sample, pending = false) {
+  const began = performance.now();
   let previous = '';
   await until(() => {
     const row = state(sample);
@@ -322,6 +392,7 @@ async function waitAck(sample: Sample, pending = false) {
     assert.equal(row.ack.leaf_node_hash, row.leaf);
     assert.equal(row.ack.projected_at, row.projected);
   }
+  log({ pending, coverageWaitMs: Math.round(performance.now() - began) });
   return row;
 }
 
@@ -539,7 +610,7 @@ async function handoff() {
   assert.equal(new Set([old.id, pending.id, fresh.id]).size, 3);
   phase = 'standard-64';
   const prior = [old, pending, fresh];
-  const wave = await run64(waveSql, assertWave, service!.pid!, prior);
+  const wave = await run64(waveSql, assertWave, [...processes].map(([role, child]) => [role, child.pid!]), prior);
   const all = [...prior, ...wave];
   assert.equal(new Set(all.map(x => x.fixture.issued.key_id)).size, 67);
   phase = 'before-restart';
@@ -568,6 +639,14 @@ async function handoff() {
   const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').trim().split('\n').map(l => JSON.parse(l).marker_sha256);
   assert.deepEqual(observed.sort(), all.map(x => sha256(`synthetic image e2e ${x.fixture.nonce}`)).sort());
   await audit('verify');
+  const response = await fetch(`${endpoint}/__test__/roots`, { signal: AbortSignal.timeout(3000) });
+  assert(response.ok && reports.length === 2);
+  const { traffic } = await response.json();
+  for (const store of stores) {
+    const totals = reports.flatMap(report => Object.values(report.counts).map(row => row[store]!));
+    assert.equal(totals.reduce((sum, cell) => sum + cell.reads, 0), traffic[store].reads);
+    assert.equal(totals.reduce((sum, cell) => sum + cell.writes, 0), traffic[store].writes);
+  }
   const target = locations(fresh, current);
   const counts = {
     oldCacheStage: pushes(cache, `staging/proxy/${old.id}/`, false),
@@ -600,7 +679,7 @@ async function handoff() {
 try { await handoff(); }
 catch (error) {
   const line = error instanceof Error ? error.stack?.match(/(?:frozen-reader|standard-history|wave64|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
-  log({ accepted: false, line, status: error instanceof HttpFailure ? error.status : undefined,
+  log({ accepted: false, line, generation, storageByRole: meter.report(), status: error instanceof HttpFailure ? error.status : undefined,
     attempts, invalid, rejectedCoverage, serviceExit: service?.exitCode,
     oldReady: pushes(primary, 'readiness/', false), oldCache: pushes(cache, 'staging/', false),
     activeReady: pushes(active, 'readiness/', true), newCache: pushes(cache, 'staging/', true) });
@@ -630,11 +709,13 @@ catch (error) {
       }
     }
   }
-  if (delivery && delivery.exitCode === null && delivery.signalCode === null) {
+  for (const role of ['control', 'worker', 'history'] as const) {
+    const child = role === 'history' ? delivery : processes.get(role);
+    if (!child || child.exitCode !== null || child.signalCode !== null) continue;
     process.exitCode = 1;
-    const exited = once(delivery, 'exit', { signal: AbortSignal.timeout(30000) });
-    delivery.kill('SIGTERM');
-    try { await exited; } catch { delivery.kill('SIGKILL'); }
+    const exited = once(child, 'exit', { signal: AbortSignal.timeout(30000) });
+    child.kill(child.killed ? 'SIGKILL' : 'SIGTERM');
+    try { await exited; } catch { child.kill('SIGKILL'); }
   }
   fence.close();
   fence.closeAllConnections();
