@@ -168,6 +168,18 @@ fn connection_builder(limits: ServerLimits) -> auto::Builder<TokioExecutor> {
     builder
 }
 
+fn browser_list_read<B>(request: &hyper::Request<B>) -> bool {
+    // Same-origin fetches do not use a write FIN to request a response.
+    // This transport hint is never an authentication or authorization check.
+    matches!(
+        (request.method().as_str(), request.uri().path()),
+        ("POST", "/internal/v1/requests/query") | ("GET", "/internal/v1/upstreams")
+    ) && request
+        .headers()
+        .get("sec-fetch-site")
+        .is_some_and(|site| site == "same-origin")
+}
+
 pub async fn serve<F>(listener: TcpListener, app: Router, shutdown: F) -> io::Result<()>
 where
     F: Future<Output = ()>,
@@ -225,25 +237,38 @@ where
                 } else {
                     None
                 };
-                let (stream, rejection) = rejected_upload::RejectionIo::new(stream);
+                let (stream, peer) = rejected_upload::RejectionIo::new(stream);
                 let service = TowerToHyperService::new(app.clone());
                 let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                     let service = service.clone();
-                    let rejection = rejection.clone();
+                    let peer = peer.clone();
                     async move {
                         let http1 = matches!(
                             request.version(),
                             hyper::Version::HTTP_10 | hyper::Version::HTTP_11
                         );
-                        let mut response = hyper::service::Service::call(&service, request).await?;
+                        let watch = http1 && browser_list_read(&request);
+                        let serve = hyper::service::Service::call(&service, request);
+                        // half_close(true) skips Hyper's mid-response EOF check.
+                        // Drop the read in place so RequestPool closes its PG socket.
+                        let response = if watch {
+                            tokio::select! {
+                                biased;
+                                response = serve => response,
+                                () = peer.disconnected() => return Err(io::ErrorKind::ConnectionAborted.into()),
+                            }
+                        } else {
+                            serve.await
+                        };
+                        let mut response = response.unwrap_or_else(|never| match never {});
                         if http1 && response.extensions_mut().remove::<RejectedUpload>().is_some() {
-                            rejection.store(true, std::sync::atomic::Ordering::Relaxed);
+                            peer.rejected.store(true, std::sync::atomic::Ordering::Relaxed);
                             response.headers_mut().insert(
                                 hyper::header::CONNECTION,
                                 hyper::header::HeaderValue::from_static("close"),
                             );
                         }
-                        Ok::<_, std::convert::Infallible>(response)
+                        Ok::<_, io::Error>(response)
                     }
                 });
                 let builder = connection_builder(limits);
@@ -456,6 +481,52 @@ mod tests {
             .unwrap();
         });
         (address, shutdown_sender, task)
+    }
+
+    #[tokio::test]
+    async fn http1_browser_leave_drops_list_read_but_preserves_upload_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (entered, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let handler = axum::routing::post(move |body: String| {
+            let entered = entered.clone();
+            async move {
+                assert_eq!(body, "body");
+                let (release, waiting) = oneshot::channel::<()>();
+                entered.send(release).unwrap();
+                waiting.await.unwrap();
+                "ok"
+            }
+        });
+        let app = Router::new()
+            .route("/internal/v1/requests/query", handler.clone())
+            .route("/internal/v1/upstreams", handler);
+        let server = tokio::spawn(serve(listener, app, std::future::pending()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for path in ["/internal/v1/requests/query", "/internal/v1/upstreams"] {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                socket.write_all(format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 4\r\n\r\nbo"
+                ).as_bytes()).await.unwrap();
+                socket.write_all(b"dy").await.unwrap();
+                let mut release = arrivals.recv().await.unwrap();
+                if path.ends_with("/query") {
+                    drop(socket);
+                    release.closed().await;
+                } else {
+                    // POST to the directory is a write, unlike GET on the same path.
+                    socket.shutdown().await.unwrap();
+                    release.send(()).unwrap();
+                    let mut status = [0; 12];
+                    socket.read_exact(&mut status).await.unwrap();
+                    assert_eq!(&status, b"HTTP/1.1 200");
+                }
+            }
+        })
+        .await
+        .expect("EOF should drop only the pending read");
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

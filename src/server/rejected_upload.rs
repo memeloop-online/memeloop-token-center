@@ -11,7 +11,7 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -20,7 +20,10 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
     time::Sleep,
 };
 
@@ -29,32 +32,64 @@ const DISCARD_BUFFER_BYTES: usize = 8 * 1024;
 const MAX_READS_PER_POLL: usize = 8;
 
 pub(super) struct RejectionIo {
-    stream: TcpStream,
-    rejected: Arc<AtomicBool>,
+    stream: OwnedWriteHalf,
+    peer: Arc<Http1Peer>,
     deadline: Option<Pin<Box<Sleep>>>,
 }
 
+pub(super) struct Http1Peer {
+    pub(super) rejected: AtomicBool,
+    // Hyper and its HTTP/1 service are polled by the same connection task.
+    // Share only the read half; no lock spans a suspension or a write.
+    read: Mutex<OwnedReadHalf>,
+}
+
+impl Http1Peer {
+    fn poll_read(&self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        Pin::new(&mut *read).poll_read(cx, buf)
+    }
+
+    pub(super) async fn disconnected(&self) {
+        std::future::poll_fn(|cx| {
+            let read = self.read.lock().unwrap_or_else(|e| e.into_inner());
+            let mut byte = [0];
+            match read.as_ref().poll_peek(cx, &mut ReadBuf::new(&mut byte)) {
+                Poll::Ready(Ok(0) | Err(_)) => Poll::Ready(()),
+                // The body or a pipelined request belongs to Hyper. Never
+                // consume it or self-wake on a socket with bytes remaining.
+                _ => Poll::Pending,
+            }
+        })
+        .await
+    }
+}
+
 impl RejectionIo {
-    pub(super) fn new(stream: TcpStream) -> (Self, Arc<AtomicBool>) {
-        let rejected = Arc::new(AtomicBool::new(false));
+    pub(super) fn new(stream: TcpStream) -> (Self, Arc<Http1Peer>) {
+        let (read, stream) = stream.into_split();
+        let peer = Arc::new(Http1Peer {
+            rejected: AtomicBool::new(false),
+            read: Mutex::new(read),
+        });
         (
             Self {
                 stream,
-                rejected: rejected.clone(),
+                peer: peer.clone(),
                 deadline: None,
             },
-            rejected,
+            peer,
         )
     }
 }
 
 impl AsyncRead for RejectionIo {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buffer)
+        self.peer.poll_read(cx, buffer)
     }
 }
 
@@ -87,7 +122,7 @@ impl AsyncWrite for RejectionIo {
         // Hyper flushes the response before shutdown. Do not wait for a body
         // byte (or send 100 Continue) before making its final response visible.
         std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
-        if !self.rejected.load(Ordering::Relaxed) {
+        if !self.peer.rejected.load(Ordering::Relaxed) {
             return Poll::Ready(Ok(()));
         }
         let deadline = self
@@ -99,7 +134,7 @@ impl AsyncWrite for RejectionIo {
         let mut discard = [0_u8; DISCARD_BUFFER_BYTES];
         for _ in 0..MAX_READS_PER_POLL {
             let mut buffer = ReadBuf::new(&mut discard);
-            match Pin::new(&mut self.stream).poll_read(cx, &mut buffer) {
+            match self.peer.poll_read(cx, &mut buffer) {
                 Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {}
                 Poll::Ready(_) => return Poll::Ready(Ok(())),
                 Poll::Pending => return Poll::Pending,
