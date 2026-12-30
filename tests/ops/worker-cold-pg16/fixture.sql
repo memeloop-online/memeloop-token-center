@@ -63,3 +63,14 @@ INSERT INTO plugin_kv(plugin_id,key,value,updated_at)
 SELECT 'upstream-health-probe',aid,convert_to('{}','UTF8'),at_ms FROM suppliers WHERE oauth AND n%1000<>19;
 INSERT INTO plugin_configurations(plugin_id,scope_key,scope_kind,tenant_id,value_json,schema_digest,version,updated_at)
 SELECT 'lab','tenant:'||tid,'tenant',tid,'{}','lab',1,at_ms FROM sample WHERE n%1000<>19;
+
+-- WEEKLY_ONLY
+INSERT INTO credit_accounts(id,tenant_id,principal_id,currency,available_micros,reserved_micros,created_at,updated_at)
+SELECT tid,tid,tid,'USD',1,CASE WHEN n%10000=1 THEN 1 ELSE 0 END,at_ms,at_ms FROM sample;
+INSERT INTO subscription_entitlements(id,tenant_id,account_id,provider,external_subscription_id,status,
+                                       version,current_cycle_id,created_at,updated_at)
+SELECT kid,tid,tid,'weekly-budget',kid,'active',1,kid,at_ms,at_ms FROM sample;
+INSERT INTO entitlement_cycles(id,entitlement_id,external_cycle_id,period_start,period_end,currency,
+                                desired_micros,funded_micros,consumed_micros,status,created_at,updated_at)
+SELECT kid,kid,(ends-604800000)::text,ends-604800000,ends,'USD',1,1,0,'active',at_ms,at_ms
+FROM (SELECT *,CASE WHEN n%1000=1 THEN 1699999999000 ELSE 1700000100000 END AS ends FROM sample) s;
