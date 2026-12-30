@@ -87,7 +87,29 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
         .unwrap();
     let durable = frozen.bound_objects.as_ref().unwrap().identity.as_str();
     assert_eq!(key.backend_identity_text().as_deref(), Some(durable));
-    assert_eq!(frozen.root_backend_identity().unwrap(), Some(durable));
+    let mut without_cache = config.clone();
+    without_cache.archive_staging_s3 = None;
+    let direct = super::ArchiveStore::from_config(&without_cache)
+        .await
+        .unwrap();
+    assert!(direct.legacy_staging_frozen());
+    assert_eq!(direct.inner.to_string(), "archive-cutover");
+    assert_eq!(
+        direct
+            .new_response_staging_key(Uuid::now_v7(), None)
+            .unwrap()
+            .backend_identity_text()
+            .as_deref(),
+        Some(durable)
+    );
+    without_cache.s3_endpoint = Some("https://durable.invalid".into());
+    without_cache.s3_bucket = Some("durable".into());
+    assert!(
+        super::ArchiveStore::from_config(&without_cache)
+            .await
+            .is_err()
+    );
+    assert_eq!(frozen.inner.to_string(), "archive-cutover");
     assert_eq!(frozen.cas_backend_identity().unwrap(), Some(durable));
     let fresh = format!("{}/body", key.canonical_prefix());
     assert!(Arc::ptr_eq(

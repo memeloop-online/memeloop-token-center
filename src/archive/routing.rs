@@ -339,6 +339,10 @@ impl Default for ArchiveWriteRules {
     }
 }
 impl ArchiveWriteRules {
+    pub(super) fn freezes_primary(&self) -> bool {
+        self.staging_rollout == StagingRollout::FrozenReader
+    }
+
     fn writes_cache(&self) -> bool {
         matches!(
             self.staging_rollout,
@@ -383,7 +387,7 @@ impl ArchiveWriteRules {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
         }
         let distinct = staging.is_some() && staging != identity;
-        if rules.staging_rollout != StagingRollout::Standard && !distinct {
+        if rules.staging_only() && !distinct {
             return Err(AppError::storage("archive_write_rules_invalid"));
         }
         let default_cas = rules.defaults.cas_backend_identity.as_deref();
@@ -394,7 +398,7 @@ impl ArchiveWriteRules {
             identity
         };
         let same_durable = default_cas.is_some() && default_staging == default_cas;
-        if rules.staging_rollout == StagingRollout::FrozenReader
+        if rules.freezes_primary()
             && (!same_durable || rules.historical_staging_cleanup_identity.is_some())
         {
             return Err(AppError::storage("archive_write_rules_invalid"));
