@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   worker-cold-pg16:
-    if: github.ref == 'refs/heads/experiment/pg16-tenant-cold-1230-ddB99mg2'
+    if: github.ref == 'refs/heads/experiment/pg16-worker-tenant-ab-1230-Ufo5zsIC'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     services:
@@ -26,12 +26,21 @@ jobs:
             /migrations/postgres/
             /migrations/common/
             /tests/ops/worker-cold-pg16/
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: be86f870b0d7ad1b665aab12798b81c7bf50045a
+          path: baseline
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/db/quota_observations.rs
+            /src/db/billing/entitlements.rs
       - name: Measure isolated cold and sparse due queues without external requests
         env:
           PG_SERVICE_CONTAINER: ${{ job.services.postgres.id }}
         run: node tests/ops/worker-cold-pg16/experiment.mjs
   postgres-contract:
-    if: github.ref != 'refs/heads/experiment/pg16-tenant-cold-1230-ddB99mg2'
+    if: github.ref != 'refs/heads/experiment/pg16-worker-tenant-ab-1230-Ufo5zsIC'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
