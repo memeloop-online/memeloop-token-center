@@ -268,6 +268,12 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
   // Mixed changes that touch Cucumber steps still need the integration job.
   const unitOnly = rustUnitLane || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
   appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
+  // Exercise signed packages once on master unless the PR touches their
+  // host, integration cases or build inputs. Unknown roots stay in scope.
+  const skipHost = verifiedPr && paths.every(path =>
+    /^(?:src\/.*\.rs$|migrations\/|docs\/|web\/)/.test(path)
+    && !/(?:plugin|background_action|preferred_account|soonest_reset|model_guard|claude|quota|reset|routing|runtime)/i.test(path));
+  appendFileSync(outputValue, `skip_host=${skipHost}\n`, 'utf8');
   const archiveFiles = new Set([
     'src/worker.rs', 'src/gateway_body.rs', 'src/api/audio.rs', 'src/api/auth.rs',
     'src/api/traffic.rs', 'src/api/sse/unique_json.rs', 'src/api/session_reading.rs',
