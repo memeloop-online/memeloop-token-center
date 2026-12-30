@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { client, evidence, HttpFailure, keyPolicy, object } from '../image-e2e/image-contract.ts';
 import { launchBrowser, serve, withOperator } from './browser.ts';
 import { credentialWrites } from './credential.ts';
+import { gaps, gapStream } from './credential-gaps.ts';
 import type { Page } from '../../../web/node_modules/playwright/index.d.ts';
 
 const tenant = `relay-${randomUUID()}`, foreign = `other-${randomUUID()}`;
@@ -18,6 +19,7 @@ const get = async (path: string, token?: string) =>
   JSON.parse((await http.request(path, 'GET', undefined, token, 5000)).raw.toString('utf8'));
 const sides = ['alpha', 'beta'];
 const hits: string[] = [];
+const gapMode = process.env.MTC_CREDENTIAL_GAPS === '1';
 let stage = 'setup', writes = 0;
 const mock = createServer(async (req, res) => {
   const [, side, ...path] = req.url!.split('/');
@@ -30,11 +32,17 @@ const mock = createServer(async (req, res) => {
   }
   hits.push(side!);
   try {
-    assert(req.method === 'POST' && sides.includes(side!) && path.join('/') === 'v1/chat/completions');
+    assert(req.method === 'POST' && sides.includes(side!));
     const chunks: Buffer[] = [];
     for await (const part of req) chunks.push(part);
     const body = object(Buffer.concat(chunks));
-    assert(body.model === model && !body.stream && !req.headers.authorization);
+    assert(body.model === model && !req.headers.authorization);
+    if (gapMode && path.join('/') === 'v1/responses') {
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(gapStream(body));
+      return;
+    }
+    assert(path.join('/') === 'v1/chat/completions' && !body.stream);
     res.end(JSON.stringify({ id: `chatcmpl-${randomUUID()}`, object: 'chat.completion', model,
       created: Math.floor(Date.now() / 1000), usage: { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 },
       choices: [{ index: 0, message: { role: 'assistant', content: side }, finish_reason: 'stop' }] }));
@@ -310,16 +318,39 @@ async function verify(oidc: Awaited<ReturnType<typeof serve>>) {
   } finally { await writer.close(); }
 }
 
+async function verifyGaps(oidc: Awaited<ReturnType<typeof serve>>) {
+  const id = await account('alpha');
+  const group = await http.post(`${api}/route-groups`, { tenant_external_id: tenant, name: 'Synthetic gap pool' });
+  await http.post(`${api}/model-routes`, { tenant_external_id: tenant, public_model: shared, upstream_model: model,
+    protocol: 'openai', priority: 0, upstream_account_ids: [id], route_group_ids: [group.id] });
+  // Only the new, disposable tenant: synthetic USD at 1 micro/token, no paid provider.
+  for (const name of [model, shared]) {
+    await http.post(`${api}/prices/USD/${name}`, { input_per_million: '1', output_per_million: '1' });
+  }
+  const browser = await launchBrowser(oidc);
+  try {
+    const { result } = await withOperator(browser, oidc, 0, tenant, http,
+      ['requests:read', 'providers:read', 'routes:read', 'keys:read', 'schemas:read', 'keys:write', 'credits:write'],
+      page => gaps(page, http, tenant, group.id, shared, step => { stage = step; }));
+    assert.deepEqual(hits, ['alpha', 'alpha', 'alpha']);
+    for (const path of ['/authorize', '/token']) assert.equal(oidc.receipts.filter(r => r.path === path).length, 1);
+    evidence({ phase: 'gaps', stage: 'pages', ...result });
+  } finally { await browser.close(); }
+}
+
 try {
   assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
   assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
   assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/isolated-account-browser-1230');
   await new Promise<void>((resolve, reject) => mock.once('error', reject).listen(18082, '127.0.0.1', resolve));
-  const oidc = await serve(3, true);
-  const result = await verify(oidc).finally(() => oidc.close());
-  evidence({ phase: 'relay', ok: true, logins: 3, writes, hits: hits.length, ...result });
+  const oidc = await serve(gapMode ? 1 : 3, true);
+  if (gapMode) await verifyGaps(oidc).finally(() => oidc.close());
+  else {
+    const result = await verify(oidc).finally(() => oidc.close());
+    evidence({ phase: 'relay', ok: true, logins: 3, writes, hits: hits.length, ...result });
+  }
 } catch (err) {
-  evidence({ phase: 'relay', ok: false, stage, status: err instanceof HttpFailure ? err.status : undefined,
-    frame: err instanceof Error ? err.stack?.match(/(?:relay|credential|browser|image-contract)\.ts:\d+:\d+/)?.[0] : undefined });
+  evidence({ phase: gapMode ? 'gaps' : 'relay', ok: false, stage, status: err instanceof HttpFailure ? err.status : undefined,
+    frame: err instanceof Error ? err.stack?.match(/(?:relay|credential(?:-gaps)?|browser|image-contract)\.ts:\d+:\d+/)?.[0] : undefined });
   process.exitCode = 1;
 } finally { mock.close(); }

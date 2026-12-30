@@ -1,11 +1,12 @@
 name: session-image-e2e
-run-name: "Isolated HTTPS relay groups · ${{ inputs.revision }} · zero price"
+run-name: "Isolated HTTPS · ${{ inputs.contract }} · ${{ inputs.revision }}"
 on:
   workflow_dispatch:
     inputs:
       revision: { type: string, required: true }
       run: { type: string, required: true }
       digest: { type: string, required: true }
+      contract: { type: choice, options: [relay, credential-gaps], default: relay, required: true }
 permissions:
   contents: read
   actions: read
@@ -31,12 +32,14 @@ jobs:
       - name: Bind master revision, verified release and service digest
         env:
           GH_TOKEN: ${{ github.token }}
+          CONTRACT: ${{ inputs.contract }}
         run: |
           set -euo pipefail
+          [[ "$CONTRACT" == relay || "$CONTRACT" == credential-gaps ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$SOURCE" = 819ebf0847b7519fa769f51689018446d645ef68
-          test "$FORMAL" = 52702869755
-          test "$DIGEST" = sha256:9da7ee787637d6838c53223d793060da67241611355eebf008d47f0f33f918f5
+          test "$SOURCE" = 707db68648669c1745052c5ebebb53c1fe5199a4
+          test "$FORMAL" = 52747182434
+          test "$DIGEST" = sha256:76b7c4ac17d8c8a3fec6a5cb8f37937724550946ca9a6936bc87b54cf883aced
           [[ "$SOURCE" =~ ^[a-f0-9]{40}$ && "$FORMAL" =~ ^[0-9]+$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/actions/runs/$FORMAL" | jq -e '
@@ -85,6 +88,7 @@ jobs:
           for n in $(seq 1 60); do curl -fsS --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" -X PUT http://127.0.0.1:19000/image-e2e && exit 0; sleep 2; done
           exit 1
       - name: Verify relay isolation, zero-cost dispatch and credential writes under contention
+        if: inputs.contract == 'relay'
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -95,6 +99,21 @@ jobs:
                 .[0].hits==3 and .[0].settled==3 and .[0].micros==0 and
                 .[0].credential=={posts:2,patches:2,rejected:0,lockWait:true,replay:true,ledgerGrants:2,authorized:true} then .[0]
               else ., false end'
+      - name: Verify only outstanding signed-image evidence
+        if: inputs.contract == 'credential-gaps'
+        timeout-minutes: 4
+        env:
+          MTC_CREDENTIAL_GAPS: '1'
+        run: |
+          set -euo pipefail
+          node tests/ops/session-image-e2e/relay.ts 2>/dev/null |
+            jq -sce 'map(select(.phase=="gaps") |
+              {stage,frame,status,writeRecovery,unknown,knownFailure,firstMs,secondMs,sessionsMs,rows,grant}) |
+              . as $all | (map(.stage)) as $stages |
+              if $stages==["write","grant","pages"] and .[0].writeRecovery==true and
+                .[2].unknown==1 and .[2].knownFailure==1 and .[2].rows==3 and
+                ([.[2].firstMs,.[2].secondMs,.[2].sessionsMs]|all(type=="number" and .>=0)) and
+                .[1].grant=="same-key-one-credit" then $all else $all,false end'
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'

@@ -10,6 +10,7 @@ const pg = ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const alias = 'Synthetic browser client', source = 'synthetic-browser-grant';
 type Receipt = { key_id: string; account_id: string; key: string };
+export { alias, source, pg, uuid, check, persisted, type Receipt };
 
 function check(sql: string) {
   return execFileSync('docker', [...pg, `BEGIN READ ONLY; SET LOCAL statement_timeout='1s';
