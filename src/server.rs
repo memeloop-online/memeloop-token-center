@@ -168,16 +168,18 @@ fn connection_builder(limits: ServerLimits) -> auto::Builder<TokioExecutor> {
     builder
 }
 
-fn browser_list_read<B>(request: &hyper::Request<B>) -> bool {
-    // Same-origin fetches do not use a write FIN to request a response.
-    // This transport hint is never an authentication or authorization check.
-    matches!(
+fn cancel_list_on_close<B>(request: &hyper::Request<B>) -> bool {
+    // FIN alone is ambiguous. Only a caller explicitly giving up its right
+    // to a half-closed response may cancel one of these two read operations.
+    if !matches!(
         (request.method().as_str(), request.uri().path()),
         ("POST", "/internal/v1/requests/query") | ("GET", "/internal/v1/upstreams")
-    ) && request
-        .headers()
-        .get("sec-fetch-site")
-        .is_some_and(|site| site == "same-origin")
+    ) {
+        return false;
+    }
+    let values = request.headers().get_all("x-mtc-cancel-on-close");
+    let mut values = values.iter();
+    values.next().is_some_and(|v| v == "1") && values.next().is_none()
 }
 
 pub async fn serve<F>(listener: TcpListener, app: Router, shutdown: F) -> io::Result<()>
@@ -247,28 +249,24 @@ where
                             request.version(),
                             hyper::Version::HTTP_10 | hyper::Version::HTTP_11
                         );
-                        let watch = http1 && browser_list_read(&request);
-                        let serve = hyper::service::Service::call(&service, request);
-                        // half_close(true) skips Hyper's mid-response EOF check.
-                        // Drop the read in place so RequestPool closes its PG socket.
-                        let response = if watch {
-                            tokio::select! {
-                                biased;
-                                response = serve => response,
-                                () = peer.disconnected() => return Err(io::ErrorKind::ConnectionAborted.into()),
-                            }
-                        } else {
-                            serve.await
-                        };
-                        let mut response = response.unwrap_or_else(|never| match never {});
-                        if http1 && response.extensions_mut().remove::<RejectedUpload>().is_some() {
-                            peer.rejected.store(true, std::sync::atomic::Ordering::Relaxed);
+                        // Only one HTTP/1 service future runs at once. Disarm
+                        // before returning its headers or reusing the socket.
+                        let watch = http1 && cancel_list_on_close(&request);
+                        if watch {
+                            peer.watch();
+                        }
+                        let mut response = hyper::service::Service::call(&service, request).await?;
+                        let rejected = http1 && response.extensions_mut().remove::<RejectedUpload>().is_some();
+                        if watch || rejected {
+                            peer.finish(rejected);
+                        }
+                        if rejected {
                             response.headers_mut().insert(
                                 hyper::header::CONNECTION,
                                 hyper::header::HeaderValue::from_static("close"),
                             );
                         }
-                        Ok::<_, io::Error>(response)
+                        Ok::<_, std::convert::Infallible>(response)
                     }
                 });
                 let builder = connection_builder(limits);
@@ -502,25 +500,54 @@ mod tests {
             .route("/internal/v1/requests/query", handler.clone())
             .route("/internal/v1/upstreams", handler);
         let server = tokio::spawn(serve(listener, app, std::future::pending()));
-        tokio::time::timeout(Duration::from_secs(3), async {
-            for path in ["/internal/v1/requests/query", "/internal/v1/upstreams"] {
-                let mut socket = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            const READ: &str = "/internal/v1/requests/query";
+            const WRITE: &str = "/internal/v1/upstreams";
+            const OPT_IN: &str = "X-MTC-Cancel-On-Close: 1\r\n";
+            async fn send(socket: &mut TcpStream, path: &str, opt_in: &str) {
                 socket.write_all(format!(
-                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 4\r\n\r\nbo"
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: same-origin\r\n{opt_in}Content-Length: 4\r\n\r\nbo"
                 ).as_bytes()).await.unwrap();
                 socket.write_all(b"dy").await.unwrap();
-                let mut release = arrivals.recv().await.unwrap();
-                if path.ends_with("/query") {
-                    drop(socket);
-                    release.closed().await;
-                } else {
-                    // POST to the directory is a write, unlike GET on the same path.
-                    socket.shutdown().await.unwrap();
-                    release.send(()).unwrap();
-                    let mut status = [0; 12];
-                    socket.read_exact(&mut status).await.unwrap();
-                    assert_eq!(&status, b"HTTP/1.1 200");
+            }
+            async fn response(socket: &mut TcpStream) {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
                 }
+                assert!(head.starts_with(b"HTTP/1.1 200 "));
+                let mut body = [0; 2];
+                socket.read_exact(&mut body).await.unwrap();
+                assert_eq!(&body, b"ok");
+            }
+            for reset in [false, true] {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                send(&mut socket, READ, OPT_IN).await;
+                let mut release = arrivals.recv().await.unwrap();
+                if reset {
+                    // Leave bytes in the kernel after Hyper consumed the
+                    // complete first body. Readable is not a disconnect.
+                    socket.write_all(b"GET /next HTTP/1.1\r\n").await.unwrap();
+                    assert!(tokio::time::timeout(Duration::from_millis(100), release.closed()).await.is_err());
+                    socket.set_zero_linger().unwrap();
+                }
+                drop(socket);
+                release.closed().await;
+            }
+            // The first read cannot opt in a subsequent half-closed read,
+            // a duplicate header or a write to the directory on the same socket.
+            for (path, metadata) in [(READ, ""), (READ, "X-MTC-Cancel-On-Close: 1\r\nX-MTC-Cancel-On-Close: 1\r\n"), (WRITE, OPT_IN)] {
+                let mut socket = TcpStream::connect(address).await.unwrap();
+                send(&mut socket, READ, OPT_IN).await;
+                let release = arrivals.recv().await.unwrap();
+                send(&mut socket, path, metadata).await;
+                release.send(()).unwrap();
+                response(&mut socket).await;
+                let mut release = arrivals.recv().await.unwrap();
+                socket.shutdown().await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(100), release.closed()).await.is_err());
+                release.send(()).unwrap();
+                response(&mut socket).await;
             }
         })
         .await

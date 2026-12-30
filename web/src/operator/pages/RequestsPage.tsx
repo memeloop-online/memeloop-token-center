@@ -29,6 +29,9 @@ import {
 
 type OperationalTarget = { event: RequestEvent; createdAt: number };
 
+// These abortable list reads never expect a response after a write-side FIN.
+const listReadHeaders = { 'X-MTC-Cancel-On-Close': '1' };
+
 export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, streamRevision, streamState, streamError, onOpenSessions, onOpenSession, onOpenGenerations, requestFocus, onRequestFocusHandled, requestDrilldown, onRequestDrilldownHandled, appliedFilters, onApplyFilters, requestRefresh, streamOverflowRevision = 0, onProtectRequests }: {
   token: string;
   tenant: string;
@@ -152,6 +155,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     let succeeded = false;
     try {
       const next = await api<RequestListResponse>('/internal/v1/requests/query', currentScope.token, {
+        headers: listReadHeaders,
         method: 'POST', body: JSON.stringify(typedRequestQueryBody(currentScope.tenant, currentScope.filters)), signal: controller.signal,
       });
       const latest = scope.current;
@@ -216,6 +220,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     setLoading(true); setError('');
     try {
       const next = await api<RequestListResponse>('/internal/v1/requests/query', token, {
+        headers: listReadHeaders,
         method: 'POST', body: JSON.stringify(typedRequestQueryBody(tenant, nextFilters, older ? before : undefined)), signal: controller.signal,
       });
       const latest = scope.current;
@@ -271,7 +276,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     setUpstreams([]);
     if (!token || !tenant) return;
     const controller = new AbortController();
-    void api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token, { signal: controller.signal })
+    void api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token, { signal: controller.signal, headers: listReadHeaders })
       .then(values => { if (!controller.signal.aborted) setUpstreams(values); })
       .catch(reason => {
         if (controller.signal.aborted) return;
@@ -415,6 +420,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
       for (let remaining = visibleIds.size; remaining > 0 && targets.size && !signal.aborted;) {
         const body = typedRequestQueryBody(tenant, ast, cursor);
         const page = await api<RequestListResponse>('/internal/v1/requests/query', token, {
+          headers: listReadHeaders,
           method: 'POST', signal, body: JSON.stringify(body),
         });
         accept(page.requests);

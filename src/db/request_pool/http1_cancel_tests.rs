@@ -8,7 +8,7 @@ use tokio::{
 
 const WAIT: Duration = Duration::from_secs(5);
 
-async fn list(address: SocketAddr, token: &str, requests: bool, browser: bool) -> TcpStream {
+async fn list(address: SocketAddr, token: &str, requests: bool, opt_in: bool) -> TcpStream {
     let (target, body) = if requests {
         (
             "POST /internal/v1/requests/query",
@@ -17,14 +17,14 @@ async fn list(address: SocketAddr, token: &str, requests: bool, browser: bool) -
     } else {
         ("GET /internal/v1/upstreams?limit=100", "")
     };
-    let metadata = if browser {
-        "Sec-Fetch-Site: same-origin\r\n"
+    let metadata = if opt_in {
+        "X-MTC-Cancel-On-Close: 1\r\n"
     } else {
         ""
     };
     let mut socket = TcpStream::connect(address).await.unwrap();
     socket.write_all(format!(
-        "{target} HTTP/1.1\r\nHost: localhost\r\n{metadata}Authorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{target} HTTP/1.1\r\nHost: localhost\r\nSec-Fetch-Site: same-origin\r\n{metadata}Authorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     ).as_bytes()).await.unwrap();
     socket
@@ -75,7 +75,30 @@ async fn postgres_http1_browser_leave_closes_both_blocked_list_backends() {
         }
     }).await.expect("both list statements must be blocked by this transaction");
 
+    // A same-origin peer without the opt-in is still entitled to a response,
+    // even with the same SQL, the same lock and FIN before the other two.
+    let mut keep = list(address, token, false, false).await;
+    let survivor = timeout(WAIT, async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar::<_, i32>(
+                "SELECT pid FROM pg_locks WHERE relation='upstream_accounts'::regclass
+                 AND pid<>$1 AND mode='AccessShareLock' AND NOT granted
+                 AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(pids.1)
+            .fetch_optional(&mut *blocker)
+            .await
+            .unwrap()
+            {
+                break pid;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the half-close control must reach the same blocker");
     let before = pool.diagnostics().cancel_detached.load(Ordering::Relaxed);
+    keep.shutdown().await.unwrap();
     drop((requests, upstreams));
     timeout(WAIT, async {
         loop {
@@ -103,12 +126,17 @@ async fn postgres_http1_browser_leave_closes_both_blocked_list_backends() {
         pool.diagnostics().cancel_detached.load(Ordering::Relaxed),
         before + 2
     );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))",)
+            .bind(survivor)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap()
+    );
     blocker.rollback().await.unwrap();
 
-    // Fresh reads still work; non-browser peers may half-close after upload.
-    for requests in [true, false] {
-        let mut peer = list(address, token, requests, false).await;
-        peer.shutdown().await.unwrap();
+    // Read the original response and prove a fresh opted-in read still works.
+    for mut peer in [keep, list(address, token, true, true).await] {
         let mut status = [0; 12];
         timeout(WAIT, peer.read_exact(&mut status))
             .await
