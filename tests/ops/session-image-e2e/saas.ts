@@ -360,13 +360,44 @@ try {
   }
   assert.equal(sql('SELECT current_database()'), 'token_center_test');
   assert.equal(sql('SELECT count(*) FROM usage_reservations'), '0');
-  for (const size of [1000, 100000, 300000]) {
-    tenants = size;
-    await measure();
-  }
+  // Postflight only. The original three-size JSONL is separately pinned and checked.
+  tenants = 1000;
+  await measure();
 } catch (err) {
   log({ failed: true, wrong, duplicates, hits: seen.size,
     status: err instanceof HttpFailure ? err.status : undefined,
     frame: err instanceof Error ? err.stack?.match(/saas\.ts:\d+:\d+/)?.[0] : undefined });
   process.exitCode = 1;
-} finally { mock.close(); }
+} finally {
+  phase = 'drain';
+  let closed = false;
+  const counts = () => {
+    const handles = process.getActiveResourcesInfo();
+    return { tcp: handles.filter(x => x === 'TCPSocketWrap').length,
+      pipe: handles.filter(x => x === 'PipeWrap').length,
+      timers: handles.filter(x => x === 'Timeout').length, total: handles.length };
+  };
+  // Do not force a successful exit or hide a stuck child/pipe.
+  setTimeout(() => {
+    log({ failed: true, closed, ...counts() });
+    process.exit(1);
+  }, 12000).unref();
+  const done = new Promise<void>((resolve, reject) => mock.close(err => {
+    if (err) { reject(err); return; }
+    closed = true;
+    resolve();
+  }));
+  await Promise.race([done, delay(1000, undefined, { ref: false })]);
+  const pending = await new Promise<number>((resolve, reject) =>
+    mock.getConnections((err, n) => err ? reject(err) : resolve(n)));
+  log({ pending, closed, ...counts() });
+  // Listener already stopped, all HTTP assertions, PG reconciliation and monitor completed.
+  // End any remaining synthetic provider sockets, never product traffic.
+  mock.closeAllConnections();
+  await done;
+  assert(wrong === 0 && duplicates === 0);
+  process.once('beforeExit', code => {
+    phase = 'exit';
+    log({ closed, code, ...counts() });
+  });
+}
