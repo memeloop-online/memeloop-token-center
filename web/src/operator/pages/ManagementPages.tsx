@@ -1497,9 +1497,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   // A response can be lost after commit. Keep each unresolved draft's key in
   // this workspace only, including when the operator edits and then reverts it.
   const pendingWrites = useRef(new Map<string, string>());
-  const writeAttempt = (kind: 'create' | 'grant', payload: unknown) => {
-    const draft = credentialDraftIdentity([kind, payload]);
-    return { draft, key: pendingWrites.current.get(draft) ?? crypto.randomUUID() };
+  const writeAttempt = (draft: string, asNew = false) => {
+    const prior = asNew ? undefined : pendingWrites.current.get(draft);
+    return { draft, key: prior ?? crypto.randomUUID() };
   };
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, KeyView['policy']>>({});
   const [newRouteGroupIds, setNewRouteGroupIds] = useState<string[]>([]);
@@ -1973,15 +1973,22 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       ? grantDraft
       : { keyId: granting, accountId: activeCredential.account_id, amount: '', source: '' }
     : undefined;
-  const submitGrant = async (value: KeyView) => {
-    if (!grant || busy || !canManage(value) || value.status === 'revoked'
+  const normalized = grant && grantAmount(grant.amount);
+  const grantIdentity = grant && normalized && grant.source.trim()
+    ? credentialDraftIdentity(['grant', editorOperationScope, { keyId: grant.keyId, accountId: grant.accountId, amount: normalized, source: grant.source.trim() }])
+    : undefined;
+  const pendingGrant = grantIdentity && pendingWrites.current.get(grantIdentity);
+  const grantDisabled = !grantIdentity || Boolean(busy) || !activeCredential || !canManage(activeCredential) || activeCredential.status === 'revoked';
+  const submitGrant = async (value: KeyView, asNew = false) => {
+    if (!grant || !grantIdentity || grantDisabled || (asNew && !pendingGrant)
       || value.key_id !== grant.keyId || value.account_id !== grant.accountId) return;
     const amount = grant.amount.trim(), source = grant.source.trim();
-    const normalized = grantAmount(amount);
-    if (!normalized || !source) return;
     const sameScope = () => ownsSecretScope(token, tenant, writeTenant, editorOperationScope);
     const sameEditor = () => sameScope() && editorGeneration.current === editorOperationGeneration;
-    if (!await confirm(`${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`) || !sameEditor()) return;
+    const details = `${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`;
+    const prompt = asNew ? `${t('credentials.newGrant')}\n${t('credentials.newGrantWarning')}\n${details}`
+      : pendingGrant ? `${t('credentials.retryGrant')}\n${details}` : details;
+    if (!await confirm(prompt) || !sameEditor() || pendingWrites.current.get(grantIdentity) !== pendingGrant) return;
     const operation = beginSecretOperation();
     if (!operation) return;
     const controller = new AbortController();
@@ -1989,7 +1996,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     setBusy(`grant-${value.key_id}`); setError(''); setMessage('');
     let attempt: ReturnType<typeof writeAttempt> | undefined;
     try {
-      attempt = writeAttempt('grant', { keyId: grant.keyId, accountId: grant.accountId, amount: normalized, source });
+      attempt = writeAttempt(grantIdentity, asNew);
       const receipt = await postCredentialWrite<{ granted: string }>(
         `/internal/v1/accounts/${grant.accountId}/grants`, token, { amount, source }, attempt.key, controller,
       );
@@ -2044,7 +2051,10 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             <h3>{t('credentials.grantFor', { alias: value.alias })}</h3>
             <Field label={<>{t('credentials.grantAmount')} ({value.currency})</>}><Input inputMode="decimal" disabled={Boolean(busy)} value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></Field>
             <Field label={t('credentials.grantSource')}><Input disabled={Boolean(busy)} value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></Field>
-            <Button appearance="primary" type="button" disabled={!canManage(value) || value.status === 'revoked' || Boolean(busy) || !grantAmount(grant.amount) || !grant.source.trim()} onClick={() => void submitGrant(value)}>{t('credentials.confirmGrant')}</Button>
+            <div className="journey-actions">
+              <Button appearance="primary" type="button" disabled={grantDisabled} onClick={() => void submitGrant(value)}>{t(pendingGrant ? 'credentials.retryGrant' : 'credentials.confirmGrant')}</Button>
+              {pendingGrant && <Button type="button" disabled={grantDisabled} onClick={() => void submitGrant(value, true)}>{t('credentials.newGrant')}</Button>}
+            </div>
           </div>}
   </div>;
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} />{visibleSecret?.kind === 'issued' && <div ref={secretPriority} tabIndex={-1} className="credential-secret-priority"><IssuedCredential key={visibleSecret.displayId} value={visibleSecret.value} filename="client-credential.txt" onDismiss={dismissSecret} message={t('credentials.issued')} /></div>}<section className="management-layout">
@@ -2107,7 +2117,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         let attempt: ReturnType<typeof writeAttempt> | undefined;
         try {
           const payload = { ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds };
-          attempt = writeAttempt('create', payload);
+          attempt = writeAttempt(credentialDraftIdentity(['create', payload]));
           const created = await postCredentialWrite<{ key: string; key_id: string }>(
             '/internal/v1/keys', operationToken, payload, attempt.key, controller, secretResponseRequestPolicy,
           );

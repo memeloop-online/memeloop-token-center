@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { useBrowserFixture } from './support/fixture-origin.js';
 
+declare global {
+  interface Window {
+    creditAttempts: Array<{ path: string; key: string; amount: string; source: string; credited: boolean }>;
+    releaseCredit: () => void;
+  }
+}
+
 const fixture = useBrowserFixture('operator-credential-workspace');
 
 test('lost credit receipts replay only the unresolved action in the same credential workspace', { timeout: 60_000 }, async context => {
@@ -16,6 +23,9 @@ test('lost credit receipts replay only the unresolved action in the same credent
     const amount = form.getByRole('textbox', { name: /Grant amount/ });
     const source = form.getByRole('textbox', { name: 'Grant source' });
     const submit = form.getByRole('button', { name: 'Confirm grant', exact: true });
+    const retry = form.getByRole('button', { name: 'Retry previous grant', exact: true });
+    const issueNew = form.getByRole('button', { name: 'Issue as a new grant', exact: true });
+    const dialog = page.getByRole('dialog');
     const unknown = form.getByText(/Could not confirm whether credit was granted/);
     const success = page.getByText('Credit granted', { exact: true });
     const attempts = () => page.evaluate(() => window.creditAttempts ?? []);
@@ -24,15 +34,24 @@ test('lost credit receipts replay only the unresolved action in the same credent
       assert.equal(await amount.inputValue(), '');
       assert.equal(await source.inputValue(), '');
     };
-    const send = async (mode: 'lost' | 'mismatch' | 'empty' | 'late' | 'ok', value = '2', reason = 'campaign') => {
+    const send = async (mode: 'lost' | 'mismatch' | 'empty' | 'late' | 'ok', value = '2', reason = 'campaign', intent: 'normal' | 'retry' | 'new' = 'normal') => {
       const before = (await attempts()).length;
       await amount.fill(value);
       await source.fill(reason);
       await page.evaluate(reply => { document.documentElement.dataset.grantReply = reply; }, mode);
-      await submit.click();
-      await page.getByRole('dialog').getByRole('button', { name: 'Confirm and continue' }).click();
+      const action = intent === 'normal' ? submit : intent === 'retry' ? retry : issueNew;
+      await action.waitFor();
+      assert.equal(await issueNew.count(), intent === 'normal' ? 0 : 1);
+      assert.equal(await retry.count(), intent === 'normal' ? 0 : 1);
+      assert.equal(await submit.count(), intent === 'normal' ? 1 : 0);
+      await action.click();
+      const prompt = await dialog.locator('p').innerText();
+      assert.equal(prompt.includes('Retry previous grant'), intent === 'retry');
+      assert.equal(prompt.includes('Issue as a new grant'), intent === 'new');
+      assert.equal(prompt.includes('may already have been credited'), intent === 'new');
+      await dialog.getByRole('button', { name: 'Confirm and continue' }).click();
       await page.waitForFunction(n => window.creditAttempts?.length === n + 1, before);
-      if (mode === 'late') await form.locator('button:disabled').filter({ hasText: 'Confirm grant' }).waitFor();
+      if (mode === 'late') await action.and(form.locator('button:disabled')).waitFor();
       else if (mode === 'ok') await success.waitFor();
       else {
         await unknown.waitFor();
@@ -44,8 +63,10 @@ test('lost credit receipts replay only the unresolved action in the same credent
 
     await open();
     await send('lost', '2.00', ' campaign ');
-    await submit.click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click();
+    for (const action of [retry, issueNew]) {
+      await action.click();
+      await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    }
     assert.equal((await attempts()).length, 1, 'no automatic retry or write on cancellation');
     await send('mismatch', '3');
     await send('empty', '2', 'other source');
@@ -53,7 +74,7 @@ test('lost credit receipts replay only the unresolved action in the same credent
     await open('Other workspace');
     await send('ok');
     await open();
-    await send('ok');
+    await send('ok', '2', 'campaign', 'retry');
     await open();
     await send('ok');
     const writes = await attempts();
@@ -67,19 +88,19 @@ test('lost credit receipts replay only the unresolved action in the same credent
     assert.deepEqual(writes.map(w => w.credited), [true, true, true, true, false, true]);
 
     await open();
-    await send('late', '3');
+    await send('late', '3', 'campaign', 'retry');
     await page.clock.fastForward(15_000);
     await unknown.waitFor();
     assert.equal((await attempts()).length, 7, 'timeout never replays a POST automatically');
     await page.evaluate(() => window.releaseCredit());
-    await send('ok', '3');
+    await send('ok', '3', 'campaign', 'retry');
     const timed = await attempts();
     assert.equal(timed[6].key, writes[1].key);
     assert.equal(timed[7].key, writes[1].key);
     assert(!timed[6].credited && !timed[7].credited);
 
     await open();
-    await send('late', '2', 'other source');
+    await send('late', '2', 'other source', 'retry');
     assert.equal((await attempts())[8].key, writes[2].key);
     const change = page.getByRole('button', { name: 'Switch tenant' });
     await change.click();
@@ -96,5 +117,27 @@ test('lost credit receipts replay only the unresolved action in the same credent
     const switched = await attempts();
     assert.equal(switched.length, 10);
     assert.notEqual(switched[9].key, writes[2].key, 'tenant changes discard the previous workspace identity');
+
+    // Two identical grants are intentional. Even a late first receipt must not
+    // consume the second grant's retry key if its own receipt is also lost.
+    await open();
+    await send('late', '4');
+    await page.clock.fastForward(15_000);
+    await unknown.waitFor();
+    await send('lost', '4', 'campaign', 'new');
+    await page.evaluate(() => window.releaseCredit());
+    await send('ok', '4', 'campaign', 'retry');
+    const separate = (await attempts()).slice(switched.length);
+    assert.deepEqual(separate.map(w => w.credited), [true, true, false]);
+    assert.notEqual(separate[0].key, separate[1].key);
+    assert.equal(separate[1].key, separate[2].key);
+
+    await open();
+    await send('lost', '4');
+    await send('ok', '4', 'campaign', 'new');
+    await open();
+    await send('ok', '4');
+    const confirmed = (await attempts()).slice(switched.length + separate.length);
+    assert.deepEqual(confirmed.map(w => w.credited), [true, true, true], 'a confirmed new grant leaves no pending retry');
   } finally { await page.close(); }
 });
