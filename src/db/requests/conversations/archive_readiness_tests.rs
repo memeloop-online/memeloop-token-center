@@ -210,22 +210,40 @@ async fn postgres_claim_pages(fixture: &Fixture) {
         .execute(&db.pool)
         .await
         .unwrap();
-        let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
-        assert!(poll().await.unwrap().is_empty(), "unbounded turn {turn}");
+        let poll = || db.claim_conversation_archive_page(Uuid::now_v7(), 1, turn);
+        let (empty, advanced) = poll().await.unwrap();
+        assert!(empty.is_empty(), "unbounded turn {turn}");
+        assert!(advanced, "full gated page on turn {turn}");
         for offset in [1, 2] {
-            let batch = poll().await.unwrap();
+            let (batch, advanced) = poll().await.unwrap();
+            assert!(!advanced, "a hit must be delivered immediately");
             assert_eq!(batch.len(), 1);
             assert_eq!(
                 batch[0].request_id,
                 Uuid::from_u128((CLAIM_PAGE_MIN + offset) as u128)
             );
         }
-        assert!(poll().await.unwrap().is_empty());
+        let (empty, advanced) = poll().await.unwrap();
+        assert!(empty.is_empty() && !advanced, "wrap must yield to the tick");
         sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1")
             .bind(Uuid::from_u128(1).to_string()).execute(&db.pool).await.unwrap();
-        let wrapped = poll().await.unwrap();
+        let (wrapped, _) = poll().await.unwrap();
         assert_eq!(wrapped.len(), 1);
         assert_eq!(wrapped[0].request_id, Uuid::from_u128(1));
+        if turn == 1 {
+            // The shared due index can still return a full page of future
+            // leases. Moving across it is not a reason to read faster.
+            sqlx::query("UPDATE conversation_projection_outbox SET lease_expires_at=$1 WHERE observed_at=42 AND lease_owner='held'")
+                .bind(unix_millis() + CONVERSATION_ARCHIVE_LEASE_MILLIS)
+                .execute(&db.pool).await.unwrap();
+            let (empty, advanced) = poll().await.unwrap();
+            assert!(empty.is_empty() && !advanced);
+            assert!(
+                db.archive_writers.scans.lock().unwrap()[4]
+                    .forward
+                    .is_some()
+            );
+        }
         sqlx::query(
             "DELETE FROM conversation_projection_outbox WHERE observed_at=42 AND request_id<>$1",
         )
@@ -233,6 +251,9 @@ async fn postgres_claim_pages(fixture: &Fixture) {
         .execute(&db.pool)
         .await
         .unwrap();
+        if turn == 1 {
+            assert_eq!(poll().await.unwrap(), (Vec::new(), false));
+        }
     }
 }
 
@@ -323,7 +344,11 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
     .execute(setup)
     .await
     .unwrap();
-    assert!(poll().await.unwrap().is_empty()); // FIFO
+    let (empty, advanced) = db
+        .claim_conversation_archive_page(Uuid::now_v7(), 4, 0)
+        .await
+        .unwrap();
+    assert!(empty.is_empty() && !advanced, "isolated FIFO gets one turn");
     cancelled().await;
     assert_eq!(claimed().await, rebuild);
     assert!(poll().await.unwrap().is_empty()); // gated recent
