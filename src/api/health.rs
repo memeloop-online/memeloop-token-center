@@ -7,14 +7,14 @@ async fn check_database_readiness(
     database: &crate::db::Database,
     serve: &crate::db::Database,
     progress: &crate::db::DatabaseReadinessProgress,
-    control_reader: bool,
+    prior_role: Option<RuntimeRole>,
 ) -> (
     Result<Result<(), crate::db::DatabaseReadinessError>, tokio::time::error::Elapsed>,
     crate::db::DatabaseReadinessSnapshot,
 ) {
     let result = tokio::time::timeout(
         CHECK_TIMEOUT,
-        database.readiness_for_service(progress, control_reader),
+        database.readiness_for_service(progress, prior_role),
     )
     .await;
     if !matches!(result, Ok(Ok(()))) {
@@ -108,34 +108,9 @@ pub(super) async fn readiness(State(state): State<AppState>) -> Response {
 // This is only eligibility for the database's live, startup-bound PG 177
 // recheck. The original S3 layout still needs its writer probe and journal.
 fn existing_control_layout(role: Option<RuntimeRole>, config: &crate::config::Config) -> bool {
-    if role != Some(RuntimeRole::Control)
-        || config.run_migrations_on_start
-        || config.archive_backend != crate::config::ArchiveBackend::S3
-        || config.archive_staging_s3.is_some()
-        || config.archive_response_write_rules.is_some()
-    {
-        return false;
-    }
-    let (Some(endpoint), Some(bucket), Some(active)) = (
-        config.s3_endpoint.as_deref(),
-        config.s3_bucket.as_deref(),
-        config.archive_object_s3.as_ref(),
-    ) else {
-        return false;
-    };
-    let distinct = |store: &crate::config::ArchiveObjectS3Config| {
-        !store.bucket.trim().is_empty()
-            && !store.endpoint.trim().is_empty()
-            && (store.bucket != bucket
-                || store.endpoint.trim_end_matches('/') != endpoint.trim_end_matches('/'))
-    };
-    !endpoint.trim().is_empty()
-        && !bucket.trim().is_empty()
-        && distinct(active)
-        && config
-            .archive_historical_object_s3
-            .as_ref()
-            .is_none_or(distinct)
+    role == Some(RuntimeRole::Control)
+        && config.archive_response_write_rules.is_none()
+        && config.original_archive_layout()
 }
 
 pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
@@ -144,10 +119,19 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
     let archive = state.archive.clone();
     let archive_reader =
         state.service_auth_role == Some(RuntimeRole::Control) && archive.legacy_root_bridge();
-    let reader = archive_reader || existing_control_layout(state.service_auth_role, &state.config);
+    let prior_role =
+        if archive_reader || existing_control_layout(state.service_auth_role, &state.config) {
+            Some(RuntimeRole::Control)
+        } else if state.service_auth_role == Some(RuntimeRole::Worker)
+            && archive.original_worker_roots()
+        {
+            Some(RuntimeRole::Worker)
+        } else {
+            None
+        };
     let (database_ready, archive_ready) = state
         .metrics
-        .readiness(reader, move || async move {
+        .readiness(prior_role, move || async move {
             let progress = crate::db::DatabaseReadinessProgress::new();
             // Both pools target the same database. Prefer observation, including
             // cold starts. If history reads occupy it, use an idle serve slot.
@@ -162,7 +146,7 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
                 observation.as_ref()
             };
             let ((database, snapshot), archive) = tokio::join!(
-                check_database_readiness(database, &serve, &progress, reader),
+                check_database_readiness(database, &serve, &progress, prior_role),
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
                     async {
@@ -213,7 +197,7 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
         })
         .await;
     let (status, mut body) = readiness_contract(database_ready, archive_ready);
-    if reader && database_ready.is_ready() && !state.db.supports_quota_history() {
+    if prior_role.is_some() && database_ready.is_ready() && !state.db.supports_quota_history() {
         body["checks"]["upstream_quota_history"] = json!({"status": "migration_required"});
     }
     #[cfg(feature = "experimental-plugin-revisions")]
@@ -663,7 +647,7 @@ mod tests {
                 let check_serve = serve.clone();
                 let check_progress = progress.clone();
                 let check = tokio::spawn(async move {
-                    check_database_readiness(&check_database, &check_serve, &check_progress, false)
+                    check_database_readiness(&check_database, &check_serve, &check_progress, None)
                         .await
                 });
                 tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
@@ -698,8 +682,7 @@ mod tests {
             }
         }
         let progress = DatabaseReadinessProgress::new();
-        let (result, snapshot) =
-            check_database_readiness(&database, &serve, &progress, false).await;
+        let (result, snapshot) = check_database_readiness(&database, &serve, &progress, None).await;
         assert!(
             matches!(result, Ok(Ok(()))),
             "cancelled checks release their connections"
@@ -761,7 +744,7 @@ mod tests {
         let check_database = database.clone();
         let check_progress = progress.clone();
         let check = tokio::spawn(async move {
-            check_database_readiness(&check_database, &check_database, &check_progress, false).await
+            check_database_readiness(&check_database, &check_database, &check_progress, None).await
         });
         tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
             .await

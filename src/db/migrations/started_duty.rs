@@ -182,13 +182,16 @@ fn check_catalog(rows: &[sqlx::any::AnyRow]) -> Result<bool, sqlx::Error> {
 pub(super) async fn readiness(
     c: &mut AnyConnection,
     progress: &crate::db::DatabaseReadinessProgress,
-    prior_reader: Option<crate::db::capability::SchemaTrack>,
+    prior_service: Option<(
+        crate::db::capability::SchemaTrack,
+        crate::db::capability::CapabilityRole,
+    )>,
 ) -> Result<crate::db::DatabaseSchemaStatus, sqlx::Error> {
     use crate::db::{
         DatabaseReadinessPhase, DatabaseReadinessStage, archive_staging::ARCHIVE_SHAPE,
     };
 
-    let extra = if prior_reader.is_some() {
+    let extra = if prior_service.is_some() {
         ", json_agg(name ORDER BY version)::text AS names, to_regclass('upstream_quota_history') IS NULL AS history_absent"
     } else {
         ""
@@ -200,8 +203,8 @@ pub(super) async fn readiness(
     let versions: Vec<i64> =
         serde_json::from_str(ledger.try_get("versions")?).map_err(|_| rejected())?;
     let installed = check_catalog(catalog)?;
-    let required = if let Some(track) = prior_reader {
-        // A reader that started before quota history was installed can only
+    let required = if let Some((track, role)) = prior_service {
+        // A service that started before quota history was installed can only
         // serve its verified catalog. Never infer this mode from a missing row
         // on a current deployment, or carry it across another schema change.
         let (last, prior) = super::POSTGRES_MIGRATIONS
@@ -228,10 +231,10 @@ pub(super) async fn readiness(
             })
         {
             return Err(sqlx::Error::Protocol(
-                "control reader schema changed; restart required".into(),
+                "service schema changed; restart required".into(),
             ));
         }
-        crate::db::capability::catalog::recheck_control_reader(c, track).await?;
+        crate::db::capability::catalog::recheck_prior_service(c, track, role).await?;
         prior
     } else {
         super::POSTGRES_MIGRATIONS
@@ -301,12 +304,17 @@ pub(in crate::db) fn source_digest() -> String {
 #[cfg(test)]
 #[tokio::test]
 async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_archive() {
-    use crate::db::{Database, DatabaseReadinessProgress, test_support::PostgresTestDatabase};
+    use crate::config::RuntimeRole;
+    use crate::db::{
+        Database, DatabaseReadinessProgress, capability::CapabilityRole,
+        test_support::PostgresTestDatabase,
+    };
 
     let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(isolated.url(), 2).await.unwrap();
     db.migrate().await.unwrap();
+    assert!(!db.original_worker_schema());
     let progress = DatabaseReadinessProgress::new();
     let mut c = db.pool.acquire().await.unwrap();
     assert!(readiness(&mut c, &progress, None).await.unwrap().is_ready());
@@ -363,23 +371,112 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
         .bind(super::plaintext_sweep::SWEEP_VERSION)
         .bind(super::plaintext_sweep::SWEEP_NAME)
         .execute(&db.pool).await.unwrap();
-    assert!(db.readiness_for_service(&progress, true).await.is_err());
+    let control = Some(RuntimeRole::Control);
+    let worker = Some(RuntimeRole::Worker);
+    let mut config = crate::config::Config::for_test(isolated.url().to_owned());
+    assert!(matches!(
+        Box::pin(crate::AppState::initialize_for_role(
+            config.clone(),
+            RuntimeRole::Worker
+        ))
+        .await,
+        Err(crate::InitializationError::Database(_))
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('upstream_quota_history') IS NULL
+            AND NOT EXISTS (SELECT FROM schema_migrations WHERE version=178)"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    );
+    config.run_migrations_on_start = false;
+    assert!(matches!(
+        Box::pin(crate::AppState::initialize_for_role(
+            config,
+            RuntimeRole::Worker
+        ))
+        .await,
+        Err(crate::InitializationError::Archive)
+    ));
+    for role in [control, worker] {
+        assert!(db.readiness_for_service(&progress, role).await.is_err());
+    }
     let reader = Database::connect_with_max(isolated.url(), 2).await.unwrap();
     let report = reader
-        .verify_startup_capabilities(crate::db::capability::CapabilityRole::Control)
+        .verify_startup_capabilities(CapabilityRole::Control)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(report.track.linear_generation(), 177);
     assert!(!reader.supports_quota_history());
     assert!(reader.readiness_check_observed(&progress).await.is_err());
-    reader.readiness_for_service(&progress, true).await.unwrap();
+    reader
+        .readiness_for_service(&progress, control)
+        .await
+        .unwrap();
     let observation = reader.observation_reader();
     observation
-        .readiness_for_service(&progress, true)
+        .readiness_for_service(&progress, control)
         .await
         .unwrap();
     observation.close().await;
+    let writer = Database::connect_with_max(isolated.url(), 2).await.unwrap();
+    writer
+        .verify_startup_capabilities(CapabilityRole::Worker)
+        .await
+        .unwrap();
+    assert!(writer.original_worker_schema());
+    assert!(!writer.supports_quota_history());
+    Box::pin(
+        crate::db::quota_observations::tests::verify_scoped_supplier_usage_recovery(
+            &writer,
+            "worker-177",
+            b"quota-observation-worker-test-pepper",
+        ),
+    )
+    .await;
+    for role in [
+        None,
+        Some(RuntimeRole::Gateway),
+        Some(RuntimeRole::All),
+        Some(RuntimeRole::ConversationProjector),
+    ] {
+        assert!(writer.readiness_for_service(&progress, role).await.is_err());
+    }
+    writer
+        .readiness_for_service(&progress, worker)
+        .await
+        .unwrap();
+    let observation = writer.observation_reader();
+    observation
+        .readiness_for_service(&progress, worker)
+        .await
+        .unwrap();
+    observation.close().await;
+    // A verified Control catalog is not sufficient for the full worker.
+    for mutation in [
+        "ALTER TABLE conversation_projection_outbox RENAME TO unavailable_queue",
+        "ALTER TABLE session_routing_terminals RENAME TO unavailable_terminals",
+    ] {
+        let mut tx = writer.pool.begin().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(mutation))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(
+            readiness(
+                &mut tx,
+                &progress,
+                Some((report.track, CapabilityRole::Worker))
+            )
+            .await
+            .is_err()
+        );
+        tx.rollback().await.unwrap();
+    }
+    writer.close().await;
     for mutation in [
         "CREATE TABLE upstream_quota_history (unexpected int)",
         "UPDATE schema_migrations SET name='wrong' WHERE version=177",
@@ -398,9 +495,13 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
             .await
             .unwrap();
         assert!(
-            !readiness(&mut tx, &progress, Some(report.track))
-                .await
-                .is_ok_and(|status| status.is_ready()),
+            !readiness(
+                &mut tx,
+                &progress,
+                Some((report.track, CapabilityRole::Control))
+            )
+            .await
+            .is_ok_and(|status| status.is_ready()),
             "{mutation}"
         );
         tx.rollback().await.unwrap();

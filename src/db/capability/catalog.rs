@@ -15,12 +15,18 @@ const CONTEXT_COLUMN: &str = "EXISTS (SELECT 1 FROM pg_attribute a
 
 // Use the startup requirements in a single query, not a round trip for each
 // privilege on every health probe. An absent relation or NULL must fail closed.
-pub(in crate::db) async fn recheck_control_reader(
+pub(in crate::db) async fn recheck_prior_service(
     c: &mut AnyConnection,
     track: SchemaTrack,
+    role: CapabilityRole,
 ) -> Result<(), sqlx::Error> {
-    let role = CapabilityRole::Control;
     let mut required = permissions::requirements_at(role, track.linear_generation());
+    if role == CapabilityRole::Worker {
+        required.push(permissions::RelationOperations {
+            table: "conversation_projection_outbox",
+            operations: &["SELECT", "UPDATE"],
+        });
+    }
     if matches!(track, SchemaTrack::StartedDuty { .. }) {
         required.extend(permissions::started_duty_requirements(role));
     }
@@ -32,11 +38,11 @@ pub(in crate::db) async fn recheck_control_reader(
             WHERE c.oid IS NULL OR c.relkind NOT IN ('r','p')
               OR has_table_privilege(c.oid, ops.privilege) IS NOT TRUE)"
     )))
-    .bind(serde_json::to_string(&required).map_err(|_| drift("invalid control capabilities"))?)
+    .bind(serde_json::to_string(&required).map_err(|_| drift("invalid service capabilities"))?)
     .fetch_one(c)
     .await?;
     if !ok {
-        return Err(drift("control reader relation or permission changed"));
+        return Err(drift("service relation or permission changed"));
     }
     Ok(())
 }

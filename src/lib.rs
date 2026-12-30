@@ -324,7 +324,7 @@ impl AppState {
         let mut responses_request_spool = gateway_body::request_spool::RequestSpoolAdmission::new(
             config.responses_request_spool_path.clone().into(),
         );
-        let archive = ArchiveStore::from_config(&config)
+        let mut archive = ArchiveStore::from_config(&config)
             .await
             .map_err(|_| InitializationError::Archive)?;
         if config.run_migrations_on_start {
@@ -338,7 +338,7 @@ impl AppState {
             .await
             .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db
-                .migrate()
+                .migrate_on_start()
                 .await
                 .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db.close().await;
@@ -404,6 +404,31 @@ impl AppState {
         if effective != defaults {
             db.close().await;
             db = connect(effective.0, effective.1).await?;
+        }
+        // A Worker starts its consumers independently of /readyz. Validate the
+        // final pool before any background work and pin roots before cloning
+        // the archive into journals, persistence pools or recovery workers.
+        if runtime_role == Some(config::RuntimeRole::Worker) && db.original_worker_schema() {
+            if !config.original_archive_layout() {
+                return Err(InitializationError::Archive);
+            }
+            archive
+                .pin_original_worker_roots()
+                .map_err(|_| InitializationError::Archive)?;
+            db.readiness_for_service(&db::DatabaseReadinessProgress::new(), runtime_role)
+                .await
+                .map_err(|error| {
+                    InitializationError::Database(match error {
+                        db::DatabaseReadinessError::Dependency(error) => error,
+                        db::DatabaseReadinessError::SchemaOutdated(_) => {
+                            error::AppError::storage("worker_schema_not_ready")
+                        }
+                    })
+                })?;
+            archive
+                .readiness_check()
+                .await
+                .map_err(|_| InitializationError::Archive)?;
         }
         if background || projector {
             runtime_settings.start_refresh(&db);
