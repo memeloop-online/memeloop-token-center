@@ -83,6 +83,32 @@ fn operator_typed_page_only_joins_filter_dependencies_before_limit() {
     let plain = page(None);
     assert_eq!(empty.statement, plain.statement);
     assert_eq!(empty.binds, plain.binds);
+    assert!(!empty.statement.contains("session_match"));
+    for operator in [TypedFilterOperator::Equals, TypedFilterOperator::NotEquals] {
+        let query = page(Some(TypedFilterAst {
+            conditions: vec![TypedFilterCondition {
+                field: TypedFilterField::ClientSessionId,
+                operator,
+                value: TypedFilterValue::Text("thread-42".into()),
+                upper: None,
+            }],
+            ..Default::default()
+        }));
+        assert!(!query.statement.contains("FROM generation_jobs"));
+        assert!(!query.statement.contains("thread-42"));
+        for (alias, id) in [("r", "id"), ("u", "archive_request_id")] {
+            assert!(query.statement.contains(&format!(
+                "JOIN conversation_observations session_match ON session_match.request_id = {alias}.{id} AND session_match.key_id = {alias}.key_id AND session_match.cluster_id = {alias}.conversation_cluster_id"
+            )));
+        }
+        assert_eq!(
+            query
+                .statement
+                .matches("session_match.explicit_session_id")
+                .count(),
+            2
+        );
+    }
     assert_eq!(empty.binds.last(), Some(&RequestListBind::I64(101)));
     for (field, value, terminal, cost) in [
         (
