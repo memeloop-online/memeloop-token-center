@@ -32,6 +32,7 @@ on:
           - quota-outage
           - conversation-812
           - projection-scheduler-987
+          - postgres-body-advance
           - legacy-archive-bound
           - history-writer-984
           - history-capture-981
@@ -557,11 +558,19 @@ jobs:
           cargo test --locked --lib api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation -- --exact 2>&1 | tee /tmp/contract-812-b.log
           grep -F '1 passed; 0 failed' /tmp/contract-812-b.log
   projection-scheduler-987-contract:
-    if: inputs.contract == 'projection-scheduler-987'
+    if: >-
+      inputs.contract == 'projection-scheduler-987' ||
+      (inputs.contract == 'postgres-body-advance' && github.repository_id == '1332761055' &&
+       github.ref == 'refs/heads/experiment/body-claim-advance-1230' &&
+       inputs.source_revision == github.sha && github.run_attempt == '1')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 45
     env:
       MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+      PRODUCT_REVISION: a5ea1b370683f9197df4ca9186ab642c862af17c
     services:
       postgres:
         image: postgres:16-alpine
@@ -584,17 +593,91 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ inputs.source_revision }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Bind the hosted-only experiment to the unchanged product
+        if: inputs.contract == 'postgres-body-advance'
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$PRODUCT_REVISION"
+          git diff --exit-code "$PRODUCT_REVISION" HEAD -- . \
+            ':(exclude).github/workflows/exact-reader-contract.yml' \
+            ':(exclude)src/db/requests/conversations/archive_readiness_tests.rs' \
+            ':(exclude)src/db/requests/conversations/claim_plan_tests.rs' \
+            ':(exclude)tests/load/body-claim-plan.ts'
+      - name: Bind the original million-row measurement without rebuilding A
+        if: inputs.contract == 'postgres-body-advance'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          artifact="repos/$GITHUB_REPOSITORY/actions/artifacts/18233912529"
+          gh api "$artifact" | jq -e '.expired==false and .workflow_run.id==52734701639 and
+            .workflow_run.head_repository_id==1332761055 and
+            .workflow_run.head_sha=="bc72c55788610ae0384b80280657cd9a0b720baa"'
+          gh api "$artifact/zip" > "$RUNNER_TEMP/previous.zip"
+          echo "e74ff502a51153651184747538febc6c074707b086ce6a8e94734f1c8ff59554  $RUNNER_TEMP/previous.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/previous.zip" body-claim.json > "$RUNNER_TEMP/previous.json"
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.95.0
       - name: Verify exact release contracts
+        if: inputs.contract == 'projection-scheduler-987'
         run: |
           set -o pipefail
           git rev-parse HEAD
           cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker -- --exact --nocapture 2>&1 | tee /tmp/projection-scheduler.log
           grep -F '1 passed; 0 failed' /tmp/projection-scheduler.log
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: inputs.contract == 'postgres-body-advance'
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - name: Exercise the real PostgreSQL body claim lanes
+        if: inputs.contract == 'postgres-body-advance'
+        id: body
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -eo pipefail
+          cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::claim_plan_tests::postgres_body_claim_backlog -- --exact --ignored --nocapture >"$RUNNER_TEMP/body-claim.log" 2>&1 || {
+            tail -40 "$RUNNER_TEMP/body-claim.log"
+            exit 1
+          }
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/body-claim.log"
+      - name: Check actual claim plans, buffers and row locks
+        if: always() && inputs.contract == 'postgres-body-advance' && steps.body.outcome != 'skipped'
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -eo pipefail
+          docker logs "$PG_CONTAINER" 2>&1 | node tests/load/body-claim-plan.ts "$RUNNER_TEMP/body-claim.json" "$RUNNER_TEMP/body-claim.log" "$RUNNER_TEMP/previous.json"
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        if: always() && inputs.contract == 'postgres-body-advance' && steps.body.outcome != 'skipped'
+        with:
+          name: body-claim-${{ inputs.source_revision }}
+          path: ${{ runner.temp }}/body-claim.json
+          if-no-files-found: error
+      - name: Check bounded pages, cancellation isolation and scheduler priority
+        if: always() && inputs.contract == 'postgres-body-advance' && steps.body.outcome == 'success'
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          cargo test --locked --all-features --lib -- --exact \
+            db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker \
+            worker::tests::only_a_warm_idle_archive_tick_can_extend_before_shutdown \
+            worker::tests::dedicated_archive_replaces_only_the_committed_slot_without_waiting_for_a_tick \
+            worker::tests::archive_refill_coalesces_ready_results_but_respects_backoff_and_capacity \
+            worker::tests::dedicated_archive_waits_for_tick_after_no_progress_but_broad_worker_refills \
+            2>&1 | tee "$RUNNER_TEMP/body-regressions.log"
+          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/body-regressions.log"
 
   legacy-archive-bound-contract:
     if: inputs.contract == 'legacy-archive-bound'
