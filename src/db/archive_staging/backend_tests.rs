@@ -134,6 +134,15 @@ async fn frozen_reader_cleanup_contract(database: &Database) -> Result<(), AppEr
     let writer = ArchiveStore::writer_memory_for_test();
     let frozen = writer.frozen_reader_for_test(true);
     let active = database.clone().with_archive(frozen.clone());
+    // Each attempt was issued by its then-configured writer. The oldest
+    // backend is no longer configured on either side of this rotation.
+    let previous = database.clone().with_archive(writer);
+    let retired =
+        database
+            .clone()
+            .with_archive(ArchiveStore::bound_object_memory_with_identity_for_test(
+                "d".repeat(64),
+            ));
     let owner = ArchiveStagingLeaseOwner::new("frozen-reaper")?;
     let mut protected = Vec::new();
     // A full page of cache attempts, the former durable bucket and an
@@ -148,12 +157,20 @@ async fn frozen_reader_cleanup_contract(database: &Database) -> Result<(), AppEr
             old.key.attempt_id,
         )?
         .with_backend_identity(Some(&identity.repeat(64)))?;
+        assert!(
+            active
+                .begin_archive_staging_attempt(old.clone())
+                .await
+                .is_err()
+        );
+        let issuer = if identity == "d" { &retired } else { &previous };
         let BeginArchiveStagingResult::Created(lease) =
-            database.begin_archive_staging_attempt(old).await?
+            issuer.begin_archive_staging_attempt(old).await?
         else {
             panic!("fresh old attempt")
         };
-        assert!(database.abandon_archive_staging_attempt(&lease).await?);
+        assert_eq!(lease.key.backend_identity_text(), Some(identity.repeat(64)));
+        assert!(issuer.abandon_archive_staging_attempt(&lease).await?);
         let evidence = serde_json::json!({
             "old_locator": format!("{}/body", lease.key.canonical_prefix()),
             "attempt_id": lease.key.attempt_id,
@@ -200,11 +217,7 @@ async fn frozen_reader_cleanup_contract(database: &Database) -> Result<(), AppEr
         .put(&locator, bytes::Bytes::from_static(b"live"))
         .await?;
     assert!(active.abandon_archive_staging_attempt(&live).await?);
-    let reaper = crate::archive_reaper::ArchiveReaper::new(
-        database.clone().with_archive(writer),
-        frozen.clone(),
-        owner,
-    );
+    let reaper = crate::archive_reaper::ArchiveReaper::new(previous, frozen.clone(), owner);
     let pass = reaper.reap_once().await?;
     assert_eq!((pass.claimed, pass.observed_empty), (1, 1));
     assert!(frozen.archive_staging_segment_is_empty(live.key).await?);
