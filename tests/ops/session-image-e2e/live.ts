@@ -79,13 +79,25 @@ async function observe<T extends { turn: Turn; eof: number }>(page: Page, t: Thr
     assert.equal(await page.evaluate(() => performance.timeOrigin), document);
     evidence({ phase: 'live_terminal', sameRow: true, terminalMs, listReads: reads.queries.length });
 
-    // The finished-event read can predate association. Do not make the PUT
-    // depend on a subsequent event reaching that tab.
+    // The manifest PUT can precede the independent identity worker's commit.
+    // Keep the PUT held and the original tab untouched; read Key history once.
     assert.equal(await bounded(publication.promise), id);
-    const requests = await bounded(history());
+    const keyId = t.fixture.issued.key_id;
+    assert(uuid.test(keyId) && uuid.test(t.thread));
+    let committedSession = '';
+    const requests = await bounded((async () => {
+      await until(() => {
+        committedSession = sql(`SELECT o.cluster_id FROM conversation_observations o
+          JOIN request_records r ON r.id=o.request_id AND r.key_id=o.key_id AND r.conversation_cluster_id=o.cluster_id
+          WHERE o.request_id='${id}' AND o.key_id='${keyId}' AND o.explicit_session_id='${t.thread}'`);
+        return committedSession !== '';
+      });
+      assert(uuid.test(committedSession) && puts === 1 && !interrupted);
+      return history();
+    })());
     assert(requests.length === 1 && requests[0]?.request_id === id);
     const context = requests[0].session_context;
-    assert(context?.association === 'confirmed' && uuid.test(context.session_id));
+    assert(context?.association === 'confirmed' && context.session_id === committedSession);
     result.turn.session = context.session_id;
     evidence({ phase: 'live_identity', independentlyConfirmed: true, confirmedMs: elapsed(result.eof) });
     const [snapshot] = await Promise.all([
