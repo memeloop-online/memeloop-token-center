@@ -61,6 +61,14 @@ impl Slot {
 }
 #[cfg(test)]
 type TestGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+#[cfg(test)]
+fn wait_at_gate(gate: &TestGate) {
+    let (lock, wake) = gate.as_ref();
+    let mut open = lock.lock().unwrap();
+    while !*open {
+        open = wake.wait(open).unwrap();
+    }
+}
 struct Queued {
     key: Key,
     deadline: tokio::time::Instant,
@@ -81,6 +89,10 @@ struct Cache {
     #[cfg(test)]
     gate: Mutex<Option<TestGate>>,
     #[cfg(test)]
+    publish_gate: Option<TestGate>,
+    #[cfg(test)]
+    enqueued: Notify,
+    #[cfg(test)]
     started: Mutex<Vec<String>>,
 }
 impl Default for Cache {
@@ -93,6 +105,10 @@ impl Default for Cache {
             validators: Arc::new(Semaphore::new(2)),
             #[cfg(test)]
             gate: Mutex::default(),
+            #[cfg(test)]
+            publish_gate: None,
+            #[cfg(test)]
+            enqueued: Notify::new(),
             #[cfg(test)]
             started: Mutex::default(),
         }
@@ -213,6 +229,8 @@ async fn lookup_until(
             directory.entries.insert(key.clone(), slot.clone());
             // No source bytes, CPU permit or working-memory reservation while queued.
             directory.pending.push_back(Queued { key, deadline });
+            #[cfg(test)]
+            cache.enqueued.notify_one();
             let start = !directory.dispatching;
             directory.dispatching = true;
             (slot, start)
@@ -315,14 +333,14 @@ fn execute(
     cache.validations.fetch_add(1, Ordering::Relaxed);
     #[cfg(test)]
     if let Some(gate) = cache.gate.lock().unwrap().clone() {
-        let (lock, wake) = &*gate;
-        let mut open = lock.lock().unwrap();
-        while !*open {
-            open = wake.wait(open).unwrap();
-        }
+        wait_at_gate(&gate);
     }
     let outcome = match std::panic::catch_unwind(|| verify(&key.root, &key.path)) {
         Ok(Ok(Some(bytes))) => {
+            #[cfg(test)]
+            if let Some(gate) = &cache.publish_gate {
+                wait_at_gate(gate);
+            }
             let bytes = bytes.into_boxed_slice();
             cache
                 .memory
@@ -567,34 +585,73 @@ mod tests {
     async fn http_deadline_expires_queued_work_but_running_weights_survive() {
         let root = tempfile::tempdir().unwrap();
         build_many(root.path(), 3);
-        let cache: &'static Cache = Box::leak(Box::new(Cache::default()));
-        let release = gate(cache);
+        // Do the real disk and gzip work during the HTTP wait. Hold both jobs
+        // before publication, while they still own their full reservations.
+        let release = ReleaseGate(TestGate::default());
+        let cache: &'static Cache = Box::leak(Box::new(Cache {
+            publish_gate: Some(release.0.clone()),
+            ..Cache::default()
+        }));
         let mut callers = Vec::new();
+        let mut slots = Vec::new();
         for index in 0..3 {
             let owned_root = root.path().to_owned();
             callers.push(tokio::spawn(async move {
                 let started = Instant::now();
-                let result = get_in(
+                let result = lookup_in(
                     cache,
                     &owned_root,
                     &format!("assets/queued{index}-1234abcd.js"),
                 )
                 .await;
-                assert!(started.elapsed() < Duration::from_millis(2500));
-                result
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed >= HTTP_WAIT && elapsed < Duration::from_millis(2500),
+                    "caller {index} returned after {elapsed:?}"
+                );
+                assert!(result.is_err(), "caller {index} must expire");
             }));
-            wait_for(|| cache.directory.lock().unwrap().entries.len() == index + 1).await;
+            tokio::time::timeout(Duration::from_secs(1), cache.enqueued.notified())
+                .await
+                .expect("HTTP lookup did not enqueue");
+            let directory = cache.directory.lock().unwrap();
+            assert_eq!(directory.entries.len(), index + 1);
+            let (key, slot) = directory.entries.last_key_value().unwrap();
+            assert_eq!(key.path, format!("assets/queued{index}-1234abcd.js"));
+            slots.push(slot.clone());
         }
         for caller in callers {
-            assert!(caller.await.unwrap().is_none());
+            caller.await.unwrap();
         }
-        wait_for(|| cache.directory.lock().unwrap().pending.is_empty()).await;
+        // HTTP timeout and dispatcher expiry can wake in either order.
+        let queued = slots.pop().unwrap();
+        let expired = tokio::time::timeout(Duration::from_secs(1), queued.wait())
+            .await
+            .expect("dispatcher did not expire the queued slot");
+        assert!(expired.is_err());
+        assert!(matches!(*queued.outcome.lock().unwrap(), Outcome::Retry(_)));
+        {
+            let directory = cache.directory.lock().unwrap();
+            assert!(directory.pending.is_empty());
+            assert!(!directory.dispatching);
+            assert_eq!(directory.running, 2);
+        }
         assert_eq!(cache.validations.load(Ordering::Relaxed), 2);
         assert_eq!(cache.memory.load(Ordering::Acquire), MAX_MEMORY);
         assert_eq!(cache.validators.available_permits(), 0);
-        assert!(!cache.directory.lock().unwrap().dispatching);
+        // The dispatcher has exited, so only this waiter consumes changed.
         drop(release);
-        wait_for(|| cache.directory.lock().unwrap().running == 0).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while cache.directory.lock().unwrap().running != 0 {
+                cache.changed.notified().await;
+            }
+        })
+        .await
+        .expect("running jobs did not release their weights after publication");
+        for slot in slots {
+            assert!(matches!(*slot.outcome.lock().unwrap(), Outcome::Ready(_)));
+        }
+        assert_eq!(cache.validators.available_permits(), 2);
         assert_eq!(
             cache.validations.load(Ordering::Relaxed),
             2,
