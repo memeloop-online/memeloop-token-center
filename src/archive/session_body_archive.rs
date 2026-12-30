@@ -330,6 +330,10 @@ impl<'a> DeltaSpill<'a> {
 
     fn finish(&mut self, references: &mut References) -> Result<(), AppError> {
         if let Some((marker, sink)) = self.open.take() {
+            // Reading through EOF can outlive the lease after the last append.
+            if let Some(scratch) = &sink.context.scratch {
+                scratch.check()?;
+            }
             references.insert(marker, TextReference::Object(sink.finish_temporary()?));
         }
         Ok(())
@@ -1901,6 +1905,57 @@ mod tests {
         for atom in &again.atoms {
             atom_document(&store, tenant, atom).await;
         }
+    }
+
+    #[tokio::test]
+    async fn delta_spill_fenced_after_last_append_aborts_at_eof() {
+        let store = ArchiveStore::bound_object_memory_for_test();
+        let archive = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
+                ArchiveStagingPurpose::Media,
+                Uuid::now_v7(),
+            )
+            .unwrap()
+            .with_backend_identity(archive.cas_backend_identity().unwrap())
+            .unwrap();
+            let context = Context {
+                scratch: Some(ScratchScope::for_test(archive.clone(), key)),
+                archive,
+                runtime: tokio::runtime::Handle::current(),
+                tenant: Uuid::now_v7(),
+                exact_sources: None,
+                scratch_key: tokio::sync::OnceCell::new(),
+                temporary: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut spill = DeltaSpill::default();
+            let mut references = References::new();
+            let mut text = "x".repeat(CHUNK);
+            spill.compact(&context, &mut references, &mut text).unwrap();
+            context.scratch.as_ref().unwrap().fence_for_test();
+            let error = spill.finish(&mut references).unwrap_err();
+            assert_eq!(error.diagnostic_category(), "compact_scratch_writer_fenced");
+            assert!(spill.open.is_none());
+            assert!(references.is_empty());
+            assert!(context.temporary.lock().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let metrics = store.readiness_metrics();
+                assert!(!metrics.contains("operation=\"multipart_complete\""));
+                if metrics.lines().any(|line| {
+                    line.ends_with("archive_logical_operations_total{backend=\"configured_archive\",purpose=\"staging\",operation=\"multipart_abort\",outcome=\"success\"} 1")
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the fenced spill must abort the unfinished upload");
     }
 
     #[tokio::test]
