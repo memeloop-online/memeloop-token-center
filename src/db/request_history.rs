@@ -1290,6 +1290,7 @@ impl Database {
             .await?;
         let capture_ms = started.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
+        let reused_capture_page = captured.is_some();
         let immutable = match captured {
             Some(rows) => self.prepare_immutable_history_page(rows).await?,
             None => {
@@ -1300,6 +1301,7 @@ impl Database {
         if !immutable.is_empty() {
             tracing::info!(
                 rows = immutable.len(),
+                reused_capture_page,
                 capture_ms,
                 build_envelope_ms = phase.elapsed().as_millis() as u64,
                 "request history capture storage timings"
