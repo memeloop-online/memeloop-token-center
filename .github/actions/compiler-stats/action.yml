@@ -7,4 +7,4 @@ runs:
       run: |
         [[ "${RUSTC_WRAPPER:-}" == "$RUNNER_TEMP"/compiler.*/sccache ]] || exit 0
         timeout 5s "$RUSTC_WRAPPER" --show-stats 2>/dev/null |
-          awk '/^(Compile requests|Cache hits|Cache misses|Cache errors|Cache timeouts|Non-cacheable calls|Cache write errors) +[0-9]+ *$/'
+          awk '/^(Compile requests|Cache hits|Cache misses|Cache errors|Cache errors [(]Rust[)]|Cache timeouts|Non-cacheable calls|Cache read errors|Cache write errors|Compilation failures) +[0-9]+ *$/'

@@ -1259,8 +1259,10 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
         // Explicit callers may need to prepare a body before statistics commit.
-        self.claim_conversation_archive_batch(lease_owner, limit, 0, false)
+        let tx = self.begin_write_transaction().await?;
+        self.claim_conversation_archive_batch(tx, lease_owner, limit, 0, false)
             .await
+            .map(|(tasks, _)| tasks)
     }
 
     pub(crate) async fn claim_conversation_archive_tasks_from_turn(
@@ -1269,17 +1271,77 @@ impl Database {
         limit: i64,
         turn: usize,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
-        self.claim_conversation_archive_batch(lease_owner, limit, turn, true)
+        self.claim_conversation_archive_page(lease_owner, limit, turn)
             .await
+            .map(|(tasks, _)| tasks)
     }
 
-    async fn claim_conversation_archive_batch(
+    /// The hint is local to this committed, empty PG poll. It grants no lease.
+    pub(crate) async fn claim_conversation_archive_page(
         &self,
         lease_owner: Uuid,
         limit: i64,
         turn: usize,
-        worker: bool,
+    ) -> Result<(Vec<ConversationArchiveTask>, bool), AppError> {
+        let tx = self.begin_write_transaction().await?;
+        self.claim_conversation_archive_batch(tx, lease_owner, limit, turn, true)
+            .await
+    }
+
+    pub(crate) async fn claim_conversation_archive_segment(
+        &self,
+        owner: Uuid,
+        limit: i64,
+        turn: &mut usize,
+        extend: Option<impl FnOnce() -> bool>,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+        let Some(can_extend) = extend.filter(|_| {
+            matches!(self.backend, DatabaseBackend::PostgreSql)
+                && self.gateway_archive_retry_deadline().is_none()
+        }) else {
+            let tasks = self
+                .claim_conversation_archive_tasks_from_turn(owner, limit, *turn)
+                .await?;
+            *turn = turn.wrapping_add(limit as usize);
+            return Ok(tasks);
+        };
+        // Use the ordinary writer queue exactly once, not the billing queue.
+        let connection = Box::pin(self.acquire_request_connection("write_transaction")).await?;
+        let mut slot = None;
+        let first = self
+            .begin_write_on_socket(connection.into_pool(), Some(&mut slot))
+            .await?;
+        let (tasks, advanced) = self
+            .claim_conversation_archive_batch(first, owner, limit, *turn, true)
+            .await?;
+        *turn = turn.wrapping_add(limit as usize);
+        // Commit has released all row locks. Yield the checkout to queued
+        // work rather than competing for another slot or awaiting its return.
+        if !tasks.is_empty()
+            || !advanced
+            || !can_extend()
+            || self.pool.is_closed()
+            || self.pool.diagnostics().snapshot().0 != 0
+        {
+            return Ok(tasks);
+        }
+        let Some(socket) = slot else { return Ok(tasks) };
+        let second = self.begin_write_on_socket(socket, None).await?;
+        let (tasks, _) = self
+            .claim_conversation_archive_batch(second, owner, limit, *turn, true)
+            .await?;
+        *turn = turn.wrapping_add(limit as usize);
+        Ok(tasks)
+    }
+
+    async fn claim_conversation_archive_batch(
+        &self,
+        mut transaction: Transaction<'_, Any>,
+        lease_owner: Uuid,
+        limit: i64,
+        turn: usize,
+        worker: bool,
+    ) -> Result<(Vec<ConversationArchiveTask>, bool), AppError> {
         // A worker would only roll back at terminal_pending and immediately
         // reclaim the same body. Filter before the claim LIMIT in every lane, including
         // overflow. Keep the commit-time check for concurrent terminal writes.
@@ -1292,7 +1354,6 @@ impl Database {
         };
         let now = unix_millis();
         let expires_at = now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS);
-        let mut transaction = self.begin_write_transaction().await?;
         let lock = match self.backend {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
@@ -1503,6 +1564,7 @@ impl Database {
             }
         }
         transaction.commit().await?;
+        let mut advanced = false;
         if !advances.is_empty() {
             let mut scans = self
                 .archive_writers
@@ -1511,18 +1573,28 @@ impl Database {
                 .unwrap_or_else(|e| e.into_inner());
             for (index, previous, next) in advances {
                 if scans[index] == previous {
+                    // Only a full due page proves forward progress. A one-row
+                    // recent probe, a prefix revisit, a wrap or future leases
+                    // alone must never buy another round of index reads.
+                    advanced |= isolated.is_none()
+                        && rows.is_empty()
+                        && index != 3
+                        && previous.forward != next.forward
+                        && next.forward.as_ref().is_some_and(|key| key.due <= now);
                     scans[index] = next;
                 }
             }
         }
-        rows.into_iter()
+        let tasks = rows
+            .into_iter()
             .map(|row| {
                 Ok(ConversationArchiveTask {
                     request_id: parse_uuid(row.try_get("request_id")?)?,
                     observed_at: row.try_get("observed_at")?,
                 })
             })
-            .collect()
+            .collect::<Result<_, AppError>>()?;
+        Ok((tasks, advanced))
     }
 
     /// 读取这条请求上的原始请求 JSON locator 和原始返回 JSON locator。

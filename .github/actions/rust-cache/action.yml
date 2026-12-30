@@ -7,15 +7,10 @@ inputs:
     default: 'false'
 outputs:
   index-key:
-    description: Missing ARC index for the trusted writer after an exact restore or locked fetch
+    description: Run-specific index key after the trusted writer's locked refresh
     value: >-
-      ${{ steps.arc.outputs.writer == 'true' &&
-          !startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key) &&
-          (steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') &&
+      ${{ steps.fetch.outcome == 'success' &&
           format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}
-  registry-key:
-    description: ARC registry key only after a successful locked fetch
-    value: ${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}
 runs:
   using: composite
   steps:
@@ -38,20 +33,7 @@ runs:
           `registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`,
           `host=${version.match(/^host: (\S+)/m)[1]}\n`
         ].join('\n'));
-    # Only the designated writer needs the full registry for its locked refresh.
-    - id: registry
-      if: runner.environment == 'self-hosted' && steps.arc.outputs.writer == 'true'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-      env:
-        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
-      with:
-        path: |
-          ~/.cargo/registry/index
-          ~/.cargo/registry/cache
-        key: ${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
-        restore-keys: ${{ steps.arc.outputs.registry }}
-    # Readers restore just the sparse index. A writer with a restored registry
-    # already has the index and only needs to check whether it should seed it.
+    # All ARC jobs share the sparse index; Cargo owns the crate downloads.
     - id: index
       if: runner.environment == 'self-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -65,10 +47,9 @@ runs:
         restore-keys: |-
           sparse-${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}-
           sparse-${{ steps.arc.outputs.registry }}
-        lookup-only: ${{ steps.registry.outputs.cache-matched-key != '' }}
-    # The caller saves caches with separate step deadlines, never in ARC post.
+    # Both the legacy exact key and a completed same-lock seed skip refresh.
     - id: fetch
-      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'
+      if: steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key)
       shell: node {0}
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });

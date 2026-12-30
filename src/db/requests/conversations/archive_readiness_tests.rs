@@ -147,6 +147,9 @@ async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
             .unwrap();
         };
         enqueue(1, prefix).await;
+        if turn == 0 {
+            postgres_empty_claim_checkout(fixture).await;
+        }
         assert!(poll().await.unwrap().is_empty());
         assert!(poll().await.unwrap().is_empty());
         for visit in 1..=probe_turn + 1 {
@@ -185,6 +188,84 @@ async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
     }
 }
 
+async fn postgres_empty_claim_checkout(fixture: &Fixture) {
+    use futures_util::FutureExt;
+
+    // A statement trigger observes empty UPDATEs too. Prewarm two sockets so
+    // coincidental reuse by a one-connection pool cannot satisfy the check.
+    let setup = &fixture.state.db.pool;
+    let url = &fixture.state.config.database_url;
+    sqlx::raw_sql(
+        "CREATE TABLE claim_turns(pid integer, xid bigint);
+         CREATE FUNCTION observe_claim_turn() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO claim_turns VALUES (pg_backend_pid(), txid_current()); RETURN NULL; END $$;
+         CREATE TRIGGER observe_claim_turn AFTER UPDATE OF attempts ON conversation_projection_outbox
+         FOR EACH STATEMENT EXECUTE FUNCTION observe_claim_turn()",
+    )
+    .execute(setup)
+    .await
+    .unwrap();
+    let db = Database::connect_for_conversation_projector(url, 2, 1)
+        .await
+        .unwrap();
+    let mut first = db.pool.acquire().await.unwrap();
+    let mut spare = db.pool.acquire().await.unwrap();
+    first.return_to_pool().await;
+    spare.return_to_pool().await;
+    assert_eq!(db.pool.num_idle(), 2);
+    let mut turn = 0;
+    let empty = db
+        .claim_conversation_archive_segment(Uuid::now_v7(), 1, &mut turn, Some(|| true))
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(turn, 2);
+    let observed: (i64, i64) =
+        sqlx::query_as("SELECT COUNT(DISTINCT pid), COUNT(DISTINCT xid) FROM claim_turns")
+            .fetch_one(setup)
+            .await
+            .unwrap();
+    assert_eq!(observed, (1, 2), "one checkout, two committed transactions");
+    sqlx::raw_sql(
+        "DROP TRIGGER observe_claim_turn ON conversation_projection_outbox;
+         DROP FUNCTION observe_claim_turn(); DROP TABLE claim_turns",
+    )
+    .execute(setup)
+    .await
+    .unwrap();
+    db.close().await;
+
+    // Queue a real waiter after the first COMMIT but before the decision.
+    // It must receive the sole slot without a second claim or checkout.
+    let db = Database::connect_for_conversation_projector(url, 1, 1)
+        .await
+        .unwrap();
+    let mut waiter = Box::pin(db.pool.acquire());
+    let mut turn = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let empty = db
+            .claim_conversation_archive_segment(
+                Uuid::now_v7(),
+                1,
+                &mut turn,
+                Some(|| {
+                    assert_eq!(db.pool.active_transactions(), 0);
+                    assert!(waiter.as_mut().now_or_never().is_none());
+                    assert_eq!(db.pool.diagnostics().snapshot().0, 1);
+                    true
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(turn, 1);
+        waiter.await.unwrap().return_to_pool().await;
+    })
+    .await
+    .expect("archive continuation blocked an older waiter");
+    db.close().await;
+}
+
 async fn postgres_claim_pages(fixture: &Fixture) {
     let db = &fixture.state.db;
     // Equal due and observation times force the request_id tie-breaker.
@@ -210,22 +291,40 @@ async fn postgres_claim_pages(fixture: &Fixture) {
         .execute(&db.pool)
         .await
         .unwrap();
-        let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
-        assert!(poll().await.unwrap().is_empty(), "unbounded turn {turn}");
+        let poll = || db.claim_conversation_archive_page(Uuid::now_v7(), 1, turn);
+        let (empty, advanced) = poll().await.unwrap();
+        assert!(empty.is_empty(), "unbounded turn {turn}");
+        assert!(advanced, "full gated page on turn {turn}");
         for offset in [1, 2] {
-            let batch = poll().await.unwrap();
+            let (batch, advanced) = poll().await.unwrap();
+            assert!(!advanced, "a hit must be delivered immediately");
             assert_eq!(batch.len(), 1);
             assert_eq!(
                 batch[0].request_id,
                 Uuid::from_u128((CLAIM_PAGE_MIN + offset) as u128)
             );
         }
-        assert!(poll().await.unwrap().is_empty());
+        let (empty, advanced) = poll().await.unwrap();
+        assert!(empty.is_empty() && !advanced, "wrap must yield to the tick");
         sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1")
             .bind(Uuid::from_u128(1).to_string()).execute(&db.pool).await.unwrap();
-        let wrapped = poll().await.unwrap();
+        let (wrapped, _) = poll().await.unwrap();
         assert_eq!(wrapped.len(), 1);
         assert_eq!(wrapped[0].request_id, Uuid::from_u128(1));
+        if turn == 1 {
+            // The shared due index can still return a full page of future
+            // leases. Moving across it is not a reason to read faster.
+            sqlx::query("UPDATE conversation_projection_outbox SET lease_expires_at=$1 WHERE observed_at=42 AND lease_owner='held'")
+                .bind(unix_millis() + CONVERSATION_ARCHIVE_LEASE_MILLIS)
+                .execute(&db.pool).await.unwrap();
+            let (empty, advanced) = poll().await.unwrap();
+            assert!(empty.is_empty() && !advanced);
+            assert!(
+                db.archive_writers.scans.lock().unwrap()[4]
+                    .forward
+                    .is_some()
+            );
+        }
         sqlx::query(
             "DELETE FROM conversation_projection_outbox WHERE observed_at=42 AND request_id<>$1",
         )
@@ -233,6 +332,9 @@ async fn postgres_claim_pages(fixture: &Fixture) {
         .execute(&db.pool)
         .await
         .unwrap();
+        if turn == 1 {
+            assert_eq!(poll().await.unwrap(), (Vec::new(), false));
+        }
     }
 }
 
@@ -323,7 +425,11 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
     .execute(setup)
     .await
     .unwrap();
-    assert!(poll().await.unwrap().is_empty()); // FIFO
+    let (empty, advanced) = db
+        .claim_conversation_archive_page(Uuid::now_v7(), 4, 0)
+        .await
+        .unwrap();
+    assert!(empty.is_empty() && !advanced, "isolated FIFO gets one turn");
     cancelled().await;
     assert_eq!(claimed().await, rebuild);
     assert!(poll().await.unwrap().is_empty()); // gated recent

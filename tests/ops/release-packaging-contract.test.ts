@@ -46,11 +46,12 @@ test('npm readers have no setup-node upload and only trusted packaging saves dow
   assert.deepEqual(writers, ['ci/packaging']);
 });
 
-test('ARC readers restore only the sparse index and the sole writer refreshes the locked registry', () => {
+test('all ARC jobs restore only the sparse index and the sole writer refreshes missing locks', () => {
   const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
-  const [hosted, arc, registry, index, fetch] = steps;
+  assert.equal(steps.length, 4);
+  const [hosted, arc, index, fetch] = steps;
   assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
@@ -58,53 +59,41 @@ test('ARC readers restore only the sparse index and the sole writer refreshes th
   assert.doesNotMatch(JSON.stringify(steps), /arc-target-|target\/debug/);
   assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
   assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
-  assert.equal(registry?.if, "runner.environment == 'self-hosted' && steps.arc.outputs.writer == 'true'");
-  assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
-  assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
-  assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
-  assert.equal(steps.filter(step => step.with?.path === registry?.with?.path).length, 1);
+  const prefix = 'sparse-${{ steps.arc.outputs.registry }}';
+  const key = prefix + "${{ hashFiles('Cargo.lock') }}";
   assert.equal(index?.id, 'index');
-  assert.equal(index?.uses, registry?.uses);
+  assert.match(index?.uses ?? '', /^actions\/cache\/restore@[0-9a-f]{40}$/);
   assert.equal(index?.if, "runner.environment == 'self-hosted'");
   assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
-  assert.deepEqual(registry?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
   assert.deepEqual(index?.with, {
     path: '~/.cargo/registry/index',
-    key: `sparse-${registry?.with?.key}`,
-    'restore-keys': `sparse-${registry?.with?.key}-\nsparse-${registry?.with?.['restore-keys']}`,
-    'lookup-only': "${{ steps.registry.outputs.cache-matched-key != '' }}",
+    key,
+    'restore-keys': `${key}-\n${prefix}`,
   });
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
+  assert.equal(fetch?.id, 'fetch');
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key)");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
   assert.equal(outputs['index-key']?.value.replace(/\s+/g, ' '), [
-    "${{ steps.arc.outputs.writer == 'true' &&",
-    '!startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key) &&',
-    "(steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') &&",
+    "${{ steps.fetch.outcome == 'success' &&",
     "format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}",
   ].join(' '));
-  assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
-  assert.deepEqual(Object.keys(outputs).sort(), ['index-key', 'registry-key']);
+  assert.deepEqual(Object.keys(outputs), ['index-key']);
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.ok(!steps.some(step => /^actions\/cache(?:@|\/save@)/.test(step.uses ?? '')));
   const suite = jobs?.['rust-suite']?.steps ?? [];
   const writer = suite.find(step => step.id === 'rust-cache');
   assert.equal(writer?.with?.['save-if'], "${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}");
   const saves = suite.filter(step => step.uses?.startsWith('actions/cache/save@'));
-  assert.equal(saves.length, 2);
-  const [sparse, early] = saves;
-  assert.ok(sparse && early);
-  for (const save of saves) {
-    assert.equal(save['timeout-minutes'], save === sparse ? 1 : 2);
-    assert.equal(save['continue-on-error'], true);
-  }
-  assert.ok(suite.indexOf(sparse) < suite.indexOf(early));
+  assert.equal(saves.length, 1);
+  const [sparse] = saves;
+  assert.ok(sparse);
+  assert.equal(sparse['timeout-minutes'], 1);
+  assert.equal(sparse['continue-on-error'], true);
   assert.equal(sparse.if, "steps.rust-cache.outputs.index-key != ''");
   assert.deepEqual(sparse.with, { path: index?.with?.path, key: '${{ steps.rust-cache.outputs.index-key }}' });
   const tests = suite.findIndex(step => step.run?.includes('cargo nextest run'));
-  assert.ok(suite.indexOf(early) < tests);
-  assert.equal(early.if, "steps.rust-cache.outputs.registry-key != ''");
-  assert.deepEqual(early.with, { path: registry?.with?.path, key: '${{ steps.rust-cache.outputs.registry-key }}' });
+  assert.ok(suite.indexOf(sparse) < tests);
 });
 
 test('ARC compiler cache starts before Cargo without repository credentials', () => {
@@ -131,9 +120,13 @@ test('ARC compiler cache starts before Cargo without repository credentials', ()
     assert.match(report.if!, /!cancelled\(\) && runner.environment == 'self-hosted'/);
     assert.equal(report['continue-on-error'], true);
   }
-  const counters = read('.github/actions/compiler-stats/action.yml');
-  assert.ok(counters.includes('timeout 5s "$RUSTC_WRAPPER" --show-stats 2>/dev/null |'));
-  assert.ok(counters.includes("awk '/^(Compile requests|Cache hits|Cache misses|Cache errors|Cache timeouts|Non-cacheable calls|Cache write errors) +[0-9]+ *$/'"));
+  const { runs } = parse(read('.github/actions/compiler-stats/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  assert.equal(runs.steps.length, 1);
+  assert.deepEqual(runs.steps[0]?.run?.trim().split('\n').map(line => line.trim()), [
+    '[[ "${RUSTC_WRAPPER:-}" == "$RUNNER_TEMP"/compiler.*/sccache ]] || exit 0',
+    'timeout 5s "$RUSTC_WRAPPER" --show-stats 2>/dev/null |',
+    "awk '/^(Compile requests|Cache hits|Cache misses|Cache errors|Cache errors [(]Rust[)]|Cache timeouts|Non-cacheable calls|Cache read errors|Cache write errors|Compilation failures) +[0-9]+ *$/'",
+  ]);
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {

@@ -193,9 +193,35 @@ function recentAvailabilityPath(tenant: string, now: number) {
   return `/internal/v1/monitoring-snapshot?${query}`;
 }
 
-function isPositiveDecimal(value: string) {
-  const normalized = value.trim();
-  return /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(normalized) && /[1-9]/.test(normalized);
+// The grant endpoint compares decimal values, not spelling. Never round money
+// through Number when matching a retry or checking the committed receipt.
+function grantAmount(value: string) {
+  const input = value.trim();
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(input) || !/[1-9]/.test(input)) return undefined;
+  const [whole = '', fraction = ''] = input.split('.');
+  return [whole.replace(/^0+/, '') || '0', fraction.replace(/0+$/, '')].filter(Boolean).join('.');
+}
+
+function unconfirmedCredentialWrite(reason: unknown) {
+  return reason instanceof TypeError || reason instanceof DOMException
+    || (reason instanceof ApiError && (reason.status < 400 || reason.status === 408 || reason.status >= 500));
+}
+
+async function postCredentialWrite<T>(path: string, token: string, payload: unknown, key: string, controller: AbortController, policy?: RequestInit) {
+  const { signal } = controller;
+  const deadline = window.setTimeout(() => controller.abort(new DOMException('Credential write timed out', 'TimeoutError')), 15_000);
+  try {
+    // Session confirmation may still be pending before fetch. Expiry must
+    // release the form and prevent that confirmation sending a late POST.
+    const interrupted = new Promise<never>((_, reject) => { signal.onabort = () => reject(signal.reason); });
+    return await Promise.race([
+      api<T>(path, token, { ...policy, method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify(payload), signal }),
+      interrupted,
+    ]);
+  } finally {
+    window.clearTimeout(deadline);
+    signal.onabort = null;
+  }
 }
 
 class AccountListRefreshError extends Error {}
@@ -1428,7 +1454,6 @@ interface CredentialListRequest {
 
 function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema, policySchema }: { token: string; tenant: string; writeTenant?: string; createSchema?: Record<string, unknown>; policySchema?: Record<string, unknown> }) {
   const { locale, t } = useI18n();
-  const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
   const renderScope = useRef({ token, tenant, writeTenant, generation: 0 });
   if (renderScope.current.token !== token || renderScope.current.tenant !== tenant || renderScope.current.writeTenant !== writeTenant) {
     renderScope.current = { token, tenant, writeTenant, generation: renderScope.current.generation + 1 };
@@ -1457,8 +1482,10 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [policyErrors, setPolicyErrors] = useState<Record<string, FormProps['extraErrors']>>({});
   const [limitSnapshots, setLimitSnapshots] = useState<Record<string, KeyLimitSnapshot>>({});
   const granting = workspace?.kind === 'grant' ? workspace.keyId : undefined;
+  const activeCredential = workspace && workspace.kind !== 'create' ? values.find(value => value.key_id === workspace.keyId) : undefined;
+  const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant, granting, granting && activeCredential?.account_id]);
   const setGranting = (keyId?: string) => activateEditor('grant', keyId);
-  const [grant, setGrant] = useState({ amount: '', source: '' });
+  const [grantDraft, setGrant] = useState<{ keyId: string; accountId: string; amount: string; source: string }>();
   const [busy, setBusy] = useState('');
   const [writeDenied, setWriteDenied] = useState('');
   const [newRouteIds, setNewRouteIds] = useState<string[]>([]);
@@ -1469,7 +1496,11 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [createPrincipalOverride, setCreatePrincipalOverride] = useState('');
   // A response can be lost after commit. Keep each unresolved draft's key in
   // this workspace only, including when the operator edits and then reverts it.
-  const pendingCreates = useRef(new Map<string, string>());
+  const pendingWrites = useRef(new Map<string, string>());
+  const writeAttempt = (draft: string, asNew = false) => {
+    const prior = asNew ? undefined : pendingWrites.current.get(draft);
+    return { draft, key: prior ?? crypto.randomUUID() };
+  };
   const [policyDrafts, setPolicyDrafts] = useState<Record<string, KeyView['policy']>>({});
   const [newRouteGroupIds, setNewRouteGroupIds] = useState<string[]>([]);
   const [groupFilter, setGroupFilter] = useState('all');
@@ -1666,9 +1697,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   };
   useEffect(() => {
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
-    pendingCreates.current.clear();
+    pendingWrites.current.clear();
     clearPendingKeyRefresh(); editLocks.current.clear(); setEditActions({}); loadedKeyPages.current = 0; editorGeneration.current += 1; routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
-    setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant({ amount: '', source: '' }); setBusy('');
+    setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant(undefined); setBusy('');
     setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setEditError(''); setListNotice(''); setWriteDenied(''); setEditNotice('');
     void loadRoutes(token, tenant, scopeGeneration.current);
     setCreationSource('all');
@@ -1932,12 +1963,65 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       }
     }
   };
-  const activeCredential = workspace && workspace.kind !== 'create' ? values.find(value => value.key_id === workspace.keyId) : undefined;
   const editorOperationToken = token;
   const editorOperationTenant = tenant;
   const editorOperationWriteTenant = writeTenant;
   const editorOperationScope = renderScope.current.generation;
   const editorOperationGeneration = editorGeneration.current;
+  const grant = granting && activeCredential?.account_id
+    ? grantDraft?.keyId === granting && grantDraft.accountId === activeCredential.account_id
+      ? grantDraft
+      : { keyId: granting, accountId: activeCredential.account_id, amount: '', source: '' }
+    : undefined;
+  const normalized = grant && grantAmount(grant.amount);
+  const grantIdentity = grant && normalized && grant.source.trim()
+    ? credentialDraftIdentity(['grant', editorOperationScope, { keyId: grant.keyId, accountId: grant.accountId, amount: normalized, source: grant.source.trim() }])
+    : undefined;
+  const pendingGrant = grantIdentity && pendingWrites.current.get(grantIdentity);
+  const grantDisabled = !grantIdentity || Boolean(busy) || !activeCredential || !canManage(activeCredential) || activeCredential.status === 'revoked';
+  const submitGrant = async (value: KeyView, asNew = false) => {
+    if (!grant || !grantIdentity || grantDisabled || (asNew && !pendingGrant)
+      || value.key_id !== grant.keyId || value.account_id !== grant.accountId) return;
+    const amount = grant.amount.trim(), source = grant.source.trim();
+    const sameScope = () => ownsSecretScope(token, tenant, writeTenant, editorOperationScope);
+    const sameEditor = () => sameScope() && editorGeneration.current === editorOperationGeneration;
+    const details = `${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`;
+    const prompt = asNew ? `${t('credentials.newGrant')}\n${t('credentials.newGrantWarning')}\n${details}`
+      : pendingGrant ? `${t('credentials.retryGrant')}\n${details}` : details;
+    if (!await confirm(prompt) || !sameEditor() || pendingWrites.current.get(grantIdentity) !== pendingGrant) return;
+    const operation = beginSecretOperation();
+    if (!operation) return;
+    const controller = new AbortController();
+    secretRequest.current = controller;
+    setBusy(`grant-${value.key_id}`); setError(''); setMessage('');
+    let attempt: ReturnType<typeof writeAttempt> | undefined;
+    try {
+      attempt = writeAttempt(grantIdentity, asNew);
+      const receipt = await postCredentialWrite<{ granted: string }>(
+        `/internal/v1/accounts/${grant.accountId}/grants`, token, { amount, source }, attempt.key, controller,
+      );
+      if (controller.signal.aborted || !sameScope()) return;
+      if (typeof receipt?.granted !== 'string' || grantAmount(receipt.granted) !== normalized) {
+        throw new TypeError('Unconfirmed credit grant');
+      }
+      pendingWrites.current.delete(attempt.draft);
+      if (sameEditor()) {
+        setGranting(undefined); setGrant(undefined); setMessage(t('credentials.granted'));
+      }
+      void load(true);
+    } catch (reason) {
+      const timedOut = controller.signal.reason?.name === 'TimeoutError';
+      if (!sameScope() || (controller.signal.aborted && !timedOut)) return;
+      if (attempt && (timedOut || unconfirmedCredentialWrite(reason))) {
+        pendingWrites.current.set(attempt.draft, attempt.key);
+        if (sameEditor()) setError(t('credentials.grantUnconfirmed'));
+        void load(true);
+      } else if (sameEditor()) setError(messageOf(reason, t('common.requestFailed')));
+    } finally {
+      if (secretRequest.current === controller) secretRequest.current = undefined;
+      if (sameScope()) finishSecretOperation(operation);
+    }
+  };
   const journeyError = workspace?.kind === 'edit' ? editError : workspace?.kind === 'create' ? '' : error;
   const selectedDeletableKeys = selectedKeys.filter(id => !editActions[id] && !editLocks.current.has(id));
   const credentialEditor = (value: KeyView) => <div ref={activeEditorRegion} className="credential-active-editor">
@@ -1963,7 +2047,15 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             <div className="journey-actions"><Button appearance="primary" type="button" disabled={!canWrite || Boolean(editActions[value.key_id]) || !credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias)} onClick={() => void saveCredentialEdit(value)}>{t('common.save')}</Button></div>
           </div>}
           {workspace?.kind === 'limits' && (limitSnapshots[value.key_id] ? <LimitSnapshot value={limitSnapshots[value.key_id]} enforcementMode={value.policy.enforcement_mode} /> : <><LoadingProgress active label={t('common.loading')} level="page" /><LoadingState label={t('common.loading')} variant="detail" /></>)}
-          {granting === value.key_id && value.account_id && <div className="inline-editor form-panel"><h3>{t('credentials.grantFor', { alias: value.alias })}</h3><Field label={<>{t('credentials.grantAmount')} ({value.currency})</>}><Input inputMode="decimal" value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></Field><Field label={t('credentials.grantSource')}><Input value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></Field><Button appearance="primary" type="button" disabled={!canWrite || Boolean(busy) || !isPositiveDecimal(grant.amount) || !grant.source.trim()} onClick={async () => { const amount = grant.amount.trim(); const source = grant.source.trim(); if (!await confirm(`${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`)) return; setBusy(`grant-${value.key_id}`); try { await api(`/internal/v1/accounts/${value.account_id}/grants`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ amount, source }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setGranting(undefined); setGrant({ amount: '', source: '' }); setMessage(t('credentials.granted')); await load(true); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(messageOf(reason, t('common.requestFailed'))); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setBusy(''); } }}>{t('credentials.confirmGrant')}</Button></div>}
+          {grant && <div className="inline-editor form-panel">
+            <h3>{t('credentials.grantFor', { alias: value.alias })}</h3>
+            <Field label={<>{t('credentials.grantAmount')} ({value.currency})</>}><Input inputMode="decimal" disabled={Boolean(busy)} value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></Field>
+            <Field label={t('credentials.grantSource')}><Input disabled={Boolean(busy)} value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></Field>
+            <div className="journey-actions">
+              <Button appearance="primary" type="button" disabled={grantDisabled} onClick={() => void submitGrant(value)}>{t(pendingGrant ? 'credentials.retryGrant' : 'credentials.confirmGrant')}</Button>
+              {pendingGrant && <Button type="button" disabled={grantDisabled} onClick={() => void submitGrant(value, true)}>{t('credentials.newGrant')}</Button>}
+            </div>
+          </div>}
   </div>;
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} />{visibleSecret?.kind === 'issued' && <div ref={secretPriority} tabIndex={-1} className="credential-secret-priority"><IssuedCredential key={visibleSecret.displayId} value={visibleSecret.value} filename="client-credential.txt" onDismiss={dismissSecret} message={t('credentials.issued')} /></div>}<section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('credentials.title')}</h2><p className="muted">{t('credentials.description')}</p></div><label>{t('request.status')}<Select aria-label={t('request.status')} value={serverStatus} onChange={event => setServerStatus(event.target.value)}><option value="active">{enumLabel(t, 'status', 'active')}</option><option value="all">{t('common.all')}</option><option value="suspended">{enumLabel(t, 'status', 'suspended')}</option><option value="revoked">{enumLabel(t, 'status', 'revoked')}</option></Select></label></div>
@@ -1992,7 +2084,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
               try { const snapshot = await api<KeyLimitSnapshot>(`/internal/v1/keys/${value.key_id}/limits`, token); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || editorGeneration.current !== generation) return; setLimitSnapshots(current => ({ ...current, [value.key_id]: snapshot })); }
               catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && editorGeneration.current === generation) setEditError(messageOf(reason, t('common.requestFailed'))); }
             } },
-            { id: 'grant', label: t('credentials.grant'), disabled: !canWrite || Boolean(editActions[value.key_id]) || !value.account_id || value.status === 'revoked', description: !value.account_id ? t('credentials.accountMissing') : undefined, onSelect: () => setGranting(value.key_id) },
+            { id: 'grant', label: t('credentials.grant'), disabled: !canWrite || Boolean(editActions[value.key_id]) || !value.account_id || value.status === 'revoked', description: !value.account_id ? t('credentials.accountMissing') : undefined, onSelect: () => { setError(''); setMessage(''); setGranting(value.key_id); } },
             ...(value.status === 'revoked' ? [] : [{ id: 'status', label: value.status === 'active' ? t('credentials.suspend') : t('credentials.resume'), disabled: !canWrite || Boolean(editActions[value.key_id]), onSelect: async () => {
               const nextStatus = value.status === 'active' ? 'suspended' : 'active';
               try { await api(`/internal/v1/keys/${value.key_id}/status`, token, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setMessage(t(nextStatus === 'active' ? 'credentials.resumed' : 'credentials.suspended', { alias: value.alias })); await load(true); }
@@ -2022,43 +2114,32 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         secretRequest.current?.abort();
         secretRequest.current = controller;
         const { signal } = controller;
-        const deadline = window.setTimeout(() => controller.abort(new DOMException('Credential creation timed out', 'TimeoutError')), 15_000);
-        let attempt: { draft: string; key: string } | undefined;
+        let attempt: ReturnType<typeof writeAttempt> | undefined;
         try {
           const payload = { ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds };
-          const draft = credentialDraftIdentity(payload);
-          attempt = { draft, key: pendingCreates.current.get(draft) ?? crypto.randomUUID() };
-          // api may still be waiting for session confirmation before fetch.
-          // Stop waiting here and abort the signal so it cannot send later.
-          const interrupted = new Promise<never>((_, reject) => { signal.onabort = () => reject(signal.reason); });
-          const created = await Promise.race([
-            api<{ key: string; key_id: string }>('/internal/v1/keys', operationToken, {
-              ...secretResponseRequestPolicy, method: 'POST', headers: { 'Idempotency-Key': attempt.key }, body: JSON.stringify(payload), signal,
-            }),
-            interrupted,
-          ]);
+          attempt = writeAttempt(credentialDraftIdentity(['create', payload]));
+          const created = await postCredentialWrite<{ key: string; key_id: string }>(
+            '/internal/v1/keys', operationToken, payload, attempt.key, controller, secretResponseRequestPolicy,
+          );
           if (signal.aborted || !ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
           if (typeof created?.key !== 'string' || !created.key.trim() || typeof created.key_id !== 'string' || !created.key_id.trim()) {
             throw new TypeError('Incomplete credential response');
           }
-          pendingCreates.current.delete(draft);
+          pendingWrites.current.delete(attempt.draft);
           setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); showSecret({ value: created.key, kind: 'issued', displayId: crypto.randomUUID() });
           setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes'));
           void load(true);
         } catch (reason) {
           const timedOut = signal.reason?.name === 'TimeoutError';
           if ((signal.aborted && !timedOut) || !ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
-          if (timedOut || reason instanceof TypeError || reason instanceof DOMException
-            || (reason instanceof ApiError && (reason.status < 400 || reason.status === 408 || reason.status >= 500))) {
-            if (attempt) pendingCreates.current.set(attempt.draft, attempt.key);
+          if (timedOut || unconfirmedCredentialWrite(reason)) {
+            if (attempt) pendingWrites.current.set(attempt.draft, attempt.key);
             setError(`${t(timedOut ? 'credentials.createTimeout' : 'credentials.createUnconfirmed')} ${t('credentials.createRetry')}`);
             void load(true);
           } else {
             setError(reason instanceof ApiError && reason.status === 401 ? t('operator.sessionExpired') : writeMutationFailure(reason));
           }
         } finally {
-          window.clearTimeout(deadline);
-          signal.onabort = null;
           if (secretRequest.current === controller) secretRequest.current = undefined;
           if (ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) finishSecretOperation(operation);
         }

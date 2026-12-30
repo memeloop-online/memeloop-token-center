@@ -989,13 +989,23 @@ impl Database {
             }
             None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
         };
+        self.begin_write_on_socket(connection.into_pool(), handoff)
+            .await
+    }
+
+    // A confirmed handoff starts another independent transaction on this
+    // checkout. This path cannot queue for or open a replacement connection.
+    async fn begin_write_on_socket<'a>(
+        &self,
+        connection: sqlx::pool::PoolConnection<Any>,
+        handoff: Option<&'a mut Option<sqlx::pool::PoolConnection<Any>>>,
+    ) -> Result<Transaction<'a, Any>, sqlx::Error> {
         let statement = match self.backend {
             DatabaseBackend::PostgreSql => "BEGIN",
             DatabaseBackend::Sqlite => "BEGIN IMMEDIATE",
         };
         let mut phase = self.pool.diagnostics().begin();
         let statement = Some(sqlx::SqlStr::from_static(statement));
-        let connection = connection.into_pool();
         // SQLx must own the socket until BEGIN is confirmed. An unconfirmed
         // BEGIN can already be live on the server at driver depth zero.
         let result = match handoff {
