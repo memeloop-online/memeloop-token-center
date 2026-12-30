@@ -15,10 +15,14 @@ WITH hits AS MATERIALIZED (
            WHERE p.key_id = $2 AND p.cluster_id = d.cluster_id) = $2
 ), eligible AS MATERIALIZED (
     SELECT i.cluster_id, __eligible_request__
-    FROM hits i
-    -- Keep membership hashable as a subplan. With generic binds PostgreSQL
-    -- can otherwise estimate one hit and rescan the authorized set per hit.
-    WHERE (i.cluster_id IN (SELECT cluster_id FROM authorized)) IS TRUE
+    FROM (
+        SELECT i.* FROM hits i
+        -- Keep membership hashable even when a generic plan estimates one hit.
+        WHERE (i.cluster_id IN (SELECT cluster_id FROM authorized)) IS TRUE
+        -- A single PostgreSQL scope visits all three request indexes in key
+        -- order. This is not chronology: last activity still comes from MAX.
+        __request_order__
+    ) i
 )
 SELECT __threads__ AS explicit_session_id, $2 AS key_id,
        (SELECT COUNT(*) FROM authorized) AS clusters,
