@@ -264,7 +264,7 @@ impl Database {
                 &mut transaction,
                 &started_request,
                 now,
-                !self.legacy163_mode()?,
+                true,
             )
             .await?;
             transaction.commit().await?;
@@ -449,7 +449,7 @@ impl Database {
             &mut transaction,
             &started_request,
             now,
-            !self.legacy163_mode()?,
+            true,
         )
         .await?;
         transaction.commit().await?;
@@ -494,7 +494,7 @@ impl Database {
         let request_id = input.request_id.to_string();
         let reservation_id = input.reservation.id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        let deferred = self.terminal_stats_write_enabled && !self.legacy163_mode()?;
+        let deferred = self.terminal_stats_write_enabled;
         if !deferred {
             lock_request_stats_writer_in_transaction(&mut transaction).await?;
         }

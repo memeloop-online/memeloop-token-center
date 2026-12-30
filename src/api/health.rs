@@ -7,16 +7,12 @@ async fn check_database_readiness(
     database: &crate::db::Database,
     serve: &crate::db::Database,
     progress: &crate::db::DatabaseReadinessProgress,
-    prior_role: Option<RuntimeRole>,
 ) -> (
     Result<Result<(), crate::db::DatabaseReadinessError>, tokio::time::error::Elapsed>,
     crate::db::DatabaseReadinessSnapshot,
 ) {
-    let result = tokio::time::timeout(
-        CHECK_TIMEOUT,
-        database.readiness_for_service(progress, prior_role),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(CHECK_TIMEOUT, database.readiness_check_observed(progress)).await;
     if !matches!(result, Ok(Ok(()))) {
         // The probe can use the observation pool, but service-status reports
         // writes committed through the serving pool, including after a timeout.
@@ -105,33 +101,13 @@ pub(super) async fn readiness(State(state): State<AppState>) -> Response {
     (status, Json(body)).into_response()
 }
 
-// This is only eligibility for the database's live, startup-bound PG 177
-// recheck. The original S3 layout still needs its writer probe and journal.
-fn existing_control_layout(role: Option<RuntimeRole>, config: &crate::config::Config) -> bool {
-    role == Some(RuntimeRole::Control)
-        && config.archive_response_write_rules.is_none()
-        && config.original_archive_layout()
-}
-
 pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
     let observation = state.observation_db.clone();
     let serve = state.db.clone();
     let archive = state.archive.clone();
-    let archive_reader =
-        state.service_auth_role == Some(RuntimeRole::Control) && archive.legacy_root_bridge();
-    let prior_role =
-        if archive_reader || existing_control_layout(state.service_auth_role, &state.config) {
-            Some(RuntimeRole::Control)
-        } else if state.service_auth_role == Some(RuntimeRole::Worker)
-            && archive.original_worker_roots()
-        {
-            Some(RuntimeRole::Worker)
-        } else {
-            None
-        };
     let (database_ready, archive_ready) = state
         .metrics
-        .readiness(prior_role, move || async move {
+        .readiness(move || async move {
             let progress = crate::db::DatabaseReadinessProgress::new();
             // Both pools target the same database. Prefer observation, including
             // cold starts. If history reads occupy it, use an idle serve slot.
@@ -146,16 +122,10 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
                 observation.as_ref()
             };
             let ((database, snapshot), archive) = tokio::join!(
-                check_database_readiness(database, &serve, &progress, prior_role),
+                check_database_readiness(database, &serve, &progress),
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
-                    async {
-                        if archive_reader {
-                            archive.reader_readiness_check().await
-                        } else {
-                            archive.readiness_check().await
-                        }
-                    }
+                    archive.readiness_check()
                 ),
             );
             let database_timed_out = database.is_err();
@@ -197,9 +167,6 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
         })
         .await;
     let (status, mut body) = readiness_contract(database_ready, archive_ready);
-    if prior_role.is_some() && database_ready.is_ready() && !state.db.supports_quota_history() {
-        body["checks"]["upstream_quota_history"] = json!({"status": "migration_required"});
-    }
     #[cfg(feature = "experimental-plugin-revisions")]
     if let Some(authority) = &state.application_plugins {
         // Optional application runtime refresh does not determine whether the
@@ -426,73 +393,6 @@ pub(super) async fn security_headers(request: Request, next: Next) -> Response {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn original_control_layout_only_changes_database_readiness() {
-        use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config, RuntimeRole::*};
-
-        let mut config = Config::for_test("sqlite::memory:".into());
-        config.run_migrations_on_start = false;
-        config.archive_backend = ArchiveBackend::S3;
-        config.s3_endpoint = Some("https://storage.invalid/".into());
-        config.s3_bucket = Some("root".into());
-        config.s3_access_key = Some("fixture".into());
-        config.s3_secret_key = Some("fixture".into());
-        let binding = |bucket: &str| ArchiveObjectS3Config {
-            endpoint: "https://storage.invalid".into(),
-            bucket: bucket.into(),
-            region: "other-region".into(),
-            access_key: "fixture".into(),
-            secret_key: "fixture".into(),
-            allow_http: false,
-        };
-        let eligible = |config: &Config| existing_control_layout(Some(Control), config);
-        assert!(!eligible(&config));
-        config.archive_object_s3 = Some(binding("active"));
-        assert!(eligible(&config));
-        config.archive_historical_object_s3 = Some(binding("historical"));
-        assert!(eligible(&config));
-        let archive = crate::archive::ArchiveStore::from_config(&config)
-            .await
-            .unwrap();
-        assert!(!archive.legacy_root_bridge());
-        assert_eq!(
-            crate::pending_recovery_role(
-                Some(Control),
-                archive.legacy_root_bridge(),
-                std::path::Path::new("unused")
-            )
-            .await
-            .unwrap(),
-            Some(Control)
-        );
-        for role in [
-            None,
-            Some(All),
-            Some(Gateway),
-            Some(Worker),
-            Some(ConversationProjector),
-        ] {
-            assert!(!existing_control_layout(role, &config));
-        }
-        config.run_migrations_on_start = true;
-        assert!(!eligible(&config));
-        config.run_migrations_on_start = false;
-        config.archive_response_write_rules = Some("{}".into());
-        assert!(!eligible(&config));
-        config.archive_response_write_rules = None;
-        config.archive_staging_s3 = Some(binding("cache"));
-        assert!(!eligible(&config));
-        config.archive_staging_s3 = None;
-        config.archive_historical_object_s3 = Some(binding("root"));
-        assert!(!eligible(&config));
-        config.archive_historical_object_s3 = None;
-        config.archive_object_s3 = Some(binding("root"));
-        assert!(!eligible(&config));
-        config.archive_object_s3 = Some(binding("active"));
-        config.archive_backend = ArchiveBackend::Memory;
-        assert!(!eligible(&config));
-    }
-
     #[test]
     fn dependency_readiness_checks_have_a_bounded_six_second_deadline() {
         assert_eq!(CHECK_TIMEOUT, Duration::from_secs(6));
@@ -647,8 +547,7 @@ mod tests {
                 let check_serve = serve.clone();
                 let check_progress = progress.clone();
                 let check = tokio::spawn(async move {
-                    check_database_readiness(&check_database, &check_serve, &check_progress, None)
-                        .await
+                    check_database_readiness(&check_database, &check_serve, &check_progress).await
                 });
                 tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
                     .await
@@ -682,7 +581,7 @@ mod tests {
             }
         }
         let progress = DatabaseReadinessProgress::new();
-        let (result, snapshot) = check_database_readiness(&database, &serve, &progress, None).await;
+        let (result, snapshot) = check_database_readiness(&database, &serve, &progress).await;
         assert!(
             matches!(result, Ok(Ok(()))),
             "cancelled checks release their connections"
@@ -744,7 +643,7 @@ mod tests {
         let check_database = database.clone();
         let check_progress = progress.clone();
         let check = tokio::spawn(async move {
-            check_database_readiness(&check_database, &check_database, &check_progress, None).await
+            check_database_readiness(&check_database, &check_database, &check_progress).await
         });
         tokio::time::timeout(Duration::from_secs(5), progress.stalled.notified())
             .await

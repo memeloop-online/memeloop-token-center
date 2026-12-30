@@ -752,7 +752,7 @@ impl Database {
         output_token_limit: Option<i64>,
         owner: AdmissionOwner<'_>,
     ) -> Result<StartedProxyRequest, AppError> {
-        let publish = self.legacy163_mode()?;
+        self.require_current_schema()?;
         let retry_owner = match &owner {
             AdmissionOwner::Initialize(_) | AdmissionOwner::Dispatch(_) => {
                 AdmissionOwner::Initialize(None)
@@ -763,7 +763,7 @@ impl Database {
             .start_proxy_request_inner(
                 input,
                 None,
-                publish,
+                false,
                 upstream_model,
                 output_token_limit,
                 owner,
@@ -793,7 +793,7 @@ impl Database {
                 .start_proxy_request_inner(
                     input,
                     None,
-                    publish,
+                    false,
                     upstream_model,
                     output_token_limit,
                     retry_owner,
@@ -835,13 +835,8 @@ impl Database {
         let Some(row) = row else {
             return Ok(());
         };
-        if !self.legacy163_mode()? {
-            publish_pending_started_in_transaction(
-                &mut transaction,
-                &identity.request_id.to_string(),
-            )
+        publish_pending_started_in_transaction(&mut transaction, &identity.request_id.to_string())
             .await?;
-        }
         let published: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND tenant_id = $2 AND event_kind = 'started'")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
             .fetch_one(&mut *transaction).await?;
@@ -903,11 +898,7 @@ impl Database {
             model_route_id: input.model_route_id,
         };
         insert_request_started_record_in_transaction(&mut transaction, &started, now).await?;
-        if self.legacy163_mode()? {
-            insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
-        } else {
-            mark_started_event_pending(&mut transaction, &started, now).await?;
-        }
+        mark_started_event_pending(&mut transaction, &started, now).await?;
         transaction.commit().await?;
         Ok(reservation)
     }
@@ -2730,7 +2721,7 @@ impl Database {
                 } else {
                     TerminalStatsGate::AlreadyHeld
                 },
-                started_marker: !self.legacy163_mode()?,
+                started_marker: true,
                 defer_finished_event,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {

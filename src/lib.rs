@@ -154,12 +154,6 @@ pub enum InitializationError {
     Database(crate::error::AppError),
     #[error("archive initialization failed")]
     Archive,
-    #[error("a Control reader cannot migrate the shared database on startup")]
-    ReaderMigration,
-    #[error("PostgreSQL 177 background consumers require the dedicated Worker role")]
-    WorkerRole,
-    #[error("legacy root bridge requires an empty, readable Control spool")]
-    ControlSpool,
     #[error("plugin initialization failed")]
     Plugin,
     #[error("HTTP client initialization failed")]
@@ -168,26 +162,6 @@ pub enum InitializationError {
     ProxyMemoryBudget,
     #[error("invalid transport proxy groups")]
     TransportProxyGroups,
-}
-
-async fn pending_recovery_role(
-    role: Option<config::RuntimeRole>,
-    legacy_root_bridge: bool,
-    spool: &std::path::Path,
-) -> Result<Option<config::RuntimeRole>, InitializationError> {
-    if role != Some(config::RuntimeRole::Control) || !legacy_root_bridge {
-        return Ok(role);
-    }
-    // LocalOnly can publish and retire inherited receipts. During the bridge
-    // require a dedicated empty spool across all namespaces; leave any evidence
-    // for its owner and never start that lane.
-    let mut entries = terminal_journal::read_directory(spool)
-        .await
-        .map_err(|_| InitializationError::ControlSpool)?;
-    match entries.next_entry().await {
-        Ok(None) => Ok(None),
-        _ => Err(InitializationError::ControlSpool),
-    }
 }
 
 fn plugin_initialization_error(error: crate::error::AppError) -> InitializationError {
@@ -277,30 +251,20 @@ impl AppState {
 
     /// Build the shared archive writer state without starting customer recovery work.
     pub async fn initialize_for_maintenance(config: Config) -> Result<Self, InitializationError> {
-        Self::initialize_with_background(config, false, None, false).await
+        Self::initialize_with_background(config, false, None).await
     }
 
     pub async fn initialize_for_role(
         config: Config,
         role: config::RuntimeRole,
     ) -> Result<Self, InitializationError> {
-        Self::initialize_with_background(config, true, Some(role), false).await
-    }
-
-    pub async fn initialize_legacy163_for_role(
-        mut config: Config,
-        role: config::RuntimeRole,
-    ) -> Result<Self, InitializationError> {
-        // Explicit compatibility mode never runs the linear migrator.
-        config.run_migrations_on_start = false;
-        Self::initialize_with_background(config, true, Some(role), true).await
+        Self::initialize_with_background(config, true, Some(role)).await
     }
 
     async fn initialize_with_background(
         mut config: Config,
         background: bool,
         runtime_role: Option<config::RuntimeRole>,
-        legacy163_startup: bool,
     ) -> Result<Self, InitializationError> {
         let projector = runtime_role == Some(config::RuntimeRole::ConversationProjector);
         let background = background && !projector;
@@ -326,13 +290,10 @@ impl AppState {
         let mut responses_request_spool = gateway_body::request_spool::RequestSpoolAdmission::new(
             config.responses_request_spool_path.clone().into(),
         );
-        let mut archive = ArchiveStore::from_config(&config)
+        let archive = ArchiveStore::from_config(&config)
             .await
             .map_err(|_| InitializationError::Archive)?;
         if config.run_migrations_on_start {
-            if runtime_role == Some(config::RuntimeRole::Control) && archive.legacy_root_bridge() {
-                return Err(InitializationError::ReaderMigration);
-            }
             let migration_db = Database::connect_for_migration(
                 &config.database_url,
                 config.database_max_connections,
@@ -340,7 +301,7 @@ impl AppState {
             .await
             .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db
-                .migrate_on_start()
+                .migrate()
                 .await
                 .map_err(|error| InitializationError::Database(error.into()))?;
             migration_db.close().await;
@@ -369,30 +330,9 @@ impl AppState {
                 None => vec![db::capability::CapabilityRole::Maintenance],
             };
             for role in roles {
-                let report = db
-                    .verify_startup_capabilities(role)
+                db.verify_startup_capabilities(role)
                     .await
                     .map_err(|error| InitializationError::Database(error.into()))?;
-                // All and ConversationProjector also request Worker capabilities.
-                // Neither may start consumers without the dedicated root pin and
-                // readiness checks below, even if /readyz would stay red.
-                if role == db::capability::CapabilityRole::Worker
-                    && runtime_role != Some(config::RuntimeRole::Worker)
-                    && db.original_worker_schema()
-                {
-                    return Err(InitializationError::WorkerRole);
-                }
-                let legacy = report
-                    .as_ref()
-                    .is_some_and(|r| r.track == db::capability::SchemaTrack::Legacy163);
-                if legacy != legacy163_startup {
-                    return Err(InitializationError::Database(
-                        sqlx::Error::Protocol(
-                            "schema startup mode differs from validated catalog".into(),
-                        )
-                        .into(),
-                    ));
-                }
             }
             db.with_deferred_request_events(config.deferred_request_events)
                 .map_err(InitializationError::Database)
@@ -415,31 +355,6 @@ impl AppState {
         if effective != defaults {
             db.close().await;
             db = connect(effective.0, effective.1).await?;
-        }
-        // A Worker starts its consumers independently of /readyz. Validate the
-        // final pool before any background work and pin roots before cloning
-        // the archive into journals, persistence pools or recovery workers.
-        if runtime_role == Some(config::RuntimeRole::Worker) && db.original_worker_schema() {
-            if !config.original_archive_layout() {
-                return Err(InitializationError::Archive);
-            }
-            archive
-                .pin_original_worker_roots()
-                .map_err(|_| InitializationError::Archive)?;
-            db.readiness_for_service(&db::DatabaseReadinessProgress::new(), runtime_role)
-                .await
-                .map_err(|error| {
-                    InitializationError::Database(match error {
-                        db::DatabaseReadinessError::Dependency(error) => error,
-                        db::DatabaseReadinessError::SchemaOutdated(_) => {
-                            error::AppError::storage("worker_schema_not_ready")
-                        }
-                    })
-                })?;
-            archive
-                .readiness_check()
-                .await
-                .map_err(|_| InitializationError::Archive)?;
         }
         if background || projector {
             runtime_settings.start_refresh(&db);
@@ -473,12 +388,6 @@ impl AppState {
         let proxy_lifecycles =
             proxy_lifecycle::ProxyLifecycleCounter::with_renewals(early_db.clone());
         let (early_path, pending_path) = config.terminal_journal_paths();
-        let pending_role = pending_recovery_role(
-            runtime_role.filter(|_| background),
-            archive.legacy_root_bridge(),
-            config.responses_request_spool_path.as_ref(),
-        )
-        .await?;
         let early_requests = early_request::Journal::with_background(
             early_path,
             archive.terminal_scope(),
@@ -489,7 +398,7 @@ impl AppState {
             pending_path,
             db.independent_persistence_pool_for("pending-terminals"),
             archive.clone(),
-            pending_role,
+            runtime_role.filter(|_| background),
         );
         // The projector consumes durable canonical receipts, not application
         // plugins. A separate process owns plugin activation and refresh.
@@ -821,45 +730,6 @@ mod tests {
         build_codex_http_client_with_proxy, build_explicit_proxy_http_client, build_http_client,
         build_pinned_http_client,
     };
-
-    #[tokio::test]
-    async fn legacy_root_bridge_isolates_only_control_and_refuses_inherited_evidence() {
-        use super::{InitializationError, config::RuntimeRole, pending_recovery_role};
-
-        let directory = tempfile::tempdir().unwrap();
-        let spool = directory.path().join("spool");
-        let control = Some(RuntimeRole::Control);
-        assert!(matches!(
-            pending_recovery_role(control, true, &spool).await,
-            Err(InitializationError::ControlSpool)
-        ));
-        std::fs::create_dir(&spool).unwrap();
-        assert_eq!(
-            pending_recovery_role(control, true, &spool).await.unwrap(),
-            None
-        );
-        let inherited = spool.join("pending-terminals-v1").join("previous");
-        std::fs::create_dir_all(&inherited).unwrap();
-        let receipt = inherited.join(format!("{}.json", uuid::Uuid::now_v7()));
-        std::fs::write(&receipt, b"retained").unwrap();
-        assert!(matches!(
-            pending_recovery_role(control, true, &spool).await,
-            Err(InitializationError::ControlSpool)
-        ));
-        assert_eq!(std::fs::read(receipt).unwrap(), b"retained");
-        assert_eq!(
-            pending_recovery_role(control, false, &spool).await.unwrap(),
-            control
-        );
-        for role in [RuntimeRole::All, RuntimeRole::Gateway, RuntimeRole::Worker] {
-            assert_eq!(
-                pending_recovery_role(Some(role), true, &spool)
-                    .await
-                    .unwrap(),
-                Some(role)
-            );
-        }
-    }
 
     #[tokio::test]
     async fn maintenance_initialization_never_starts_customer_recovery_workers() {

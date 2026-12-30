@@ -543,4 +543,4 @@ impl Database {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+mod tests;

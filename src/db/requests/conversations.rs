@@ -2889,7 +2889,7 @@ impl Database {
             (true, (true, true))
         } else {
             (
-                !self.legacy163_mode()?,
+                true,
                 (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
             )
         };

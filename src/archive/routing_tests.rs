@@ -33,260 +33,6 @@ impl super::ArchiveStore {
     }
 }
 
-fn reader_and_legacy_bridge()
--> Result<(super::ArchiveStore, super::ArchiveStore), crate::error::AppError> {
-    let mut current = super::ArchiveStore::writer_memory_for_test();
-    let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
-    let cache = &current.staging_objects.as_ref().unwrap().identity;
-    let mut rules = serde_json::json!({
-        "version":1, "rules":[], "staging_rollout":"reader",
-        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":durable}
-    });
-    let parse = |rules: &serde_json::Value| {
-        super::routing::ArchiveWriteRules::parse_backends(
-            Some(&rules.to_string()),
-            Some(durable),
-            Some(cache),
-        )
-    };
-    current.write_rules = Arc::new(parse(&rules)?);
-    assert_eq!(current.root_backend_identity()?, Some(durable));
-    let mut bridge = current.clone();
-    rules["defaults"]["legacy_root_writes"] = true.into();
-    bridge.write_rules = Arc::new(parse(&rules)?);
-    Ok((current, bridge))
-}
-
-#[tokio::test]
-async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generations()
--> Result<(), crate::error::AppError> {
-    let (current, bridge) = reader_and_legacy_bridge()?;
-    let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
-    assert!(bridge.staging_writer().is_none());
-    let mut writers = bridge.root_sources().filter(|source| source.writer);
-    assert!(Arc::ptr_eq(&writers.next().unwrap().store, &bridge.inner));
-    assert!(writers.next().is_none());
-
-    let tenant = Uuid::now_v7();
-    let id = Uuid::now_v7();
-    let bytes = Bytes::from_static(b"content");
-    let body = bridge.put_tenant_content(tenant, bytes.clone()).await?;
-    let (identity, key) = super::routing::split(&body.object_locator)?.unwrap();
-    assert_eq!(identity, durable);
-    assert!(matches!(
-        bridge.inner.head(&Path::from(key)).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
-    let attempt = bridge.new_response_staging_key(id, None)?;
-    assert_eq!(attempt.backend_identity_text().as_deref(), Some(durable));
-    let mut upload = bridge
-        .start_writer(&format!("{}/body", attempt.canonical_prefix()))
-        .await?;
-    upload.write(bytes.clone()).await?;
-    let staged = upload.finish_staged().await?;
-    assert_eq!(
-        bridge.promote_staged_text_to_cas(tenant, &staged).await?,
-        body
-    );
-
-    let path = Path::from(format!("tenants/{tenant}/raw/v1/{id}/request.json"));
-    bridge
-        .publish_raw_capture(tenant, id, "request", &body)
-        .await?;
-    bridge.inner.head(&path).await?;
-    assert!(matches!(
-        current.root_writer()?.head(&path).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
-    current
-        .publish_raw_capture(tenant, id, "response", &body)
-        .await?;
-    current
-        .root_writer()?
-        .head(&Path::from(format!(
-            "tenants/{tenant}/raw/v1/{id}/response.json"
-        )))
-        .await?;
-    for (reader, side) in [(&current, "request"), (&bridge, "response")] {
-        assert_eq!(
-            reader.raw_capture_reference(tenant, id, side).await?,
-            Some(body.clone())
-        );
-    }
-    let label = bridge
-        .put_terminal_receipt("old", id, bytes.clone())
-        .await?;
-    assert_eq!(label, format!("terminal-receipts/v1/old/{id}.json"));
-    assert_eq!(
-        current.terminal_receipt_at("old", id).await?,
-        Some((label, bytes))
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn original_worker_pins_only_roots_and_keeps_bare_staging_recoverable()
--> Result<(), crate::error::AppError> {
-    let current = super::ArchiveStore::bound_object_memory_for_test();
-    let mut worker = current.clone();
-    let tenant = Uuid::now_v7();
-    let id = Uuid::now_v7();
-    let bytes = Bytes::from_static(b"content");
-    let attempt = current.new_response_staging_key(id, None)?;
-    assert!(attempt.backend_identity_text().is_none());
-    let mut upload = current
-        .start_writer(&format!("{}/body", attempt.canonical_prefix()))
-        .await?;
-    upload.write(bytes.clone()).await?;
-    let staged = upload.finish_staged().await?;
-
-    worker.pin_original_worker_roots()?;
-    assert!(worker.original_worker_roots());
-    assert!(!worker.legacy_root_bridge());
-    assert!(Arc::ptr_eq(&worker.root_writer()?, &worker.inner));
-    assert!(current.root_backend_identity()?.is_some());
-    assert!(
-        worker
-            .new_response_staging_key(id, None)?
-            .backend_identity_text()
-            .is_none()
-    );
-    let promoted = worker.promote_staged_text_to_cas(tenant, &staged).await?;
-    assert!(super::routing::split(&promoted.object_locator)?.is_none());
-    let body = worker.put_tenant_content(tenant, bytes.clone()).await?;
-    let (identity, _) = super::routing::split(&body.object_locator)?.unwrap();
-    assert_eq!(Some(identity), current.cas_backend_identity()?);
-
-    worker
-        .publish_raw_capture(tenant, id, "request", &body)
-        .await?;
-    let root = format!("tenants/{tenant}/raw/v1/{id}/request.json");
-    let label = worker
-        .put_terminal_receipt("old", id, bytes.clone())
-        .await?;
-    assert_eq!(label, format!("terminal-receipts/v1/old/{id}.json"));
-    for key in [&root, &label] {
-        let path = Path::from(key.as_str());
-        worker.inner.head(&path).await?;
-        assert!(matches!(
-            current.root_writer()?.head(&path).await,
-            Err(object_store::Error::NotFound { .. })
-        ));
-    }
-    let mut control = current;
-    control.write_rules = Arc::default();
-    assert_eq!(
-        control.terminal_receipt_at("old", id).await?,
-        Some((label, bytes))
-    );
-    assert_eq!(
-        control.raw_capture_reference(tenant, id, "request").await?,
-        Some(body)
-    );
-    assert!(control.pin_original_worker_roots().is_err());
-    assert!(
-        super::ArchiveStore::writer_memory_for_test()
-            .pin_original_worker_roots()
-            .is_err()
-    );
-    worker.set_write_defaults_for_test(None, Some(true));
-    assert!(worker.pin_original_worker_roots().is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn bridge_control_health_cannot_satisfy_a_writer_probe() {
-    use crate::config::{Config, RuntimeRole};
-    use axum::{body::Body, http::Request};
-    use tower::ServiceExt;
-
-    let (_, bridge) = reader_and_legacy_bridge().unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("readiness.db").display()
-    );
-    let mut state = crate::AppState::initialize_for_maintenance(Config::for_test(url))
-        .await
-        .unwrap();
-    state.archive = bridge.clone();
-    let control = crate::api::router_for_role(state.clone(), RuntimeRole::Control);
-    for path in ["/ui-assets/service-status", "/readyz"] {
-        let response = control
-            .clone()
-            .oneshot(Request::get(path).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert!(response.status().is_success());
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["status"],
-            "ready"
-        );
-    }
-    let before = bridge.readiness_metrics();
-    for operation in ["head", "list"] {
-        assert!(before.contains(&format!(
-            "operation=\"{operation}\",outcome=\"success\"}} 1"
-        )));
-    }
-    for operation in ["multipart_start", "put", "delete"] {
-        assert!(before.contains(&format!(
-            "operation=\"{operation}\",outcome=\"success\"}} 0"
-        )));
-    }
-    // Clones share both cache layers, but a reader's success is not a write proof.
-    let writer = crate::api::router_for_role(state, RuntimeRole::Gateway);
-    let response = writer
-        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    let after = bridge.readiness_metrics();
-    for operation in [
-        "multipart_start",
-        "multipart_part",
-        "multipart_complete",
-        "get",
-        "read",
-        "content",
-        "delete",
-    ] {
-        assert!(after.contains(&format!(
-            "operation=\"{operation}\",outcome=\"success\"}} 1"
-        )));
-    }
-}
-
-#[test]
-fn legacy_root_bridge_rejects_frozen_or_unqualified_placement() {
-    let durable = "a".repeat(64);
-    let cache = "c".repeat(64);
-    let parse = |rules: &serde_json::Value| {
-        super::routing::ArchiveWriteRules::parse_backends(
-            Some(&rules.to_string()),
-            Some(&durable),
-            Some(&cache),
-        )
-    };
-    let mut rules = serde_json::json!({
-        "version":1, "rules":[],
-        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":cache}
-    });
-    assert!(parse(&rules).is_ok());
-    rules["defaults"]["legacy_root_writes"] = true.into();
-    assert!(parse(&rules).is_err());
-    rules["staging_rollout"] = "writer".into();
-    assert!(parse(&rules).is_err());
-    rules["staging_rollout"] = "reader".into();
-    rules["defaults"]["staging_backend_identity"] = serde_json::Value::Null;
-    assert!(parse(&rules).is_err());
-    rules["defaults"]["cas_backend_identity"] = serde_json::Value::Null;
-    assert!(parse(&rules).is_err());
-}
-
 #[tokio::test]
 async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
@@ -331,17 +77,6 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     super::backend::set_backend_defaults_for_test(&mut config, true, true);
     let mut rules: serde_json::Value =
         serde_json::from_str(config.archive_response_write_rules.as_ref().unwrap()).unwrap();
-    let mut bridge = config.clone();
-    let mut bridge_rules = rules.clone();
-    bridge_rules["staging_rollout"] = "reader".into();
-    bridge_rules["defaults"]["legacy_root_writes"] = true.into();
-    bridge.archive_response_write_rules = Some(bridge_rules.to_string());
-    bridge.run_migrations_on_start = true;
-    bridge.database_url = "invalid://must-not-open".into();
-    assert!(matches!(
-        crate::AppState::initialize_for_role(bridge, crate::config::RuntimeRole::Control).await,
-        Err(crate::InitializationError::ReaderMigration)
-    ));
     rules["staging_rollout"] = "frozen_reader".into();
     config.archive_response_write_rules = Some(rules.to_string());
     let frozen = super::ArchiveStore::from_config(&config).await.unwrap();
@@ -352,7 +87,29 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
         .unwrap();
     let durable = frozen.bound_objects.as_ref().unwrap().identity.as_str();
     assert_eq!(key.backend_identity_text().as_deref(), Some(durable));
-    assert_eq!(frozen.root_backend_identity().unwrap(), Some(durable));
+    let mut without_cache = config.clone();
+    without_cache.archive_staging_s3 = None;
+    let direct = super::ArchiveStore::from_config(&without_cache)
+        .await
+        .unwrap();
+    assert!(direct.legacy_staging_frozen());
+    assert_eq!(direct.inner.to_string(), "archive-cutover");
+    assert_eq!(
+        direct
+            .new_response_staging_key(Uuid::now_v7(), None)
+            .unwrap()
+            .backend_identity_text()
+            .as_deref(),
+        Some(durable)
+    );
+    without_cache.s3_endpoint = Some("https://durable.invalid".into());
+    without_cache.s3_bucket = Some("durable".into());
+    assert!(
+        super::ArchiveStore::from_config(&without_cache)
+            .await
+            .is_err()
+    );
+    assert_eq!(frozen.inner.to_string(), "archive-cutover");
     assert_eq!(frozen.cas_backend_identity().unwrap(), Some(durable));
     let fresh = format!("{}/body", key.canonical_prefix());
     assert!(Arc::ptr_eq(
@@ -388,6 +145,7 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     config.archive_response_write_rules = Some(cleanup.to_string());
     assert!(super::ArchiveStore::from_config(&config).await.is_err());
     config.archive_staging_s3 = None;
+    config.archive_object_s3 = None;
     config.archive_response_write_rules = Some(rules.to_string());
     assert!(super::ArchiveStore::from_config(&config).await.is_err());
 }

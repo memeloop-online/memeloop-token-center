@@ -60,9 +60,6 @@ enum Command {
     Serve {
         #[arg(long, value_enum, default_value_t)]
         role: RuntimeRole,
-        /// Validate and serve exact163 without executing linear migrations.
-        #[arg(long, default_value_t = false)]
-        legacy163: bool,
     },
     /// Inspect or recover terminal statistics writes with the normal writer.
     #[command(name = "terminal-projection")]
@@ -958,7 +955,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 .map_err(|_| "failed_request_cost_backfill_report_failed")?;
             println!("{output}");
         }
-        Command::Serve { role, legacy163 } => {
+        Command::Serve { role } => {
             let limits = ServerLimits::from_env().map_err(|error| {
                 error!(%error, "invalid HTTP server limits");
                 "configuration_invalid"
@@ -982,10 +979,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 loop {
                     let initialized = tokio::select! {
                         _ = receiver.changed() => return,
-                        result = async {
-                            if legacy163 { AppState::initialize_legacy163_for_role(config.clone(), role).await }
-                            else { AppState::initialize_for_role(config.clone(), role).await }
-                        } => result,
+                        result = AppState::initialize_for_role(config.clone(), role) => result,
                     };
                     match initialized {
                         Ok(state) => {
