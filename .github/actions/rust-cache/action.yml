@@ -1,14 +1,10 @@
 name: Rust cache
-description: Restore Cargo dependencies. Trusted ARC jobs use the runner's compiler cache separately.
+description: Cache dependencies on GitHub-hosted runners. ARC uses its registry mirror and internal compiler cache.
 inputs:
   save-if:
     description: Whether this job may populate master caches.
     required: false
     default: 'false'
-outputs:
-  index-key:
-    description: Run-specific index key after the trusted writer's locked refresh
-    value: ${{ steps.fetch.outcome == 'success' && steps.index.outputs.cache-primary-key || '' }}
 runs:
   using: composite
   steps:
@@ -17,39 +13,3 @@ runs:
       with:
         shared-key: rust
         save-if: ${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}
-    - id: arc
-      if: runner.environment == 'self-hosted'
-      shell: node {0}
-      run: |
-        const fs = process.getBuiltinModule('node:fs');
-        const home = process.env.CARGO_HOME || `${process.env.HOME}/.cargo`;
-        const config = [`${home}/config`, `${home}/config.toml`].find(file => fs.existsSync(file));
-        const source = config ? process.getBuiltinModule('node:crypto').createHash('sha256').update(fs.readFileSync(config)).digest('hex') : 'default';
-        const registry = `sparse-arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`;
-        const version = process.getBuiltinModule('node:child_process').execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
-        process.getBuiltinModule('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, [
-          "writer=${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}",
-          `registry=${registry}`,
-          `seed=${registry}${{ hashFiles('Cargo.lock') }}-`,
-          `host=${version.match(/^host: (\S+)/m)[1]}\n`
-        ].join('\n'));
-    # All ARC jobs share the sparse index; Cargo owns the crate downloads.
-    - id: index
-      if: runner.environment == 'self-hosted'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-      env:
-        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
-      with:
-        path: ~/.cargo/registry/index
-        # The old unsuffixed exact key shadows every newer seed, even when
-        # its download fails. Prefer this attempt, then the latest same lock.
-        key: ${{ steps.arc.outputs.seed }}${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: |-
-          ${{ steps.arc.outputs.seed }}
-          ${{ steps.arc.outputs.registry }}
-    # Only a restored run-specific same-lock seed can suppress the refresh.
-    - id: fetch
-      if: steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.arc.outputs.seed)
-      shell: node {0}
-      run: |
-        process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });
