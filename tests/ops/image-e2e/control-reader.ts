@@ -167,11 +167,12 @@ async function readTurns(turns: Turn[], rows: Row[], token: string, foreign: str
     } }, token, row.cluster, row.id, row.revision, expectedContents(turn.fixture, turn.body));
   }
   if (!upgraded) return;
-  phase = 'thread-history';
+  phase = 'thread-filter';
   await page({ ...filter, ast: { logical_operator: 'and', conditions: [
     { field: 'key_id', operator: 'equals', value: { type: 'uuid', value: scope.key_id } },
     { field: 'client_session_id', operator: 'equals', value: { type: 'text', value: session } },
   ] } });
+  phase = 'thread-totals';
   const body = { ...scope, explicit_session_ids: [session], usage_only: true };
   await request('/internal/v1/sessions/resolve', foreign, body, 403);
   const totals = JSON.parse((await request('/internal/v1/sessions/resolve', token, body)).toString()).thread_usage;
@@ -194,7 +195,9 @@ async function run() {
   schema177();
   phase = 'original-control';
   await original();
-  const fixture = await prepareImageFixture();
+  // The typed resolver accepts UUID thread IDs, not the generic image
+  // fixture's free-form conversation label. Both original turns use this ID.
+  const fixture = { ...await prepareImageFixture(), session: randomUUID() };
   const other = await prepareImageFixture();
   const admin = client(address, env.E2E_SERVICE_TOKEN!);
   async function issue(tenant: string) {
