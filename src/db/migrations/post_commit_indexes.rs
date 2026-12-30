@@ -1,7 +1,84 @@
-use super::online174::index_status;
-use sqlx::AnyConnection;
+use super::{TRY_MIGRATION_LOCK, online174::index_status};
+use crate::db::{
+    ConnectionProfile, Database, DatabaseBackend,
+    capability::{CapabilityRole, SchemaTrack, catalog},
+};
+use sqlx::{AnyConnection, Connection};
+
+impl Database {
+    /// A standalone prerequisite, never a shortened version of migrate().
+    pub async fn prepare_178_indexes(&self) -> Result<(), sqlx::Error> {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql)
+            || !matches!(self.connection_profile, ConnectionProfile::Migration)
+        {
+            return Err(sqlx::Error::Protocol("requires PostgreSQL migrator".into()));
+        }
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
+        if !sqlx::query_scalar::<_, bool>(TRY_MIGRATION_LOCK)
+            .fetch_one(&mut *connection)
+            .await?
+        {
+            return Err(sqlx::Error::Protocol("migration lock busy".into()));
+        }
+        // Unlike the offline upgrade, do not wait behind a partition
+        // maintainer that can itself be waiting for our advisory lock.
+        sqlx::query("SET lock_timeout = '500ms'")
+            .execute(&mut *connection)
+            .await?;
+        self.check_177_source(&mut connection, true).await?;
+        for index in INDEXES.iter().filter(|index| index.added_in_178) {
+            index.install(&mut connection, false).await?;
+        }
+        self.check_177_source(&mut connection, false).await
+    }
+
+    async fn check_177_source(
+        &self,
+        connection: &mut AnyConnection,
+        allow_missing: bool,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = connection.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        // Use the read-only capability checks; index ownership is checked
+        // separately and does not require maintenance DML permissions.
+        let report = catalog::inspect(&mut tx, CapabilityRole::HistoryReader).await?;
+        if !matches!(
+            report.map(|r| r.track),
+            Some(SchemaTrack::StartedDuty { generation: 177 })
+        ) || !sqlx::query_scalar::<_, bool>(
+            "SELECT NOT pg_is_in_recovery() AND to_regclass('upstream_quota_history') IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(sqlx::Error::Protocol(
+                "expected exact PostgreSQL 177".into(),
+            ));
+        }
+        self.verify_generation_receipt_capture_in(&mut tx).await?;
+        for index in INDEXES {
+            match index.status(&mut tx).await? {
+                Some((true, _)) => {}
+                None if allow_missing && index.added_in_178 => {
+                    index.check_build_target(&mut tx).await?;
+                }
+                _ => {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "{} is missing or unusable",
+                        index.name
+                    )));
+                }
+            }
+        }
+        tx.commit().await
+    }
+}
 
 pub(super) struct Index {
+    added_in_178: bool,
     name: &'static str,
     table: &'static str,
     keys: &'static str,
@@ -10,6 +87,7 @@ pub(super) struct Index {
 
 // Lease expiry is a range filter, not an equality prefix for the claim order.
 pub(super) const TERMINAL_ORDER: Index = Index {
+    added_in_178: false,
     name: "terminal_pending_completion_order_idx",
     table: "terminal_projection_outbox",
     keys: "completed_at, request_id",
@@ -19,6 +97,7 @@ pub(super) const TERMINAL_ORDER: Index = Index {
 // Cluster merges move even completed snapshots under the exclusive stats
 // gate. Probe by source cluster UUID; the UPDATE still checks tenant and key.
 pub(super) const TERMINAL_SESSION: Index = Index {
+    added_in_178: true,
     name: "terminal_projection_session_idx",
     table: "terminal_projection_outbox",
     keys: "session_id",
@@ -28,6 +107,7 @@ pub(super) const TERMINAL_SESSION: Index = Index {
 // Once facts commit, notification-only backlog must not lengthen either
 // direction of the facts queue, even when no new work remains.
 pub(super) const TERMINAL_FACT_ORDER: Index = Index {
+    added_in_178: true,
     name: "terminal_pending_fact_order_idx",
     predicate: Some(
         "((projected_at IS NULL) AND (statistics_outcome IS NULL) AND (usage_basis = 'provider_reported'::text) AND (error_code = ''::text))",
@@ -36,6 +116,7 @@ pub(super) const TERMINAL_FACT_ORDER: Index = Index {
 };
 
 pub(super) const SESSION_DUE: Index = Index {
+    added_in_178: false,
     name: "conversation_pending_due_idx",
     table: "conversation_projection_outbox",
     keys: crate::db::requests::conversations::SESSION_CLAIM_ORDER,
@@ -62,6 +143,7 @@ pub(super) const SESSION_REBUILD: Index = Index {
 // Coverage recovery polls even when empty. Only index pending confirmations,
 // never the snapshot payload or unrelated, already projected conversations.
 pub(super) const SEMANTIC_COVERAGE: Index = Index {
+    added_in_178: true,
     name: "conversation_semantic_coverage_order_idx",
     table: "conversation_projection_outbox",
     keys: "observed_at, request_id",
@@ -73,6 +155,7 @@ pub(super) const SEMANTIC_COVERAGE: Index = Index {
 // Retirement runs after projection, outside all the pending-only indexes.
 // Keep the NULL-as-zero retry order of SEMANTIC_RETIREMENT_PAGE.
 pub(super) const SEMANTIC_RETIREMENT: Index = Index {
+    added_in_178: true,
     name: "conversation_semantic_retirement_due_idx",
     table: "conversation_projection_outbox",
     keys: "( CASE WHEN lease_expires_at IS NULL THEN '0'::bigint ELSE lease_expires_at END), observed_at, request_id",
@@ -84,6 +167,7 @@ pub(super) const SEMANTIC_RETIREMENT: Index = Index {
 // Both retirement and retention check for an active writer across owner
 // kinds. The general owner index starts with owner_kind, not owner_id.
 pub(super) const STAGING_WRITER: Index = Index {
+    added_in_178: true,
     name: "archive_staging_writing_owner_idx",
     table: "archive_staging_attempts",
     keys: "owner_id",
@@ -91,6 +175,7 @@ pub(super) const STAGING_WRITER: Index = Index {
 };
 
 pub(super) const SESSION_RECENT: Index = Index {
+    added_in_178: false,
     name: "conversation_pending_recent_idx",
     table: "conversation_projection_outbox",
     keys: "observed_at, request_id",
@@ -101,6 +186,7 @@ pub(super) const SESSION_RECENT: Index = Index {
 
 // The edge existence probe knows the source but has no cluster predicate.
 pub(super) const EDGE_SOURCE: Index = Index {
+    added_in_178: false,
     name: "conversation_edges_source_idx",
     table: "conversation_edges",
     keys: "from_observation_id",
@@ -109,6 +195,7 @@ pub(super) const EDGE_SOURCE: Index = Index {
 
 // Keep historical holds out of the ordered scan for every cleanup batch.
 pub(super) const ELIGIBLE_CLEANUP: Index = Index {
+    added_in_178: true,
     name: "archive_staging_eligible_cleanup_idx",
     table: "archive_staging_attempts",
     keys: "next_cleanup_at, lease_expires_at, attempt_id",
@@ -118,16 +205,69 @@ pub(super) const ELIGIBLE_CLEANUP: Index = Index {
 };
 
 pub(super) const UNKNOWN_RECOVERY: Index = Index {
+    added_in_178: false,
     name: "pending_unknown_recovery_idx",
     table: "pending_proxy_settlements",
     keys: "request_id",
     predicate: Some("((state = 'pending'::text) AND (unknown_reason IS NOT NULL))"),
 };
 
+pub(super) const INDEXES: &[Index] = &[
+    TERMINAL_ORDER,
+    TERMINAL_FACT_ORDER,
+    TERMINAL_SESSION,
+    EDGE_SOURCE,
+    UNKNOWN_RECOVERY,
+    ELIGIBLE_CLEANUP,
+    SESSION_DUE,
+    SESSION_RECENT,
+    SESSION_RETRY,
+    SESSION_REBUILD,
+    SEMANTIC_COVERAGE,
+    SEMANTIC_RETIREMENT,
+    STAGING_WRITER,
+];
+
 impl Index {
+    async fn check_build_target(&self, connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+        let available: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_class c WHERE c.oid=to_regclass($1)
+               AND c.relnamespace=to_regnamespace(current_schema()) AND c.relkind='r' AND c.relpersistence='p'
+               AND pg_has_role(c.relowner,'USAGE') AND has_schema_privilege(c.relnamespace,'CREATE')
+               AND NOT EXISTS (SELECT FROM pg_locks l WHERE l.relation=c.oid
+                 AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                 AND l.pid IS DISTINCT FROM pg_backend_pid()
+                 AND l.mode NOT IN ('AccessShareLock','RowShareLock','RowExclusiveLock')))",
+        )
+        .bind(self.table)
+        .fetch_one(connection)
+        .await?;
+        if !available {
+            return Err(sqlx::Error::Protocol(format!(
+                "{} is unavailable for preparation",
+                self.table
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) async fn ensure(&self, connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
+        self.install(connection, true).await
+    }
+
+    async fn install(
+        &self,
+        connection: &mut AnyConnection,
+        repair: bool,
+    ) -> Result<(), sqlx::Error> {
         let ddl = match self.status(connection).await? {
             Some((true, _)) => return Ok(()),
+            Some((false, _)) if !repair => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "{} is not usable",
+                    self.name
+                )));
+            }
             Some((false, qualified)) => {
                 // A cancelled concurrent build can leave a live INVALID index.
                 // The migration lock serializes deploys, not external builders.
