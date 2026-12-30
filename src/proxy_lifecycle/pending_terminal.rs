@@ -489,7 +489,8 @@ struct ReceiptWrites {
     // Different receipts for the same request must arbitrate independently,
     // but must not park a second connection behind the same owner row.
     owner: Arc<tokio::sync::Mutex<()>>,
-    operational: tokio::sync::OnceCell<()>,
+    // Cache the immutable partition pin, not a mutable archive locator.
+    operational: tokio::sync::OnceCell<Option<i64>>,
     unknown: tokio::sync::OnceCell<()>,
 }
 
@@ -1471,7 +1472,7 @@ impl Journal {
             .operational
             .get_or_try_init(|| self.write_operational(database, &snapshot, &writes))
             .await
-            .copied()
+            .map(|_| ())
     }
 
     async fn write_operational(
@@ -1479,12 +1480,12 @@ impl Journal {
         database: &Database,
         snapshot: &Snapshot,
         writes: &ReceiptWrites,
-    ) -> Result<(), crate::error::AppError> {
+    ) -> Result<Option<i64>, crate::error::AppError> {
         let request_id = snapshot.request_id;
         if snapshot.claim.is_none() {
             // Legacy claimless finish owns both the financial transaction and
             // conversation. Its background attempt waits for preparation.
-            return Ok(());
+            return Ok(None);
         }
         let receipt_id = snapshot.receipt_id;
         let claim = snapshot
@@ -1523,7 +1524,7 @@ impl Journal {
             ));
         }
         tracing::info!(%request_id, %receipt_id, operational_state = "acknowledged", "runtime terminal recorded independently of financial settlement");
-        Ok(())
+        Ok(Some(ack.request_created_at))
     }
 
     pub(crate) fn register_claim(
@@ -3531,24 +3532,35 @@ impl Journal {
                         // content. Publish it even while the durable source is
                         // pending, without acknowledging conversation completion
                         // or releasing receipt/body ownership below.
+                        let mut source = None;
                         let identity_enqueued = {
                             let _turn = writes.owner.lock().await;
                             database
-                                .enqueue_operational_conversation_archive(claim, receipt_id, &input)
+                                .enqueue_operational_conversation_archive(
+                                    claim,
+                                    receipt_id,
+                                    &input,
+                                    writes
+                                        .operational
+                                        .get()
+                                        .copied()
+                                        .flatten()
+                                        .map(|at| (at, &mut source)),
+                                )
                                 .await
                         };
                         // A recovered receipt can predate raw retirement. Check
                         // the exact coverage ACK only after validating identity.
                         // Live requests still take the source-first path.
                         let raw_exists = async {
-                            let source =
-                                crate::gateway_body::request_spool::request_body_object_key(
-                                    &request_id.to_string(),
-                                );
-                            match (&self.archive, source) {
-                                (Some(archive), Some(source)) => {
-                                    archive.source_object_exists(&source).await.unwrap_or(false)
-                                }
+                            // The same bare key can exist on a different backend. Only
+                            // probe the exact admission binding, never today's default.
+                            match (&self.archive, source.as_deref()) {
+                                (Some(archive), Some(source)) => Box::pin(
+                                    database.terminal_original_exists(archive, claim, source),
+                                )
+                                .await
+                                .unwrap_or(false),
                                 _ => false,
                             }
                         };
@@ -3838,7 +3850,7 @@ mod tests {
             })
             .await
         );
-        writes.operational.set(()).unwrap();
+        writes.operational.set(None).unwrap();
         assert!(
             !original_for_reconciliation(&writes, false, async { panic!("not reconciling") }).await
         );
@@ -3975,7 +3987,7 @@ mod tests {
         assert!(finance.as_mut().now_or_never().is_none());
         assert!(duplicate.as_mut().now_or_never().is_none());
         drop(finance);
-        a.operational.set(()).unwrap();
+        a.operational.set(None).unwrap();
         drop(operational);
         let next = duplicate.as_mut().now_or_never().unwrap();
         assert!(!b.operational.initialized());

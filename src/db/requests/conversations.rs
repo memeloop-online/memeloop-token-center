@@ -379,6 +379,14 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     input: ConversationArchiveEnqueueInput<'_>,
 ) -> Result<(), AppError> {
+    enqueue_conversation_archive_with_source(transaction, input, None).await
+}
+
+async fn enqueue_conversation_archive_with_source(
+    transaction: &mut Transaction<'_, Any>,
+    input: ConversationArchiveEnqueueInput<'_>,
+    source: Option<(&PendingProxySettlementClaim, &str)>,
+) -> Result<(), AppError> {
     let ConversationArchiveEnqueueInput {
         request_id,
         key,
@@ -426,7 +434,15 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
     .execute(&mut **transaction)
     .await?;
     if inserted.rows_affected() == 0 {
-        let existing = sqlx::query("SELECT tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, projected_at, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required FROM conversation_projection_outbox WHERE request_id = $1")
+        let existing = sqlx::query("SELECT tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, projected_at, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required,
+            CAST(CASE WHEN projected_at IS NULL AND semantic_snapshot_json IS NULL
+                 AND semantic_payload_snapshot_json IS NULL AND statistics_outcome='session_body'
+                 AND lease_owner='session-body-rebuild' AND lease_expires_at=9223372036854775807
+                 AND terminal_lease_owner IS NULL AND terminal_lease_expires_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM conversation_observations
+                                 WHERE request_id=$1 AND leaf_node_hash IS NOT NULL)
+                 THEN 1 ELSE 0 END AS BIGINT) AS empty_rebuild
+            FROM conversation_projection_outbox WHERE request_id = $1")
             .bind(request_id.to_string()).fetch_one(&mut **transaction).await?;
         let completed = existing
             .try_get::<Option<i64>, _>("projected_at")?
@@ -503,6 +519,17 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
         .collect();
+        // reopen_empty_session_body cleared the skipped snapshot, not the
+        // durable obligation. Only an exact operational replay may recognize it.
+        if mismatched.as_slice() == ["semantic_snapshot_json"]
+            && existing.try_get::<i64, _>("empty_rebuild")? == 1
+            && let Some((claim, locator)) = source
+            && Database::terminal_bound_source(&mut **transaction, claim, locator)
+                .await?
+                .is_some()
+        {
+            return Ok(());
+        }
         if !mismatched.is_empty() {
             tracing::warn!(
                 %request_id,
@@ -677,6 +704,7 @@ impl Database {
         claim: &PendingProxySettlementClaim,
         receipt_id: Uuid,
         conversation: &ProxyConversationInput<'_>,
+        source: Option<(i64, &mut Option<String>)>,
     ) -> Result<(), AppError> {
         if conversation.key.tenant_id != claim.tenant_id
             || conversation.key.key_id != claim.key_id
@@ -685,8 +713,20 @@ impl Database {
             return Err(AppError::NotFound);
         }
         let mut transaction = self.begin_write_transaction().await?;
-        let observed_at: Option<i64> = sqlx::query_scalar(
-            r#"SELECT o.completed_at FROM proxy_operational_terminals o
+        // A gap can be filled, or staging promoted, after the operational ACK.
+        // Read the current binding with the same exact identity on each attempt.
+        // Pin the partition at plan time and never hold this transaction over IO.
+        let locator = match &source {
+            Some((created_at, _)) => format!(
+                "(SELECT r.request_object FROM request_records r
+                  WHERE r.id=o.request_id AND r.tenant_id=o.tenant_id AND r.key_id=o.key_id
+                    AND r.reservation_id=o.reservation_id AND r.created_at=o.request_created_at
+                    AND r.created_at={created_at})"
+            ),
+            None => "CAST(NULL AS TEXT)".into(),
+        };
+        let observation = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"SELECT o.completed_at, {locator} AS request_object FROM proxy_operational_terminals o
                JOIN pending_proxy_settlements p
                  ON p.request_id = o.request_id AND p.fence = o.fence
                 AND p.owner_token = o.owner_token AND p.contract_digest = o.contract_digest
@@ -694,7 +734,8 @@ impl Database {
                  AND o.account_id = $4 AND o.reservation_id = $5
                  AND o.owner_token = $6 AND o.fence = $7
                  AND o.contract_digest = $8 AND o.receipt_id = $9"#,
-        )
+        )))
+        .persistent(false)
         .bind(claim.request_id.to_string())
         .bind(claim.tenant_id.to_string())
         .bind(claim.key_id.to_string())
@@ -708,8 +749,17 @@ impl Database {
         .await?;
         // Runtime publication can race this background attempt. Absence is
         // retryable; it is not a conflicting financial receipt.
-        let observed_at = observed_at.ok_or(AppError::NotFound)?;
-        enqueue_conversation_archive_in_transaction(
+        let observation = observation.ok_or(AppError::NotFound)?;
+        let observed_at = observation.try_get("completed_at")?;
+        // An observed original can still protect reconciliation if enqueue fails.
+        // It is never by itself an enqueue or financial ACK.
+        let locator = if let Some((_, out)) = source {
+            *out = observation.try_get("request_object")?;
+            out.as_deref()
+        } else {
+            None
+        };
+        enqueue_conversation_archive_with_source(
             &mut transaction,
             ConversationArchiveEnqueueInput {
                 request_id: claim.request_id,
@@ -719,6 +769,7 @@ impl Database {
                 upstream_response_id: conversation.upstream_response_id,
                 observed_at,
             },
+            locator.map(|location| (claim, location)),
         )
         .await?;
         transaction.commit().await?;
