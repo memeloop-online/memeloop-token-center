@@ -21,7 +21,7 @@ export async function* controlListPages<T extends CursorRow>(
   incompleteMessage: string,
 ): AsyncGenerator<T[]> {
   const url = new URL(path, 'https://control.invalid');
-  const tenants = url.pathname === '/internal/v1/tenants';
+  const tenants = url.pathname === '/internal/v1/tenants' || url.pathname === '/internal/v1/tenant-management';
   const services = url.pathname === '/internal/v1/service-tokens';
   if (!tenants && !services && url.pathname !== '/internal/v1/model-routes' && url.pathname !== '/internal/v1/upstreams') {
     throw new Error(incompleteMessage);

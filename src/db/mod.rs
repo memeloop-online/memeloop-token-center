@@ -130,6 +130,7 @@ pub(crate) use session_titles::{
 };
 pub(crate) mod network_proxies;
 mod tenants;
+pub(crate) use tenants::validate_tenant_external_id;
 pub(crate) mod transport_proxy_groups;
 pub(crate) mod transport_proxy_management;
 pub(crate) use transport_proxy_groups::{ProxySelection, TransportProxyGroups};
@@ -552,6 +553,12 @@ pub(crate) fn control_page_limit(limit: i64) -> i64 {
     limit.clamp(1, CONTROL_PAGE_LIMIT as i64)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TenantSelection<'a> {
+    After(&'a str),
+    Exact(&'a str),
+}
+
 impl Database {
     pub fn with_terminal_stats_write_enabled(mut self, enabled: bool) -> Self {
         self.terminal_stats_write_enabled = enabled;
@@ -679,13 +686,21 @@ impl Database {
         after_external_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<TenantView>, AppError> {
-        let rows = sqlx::query(
-            "SELECT external_id FROM tenants WHERE status = 'active' AND external_id > $1 ORDER BY external_id ASC LIMIT $2",
+        self.active_tenants(
+            TenantSelection::After(after_external_id.unwrap_or_default()),
+            limit,
         )
-        .bind(after_external_id.unwrap_or_default())
-        .bind(control_page_limit(limit))
-        .fetch_all(&self.pool)
-        .await?;
+        .await
+    }
+
+    pub(crate) async fn active_tenants(
+        &self,
+        selection: TenantSelection<'_>,
+        limit: i64,
+    ) -> Result<Vec<TenantView>, AppError> {
+        let rows = self
+            .tenant_rows(selection, limit, true, "external_id")
+            .await?;
         rows.into_iter()
             .map(|row| {
                 Ok(TenantView {

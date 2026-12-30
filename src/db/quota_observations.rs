@@ -130,6 +130,9 @@ impl Database {
         // observed independently so an external quota reset can restore routing
         // without an operator opening the account page. Both paths share the same
         // persisted lease and refresh cadence below.
+        // Check the signed recipe before touching the route view. Two sibling
+        // EXISTS can make PostgreSQL build eligibility for every tenant first.
+        // The scalar lookup needs only one route for this exact tenant/account.
         let statement = format!("WITH bound AS (
             SELECT e.upstream_account_id AS id, e.tenant_id, CASE WHEN {plugin_id} IN ({allocation_list}) THEN 1 ELSE 0 END AS allocation_history FROM model_route_eligible_upstream_accounts e
             JOIN model_routes r ON r.id=e.model_route_id AND r.tenant_id=e.tenant_id AND r.enabled=1 AND r.archived_at IS NULL
@@ -147,10 +150,11 @@ impl Database {
             SELECT id,tenant_id,1 AS recovery_priority,0 AS recovery_mark,allocation_history FROM bound
             UNION ALL
             SELECT a.id,a.tenant_id,1,0,0 FROM upstream_accounts a
-            WHERE a.status='active' AND EXISTS ({bound_provider}) AND EXISTS (
+            WHERE $5 <> '[]' AND a.status='active' AND CASE WHEN EXISTS ({bound_provider}) THEN (
                 SELECT 1 FROM model_route_eligible_upstream_accounts e
                 JOIN model_routes r ON r.id=e.model_route_id AND r.tenant_id=e.tenant_id
-                WHERE e.tenant_id=a.tenant_id AND e.upstream_account_id=a.id AND r.enabled=1 AND r.archived_at IS NULL)
+                WHERE e.tenant_id=a.tenant_id AND e.upstream_account_id=a.id AND r.enabled=1 AND r.archived_at IS NULL
+                LIMIT 1) END = 1
             UNION ALL
             SELECT h.upstream_account_id AS id,a.tenant_id,0 AS recovery_priority,
                 h.updated_at AS recovery_mark,0 AS allocation_history

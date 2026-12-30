@@ -1707,7 +1707,10 @@ impl Fixture {
                     .submit_with_preparation(snapshot, (), Some(seed), async { None });
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 loop {
-                    if state.pending_terminals.contains_receipt_for_test(id)
+                    // The first durable receipt may predate the financial ACK.
+                    // Let its replacement finish before simulating source loss:
+                    // retirement must not race the publisher's local cache write.
+                    if state.pending_terminals.settled_awaiting_source_for_test(id)
                         && sqlx::query(
                             "SELECT 1 FROM pending_proxy_settlements p
                             JOIN conversation_projection_outbox o ON o.request_id=p.request_id
@@ -3557,7 +3560,15 @@ async fn lost_source_writer_contract(database_url: String) {
     assert!(!archive.source_object_exists(&locator).await.unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(5), drain)
         .await
-        .expect("the late bound CAS original must allow drain before another worker claim");
+        .unwrap_or_else(|_| {
+            let journal = &fixture.state.pending_terminals;
+            panic!(
+                "the late bound CAS original must allow drain before another worker claim: resident={}, awaiting_source={}, retained={}",
+                journal.resident_for_test(receipt),
+                journal.settled_awaiting_source_for_test(receipt),
+                journal.contains_receipt_for_test(receipt),
+            )
+        });
     assert!(
         !fixture
             .state

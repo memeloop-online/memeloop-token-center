@@ -59,6 +59,7 @@ async function httpFixture(context: BrowserContext) {
     const generation = state.generation;
     state.calls.push({ path: url.pathname, generation, tenant: url.searchParams.get('tenant_external_id'), authorization: Boolean(route.request().headers().authorization) });
     const headers = { 'x-mtc-operator-session-epoch': epoch(generation) };
+    if (url.pathname === '/internal/v1/tenant-management') return route.fulfill({ headers, json: [] });
     if (url.pathname === '/internal/v1/tenants') {
       const gate = state.holdTenants;
       state.holdTenants = undefined;

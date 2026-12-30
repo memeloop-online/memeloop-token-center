@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, apiResponse, apiDiagnosticMessage, registerOperatorSessionWrites, setOperatorSessionWrites, unregisterOperatorSessionWrites } from '../../api';
-import { loadAllControlPages } from '../../controlListPages';
+import { OperatorSessionChangedError, readTenantPage, type ActiveDirectory, type TenantPage, type TenantPosition } from '../tenantDirectory';
 import { clearLegacyOperatorCredential, readRememberedOperatorTenant, rememberOperatorTenant, tenantForCredential } from '../../credentialStorage';
 import { useI18n } from '../../i18n';
 import { DirectoryAttemptBridge } from './directoryAttemptBridge';
 import { needsOperatorTenant, type OperatorAccess } from '../scope/operatorAccess';
-import type { PluginManifest, TenantManagementView, TenantView } from '../../types';
+import type { PluginManifest, TenantView } from '../../types';
 
 type ScopeStatus = { kind: 'authenticating' | 'ready' | 'disconnected' }
   | { kind: 'failed' | 'unavailable'; message: string };
@@ -31,10 +31,13 @@ interface ScopeState {
   validated: boolean;
   tenant: string;
   tenants: TenantView[];
+  tenantPage?: TenantPage<TenantView> & { source: ActiveDirectory };
   status: ScopeStatus;
 }
 
-class OperatorSessionChangedError extends Error {}
+function pinTenant(rows: TenantView[], selected?: TenantView) {
+  return selected && !rows.some(row => row.external_id === selected.external_id) ? [selected, ...rows] : rows;
+}
 
 function sameAccess(previous: OperatorAccess | undefined, next: OperatorAccess | undefined) {
   if (previous?.authorizationScope !== next?.authorizationScope) return false;
@@ -85,13 +88,23 @@ export function useOperatorScope() {
   const directoryRecovery = useRef(false);
   const [directoryAttempt] = useState(() => new DirectoryAttemptBridge<PluginManifest[]>());
   const scopeRead = useRef<AbortController | null>(null);
+  const lookup = useRef<AbortController | null>(null);
+  const [finding, setFinding] = useState(false);
+  const [lookupError, setLookupError] = useState('');
   const rejectedDuringRead = useRef<string | undefined>(undefined);
   const signOutRead = useRef<AbortController | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState('');
   stateRef.current = state;
   function update(next: ScopeState) { stateRef.current = next; setState(next); }
+  function cancelLookup() {
+    lookup.current?.abort();
+    lookup.current = null;
+    setFinding(false);
+    setLookupError('');
+  }
   function clearLocal() {
+    cancelLookup();
     directoryAttempt.discard();
     setOperatorSessionWrites(writeOwner.current);
     setRevalidating(false);
@@ -123,8 +136,9 @@ export function useOperatorScope() {
     return response.data;
   }
 
-  async function refreshTenants(allowSessionRefresh = true, background = false) {
+  async function refreshTenants(allowSessionRefresh = true, background = false, renamed?: { from: string; to: string }) {
     if (signOutRead.current) return;
+    cancelLookup();
     if (allowSessionRefresh) directoryRecovery.current = false;
     setOperatorSessionWrites(writeOwner.current);
     setRevalidating(true);
@@ -157,19 +171,27 @@ export function useOperatorScope() {
       const canReadPlugins = sessionAccess?.scopes?.includes('plugins:read');
       if (!canReadPlugins) directoryAttempt.discard();
       else if (initialIdentity && allowSessionRefresh) directoryAttempt.start(sessionKey, signal => readDirectory(sessionKey, sessionEpoch, signal));
-      async function directoryPage<T extends TenantView>(path: string, signal: AbortSignal) {
-        const response = await apiResponse<T[]>(path, '', { signal });
-        if (response.headers.get('x-mtc-operator-session-epoch') !== sessionEpoch) throw new OperatorSessionChangedError('Operator session changed');
-        return response.data;
-      }
+      const preferred = renamed && previous.sessionKey === sessionKey && previous.tenant === renamed.from
+        ? renamed.to : stateRef.current.tenant || readRememberedOperatorTenant();
       let directory: TenantView[] | undefined;
+      let tenantPage: ScopeState['tenantPage'];
       if (boundTenant) directory = [{ external_id: boundTenant }];
       else if (sessionAccess && needsOperatorTenant(sessionAccess)) {
-        if (sessionAccess.scopes?.includes('requests:read')) {
-          directory = await loadAllControlPages<TenantView>('/internal/v1/tenants', controller.signal, directoryPage<TenantView>, t('common.connectionFailed'));
-        } else if (sessionAccess.authorizationScope === 'global' && sessionAccess.scopes?.includes('tenants:read')) {
-          const managed = await directoryPage<TenantManagementView>('/internal/v1/tenant-management', controller.signal);
-          directory = managed.filter(item => item.status === 'active').map(({ external_id }) => ({ external_id }));
+        const source = sessionAccess.scopes?.includes('requests:read') ? '/internal/v1/tenants'
+          : sessionAccess.authorizationScope === 'global' && sessionAccess.scopes?.includes('tenants:read')
+            ? '/internal/v1/tenant-management?active_only=true' : undefined;
+        if (source) {
+          const options = { epoch: sessionEpoch, signal: controller.signal, token: '', failure: t('common.connectionFailed') };
+          const first = await readTenantPage(source, {}, options);
+          directory = first.rows;
+          if (first.next) {
+            tenantPage = { ...first, source };
+            const exact = preferred || 'default';
+            if (!directory.some(row => row.external_id === exact)) {
+              const match = await readTenantPage(source, { exact }, options);
+              directory = pinTenant(directory, match.rows[0]);
+            }
+          }
         }
       }
       if (!owns()) return;
@@ -179,13 +201,17 @@ export function useOperatorScope() {
         return await revalidateSession();
       }
       const tenants = directory ?? [];
-      const tenant = !directory && canSelectKnownTenant(stateRef.current)
+      // An absent remembered ID in a partial directory never authorizes a switch
+      // to whichever unrelated tenant happens to sort first.
+      const missing = tenantPage && preferred && !tenants.some(row => row.external_id === preferred);
+      const tenant = missing ? '' : !directory && canSelectKnownTenant(stateRef.current)
         ? stateRef.current.tenant
-        : tenantForCredential(tenants, stateRef.current.tenant || readRememberedOperatorTenant());
-      if (directory) rememberOperatorTenant(tenant);
+        : tenantForCredential(tenants, preferred);
+      if (missing) setLookupError(t('tenants.notFound'));
+      else if (directory) rememberOperatorTenant(tenant);
       if (initialIdentity) directoryAttempt.authorize(sessionKey);
       setOperatorSessionWrites(writeOwner.current, sessionKey);
-      update({ sessionKey, sessionEpoch, sessionDisplay, sessionAccess, boundTenant, tenantDirectoryKnown: Boolean(directory), validated: true, tenants, tenant, status: { kind: 'ready' } });
+      update({ sessionKey, sessionEpoch, sessionDisplay, sessionAccess, boundTenant, tenantDirectoryKnown: Boolean(directory), validated: true, tenants, tenantPage, tenant, status: { kind: 'ready' } });
     } catch (reason) {
       if (!owns()) return;
       if (initialIdentity) directoryAttempt.discard();
@@ -198,7 +224,7 @@ export function useOperatorScope() {
         clearLocal();
       } else if (reason instanceof ApiError && reason.status === 403) {
         identityEpoch.current += 1;
-        update({ ...stateRef.current, sessionDisplay: undefined, sessionAccess: undefined, boundTenant: undefined, tenantDirectoryKnown: false, validated: false, tenants: [], tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
+        update({ ...stateRef.current, sessionDisplay: undefined, sessionAccess: undefined, boundTenant: undefined, tenantDirectoryKnown: false, validated: false, tenants: [], tenantPage: undefined, tenant: '', status: { kind: 'failed', message: t('operator.sessionNotLinked') } });
       } else update({ ...stateRef.current, status: { kind: 'unavailable', message: outageMessage(reason) } });
     } finally { if (scopeRead.current === controller) { scopeRead.current = null; setRevalidating(false); } }
   }
@@ -208,6 +234,56 @@ export function useOperatorScope() {
     const pending = refreshTenants(true, true);
     if (verified) setOperatorSessionWrites(writeOwner.current, undefined, pending);
     return pending;
+  }
+
+  function canBrowse() {
+    return stateRef.current.sessionKey === state.sessionKey && stateRef.current.validated
+      && !signOutRead.current && !scopeRead.current && stateRef.current.tenantPage === state.tenantPage;
+  }
+
+  function select(tenant: TenantView) {
+    if (!canBrowse()) return false;
+    cancelLookup();
+    const current = stateRef.current;
+    rememberOperatorTenant(tenant.external_id);
+    update({ ...current, tenant: tenant.external_id, tenants: pinTenant(current.tenantPage?.rows ?? current.tenants, tenant) });
+    return true;
+  }
+
+  async function browseTenants(position: TenantPosition, onMatch?: (commit: () => boolean) => void) {
+    if (!canBrowse() || !state.tenantPage || state.status.kind !== 'ready') return;
+    cancelLookup();
+    const controller = new AbortController();
+    lookup.current = controller;
+    const owns = () => lookup.current === controller && !controller.signal.aborted && canBrowse();
+    setFinding(true);
+    try {
+      const { source } = state.tenantPage;
+      const page = await readTenantPage(source, position, {
+        epoch: state.sessionEpoch, token: state.sessionKey, signal: controller.signal, failure: t('common.connectionFailed'),
+      });
+      if (!owns()) return;
+      if (position.exact && !page.rows.length) {
+        setLookupError(t('tenants.notFound'));
+      } else if (position.exact && onMatch) {
+        const match = page.rows[0];
+        if (match) onMatch(() => owns() && select(match));
+      } else {
+        const current = stateRef.current;
+        const selected = current.tenants.find(row => row.external_id === current.tenant);
+        update({ ...current, tenants: pinTenant(page.rows, selected), tenantPage: { ...page, source } });
+        if (!page.rows.length) setLookupError(t('tenants.noMore'));
+      }
+    } catch (reason) {
+      if (!owns()) return;
+      if (reason instanceof OperatorSessionChangedError) {
+        clearLocal();
+        void refreshTenants(false);
+      } else if (reason instanceof ApiError && reason.status === 403) void revalidateSession();
+      else setLookupError(outageMessage(reason));
+    } finally {
+      if (lookup.current === controller) setFinding(false);
+    }
   }
 
   useEffect(() => {
@@ -228,6 +304,7 @@ export function useOperatorScope() {
       directoryAttempt.discard();
       unregisterOperatorSessionWrites(writeOwner.current);
       scopeRead.current?.abort();
+      lookup.current?.abort();
       signOutRead.current?.abort();
       sequence.current += 1;
       identityEpoch.current += 1;
@@ -240,6 +317,7 @@ export function useOperatorScope() {
   async function signOut() {
     const sessionKey = stateRef.current.sessionKey;
     if (!sessionKey || signOutRead.current) return;
+    cancelLookup();
     directoryAttempt.discard();
     setOperatorSessionWrites(writeOwner.current);
     scopeRead.current?.abort();
@@ -269,6 +347,8 @@ export function useOperatorScope() {
 
   return {
     ...state,
+    browseTenants, finding, lookupError,
+    cancelTenantLookup: () => { if (lookup.current) cancelLookup(); },
     directoryAttempt,
     readDirectory: (signal: AbortSignal) => readDirectory(state.sessionKey, state.sessionEpoch, signal),
     revalidating,
@@ -284,18 +364,25 @@ export function useOperatorScope() {
     selectKnownTenant: (id: string) => {
       const current = stateRef.current;
       const tenant = id.trim();
-      if (!tenant || current.sessionKey !== state.sessionKey || !canSelectKnownTenant(current)) return;
+      if (!tenant || !canBrowse() || !canSelectKnownTenant(current)) return;
       // Explicit local input never asserts directory membership or survives a new identity.
       update({ ...current, tenant });
     },
     setTenant: (tenant: string) => {
-      if (!stateRef.current.tenants.some(item => item.external_id === tenant)) return;
-      rememberOperatorTenant(tenant);
-      update({ ...stateRef.current, tenant });
+      const match = stateRef.current.tenants.find(item => item.external_id === tenant);
+      return match ? select(match) : false;
     },
     retry: () => { if (!signOutRead.current) void refreshTenants(); },
     signOut,
     signingOut,
     refreshTenants,
+    managementChanged: async (renamed?: { from: string; to: string }) => {
+      if (stateRef.current.sessionKey === state.sessionKey) await refreshTenants(true, false, renamed);
+    },
+    rejectManagementSession: () => {
+      if (stateRef.current.sessionKey !== state.sessionKey || signOutRead.current) return;
+      clearLocal();
+      update({ ...emptyScope(), status: { kind: 'unavailable', message: t('operator.serviceUnavailable') } });
+    },
   };
 }

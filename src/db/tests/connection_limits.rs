@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use sqlx::Row;
 
-use super::super::Database;
+use super::super::{Database, TenantSelection};
 
 #[tokio::test]
 async fn dedicated_projector_honors_main_and_independent_pool_budgets() {
@@ -481,6 +481,40 @@ async fn two_connection_pool_keeps_all_control_pages_bounded_under_concurrent_re
             .map(|i| format!("control-page-tenant-{i:03}"))
             .collect()
     );
+    let far = "control-page-tenant-255";
+    let pinned = TenantSelection::Exact(far);
+    let tail = TenantSelection::After("control-page-tenant-200");
+    let page = database
+        .managed_tenants(tail, 1_000_000, false)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 56);
+    assert_eq!(page[0].external_id, "control-page-tenant-201");
+    let selected = database.active_tenants(pinned, 100).await.unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].external_id, far);
+    database.set_tenant_archived(far, true, None).await.unwrap();
+    assert!(
+        database
+            .active_tenants(pinned, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        database
+            .managed_tenants(pinned, 100, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let archived = database.managed_tenants(pinned, 100, false).await.unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].status, "archived");
+    database
+        .set_tenant_archived(far, false, None)
+        .await
+        .unwrap();
     macro_rules! traverse {
         ($identity:ident, $namespace:expr, $method:ident, $limit:expr $(, $scope:expr)?) => {{
             let mut cursor = (None, None);

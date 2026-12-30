@@ -7,13 +7,16 @@ import { tenantDisplayName } from '../tenantDisplayName';
 import type { TenantManagementView } from '../types';
 import { ResourceListStatusEmpty, ResourceListStatusFilterControl, useResourceListStatusFilter } from './ResourceListStatusFilter';
 import { messageOf } from './scope/operatorShared';
+import { TenantDirectoryControls } from './TenantDirectoryControls';
+import { managementPath, OperatorSessionChangedError, readTenantPage, type TenantPage, type TenantPosition } from './tenantDirectory';
 
 interface Props {
   token: string;
-  onChanged: () => Promise<void>;
+  epoch: string;
+  signingOut: boolean;
+  onSessionChanged: () => void;
+  onChanged: (renamed?: { from: string; to: string }) => Promise<void>;
 }
-
-const managementPath = '/internal/v1/tenant-management';
 
 type TenantDialog = {
   kind: 'rename' | 'archive' | 'restore' | 'delete';
@@ -26,9 +29,11 @@ type TenantDialog = {
  * routing resources inside it. Archiving preserves history; deletion is
  * rejected while the tenant still owns data.
  */
-export function TenantManager({ token, onChanged }: Props) {
+export function TenantManager({ token, epoch, signingOut, onSessionChanged, onChanged }: Props) {
   const { t, locale } = useI18n();
-  const [values, setValues] = useState<TenantManagementView[]>();
+  const [page, setPage] = useState<TenantPage<TenantManagementView>>();
+  const values = page?.rows;
+  const paged = Boolean(page?.next || page?.position.after?.length || page?.position.exact);
   const [name, setName] = useState('');
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState('');
@@ -36,34 +41,36 @@ export function TenantManager({ token, onChanged }: Props) {
   const [error, setError] = useState('');
   const [dialog, setDialog] = useState<TenantDialog>();
   const [renameDraft, setRenameDraft] = useState('');
-  const loadedFor = useRef('');
-  const loadSequence = useRef(0);
+  const request = useRef<AbortController | null>(null);
   const tokenRef = useRef(token);
-  tokenRef.current = token;
+  tokenRef.current = signingOut ? '' : token;
 
-  async function load(force = false) {
-    if (!token || (!force && loadedFor.current === token)) return;
-    const request = ++loadSequence.current;
-    const loadToken = token;
+  async function load(position: TenantPosition = {}) {
+    if (!token || tokenRef.current !== token) return;
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    const owns = () => !controller.signal.aborted && tokenRef.current === token;
     setLoading(true);
     try {
-      const next = await api<TenantManagementView[]>(managementPath, loadToken);
-      if (request !== loadSequence.current || tokenRef.current !== loadToken) return;
-      loadedFor.current = loadToken;
-      setValues(next);
+      const next = await readTenantPage(managementPath, position, {
+        token, epoch, signal: controller.signal, failure: t('tenants.loadFailed'),
+      });
+      if (!owns()) return;
+      setPage(next);
       setError('');
     } catch (reason) {
-      if (request !== loadSequence.current || tokenRef.current !== loadToken) return;
+      if (!owns()) return;
+      if (reason instanceof OperatorSessionChangedError) return onSessionChanged();
       setError(messageOf(reason, t('tenants.loadFailed')));
     } finally {
-      if (request === loadSequence.current && tokenRef.current === loadToken) setLoading(false);
+      if (owns()) setLoading(false);
     }
   }
 
-  async function refresh() {
-    loadedFor.current = '';
-    loadSequence.current += 1;
-    await Promise.all([load(true), onChanged()]);
+  async function refresh(position: TenantPosition = {}, renamed?: { from: string; to: string }) {
+    if (tokenRef.current !== token) return;
+    await Promise.all([load(position), onChanged(renamed)]);
   }
 
   async function create() {
@@ -78,7 +85,7 @@ export function TenantManager({ token, onChanged }: Props) {
       });
       setName('');
       setMessage(t('tenants.created', { tenant: tenantDisplayName(created.external_id, locale) }));
-      await refresh();
+      await refresh(paged ? { exact: created.external_id } : {});
     } catch (reason) {
       setError(messageOf(reason, t('common.requestFailed')));
     } finally {
@@ -106,7 +113,7 @@ export function TenantManager({ token, onChanged }: Props) {
         method: 'PATCH', body: JSON.stringify({ external_id: externalId }),
       });
       setMessage(t('tenants.renamed', { tenant: tenantDisplayName(updated.external_id, locale) }));
-      await refresh();
+      await refresh(paged ? { exact: updated.external_id } : {}, { from: value.external_id, to: updated.external_id });
       setDialog(undefined);
     } catch (reason) {
       setError(messageOf(reason, t('common.requestFailed')));
@@ -121,7 +128,7 @@ export function TenantManager({ token, onChanged }: Props) {
     try {
       const updated = await api<TenantManagementView>(`${managementPath}/${encodeURIComponent(value.external_id)}/${action}`, token, { method: 'POST' });
       setMessage(t(status === 'archived' ? 'tenants.archivedMessage' : 'tenants.restored', { tenant: tenantDisplayName(updated.external_id, locale) }));
-      await refresh();
+      await refresh(page?.position);
       setDialog(undefined);
     } catch (reason) {
       setError(messageOf(reason, t('common.requestFailed')));
@@ -145,16 +152,27 @@ export function TenantManager({ token, onChanged }: Props) {
   }
 
   useEffect(() => {
-    loadedFor.current = '';
     setError('');
     setMessage('');
     setDialog(undefined);
-    setValues(token ? undefined : []);
-    if (!token) { setLoading(false); return; }
-    void load(true);
-  }, [token]);
+    setPage(undefined);
+    return () => { request.current?.abort(); request.current = null; tokenRef.current = ''; };
+  }, [token, epoch]);
+
+  useEffect(() => {
+    tokenRef.current = signingOut ? '' : token;
+    if (signingOut) {
+      request.current?.abort();
+      setLoading(!page);
+    } else if (!request.current || (!page && request.current.signal.aborted)) {
+      // A failed sign-out can resume a missing first page, never a pending
+      // navigation or write. Keep an already validated page and its draft.
+      void load();
+    }
+  }, [token, epoch, signingOut]);
 
   const statusFilter = useResourceListStatusFilter('tenants', '', values ?? [], (value) => value.status === 'active');
+  const visible = page?.position.exact ? page.rows : statusFilter.values;
 
   function submitDialog() {
     if (!dialog || busy) return;
@@ -187,7 +205,10 @@ export function TenantManager({ token, onChanged }: Props) {
         : t('tenants.delete');
 
   return <section className="panel tenant-manager" aria-busy={loading || Boolean(busy)}>
-    <div className="panel-title tenant-manager-title"><div><h2>{t('tenants.title')}</h2><p className="muted">{t('tenants.description')}</p></div>{values && <ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('tenants.archived')} />}</div>
+    <div className="panel-title tenant-manager-title"><div><h2>{t('tenants.title')}</h2><p className="muted">{t('tenants.description')}</p></div>{page && !page.position.exact && <>
+      {paged && <span className="muted">{t('tenants.pageCount')}</span>}
+      <ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('tenants.archived')} />
+    </>}</div>
     <div className="tenant-manager-body">
       <LoadingProgress active={loading && Boolean(values)} label={t('common.loading')} level="page" />
       {!dialog && error && <Notice>{error}</Notice>}
@@ -196,9 +217,10 @@ export function TenantManager({ token, onChanged }: Props) {
         <Field label={{ children: t('tenants.name'), htmlFor: 'tenant-external-id' }}><Input id="tenant-external-id" name="tenant_external_id" autoComplete="off" value={name} maxLength={200} onChange={(event) => setName(event.target.value)} /></Field>
         <button type="submit" disabled={loading || busy === 'create' || !name.trim()}>{t('tenants.create')}</button>
       </form>
-      {!values ? loading ? <LoadingState label={t('common.loading')} level="page" className="tenant-list-state" /> : <div className="empty tenant-list-state"><button type="button" className="secondary" onClick={() => void load(true)}>{t('common.retry')}</button></div> : <div className="account-list tenant-list">
-        {statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('tenants.active')} empty={t('tenants.empty')} />}
-        {statusFilter.values.map((value) => {
+      {page && <TenantDirectoryControls page={page} disabled={loading || Boolean(busy) || signingOut} onRead={position => { setMessage(''); void load(position); }} />}
+      {!values ? loading ? <LoadingState label={t('common.loading')} level="page" className="tenant-list-state" /> : <div className="empty tenant-list-state"><button type="button" className="secondary" onClick={() => void load()}>{t('common.retry')}</button></div> : <div className="account-list tenant-list">
+        {visible.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('tenants.active')} empty={t(page?.position.exact ? 'tenants.notFound' : paged ? 'tenants.noMore' : 'tenants.empty')} />}
+        {visible.map((value) => {
           const isDefault = value.external_id === 'default';
           return <div className="managed-resource" key={value.external_id}>
             <div className="managed-resource-header"><div><b>{tenantDisplayName(value.external_id, locale)}</b><span className={`status ${value.status === 'active' ? 'ok' : 'pending'}`}>{t(`tenants.${value.status}`)}</span></div></div>

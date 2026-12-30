@@ -122,37 +122,73 @@ pub(crate) async fn sync_weekly_budget(
 
 impl Database {
     pub async fn renew_weekly_budgets(&self, now: i64) -> Result<u64, AppError> {
-        let due = sqlx::query(
-            "SELECT k.id FROM subscription_entitlements e
-             JOIN entitlement_cycles c ON c.id=e.current_cycle_id
-             JOIN key_records k ON k.id=e.external_subscription_id AND k.account_id=e.account_id
-             WHERE e.provider='weekly-budget' AND e.status='active' AND c.period_end <= $1
-             AND k.status='active' AND k.archived_at IS NULL
-             AND NOT EXISTS (SELECT 1 FROM credit_accounts a WHERE a.id=k.account_id AND a.reserved_micros>0)",
-        )
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await?;
+        self.renew_weekly_budgets_paged::<256>(now).await
+    }
+
+    pub(in crate::db) async fn renew_weekly_budgets_paged<const PAGE: usize>(
+        &self,
+        now: i64,
+    ) -> Result<u64, AppError> {
+        // Bound due cycles before checking key/account eligibility. A join
+        // over all four tables can rebuild the entire due set on every page.
+        // Keep the fixed bound visible even in PostgreSQL's generic plan.
+        let statement = format!(
+            "WITH page AS MATERIALIZED (
+                 SELECT e.id,e.external_subscription_id,e.account_id
+                 FROM subscription_entitlements e
+                 JOIN entitlement_cycles c ON c.id=e.current_cycle_id
+                 WHERE e.provider='weekly-budget' AND e.status='active' AND c.period_end <= $1
+                 AND e.id > $2 ORDER BY e.id LIMIT {PAGE}
+             )
+             SELECT p.id AS cursor_id, (
+                 SELECT k.id FROM key_records k
+                 WHERE k.id=p.external_subscription_id AND k.account_id=p.account_id
+                 AND k.status='active' AND k.archived_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM credit_accounts a WHERE a.id=p.account_id AND a.reserved_micros>0)
+             ) AS id FROM page p ORDER BY p.id"
+        );
+        let mut after = String::new();
         let mut renewed = 0;
-        for row in due {
-            let key_id = parse_uuid(row.try_get("id")?)?;
-            let mut tx = self.begin_write_transaction().await?;
-            if matches!(self.backend, DatabaseBackend::PostgreSql)
-                && sqlx::query("SELECT id FROM key_records WHERE id=$1 FOR UPDATE SKIP LOCKED")
-                    .bind(key_id.to_string())
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .is_none()
-            {
-                continue;
-            }
-            match sync_weekly_budget(&mut tx, key_id, now).await {
-                Ok(changed) => {
-                    tx.commit().await?;
-                    renewed += u64::from(changed);
+        loop {
+            // Release the read connection before taking any per-key write lock.
+            // Renewal removes rows from the due set, so OFFSET would skip keys.
+            let due = sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+                // A generic plan can probe every cycle by PK when few are due.
+                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+                .bind(now)
+                .bind(&after)
+                .fetch_all(&self.pool)
+                .await?;
+            let Some(last) = due.last() else { break };
+            // A skipped or conflicting key stays eligible for the next tick.
+            after = last.try_get("cursor_id")?;
+            let full = due.len() == PAGE;
+            for row in due {
+                let Some(id) = row.try_get::<Option<String>, _>("id")? else {
+                    continue;
+                };
+                let key_id = parse_uuid(id)?;
+                let mut tx = self.begin_write_transaction().await?;
+                if matches!(self.backend, DatabaseBackend::PostgreSql)
+                    && sqlx::query("SELECT id FROM key_records WHERE id=$1 FOR UPDATE SKIP LOCKED")
+                        .bind(key_id.to_string())
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .is_none()
+                {
+                    continue;
                 }
-                Err(AppError::Conflict(_)) => tx.rollback().await?,
-                Err(error) => return Err(error),
+                match sync_weekly_budget(&mut tx, key_id, now).await {
+                    Ok(changed) => {
+                        tx.commit().await?;
+                        renewed += u64::from(changed);
+                    }
+                    Err(AppError::Conflict(_)) => tx.rollback().await?,
+                    Err(error) => return Err(error),
+                }
+            }
+            if !full {
+                break;
             }
         }
         Ok(renewed)

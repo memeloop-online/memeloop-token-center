@@ -2368,10 +2368,12 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
     editGeneration.current += 1;
     setEditing(undefined); setEditError(''); setMessage(''); setEditNotice('');
   };
+  const missingEditTenant = Boolean(editTenant && editTenant !== editing?.tenant_external_id
+    && !tenants.some(row => row.external_id === editTenant));
   const saveServiceEdit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const target = editing;
-    if (!target || editLocks.current.has(target.service_id) || visibleSecret) return;
+    if (!target || editLocks.current.has(target.service_id) || visibleSecret || missingEditTenant) return;
     setError(''); setEditError(''); setMessage(''); setEditNotice('');
     setEditAttempted(true);
     const plan = serviceCredentialUpdatePlan(target, { name: editName, scopes: editScopes, tenant: editTenant });
@@ -2460,13 +2462,14 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
       </Field>
       <Field label={zh ? '租户范围' : 'Tenant scope'}>
         <Select value={editTenant} onChange={(_, data) => setEditTenant(data.value)}>
+          {missingEditTenant && <option disabled value={editTenant}>{editTenant} · {t('tenants.find')}</option>}
           <option value="">{t('services.globalScope')}</option>
           {editTenantOptions.map((option) => <option key={option} value={option}>{tenantDisplayName(option, locale)}</option>)}
         </Select>
       </Field>
       <ServiceCredentialScopeSelector scopes={editScopes} onChange={setEditScopes} showError={editAttempted && editScopes.length === 0} />
       {editNotice && <p className="muted" role="status">{editNotice}</p>}
-      <div className="journey-actions"><DetailTooltip content={writeDenied || t('services.save')}><span tabIndex={writeDenied ? 0 : undefined}><Button appearance="primary" type="submit" aria-label={t('services.save')} disabled={Boolean(editActions[editing.service_id]) || Boolean(visibleSecret) || Boolean(writeDenied)}>{editActions[editing.service_id] ? t('common.loading') : t('services.save')}</Button></span></DetailTooltip></div>
+      <div className="journey-actions"><DetailTooltip content={writeDenied || t('services.save')}><span tabIndex={writeDenied ? 0 : undefined}><Button appearance="primary" type="submit" aria-label={t('services.save')} disabled={missingEditTenant || Boolean(editActions[editing.service_id]) || Boolean(visibleSecret) || Boolean(writeDenied)}>{editActions[editing.service_id] ? t('common.loading') : t('services.save')}</Button></span></DetailTooltip></div>
     </form></CreateJourney> : <section className="panel create-resource">
       <Button type="button" appearance="secondary" aria-expanded={createOpen} onClick={() => setCreateOpen(open => !open)}>{zh ? '创建服务凭据表单' : 'Create service credential form'}</Button>
       {createOpen && <form className="create-resource-body form-panel service-credential-create" noValidate onSubmit={(event) => void createServiceCredential(event)}>

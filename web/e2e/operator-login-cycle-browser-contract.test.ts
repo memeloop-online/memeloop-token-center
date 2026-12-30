@@ -117,6 +117,41 @@ test('cookie session discovery commits all 101 tenants only after the last page 
     assert.equal(revoked.count, 0);
     assert.equal(await downgraded.locator('output[data-plugin=false][data-access=false]').count(), 1);
     await downgraded.close();
+    for (const outcome of ['success', 'cancel', 'changed'] as const) {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem('mtc.operator.tenant.v1', 'cold+tenant&42'));
+      await page.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/operator-login-cycle.html?access=managed&large${outcome === 'changed' ? '&changed' : ''}`);
+      await page.waitForFunction(() => window.loginCycleFixture.directories.length === 3);
+      const expected = [
+        '/internal/v1/tenant-management?active_only=true&limit=100',
+        '/internal/v1/tenant-management?active_only=true&limit=100&after_external_id=active-99',
+        '/internal/v1/tenant-management?active_only=true&external_id=cold%2Btenant%2642',
+      ];
+      assert.deepEqual(await page.evaluate(() => window.loginCycleFixture.directories), expected);
+      assert.equal(await page.evaluate(() => window.loginCycleFixture.state.count), 0);
+      if (outcome === 'cancel') {
+        await page.evaluate(() => window.loginCycleFixture.invoke('logout'));
+        await page.waitForFunction(() => window.loginCycleFixture.state.status === 'disconnected');
+      }
+      await page.evaluate(() => window.loginCycleFixture.release(200));
+      if (outcome === 'changed') {
+        await page.waitForFunction(() => window.loginCycleFixture.directories.length === 6);
+        await page.evaluate(() => window.loginCycleFixture.release(200));
+        await page.waitForFunction(() => window.loginCycleFixture.state.status === 'unavailable');
+        assert.deepEqual(await page.evaluate(() => window.loginCycleFixture.directories), [...expected, ...expected]);
+      }
+      if (outcome === 'success') {
+        await page.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+        const state = await page.evaluate(() => window.loginCycleFixture.state);
+        assert.equal(state.tenant, 'cold+tenant&42');
+        assert.equal(state.count, 201);
+      } else {
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        assert.equal(await page.evaluate(() => window.loginCycleFixture.publishedCounts.some(count => count !== 0)), false);
+        assert.equal(await page.evaluate(() => window.loginCycleFixture.state.validated), false);
+      }
+      await page.close();
+    }
     for (const outcome of ['success', 'failure', 'cancel', 'changed', 'replacement'] as const) {
       const page = await browser.newPage();
       await page.addInitScript(() => {

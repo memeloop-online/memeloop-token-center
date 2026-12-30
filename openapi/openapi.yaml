@@ -969,6 +969,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ControlListLimit100'
         - $ref: '#/components/parameters/AfterExternalId'
+        - $ref: '#/components/parameters/ExactTenantId'
       responses:
         '200':
           description: A scoped credential sees only its own tenant.
@@ -982,6 +983,7 @@ paths:
                   required: [external_id]
                   properties:
                     external_id: { type: string }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
@@ -992,6 +994,14 @@ paths:
       summary: List tenant lifecycle metadata for a global operator
       security: [{ serviceBearer: [] }]
       x-required-scope: tenants:read
+      parameters:
+        - $ref: '#/components/parameters/ControlListLimit100'
+        - $ref: '#/components/parameters/AfterExternalId'
+        - $ref: '#/components/parameters/ExactTenantId'
+        - name: active_only
+          in: query
+          description: Exclude archived tenants before applying the page limit.
+          schema: { type: boolean, default: false }
       responses:
         '200':
           description: Active and archived tenant metadata. No tenant-owned data is returned.
@@ -1001,6 +1011,7 @@ paths:
                 type: array
                 maxItems: 100
                 items: { $ref: '#/components/schemas/TenantManagement' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
     post:
@@ -8212,6 +8223,12 @@ components:
       in: query
       required: false
       description: Exclusive ascending tenant cursor from the final row of the prior page.
+      schema: { type: string, minLength: 1, maxLength: 200 }
+    ExactTenantId:
+      name: external_id
+      in: query
+      required: false
+      description: Match a visible tenant by exact ID. Cannot be combined with after_external_id.
       schema: { type: string, minLength: 1, maxLength: 200 }
     BeforeId:
       name: before_id

@@ -1918,6 +1918,26 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) fn settled_awaiting_source_for_test(&self, receipt_id: Uuid) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(&receipt_id)
+            .is_some_and(|entry| {
+                entry.applied
+                    && entry.snapshot.financial_ack.is_some()
+                    && entry.writes.operational.initialized()
+                    && !entry.operational_running
+                    && entry.durable
+                    && entry.published_revision == Some(entry.snapshot_revision)
+                    && !entry.publication_running
+                    && !entry.running
+                    && entry.conversation_pending
+                    && !entry.conversation_enqueued
+            })
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_retirement_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.retirement_gate.clone().acquire_owned().await.unwrap()
     }

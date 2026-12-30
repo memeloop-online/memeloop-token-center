@@ -49,6 +49,20 @@ window.fetch = async (input, init) => {
     : new Response(null, { status: 401 });
   if (url.pathname === '/operator/auth/logout' && init?.method === 'POST') { session = false; return new Response(null, { status: 204 }); }
   if (url.pathname === '/internal/v1/tenant-management' && init?.method === 'POST') { fixture.writeCalls += 1; return Response.json({}); }
+  if (url.pathname === '/internal/v1/tenant-management' && new URLSearchParams(location.search).has('large')) {
+    fixture.directories.push(url.pathname + url.search);
+    const exact = url.searchParams.get('external_id');
+    const headers = { 'x-mtc-operator-session-epoch': sessionEpoch };
+    if (exact) {
+      // Deliberately finish the exact read even when the owner aborts.
+      return new Promise<Response>(resolve => { fixture.release = () => resolve(Response.json(
+        [{ external_id: exact, status: 'active' }],
+        { headers: fixture.mismatchedPages ? { 'x-mtc-operator-session-epoch': '00000000-0000-4000-8000-000000000002' } : headers },
+      )); });
+    }
+    const start = url.searchParams.has('after_external_id') ? 100 : 0;
+    return Response.json(Array.from({ length: 100 }, (_, i) => ({ external_id: `active-${start + i}`, status: 'active' })), { headers });
+  }
   fixture.directories.push(url.pathname);
   if (url.pathname === '/internal/v1/tenant-management') return Response.json([
     { external_id: 'archived', status: 'archived' }, { external_id: 'managed', status: 'active' },
