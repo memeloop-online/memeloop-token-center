@@ -147,6 +147,9 @@ async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
             .unwrap();
         };
         enqueue(1, prefix).await;
+        if turn == 0 {
+            postgres_empty_claim_checkout(fixture).await;
+        }
         assert!(poll().await.unwrap().is_empty());
         assert!(poll().await.unwrap().is_empty());
         for visit in 1..=probe_turn + 1 {
@@ -183,6 +186,84 @@ async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
         .unwrap();
         assert!(poll().await.unwrap().is_empty());
     }
+}
+
+async fn postgres_empty_claim_checkout(fixture: &Fixture) {
+    use futures_util::FutureExt;
+
+    // A statement trigger observes empty UPDATEs too. Prewarm two sockets so
+    // coincidental reuse by a one-connection pool cannot satisfy the check.
+    let setup = &fixture.state.db.pool;
+    let url = &fixture.state.config.database_url;
+    sqlx::raw_sql(
+        "CREATE TABLE claim_turns(pid integer, xid bigint);
+         CREATE FUNCTION observe_claim_turn() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN INSERT INTO claim_turns VALUES (pg_backend_pid(), txid_current()); RETURN NULL; END $$;
+         CREATE TRIGGER observe_claim_turn AFTER UPDATE OF attempts ON conversation_projection_outbox
+         FOR EACH STATEMENT EXECUTE FUNCTION observe_claim_turn()",
+    )
+    .execute(setup)
+    .await
+    .unwrap();
+    let db = Database::connect_for_conversation_projector(url, 2, 1)
+        .await
+        .unwrap();
+    let mut first = db.pool.acquire().await.unwrap();
+    let mut spare = db.pool.acquire().await.unwrap();
+    first.return_to_pool().await;
+    spare.return_to_pool().await;
+    assert_eq!(db.pool.num_idle(), 2);
+    let mut turn = 0;
+    let empty = db
+        .claim_conversation_archive_segment(Uuid::now_v7(), 1, &mut turn, Some(|| true))
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(turn, 2);
+    let observed: (i64, i64) =
+        sqlx::query_as("SELECT COUNT(DISTINCT pid), COUNT(DISTINCT xid) FROM claim_turns")
+            .fetch_one(setup)
+            .await
+            .unwrap();
+    assert_eq!(observed, (1, 2), "one checkout, two committed transactions");
+    sqlx::raw_sql(
+        "DROP TRIGGER observe_claim_turn ON conversation_projection_outbox;
+         DROP FUNCTION observe_claim_turn(); DROP TABLE claim_turns",
+    )
+    .execute(setup)
+    .await
+    .unwrap();
+    db.close().await;
+
+    // Queue a real waiter after the first COMMIT but before the decision.
+    // It must receive the sole slot without a second claim or checkout.
+    let db = Database::connect_for_conversation_projector(url, 1, 1)
+        .await
+        .unwrap();
+    let mut waiter = Box::pin(db.pool.acquire());
+    let mut turn = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let empty = db
+            .claim_conversation_archive_segment(
+                Uuid::now_v7(),
+                1,
+                &mut turn,
+                Some(|| {
+                    assert_eq!(db.pool.active_transactions(), 0);
+                    assert!(waiter.as_mut().now_or_never().is_none());
+                    assert_eq!(db.pool.diagnostics().snapshot().0, 1);
+                    true
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(turn, 1);
+        waiter.await.unwrap().return_to_pool().await;
+    })
+    .await
+    .expect("archive continuation blocked an older waiter");
+    db.close().await;
 }
 
 async fn postgres_claim_pages(fixture: &Fixture) {

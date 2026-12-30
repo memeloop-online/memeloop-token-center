@@ -1259,7 +1259,8 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
         // Explicit callers may need to prepare a body before statistics commit.
-        self.claim_conversation_archive_batch(lease_owner, limit, 0, false)
+        let tx = self.begin_write_transaction().await?;
+        self.claim_conversation_archive_batch(tx, lease_owner, limit, 0, false)
             .await
             .map(|(tasks, _)| tasks)
     }
@@ -1282,12 +1283,60 @@ impl Database {
         limit: i64,
         turn: usize,
     ) -> Result<(Vec<ConversationArchiveTask>, bool), AppError> {
-        self.claim_conversation_archive_batch(lease_owner, limit, turn, true)
+        let tx = self.begin_write_transaction().await?;
+        self.claim_conversation_archive_batch(tx, lease_owner, limit, turn, true)
             .await
+    }
+
+    pub(crate) async fn claim_conversation_archive_segment(
+        &self,
+        owner: Uuid,
+        limit: i64,
+        turn: &mut usize,
+        extend: Option<impl FnOnce() -> bool>,
+    ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+        let Some(can_extend) = extend.filter(|_| {
+            matches!(self.backend, DatabaseBackend::PostgreSql)
+                && self.gateway_archive_retry_deadline().is_none()
+        }) else {
+            let tasks = self
+                .claim_conversation_archive_tasks_from_turn(owner, limit, *turn)
+                .await?;
+            *turn = turn.wrapping_add(limit as usize);
+            return Ok(tasks);
+        };
+        // Use the ordinary writer queue exactly once, not the billing queue.
+        let connection = Box::pin(self.acquire_request_connection("write_transaction")).await?;
+        let mut slot = None;
+        let first = self
+            .begin_write_on_socket(connection.into_pool(), Some(&mut slot))
+            .await?;
+        let (tasks, advanced) = self
+            .claim_conversation_archive_batch(first, owner, limit, *turn, true)
+            .await?;
+        *turn = turn.wrapping_add(limit as usize);
+        // Commit has released all row locks. Yield the checkout to queued
+        // work rather than competing for another slot or awaiting its return.
+        if !tasks.is_empty()
+            || !advanced
+            || !can_extend()
+            || self.pool.is_closed()
+            || self.pool.diagnostics().snapshot().0 != 0
+        {
+            return Ok(tasks);
+        }
+        let Some(socket) = slot else { return Ok(tasks) };
+        let second = self.begin_write_on_socket(socket, None).await?;
+        let (tasks, _) = self
+            .claim_conversation_archive_batch(second, owner, limit, *turn, true)
+            .await?;
+        *turn = turn.wrapping_add(limit as usize);
+        Ok(tasks)
     }
 
     async fn claim_conversation_archive_batch(
         &self,
+        mut transaction: Transaction<'_, Any>,
         lease_owner: Uuid,
         limit: i64,
         turn: usize,
@@ -1305,7 +1354,6 @@ impl Database {
         };
         let now = unix_millis();
         let expires_at = now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS);
-        let mut transaction = self.begin_write_transaction().await?;
         let lock = match self.backend {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",

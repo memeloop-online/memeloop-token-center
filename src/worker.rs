@@ -1671,11 +1671,18 @@ impl ArchiveClaimSchedule {
     // suppress acceleration on the next tick. Never cancel a transaction.
     const WARM_BUDGET: Duration = Duration::from_millis(20);
 
-    fn can_extend(&self, idle_tick: Option<&watch::Receiver<bool>>, elapsed: Duration) -> bool {
-        self.warm
-            && elapsed < Self::WARM_BUDGET
-            && idle_tick
-                .is_some_and(|stop| matches!(stop.has_changed(), Ok(false)) && !*stop.borrow())
+    fn extension<'a>(
+        &self,
+        idle_tick: Option<&'a watch::Receiver<bool>>,
+        start: tokio::time::Instant,
+    ) -> Option<impl FnOnce() -> bool + 'a> {
+        let stop = idle_tick.filter(|_| self.warm)?;
+        // Evaluate at the commit boundary, not when the tick is received.
+        Some(move || {
+            start.elapsed() < Self::WARM_BUDGET
+                && matches!(stop.has_changed(), Ok(false))
+                && !*stop.borrow()
+        })
     }
 
     // At most two ordinary turns per idle tick. Keep their original lane
@@ -1688,20 +1695,15 @@ impl ArchiveClaimSchedule {
         idle_tick: Option<&watch::Receiver<bool>>,
     ) -> Result<Vec<crate::db::ConversationArchiveTask>, AppError> {
         let start = tokio::time::Instant::now();
-        let (mut tasks, advanced) = db
-            .claim_conversation_archive_page(owner, limit, self.turn)
-            .await
-            .inspect_err(|_| self.warm = false)?;
-        self.turn = self.turn.wrapping_add(limit as usize);
-        if tasks.is_empty() && advanced && self.can_extend(idle_tick, start.elapsed()) {
-            self.warm = false;
-            tasks = db
-                .claim_conversation_archive_tasks_from_turn(owner, limit, self.turn)
-                .await?;
-            self.turn = self.turn.wrapping_add(limit as usize);
-        }
-        self.warm = start.elapsed() < Self::WARM_BUDGET;
-        Ok(tasks)
+        let mut turn = self.turn;
+        let extend = self.extension(idle_tick, start);
+        let result = db
+            .claim_conversation_archive_segment(owner, limit, &mut turn, extend)
+            .await;
+        // A failed continuation must not rewind the committed first turn.
+        self.turn = turn;
+        self.warm = result.is_ok() && start.elapsed() < Self::WARM_BUDGET;
+        result
     }
 }
 
@@ -2375,20 +2377,26 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn only_a_warm_idle_archive_tick_can_extend_before_shutdown() {
+    #[tokio::test(start_paused = true)]
+    async fn only_a_warm_idle_archive_tick_can_extend_before_shutdown() {
         let (stop, shutdown) = watch::channel(false);
         let mut claims = ArchiveClaimSchedule::default();
-        assert!(!claims.can_extend(Some(&shutdown), Duration::ZERO));
+        let start = tokio::time::Instant::now();
+        assert!(claims.extension(Some(&shutdown), start).is_none());
         claims.warm = true;
-        assert!(claims.can_extend(Some(&shutdown), Duration::ZERO));
-        assert!(!claims.can_extend(None, Duration::ZERO));
-        assert!(!claims.can_extend(Some(&shutdown), ArchiveClaimSchedule::WARM_BUDGET));
+        assert!(claims.extension(None, start).is_none());
+        assert!(claims.extension(Some(&shutdown), start).unwrap()());
+        let after_commit = claims.extension(Some(&shutdown), start).unwrap();
         stop.send(true).unwrap();
-        assert!(!claims.can_extend(Some(&shutdown), Duration::ZERO));
+        assert!(!after_commit());
         let (stop, shutdown) = watch::channel(false);
+        let after_commit = claims.extension(Some(&shutdown), start).unwrap();
         drop(stop);
-        assert!(!claims.can_extend(Some(&shutdown), Duration::ZERO));
+        assert!(!after_commit());
+        let (_stop, shutdown) = watch::channel(false);
+        let after_commit = claims.extension(Some(&shutdown), start).unwrap();
+        tokio::time::advance(ArchiveClaimSchedule::WARM_BUDGET).await;
+        assert!(!after_commit());
     }
 
     #[tokio::test(start_paused = true)]
