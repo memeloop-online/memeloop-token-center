@@ -1907,6 +1907,21 @@ mod tests {
         assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
         assert_eq!(available(id).await, "7");
 
+        // The first renewal removes its row from the due set. The next page
+        // must still reach the second key in this tick, not skip it via OFFSET.
+        let second = database
+            .create_key(request("second-weekly", Decimal::ZERO), pepper)
+            .await
+            .unwrap();
+        let next = later + 8 * 86_400_000;
+        assert_eq!(
+            database.renew_weekly_budgets_paged(next, 1).await.unwrap(),
+            2
+        );
+        assert_eq!(database.renew_weekly_budgets(next).await.unwrap(), 0);
+        assert_eq!(available(id).await, "7");
+        assert_eq!(available(second.key_id).await, "100");
+
         let funded = database
             .create_key(request("funded", Decimal::TWO), pepper)
             .await

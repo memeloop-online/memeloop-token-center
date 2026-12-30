@@ -158,15 +158,33 @@ async fn verify(config: Config) {
         .execute(&db.pool)
         .await
         .unwrap();
-    for (digest, expected) in [("test-digest", true), ("other-digest", false)] {
+    for (enabled, digest, expected) in [
+        (0_i64, "test-digest", false),
+        (1, "test-digest", true),
+        (1, "other-digest", false),
+    ] {
+        sqlx::query("UPDATE model_routes SET enabled=$1 WHERE id=$2")
+            .bind(enabled)
+            .bind(route.id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
         let bindings = [("kimi-oauth".into(), "test-provider".into(), digest.into())];
         let targets = db
             .quota_observation_targets(&[], &[], &bindings, 100, 4)
             .await
             .unwrap();
         assert_eq!(
-            targets.iter().any(|target| target.account_id == account.id),
-            expected
+            targets
+                .iter()
+                .filter(|target| target.account_id == account.id)
+                .count(),
+            usize::from(expected)
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.account_id == recovering.id && target.recovering_quota)
         );
     }
     let group = Uuid::now_v7();
