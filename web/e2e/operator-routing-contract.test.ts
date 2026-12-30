@@ -61,7 +61,10 @@ test('workspace access follows required reads, tenant binding and global authori
 });
 
 test('session discovery permits only tenant and plugin directories before a page mounts', () => {
-  assert.match(scope, /loadAllControlPages<TenantView>\('\/internal\/v1\/tenants', controller\.signal/);
+  assert.doesNotMatch(scope, /loadAllControlPages/);
+  assert.match(scope, /readTenantPage\(source, \{\}, options\)/);
+  assert.match(scope, /readTenantPage\(source, \{ exact \}, options\)/);
+  assert.match(scope, /tenant-management\?active_only=true/);
   assert.deepEqual([...scope.matchAll(/\/internal\/v1\/[\w/-]+/g)].map(match => match[0]).sort(),
     ['/internal/v1/plugins', '/internal/v1/tenant-management', '/internal/v1/tenants']);
   assert.match(scope, /directoryAttempt\.authorize\(sessionKey\)/);

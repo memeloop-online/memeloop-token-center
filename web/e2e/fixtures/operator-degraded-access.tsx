@@ -100,7 +100,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === '/internal/v1/tenant-management') {
     if (!browserIdentity) return json({ error: { message: 'Credential rejected' } }, 401);
     if (window.degradedFixture.mode === 'management-denied') return json({ error: { message: 'Tenant management scope missing' } }, 403);
-    if (method === 'GET') return json(tenantRecords);
+    if (method === 'GET') return Response.json(tenantRecords, { headers: { 'x-mtc-operator-session-epoch': sessionEpoch() } });
     if (method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { external_id?: string };
       const created = { external_id: body.external_id?.trim() || 'unnamed', status: 'active' as const };

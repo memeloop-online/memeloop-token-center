@@ -78,6 +78,7 @@ export function GuardedManagementPage({ children }: { children: ReactNode }) {
   const trackDraft = (event: SyntheticEvent) => {
     if (!(event.target instanceof Element)) return;
     const form = event.target.closest('form');
+    if (form?.getAttribute('role') === 'search') return;
     const fields = form ? Array.from(form.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('input, select, textarea'))
       : event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement ? [event.target] : [];
     for (const field of fields) {

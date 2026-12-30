@@ -386,6 +386,15 @@
 }
 
 .tenant-create-row > .fui-Field { flex: 1 1 260px; min-width: 0; }
+.tenant-directory-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tenant-directory-controls .fui-Input { min-width: 0; max-width: 100%; }
+.tenant-manager-body > .tenant-directory-controls { margin-top: 12px; }
 .tenant-list { margin-top: 16px; }
 
 .provider-layout {
