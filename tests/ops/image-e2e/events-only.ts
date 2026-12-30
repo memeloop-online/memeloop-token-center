@@ -186,6 +186,7 @@ async function pilot(streams: Stream[], times: Row[]) {
       'matches',f.cost_micros=4 AND f.input_tokens=2 AND f.output_tokens=1,
       'pending',o.finished_event_pending,'envelope',o.finished_event_envelope_json IS NOT NULL,
       'tail',p.finished_event_envelope_json IS NOT NULL,'archive',p.archive_event_envelope_json IS NOT NULL,
+      'archive_digest',md5(p.archive_event_envelope_json),
       'body',c.projected_at,'outcome',c.statistics_outcome,
       'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at,e.event_kind='projected' AND e.xmin=t.xmin,
         (e.tenant_id,e.key_id)=(r.tenant_id,r.key_id) AND CASE WHEN e.event_kind='projected' THEN
@@ -275,8 +276,9 @@ async function pilot(streams: Stream[], times: Row[]) {
     assert.deepEqual(after[0], before[0]);
     const r = after[1]!;
     assert(r.projected && r.body === null && r.free && r.charged);
+    assert(b.archive && b.archive_digest);
     assert.deepEqual(r, { ...b, attempts: b.attempts + 1, projected: r.projected, pending: 0,
-      envelope: false, tail: false, archive: false, pending_payload: r.pending_payload, events: r.events });
+      envelope: false, tail: false, archive: false, archive_digest:null, pending_payload: r.pending_payload, events: r.events });
     const events: [string, string, number, boolean, boolean][] = r.events;
     const kinds = events.map(e => e[0]);
     assert.deepEqual(kinds.filter(k => !['archive_bound', 'archive_gap'].includes(k)), ['started', 'finished', 'projected']);
@@ -305,11 +307,16 @@ async function pilot(streams: Stream[], times: Row[]) {
     const lost = snapshot(copy);
     assert.deepEqual(lost[0], before[0]);
     const pending = lost[1]!;
-    assert.deepEqual(pending,{ ...b, pending:0, envelope:false, tail:false, archive:false,
-      pending_payload:pending.pending_payload,events:pending.events });
-    const delta = pending.events.filter((e:Row) => !b.events.some((prior:Row)=>prior[1]===e[1]));
-    assert.equal(delta.filter((e:Row)=>e[0]==='finished').length,1);
-    assert(delta.every((e:Row)=>e[4] && ['finished','archive_bound','archive_gap'].includes(e[0])));
+    // The frozen archive is ordered AFTER finished. Losing this reply must
+    // leave that exact obligation untouched, unlike a successful CLI exit.
+    const order=pending.events.map((e:Row)=>e[0]);
+    evidence({phase:'lost_boundary',started:order.filter((k:string)=>k==='started').length,
+      finished:order.filter((k:string)=>k==='finished').length,archive_pending:pending.archive,
+      same_archive:pending.archive_digest===b.archive_digest,projected:pending.projected!==null});
+    assert.deepEqual(pending,{ ...b, pending:0, envelope:false, tail:false,
+      pending_payload:r.pending_payload,events:pending.events });
+    assert.deepEqual(order,['started','finished']);
+    assert(pending.events.every((e:Row)=>e[4] && e[2]>=b.at));
     assert.equal(new Set(pending.events.map((e:Row)=>e[1])).size,pending.events.length);
     for (const e of b.events) assert(pending.events.some((p:Row)=>p[1]===e[1] && p[0]===e[0] && p[2]===e[2]));
     assert.deepEqual(schema177(copy),migrations);

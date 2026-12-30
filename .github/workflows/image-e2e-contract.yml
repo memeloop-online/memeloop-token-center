@@ -171,6 +171,9 @@ jobs:
         run: |
           set -euo pipefail
           node tests/ops/image-e2e/burst.ts | tee "$RUNNER_TEMP/events-one.jsonl"
+          jq -es 'map(select(.phase=="lost_boundary")) == [
+            {phase:"lost_boundary",started:1,finished:1,archive_pending:true,same_archive:true,projected:false}]' \
+            "$RUNNER_TEMP/events-one.jsonl"
           jq -es 'map(select(.phase=="wire_apply" or .phase=="wire_lost" or .phase=="lost_reply_readback")) == [
             {phase:"wire_apply", cursor_rollbacks:1, finished_commits:1, lost_commit_replies:0, post_loss_commands:0},
             {phase:"wire_lost", cursor_rollbacks:0, finished_commits:1, lost_commit_replies:1, post_loss_commands:0},
