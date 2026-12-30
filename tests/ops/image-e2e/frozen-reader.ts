@@ -67,9 +67,11 @@ async function dependencies() {
   }
 }
 
-let frozen = false, interruptCoverage = false, rejectedCoverage = 0, invalid = 0;
+let frozen = false, interruptExcept = '', rejectedCoverage = 0, invalid = 0;
+const withheld = new Set<string>();
 let inFlight = 0;
 const attempts = { any: 0, put: 0, copy: 0, probe: 0, post: 0, delete: 0 };
+const rawActions: { key: string; method: string; conditional: boolean; status: number }[] = [];
 const successful: { bucket: string; key: string; method: string; frozen: boolean }[] = [];
 const relay = createObjectProxy();
 const fence = createServer((req, res) => {
@@ -92,8 +94,9 @@ const fence = createServer((req, res) => {
     if (key.includes('readiness/')) attempts.probe++;
     return deny(403);
   }
-  if (interruptCoverage && bucket === primary && method === 'PUT' && key.endsWith('-coverage.json')) {
+  if (interruptExcept && key !== interruptExcept && bucket === primary && method === 'PUT' && key.endsWith('-coverage.json')) {
     rejectedCoverage++;
+    withheld.add(key);
     return deny(403);
   }
   const event = { bucket, key, method, frozen };
@@ -101,6 +104,9 @@ const fence = createServer((req, res) => {
   res.once('close', () => { inFlight--; });
   res.once('finish', () => {
     if (res.statusCode >= 200 && res.statusCode < 300) successful.push(event);
+    if (key.includes('/raw/v1/') || key.includes('/retired-') || key.endsWith('-coverage.json')) {
+      rawActions.push({ key, method, conditional: Boolean(req.headers['if-match']), status: res.statusCode });
+    }
   });
   relay.emit('request', req, res);
 });
@@ -172,7 +178,7 @@ async function submit(large = false) {
   if (large) assert(body.length > 256 * 1024);
   verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
   log({ stream: true, upstreamDispatches: 1 });
-  return { fixture, id, body };
+  return { fixture, id, body, retired: new Set<string>() };
 }
 type Sample = Awaited<ReturnType<typeof submit>>;
 function state({ fixture, id }: Sample) {
@@ -187,7 +193,8 @@ function state({ fixture, id }: Sample) {
     JOIN conversation_observations v ON v.request_id=r.id AND v.key_id=r.key_id
     JOIN conversation_clusters c ON c.id=v.cluster_id AND c.tenant_id=r.tenant_id
     WHERE r.id='${id}' AND r.key_id='${fixture.issued.key_id}'
-      AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'; ROLLBACK;`;
+      AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'
+      AND o.terminal_lease_owner IS NULL AND o.terminal_lease_expires_at IS NULL; ROLLBACK;`;
   const raw = run('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
     '-U', 'token_center', '-d', 'token_center_test', '-c', query]).toString().trim();
   return raw ? preciseJson(raw) : undefined;
@@ -203,7 +210,7 @@ async function waitAck(sample: Sample, pending = false) {
     if (gate !== previous) { log({ gate, billedOnce: row?.usage === 1 }); previous = gate; }
     if (!row?.pending || row.usage !== 1) return false;
     return pending ? rejectedCoverage > 0 && row.owner === 'semantic-coverage-v2' && !row.ack
-      : row.ack && row.owner === null;
+      : row.ack && (row.owner === 'semantic-raw-retire-v1' || row.owner === null);
   }, 180);
   const row = state(sample)!;
   assert.equal(row.pending.tenant_id, row.tenant);
@@ -215,10 +222,10 @@ async function waitAck(sample: Sample, pending = false) {
     assert.equal(row.owner, 'semantic-coverage-v2');
     assert.equal(row.ack, null);
   } else {
+    assert(row.owner === 'semantic-raw-retire-v1' || row.owner === null);
     assert.deepEqual(row.ack.publication, row.pending);
     assert.equal(row.ack.leaf_node_hash, row.leaf);
     assert.equal(row.ack.projected_at, row.projected);
-    fixtureIdentity(sample.id, sample.fixture.issued.key_id);
   }
   return row;
 }
@@ -278,12 +285,106 @@ async function verify(sample: Sample, kind: 'old' | 'interrupted' | 'new') {
   assert.equal(detail.semantic_archive.manifest_revision, String(row.pending.revision));
   assert.equal(detail.semantic_archive.semantic_head.node_hash, row.leaf);
   const result = await diagnosePublished(fixture, id, body);
-  log({ kind, ...result, verifiedCoverage: true, ledgerCount: row.usage });
+  log({ kind, ...result, verifiedCoverage: true, ledgerCount: row.usage, rawRetirementPending: row.owner !== null });
   assert.equal(result.http, 200);
   for (const flag of [result.identity, result.archive, result.completed, result.tokens, result.revision,
     result.request, result.response, result.session, result.exact]) assert(flag);
+  for (const side of ['request', 'response']) {
+    try {
+      const raw = await fixture.http.request(`/self/v1/requests/${id}/archive/${side}`, 'GET', undefined, fixture.key);
+      assert(!sample.retired.has(side));
+      assert.equal(raw.status, 200);
+      assert.deepEqual(raw.raw, side === 'request' ? Buffer.from(fixture.requestWire) : body);
+    } catch (error) {
+      if (!(error instanceof HttpFailure && error.status === 409 && error.code === 'archive_content_unavailable'
+        && error.reason === 'raw_retired_semantic_archive')) throw error;
+      sample.retired.add(side); // Require the matching permanent fence at rest below.
+    }
+  }
   verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
-  return row;
+  // Coverage is immutable. A retirement lease may clear between exact reads.
+  // Audit retained references or exact retirement markers separately at rest.
+  const { owner, ...binding } = row;
+  return binding;
+}
+
+// Record only gate booleans and operation/status counts, never locators or payloads.
+function retirement(sample: Sample, kind: string, expected: Record<string, any>) {
+  const id = sample.id;
+  assert(uuid.test(id) && uuid.test(sample.fixture.issued.key_id));
+  const query = `BEGIN READ ONLY; SET LOCAL statement_timeout='3s';
+    SELECT json_build_object(
+      'retirementPending',COALESCE(o.lease_owner='semantic-raw-retire-v1',false),
+      'retried',o.lease_expires_at IS NOT NULL,
+      'shadow',o.semantic_snapshot_json::jsonb #>> '{historical_retirement_ack_v1,shadow_target}' IS NOT NULL,
+      'reviewed',o.semantic_snapshot_json::jsonb #>> '{historical_retirement_ack_v1,reviewed}' IS NOT NULL,
+      'spooling',EXISTS(SELECT 1 FROM request_archive_spools WHERE request_id=o.request_id
+         AND (state IN ('capturing','pending','uploading') OR lease_owner IS NOT NULL))
+        OR EXISTS(SELECT 1 FROM response_archive_spools WHERE request_id=o.request_id
+         AND (state IN ('capturing','pending','uploading') OR lease_owner IS NOT NULL)),
+      'writing',EXISTS(SELECT 1 FROM archive_staging_attempts WHERE owner_id=o.request_id AND state='writing'),
+      'protected',EXISTS(SELECT 1 FROM archive_staging_attempts WHERE owner_kind='proxy_request'
+         AND owner_id=o.request_id AND historical_retirement IS NOT NULL AND historical_retirement NOT LIKE 'verified:%'))
+    FROM conversation_projection_outbox o WHERE o.request_id='${id}' AND o.key_id='${sample.fixture.issued.key_id}';
+    ROLLBACK;`;
+  const flags = preciseJson(run('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+    '-U', 'token_center', '-d', 'token_center_test', '-c', query]).toString().trim());
+  const actions: Record<string, number> = {};
+  for (const event of rawActions) {
+    if (!event.key.includes(`/${id}/`)) continue;
+    const path = event.key.includes('/raw/v1/') ? 'raw' : event.key.includes('/retired-') ? 'fence' : 'coverage';
+    const label = `${path}:${event.method}:${event.conditional ? 'if-match:' : ''}${event.status}`;
+    actions[label] = (actions[label] ?? 0) + 1;
+  }
+  const { owner, ...binding } = state(sample)!;
+  assert.deepEqual(binding, expected);
+  const pending = owner === 'semantic-raw-retire-v1';
+  assert(pending || owner === null);
+  assert.equal(flags.retirementPending, pending);
+  log({ kind, ...flags, actions });
+  // The loopback lab never installs a formal history reader. No explicit
+  // Shadow/review proof means we cannot attribute a retained duty to Shadow.
+  const held = flags.shadow || flags.reviewed || flags.protected;
+  if (held || flags.spooling || flags.writing) assert(pending);
+  if (!pending) {
+    assert(!flags.retried);
+    fixtureIdentity(id, sample.fixture.issued.key_id);
+  }
+  const { tenant, leaf, pending: publicationRef } = binding;
+  const manifest = publication(sample, binding, kind === 'new');
+  const hex = BigInt(publicationRef.revision).toString(16).padStart(32, '0');
+  const generation = `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+  const roots = frozen ? [[active, overlay], [primary, '']] : [[primary, '']];
+  const stores = roots.map(([bucket, prefix]) => ({ bucket, prefix, objects: inventory(bucket!) }));
+  const metadata = (key: string) => {
+    for (const { bucket, prefix, objects } of stores) {
+      const full = prefix + key;
+      if (objects.some(item => item!.includes(`<Key>${full}</Key>`))) return preciseJson(s3(bucket!, full).toString());
+    }
+    return null;
+  };
+  let references = 0;
+  for (const side of ['request', 'response']) {
+    const raw = metadata(`tenants/${tenant}/raw/v1/${id}/${side}.json`);
+    const marker = metadata(`tenants/${tenant}/semantic/v2/requests/${id}/retired-${side}.json`);
+    const source = manifest.raw_sources[side];
+    if (sample.retired.has(side)) assert(marker);
+    if (held) assert.equal(marker, null);
+    if (marker) {
+      assert.deepEqual(marker, { format_version: 1, tenant_id: tenant, request_id: id, side, source,
+        semantic_revision: publicationRef.revision, semantic_leaf: leaf, release_generation: generation });
+    }
+    if (raw?.retired === true) {
+      assert(marker && !held);
+      assert.deepEqual(raw, { format_version: 1, retired: true, release_generation: generation });
+    } else {
+      assert(pending);
+      assert.deepEqual(raw, source);
+      references++;
+    }
+  }
+  log({ kind, references, verifiedLogicalMarkers: 2 - references, retirementOutstanding: pending });
+  return pending;
 }
 
 async function handoff() {
@@ -296,22 +397,24 @@ async function handoff() {
   const old = await submit(true);
   const previous = await verify(old, 'old');
   phase = 'withhold-coverage';
-  interruptCoverage = true;
+  interruptExcept = locations(old, previous).proof;
   const pending = await submit();
   const obligation = await waitAck(pending, true);
   phase = 'stop-writer';
   await stop();
   assert.deepEqual(state(pending), obligation);
   const { proof } = locations(pending, obligation);
+  assert.deepEqual([...withheld], [proof]);
   publication(pending, obligation, false);
   const oldObjects = inventory(primary), cacheObjects = inventory(cache);
   assert(oldObjects.length > 0 && !oldObjects.some(x => x!.includes(proof)));
   assert.equal(inventory(active).length, 0);
+  retirement(old, 'old', previous);
   log({ stopped: true, withheld: rejectedCoverage, persistedObligation: true,
     oldCount: oldObjects.length, cacheCount: cacheObjects.length });
 
   frozen = true;
-  interruptCoverage = false;
+  interruptExcept = '';
   phase = 'frozen-start';
   await start();
   phase = 'recover-coverage';
@@ -354,7 +457,13 @@ async function handoff() {
   assert.equal(invalid, 0);
   assert.equal(attempts.any, 0);
   assert(Object.values(counts).every(n => n > 0));
-  log({ accepted: true, exactSessionsAfterRestart: 3, coverageAcknowledged: 3, usageCharges: 3 });
+  const outstanding = [
+    retirement(old, 'old', previous),
+    retirement(pending, 'interrupted', recovered),
+    retirement(fresh, 'new', current),
+  ].filter(Boolean).length;
+  log({ frozenHandoffVerified: true, exactSessionsAfterRestart: 3, coverageAcknowledged: 3,
+    usageCharges: 3, rawRetirementOutstanding: outstanding, deletionAuthorized: false });
 }
 
 try { await handoff(); }
