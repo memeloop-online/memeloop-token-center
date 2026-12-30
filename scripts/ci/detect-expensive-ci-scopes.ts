@@ -117,7 +117,7 @@ const helmInputs = new Set([
   'charts/memeloop-token-center/values.yaml',
   'tests/ops/helm-packaging-contract.test.ts',
 ]);
-function regularHelmInputs(paths: string[]): boolean {
+function regularInputs(paths: string[]): boolean {
   // A new symlink or gitlink is also reported as A. Check the merge tree,
   // not the working directory: changes uses a sparse checkout.
   try {
@@ -132,11 +132,20 @@ function regularHelmInputs(paths: string[]): boolean {
 const helmOnlyPr = verifiedPr && paths.some(path => path.startsWith('charts/'))
   && changes.every(({ status, paths }) => paths.every(path =>
     (status === 'M' && helmInputs.has(path)) || (status === 'A' && path === projector)))
-  && regularHelmInputs(paths);
+  && regularInputs(paths);
+// Exercise the cache on real Rust consumers without rebuilding the release
+// image or launching unrelated browsers. Moves, type changes and mixed PRs
+// cannot use this shortcut. Pushes still cover the trusted cache writer.
+const cacheAction = '.github/actions/rust-cache/action.yml';
+const cacheOnlyPr = verifiedPr && paths.includes(cacheAction)
+  && changes.every(({ status, paths }) => status === 'M' && paths.every(path =>
+    path === cacheAction || path === 'tests/ops/release-packaging-contract.test.ts'))
+  && regularInputs(paths);
+const rustUnitLane = rustTestsOnly || cacheOnlyPr;
 // Docs has its own site build and Chromium preview. Keep release builds on push.
 const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
 const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
-const memory = eventName === 'push' || fullCoverage || (!staticPr && !rustTestsOnly && paths.some((path) => !memorySafe.test(path)));
+const memory = eventName === 'push' || fullCoverage || (!staticPr && !rustUnitLane && paths.some((path) => !memorySafe.test(path)));
 // Both sides of rename/copy records participate, so a move to or from any
 // executable path stays full. Documentation and the browser application have
 // no service-binary inputs; treating that combined presentation-only surface
@@ -149,7 +158,7 @@ const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const staticOnly = staticContractsOnly || staticPr || helmOnlyPr;
-const web = fullCoverage || !(staticOnly || rustTestsOnly || requestTestsOnly);
+const web = fullCoverage || !(staticOnly || rustUnitLane || requestTestsOnly);
 const rust = fullCoverage || !(staticOnly || presentationOnly);
 // Narrow individual jobs only for verified PRs, including both sides of moves.
 // Service E2E, Rust and memory coverage do not depend on these exclusions.
@@ -232,7 +241,7 @@ const browserContracts = web && !browserUnchanged;
 // observation_prefix migration code uses conversations::prefix_storage.
 const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(path) || forwardingInputs.has(path)
   || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
-const migration = rust && !rustTestsOnly && !requestTestsOnly && !migrationUnchanged;
+const migration = rust && !rustUnitLane && !requestTestsOnly && !migrationUnchanged;
 
 // CNPG backup contracts exercise Docker, pinned fixture images and deployment
 // preparations. Keep verified PRs on the full path for backup, deployment, CI
@@ -240,8 +249,8 @@ const migration = rust && !rustTestsOnly && !requestTestsOnly && !migrationUncha
 const deploymentRoots = ['charts/', 'scripts/deploy/', 'tests/deployment/'];
 const backupRoots = ['.github/actions/', '.github/workflows/', 'scripts/ci/', ...deploymentRoots];
 const backupFiles = new Set(['package.json', 'package-lock.json', 'tsconfig.scripts.json']);
-const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) =>
-  backupFiles.has(path) || backupRoots.some((root) => path.startsWith(root)));
+const backup = !cacheOnlyPr && (!verifiedPr || paths.some((path) =>
+  backupFiles.has(path) || backupRoots.some((root) => path.startsWith(root))));
 
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
@@ -257,7 +266,7 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
   appendFileSync(outputValue, `schemas=${schemas}\n`, 'utf8');
   // Integration binaries cannot import #[cfg(test)] modules of the library.
   // Mixed changes that touch Cucumber steps still need the integration job.
-  const unitOnly = rustTestsOnly || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
+  const unitOnly = rustUnitLane || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
   appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
   const archiveFiles = new Set([
     'src/worker.rs', 'src/gateway_body.rs', 'src/api/audio.rs', 'src/api/auth.rs',

@@ -57,27 +57,26 @@ test('all ARC jobs restore only the sparse index and the sole writer refreshes m
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
   assert.doesNotMatch(JSON.stringify(steps), /arc-target-|target\/debug/);
-  assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
+  assert.ok(arc?.run?.includes('const registry = `sparse-arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`;'));
+  assert.ok(arc?.run?.includes('`registry=${registry}`'));
+  assert.ok(arc?.run?.includes("`seed=${registry}${{ hashFiles('Cargo.lock') }}-`"));
   assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
-  const prefix = 'sparse-${{ steps.arc.outputs.registry }}';
-  const key = prefix + "${{ hashFiles('Cargo.lock') }}";
+  const prefix = '${{ steps.arc.outputs.registry }}';
+  const seed = '${{ steps.arc.outputs.seed }}';
   assert.equal(index?.id, 'index');
   assert.match(index?.uses ?? '', /^actions\/cache\/restore@[0-9a-f]{40}$/);
   assert.equal(index?.if, "runner.environment == 'self-hosted'");
   assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
   assert.deepEqual(index?.with, {
     path: '~/.cargo/registry/index',
-    key,
-    'restore-keys': `${key}-\n${prefix}`,
+    key: seed + '${{ github.run_id }}-${{ github.run_attempt }}',
+    'restore-keys': `${seed}\n${prefix}`,
   });
   assert.equal(fetch?.id, 'fetch');
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key)");
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && !startsWith(steps.index.outputs.cache-matched-key, steps.arc.outputs.seed)");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
-  assert.equal(outputs['index-key']?.value.replace(/\s+/g, ' '), [
-    "${{ steps.fetch.outcome == 'success' &&",
-    "format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}",
-  ].join(' '));
+  assert.equal(outputs['index-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.index.outputs.cache-primary-key || '' }}");
   assert.deepEqual(Object.keys(outputs), ['index-key']);
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.ok(!steps.some(step => /^actions\/cache(?:@|\/save@)/.test(step.uses ?? '')));

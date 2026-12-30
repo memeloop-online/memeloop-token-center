@@ -95,7 +95,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const imageEdits = ['burst', 'image-contract', 'mock', 'retirement-contract', 'verify']
       .map(name => `tests/ops/image-e2e/${name}.ts`);
     const imageFixtures = [...imageEdits, 'tests/ops/image-e2e/wave64.ts'];
-    for (const path of [...helmEdits, ...imageEdits, imageWorkflow, sharedMock]) {
+    const cache = '.github/actions/rust-cache/action.yml';
+    const packagingTest = 'tests/ops/release-packaging-contract.test.ts';
+    for (const path of [...helmEdits, ...imageEdits, imageWorkflow, sharedMock, cache, packagingTest]) {
       mkdirSync(join(temporary, dirname(path)), { recursive: true });
       writeFileSync(join(temporary, path), `original ${path}\n`);
     }
@@ -196,6 +198,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[deployment, 'web/App.tsx'], chartBuild, chartBuild],
       [[deployment, 'src/api/auth.rs'], fullPlugin],
       [['src/worker/oauth_refresh_cas_tests.rs'], { ...staticContractsOnly, rust: 'true' }],
+      [[cache], { ...staticContractsOnly, rust: 'true' }, full],
+      [[cache, packagingTest], { ...staticContractsOnly, rust: 'true' }, full],
+      [[cache, 'src/runtime.rs'], fullPlugin],
+      [[cache, 'web/App.tsx'], full, full],
       [['src/api/proxy/tests/soonest_reset.rs'], requestTestsOnly],
       [[proxyTests], requestTestsOnly],
       [[statsTests], requestTestsOnly],
@@ -284,8 +290,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
         assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))),
           { ...full, backup: 'true' }, 'the same eight paths on master must still build and test the service');
       }
+      if (paths.includes(cache)) assert.equal(result.backup, expected.web);
       assert.equal(result.unit_only, String(expected.rust === 'true' && expected.web === 'false'
-        && paths.every(path => path.startsWith('src/'))), paths.join(', '));
+        && (paths.includes(cache) || paths.every(path => path.startsWith('src/')))), paths.join(', '));
       if (paths.some(path => path.startsWith('src/db/') || path === 'src/api/proxy.rs')) {
         assert.equal(result.archive, 'true', paths.join(', '));
       }
