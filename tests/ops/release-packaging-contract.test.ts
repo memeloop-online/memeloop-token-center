@@ -149,11 +149,12 @@ test('only trusted checks use the isolated runner and cancellation skips browser
     assert.equal(web.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
   }
   const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts'];
+  const gatewayConsumers = new Set(['migration-smoke', 'signed-host-contracts']);
   const selector = jobs['rust-suite']!['runs-on']!;
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
   for (const key of downstreamChecks) {
     const expected = key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04')
-      : key === 'migration-smoke' ? selector.replace('needs.changes', "needs.memory-binary.outputs.memory != 'true' && needs.changes")
+      : gatewayConsumers.has(key) ? selector.replace('needs.changes', "needs.memory-binary.outputs.memory != 'true' && needs.changes")
       : selector;
     assert.equal(jobs[key]?.['runs-on'], expected);
   }
@@ -173,7 +174,7 @@ test('only trusted checks use the isolated runner and cancellation skips browser
           needs: { changes: { outputs: { isolated: value } }, 'memory-binary': { outputs: { memory } } },
           github: { actor: 'author', triggering_actor: trigger },
         });
-        const expected = key === 'migration-smoke' && memory === 'true' ? 'ubuntu-latest' : downstream(value, trigger);
+        const expected = gatewayConsumers.has(key) && memory === 'true' ? 'ubuntu-latest' : downstream(value, trigger);
         assert.equal(evaluate(job['runs-on']!), expected);
         assert.equal(evaluate(job.services.postgres.image), expected === 'ubuntu-latest' ? 'postgres:16-alpine' : '');
       }

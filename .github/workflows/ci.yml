@@ -529,7 +529,8 @@ jobs:
   signed-host-contracts:
     needs: [changes, memory-binary]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    # Keep the release gateway on GitHub; source-only checks can still use the isolated compiler cache.
+    runs-on: ${{ needs.memory-binary.outputs.memory != 'true' && needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 80
     env:
       CARGO_BUILD_JOBS: "2"
@@ -538,7 +539,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
     services:
       postgres:
-        image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
+        image: ${{ (needs.memory-binary.outputs.memory == 'true' || needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_DB: memeloop_token_center_test
           POSTGRES_USER: token_center
