@@ -454,11 +454,19 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   optional(pack!);
   assert.ok(pack!.run!.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
   assert.match(pack!.run!, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
-  assert.ok(pack!.run!.includes('git rev-parse "$revision" "$revision^{tree}"'));
-  assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
-  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
-  assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
+  assert.doesNotMatch(pack!.run!, /--revs|--thin\b|--all\b|TOKEN/);
   inOrder(pack!.run!, [
+    ': > "$base"', ': > "$objects"',
+    'if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$CI_SOURCE_BASE^{commit}"; then',
+    'git rev-parse "$CI_SOURCE_BASE^{tree}"',
+    `git ls-tree -r -t --format='%(objectname)' "$CI_SOURCE_BASE"`, 'sort -u > "$base"',
+    `printf -- '-%s\\n' "$CI_SOURCE_BASE" > "$objects"`, 'fi',
+    'for revision in $revisions; do', 'git rev-parse "$revision" "$revision^{tree}" || exit 1',
+    `git ls-tree -r -t --format='%(objectmode) %(objectname) %(path)' "$revision"`,
+    `awk '$1 == "160000" { exit 1 }`,
+    `{ print $2 (NF == 3 && length($0) < 4096 ? " " $3 : "") }' || exit 1`,
+    'done | sort -u -k1,1 | join -v 1 - "$base" >> "$objects"',
+    'git pack-objects --stdout < "$objects" > "$RUNNER_TEMP/source.pack"',
     'sha256sum < "$RUNNER_TEMP/source.pack" | cut -d \' \' -f1 > "$RUNNER_TEMP/source.sha256"',
     'echo "sha256=$(<"$RUNNER_TEMP/source.sha256")" >> "$GITHUB_OUTPUT"',
   ]);
@@ -500,7 +508,9 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     'bundled=$(<"$digest")', '[[ -z "${SOURCE_SHA256:-}" || "$SOURCE_SHA256" == "$bundled" ]]',
     'SOURCE_SHA256="$bundled"', '[[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]',
     '"$SOURCE_SHA256" "$pack" | sha256sum --check --strict',
-    'git index-pack --stdin --fsck-objects < "$pack"', 'git cat-file -p "$GITHUB_SHA"',
+    'if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]]; then',
+    '/tools/mtc-git/$CI_SOURCE_BASE/objects"', `printf '%s\\n' "$objects" > .git/objects/info/alternates`,
+    'git index-pack --stdin --fix-thin --fsck-objects < "$pack"', 'git cat-file -p "$GITHUB_SHA"',
   ]);
   assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
   assert.ok(restoreScript.includes(`git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow`));

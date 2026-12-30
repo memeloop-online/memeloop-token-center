@@ -85,7 +85,8 @@ env:
         printf '%s\n' "$objects" > .git/objects/info/alternates
       fi
     fi
-    git index-pack --stdin --fsck-objects < "$pack"
+    # Complete any base deltas locally, after verifying the original wire bytes.
+    git index-pack --stdin --fix-thin --fsck-objects < "$pack"
     # Derive the depth-two boundary from the expected commit, never artifact metadata.
     git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow
     mapfile -t parents < .git/shallow
@@ -1323,19 +1324,27 @@ jobs:
           # Share immutable trees and blobs only; always ship the exact event commits.
           export LC_ALL=C
           base="$RUNNER_TEMP/base-objects"
+          objects="$RUNNER_TEMP/source-objects"
           : > "$base"
+          : > "$objects"
           if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$CI_SOURCE_BASE^{commit}"; then
             {
               git rev-parse "$CI_SOURCE_BASE^{tree}"
               git ls-tree -r -t --format='%(objectname)' "$CI_SOURCE_BASE"
             } | sort -u > "$base"
+            # An --objects-edge record lets Git delta against this tree without walking history.
+            printf -- '-%s\n' "$CI_SOURCE_BASE" > "$objects"
           fi
+          # Filter by object ID only. Paths are optional delta hints; never split a long
+          # or quoted path into another record in pack-objects' line-oriented input.
           revisions=$(git rev-list -1 --parents HEAD)
           for revision in $revisions; do
-            git rev-parse "$revision" "$revision^{tree}"
-            git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
-              awk '$1 == "160000" { exit 1 } { print $2 }'
-          done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+            git rev-parse "$revision" "$revision^{tree}" || exit 1
+            git ls-tree -r -t --format='%(objectmode) %(objectname) %(path)' "$revision" |
+              awk '$1 == "160000" { exit 1 }
+                   { print $2 (NF == 3 && length($0) < 4096 ? " " $3 : "") }' || exit 1
+          done | sort -u -k1,1 | join -v 1 - "$base" >> "$objects"
+          git pack-objects --stdout < "$objects" > "$RUNNER_TEMP/source.pack"
           sha256sum < "$RUNNER_TEMP/source.pack" | cut -d ' ' -f1 > "$RUNNER_TEMP/source.sha256"
           echo "sha256=$(<"$RUNNER_TEMP/source.sha256")" >> "$GITHUB_OUTPUT"
       - name: Share the same-run Git snapshot with isolated checks
