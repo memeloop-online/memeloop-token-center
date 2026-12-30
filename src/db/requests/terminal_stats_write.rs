@@ -1544,7 +1544,19 @@ impl Database {
         .bind(&owner)
         .bind(Uuid::nil().to_string())
         .fetch_optional(&mut *transaction)
-        .await?
+        .await;
+        let draft_row = match draft_row {
+            // The account receipt is already durable. Hand back only a rejected
+            // worker ACK after a confirmed rollback, never an uncertain commit.
+            Err(error @ sqlx::Error::Database(_))
+                if matches!(mode, TerminalWriteMode::Worker) && !defer_notification =>
+            {
+                transaction.rollback().await?;
+                self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+                return Err(error.into());
+            }
+            result => result?,
+        }
         .ok_or_else(|| AppError::Conflict("terminal statistics write owner changed".into()))?;
         if !notification_only {
             timings.enter(StatsWriteStage::NativeCapture);

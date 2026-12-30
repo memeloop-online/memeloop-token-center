@@ -1059,8 +1059,16 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
             .await
             .unwrap();
     assert_eq!(facts, 0);
-    let receipt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND account_projected_at IS NOT NULL")
-        .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    let receipt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NULL AND account_projected_at IS NOT NULL
+           AND statistics_outcome IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL
+           AND attempts=1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
     assert_eq!(receipt, 1);
     let lifetime: i64 = sqlx::query_scalar(
         "SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = $1",
@@ -1081,11 +1089,7 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     ))
     .await
     .unwrap();
-    sqlx::query("UPDATE terminal_projection_outbox SET lease_expires_at = 0 WHERE request_id = $1")
-        .bind(request_id.to_string())
-        .execute(&database.pool)
-        .await
-        .unwrap();
+    // Reclaim from another pool without waiting for or simulating lease expiry.
     let recovery_owner = Uuid::now_v7();
     let claims = database
         .claim_terminal_stats_batch(recovery_owner, 32)
@@ -1156,6 +1160,59 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     .unwrap();
     assert_eq!(lifetime, 10);
     assert_counts(&database, request_id, reservation.id, 1).await;
+}
+
+#[tokio::test]
+async fn sqlite_terminal_ack_without_rollback_confirmation_keeps_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("ack.db").display()
+    );
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let (key, reservation, request_id) = admitted(&db, true).await;
+    db.finish_proxy_request_deferred(finish(&key, &reservation, request_id))
+        .await
+        .unwrap();
+    let owner = Uuid::now_v7();
+    let claims = db.claim_terminal_stats_batch(owner, 1).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].request_id, request_id);
+    // Unlike ABORT, ROLLBACK ends SQLite's transaction inside the statement.
+    // The driver's explicit ROLLBACK therefore cannot confirm the handback.
+    sqlx::raw_sql(
+        "CREATE TRIGGER end_terminal_tx BEFORE UPDATE OF projected_at ON terminal_projection_outbox
+         BEGIN SELECT RAISE(ROLLBACK, 'injected transaction end'); END;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (result, timings) = db
+        .write_claimed_terminal_stats_with_timings(owner, claims[0])
+        .await;
+    assert!(result.is_err());
+    assert_eq!(
+        TERMINAL_STATS_STAGE_NAMES[timings.failure_stage.unwrap()],
+        "ack_update"
+    );
+    db.pool.close().await;
+
+    let observer = Database::connect(&url).await.unwrap();
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox
+         WHERE request_id=$1 AND lease_owner=$2 AND lease_expires_at>$3
+           AND projected_at IS NULL AND statistics_outcome IS NULL AND account_projected_at IS NOT NULL",
+    )
+    .bind(request_id.to_string())
+    .bind(owner.to_string())
+    .bind(unix_millis())
+    .fetch_one(&observer.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
+    assert_financial_counts(&observer, request_id, reservation.id, 0).await;
+    assert!(projected_event_ids(&observer, request_id).await.is_empty());
 }
 
 #[tokio::test]
