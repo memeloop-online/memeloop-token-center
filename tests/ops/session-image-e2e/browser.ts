@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureGroup, startOidcHttpsFixture } from '../../../web/e2e/support/oidc-https-fixture.mjs';
 import { evidence } from '../image-e2e/image-contract.ts';
+import { checkPages, leave, observeReads, responseGate } from './paged.ts';
 import type { Thread } from './mixed.ts';
 import type { Browser, Page, Locator } from '../../../web/node_modules/playwright/index.d.ts';
 
@@ -19,7 +20,7 @@ export async function serve(width: number) {
   assert.equal(env.RUNNER_ENVIRONMENT, 'github-hosted');
   assert(env.RUNNER_TEMP && env.E2E_SERVICE_TOKEN && env.E2E_PG_PASSWORD && env.E2E_S3_PASSWORD && env.E2E_KEY_PEPPER);
   const oidc = await startOidcHttpsFixture({ directory: env.RUNNER_TEMP, controlPort: 18080,
-    readerIds: Array.from({ length: width }, (_, i) => reader(i)) });
+    readerIds: Array.from({ length: width }, (_, i) => reader(i)), responseGate });
   try {
     // Bind just the public CA, not its key, the browser's NSS profile or the runner home.
     const service = {
@@ -48,19 +49,21 @@ const owner = (t: Thread) => `image-e2e-${t.fixture.nonce}`;
 const elapsed = (start: number) => Math.round(performance.now() - start);
 let step = 'launch';
 
-async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread) {
+async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread, paged: boolean) {
   step = 'bind-reader';
   const tenant = owner(pair[0]!);
   assert(pair.every(t => owner(t) === tenant) && tenant !== owner(foreign));
   const identity = reader(lane);
-  const { http } = pair[0]!.fixture;
-  const principal = await http.post('/internal/v1/service-tokens', {
-    name: `Synthetic ${identity}`, tenant_external_id: tenant, scopes,
-  });
-  await http.request('/internal/v1/operator/identity-link', 'PUT', {
-    subject: `${fixtureGroup}-${identity}`, kind: 'group', service_principal_id: principal.service_id,
-    tenant_external_id: tenant, scopes,
-  });
+  if (!paged) {
+    const { http } = pair[0]!.fixture;
+    const principal = await http.post('/internal/v1/service-tokens', {
+      name: `Synthetic ${identity}`, tenant_external_id: tenant, scopes,
+    });
+    await http.request('/internal/v1/operator/identity-link', 'PUT', {
+      subject: `${fixtureGroup}-${identity}`, kind: 'group', service_principal_id: principal.service_id,
+      tenant_external_id: tenant, scopes,
+    });
+  }
   const context = await browser.newContext({ baseURL: oidc.origin, viewport: { width: 1680, height: 1100 },
     serviceWorkers: 'block', locale: 'en-US' });
   let blocked = 0;
@@ -97,7 +100,7 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
     await page.locator('.app-account').waitFor();
     assert.deepEqual(await session(), { status: 200, scope: 'tenant', tenant, scopes: [...scopes].sort() });
     step = 'requests';
-    const result = await readRequests(page, pair, lane);
+    const result = await readRequests(page, pair, lane, paged);
     step = 'foreign-body';
     const f = foreign.turns[0]!;
     const params = new URLSearchParams({ tenant_external_id: owner(foreign), key_id: foreign.fixture.issued.key_id });
@@ -105,7 +108,7 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
       `/internal/v1/sessions/${f.session}/requests/${f.id}/semantic-view?${params}`);
     assert.equal(denied, 403);
     assert.equal(blocked, 0);
-    evidence({ phase: 'browser', lane, ok: true, threads: pair.length, turns: pair.flatMap(t => t.turns).length,
+    evidence({ phase: paged ? 'paged_browser' : 'browser', lane, ok: true, threads: pair.length, turns: pair.flatMap(t => t.turns).length,
       callback: callback.status(), foreign: denied, blocked, ...result });
   } catch (err) {
     const page = context.pages()[0];
@@ -143,7 +146,10 @@ async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
   }
 }
 
-async function readRequests(page: Page, pair: Thread[], lane: number) {
+async function readRequests(page: Page, pair: Thread[], lane: number, paged: boolean) {
+  // Start the full-page run on a route with no overview directory traffic.
+  if (paged) await leave(page);
+  const reads = paged ? observeReads(page) : undefined;
   // The overview also renders these same IDs in a RequestTable, without session access.
   const surface = page.locator('.request-page-surface');
   const rows = surface.locator('.request-table tbody tr[data-request-id]');
@@ -163,13 +169,18 @@ async function readRequests(page: Page, pair: Thread[], lane: number) {
   const response = await query.response();
   assert(response?.ok());
   const result = await response.json();
+  assert.equal(new URL(page.url()).pathname, '/requests');
+  assert(first >= dispatched);
+  const timings = { firstRowMs: Math.round(first - started), queryToRowMs: Math.round(first - dispatched) };
+  if (reads) {
+    step = 'full-page';
+    evidence({ phase: 'paged_list', lane, ...timings, rows: result.requests.length, status: response.status() });
+    return { ...timings, ...await checkPages(page, pair, result, reads, readTurn) };
+  }
   const ids = pair.flatMap(t => t.turns.map(turn => turn.id)).sort();
   assert.deepEqual(result.requests.map((r: { request_id: string }) => r.request_id).sort(), ids);
   assert.equal(result.next_cursor, null);
   assert.deepEqual((await rows.evaluateAll(all => all.map(r => r.getAttribute('data-request-id')))).sort(), ids);
-  assert.equal(new URL(page.url()).pathname, '/requests');
-  assert(first >= dispatched);
-  const timings = { firstRowMs: Math.round(first - started), queryToRowMs: Math.round(first - dispatched) };
   evidence({ phase: 'browser_list', lane, ...timings, rows: ids.length, status: response.status() });
   const measurements = [];
   for (const t of pair) {
@@ -205,20 +216,22 @@ async function readRequests(page: Page, pair: Thread[], lane: number) {
   return { ...timings, measurements };
 }
 
-export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[]) {
+export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[], paged = false) {
   let lane = 0;
+  const count = paged ? 1 : old.length;
+  const start = oidc.receipts.length;
   try {
     const browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath(),
       env: { HOME: oidc.chromiumHome, PATH: process.env.PATH!, LANG: 'en_US.UTF-8' } });
     try {
-      for (; lane < old.length; lane++) {
-        await verifyTenant(browser, oidc, lane, [old[lane]!, fresh[lane]!], old[(lane + 1) % old.length]!);
+      for (; lane < count; lane++) {
+        await verifyTenant(browser, oidc, lane, [old[lane]!, fresh[lane]!], old[(lane + 1) % old.length]!, paged);
       }
-      for (const path of ['/authorize', '/token']) assert.equal(oidc.receipts.filter(r => r.path === path).length, old.length);
+      for (const path of ['/authorize', '/token']) assert.equal(oidc.receipts.slice(start).filter(r => r.path === path).length, count);
     } finally { await browser.close(); }
   } catch (err) {
     evidence({ phase: 'browser_failure', lane, step, timeout: err instanceof Error && err.name === 'TimeoutError',
-      frame: err instanceof Error ? err.stack?.match(/browser\.ts:\d+:\d+/)?.[0] : null,
+      frame: err instanceof Error ? err.stack?.match(/(?:browser|paged)\.ts:\d+:\d+/)?.[0] : null,
       authorize: oidc.receipts.filter(r => r.path === '/authorize').length,
       exchange: oidc.receipts.filter(r => r.path === '/token').length });
     throw new Error(`browser failed at ${step}`);

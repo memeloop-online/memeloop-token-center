@@ -22,7 +22,7 @@ const close = server => new Promise(resolve => {
   server.close(resolve); server.closeAllConnections();
 });
 
-export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 0, issuerPort = 0, readerIds = [] }) {
+export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 0, issuerPort = 0, readerIds = [], responseGate }) {
   // The image experiment uses only its enumerated readers, never an admin identity.
   assert.ok(readerIds.every(id => /^image-reader-[0-9]+$/.test(id)));
   const identities = readerIds.length ? readerIds : ['reader', 'tenant-admin', 'global-admin'];
@@ -92,7 +92,15 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
     } catch { json(response, 400, { error: 'invalid_synthetic_oidc_request' }); }
   });
   const operator = createServer(tls, (request, response) => {
-    const proxy = httpRequest({ hostname: '127.0.0.1', port: controlPort, path: request.url, method: request.method, headers: request.headers }, upstream => {
+    const proxy = httpRequest({ hostname: '127.0.0.1', port: controlPort, path: request.url, method: request.method, headers: request.headers }, async upstream => {
+      // Withhold only real control replies selected by an isolated cancellation test.
+      // Do not expose cookies, authorization headers, query strings or bodies to the gate.
+      const wait = responseGate?.(request.method, new URL(request.url, origin).pathname, upstream.statusCode);
+      if (wait) {
+        response.once('close', () => upstream.destroy());
+        await wait;
+        if (response.destroyed) return;
+      }
       response.writeHead(upstream.statusCode, upstream.headers);
       // A quiet event stream must open before the browser triggers its first event.
       if (upstream.headers['content-type']?.startsWith('text/event-stream')) {

@@ -15,6 +15,7 @@ export function startOidcHttpsFixture(options: {
   operatorPort?: number;
   issuerPort?: number;
   readerIds?: string[];
+  responseGate?: (method: string, path: string, status: number) => Promise<void> | undefined;
 }): Promise<OidcHttpsFixture>;
 export function seedOidcIdentity(options: {
   controlOrigin: string;

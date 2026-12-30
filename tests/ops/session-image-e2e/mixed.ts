@@ -13,12 +13,13 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
 const width = 8;
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
-type Turn = {
+export type Turn = {
   ordinal: number; question: string; reply?: string; id?: string; session?: string;
+  createdAt?: number;
   http?: number; usageMs?: number; bodyMs?: number; formal?: boolean; pending: number;
 };
 export type Thread = {
-  label: string; thread: string; fixture: Fixture; sibling: string; turns: Turn[];
+  label: string; thread: string; fixture: Fixture; sibling: string; siblingId: string; turns: Turn[];
   input?: number; output?: number; pages?: number; isolated?: boolean; errors: number;
 };
 const threads: Thread[] = [];
@@ -75,7 +76,7 @@ const mock = createServer((req, res) => {
     hits.set(question, (hits.get(question) ?? 0) + 1);
     const turn = threads.flatMap(t => t.turns).find(t => t.question === question);
     assert(turn && stream);
-    // Equal-length SSE metadata, distinct payload lengths for all 32 replies.
+    // Equal-length SSE metadata, distinct payload lengths for every reply.
     // Keep each stream open after the first chunk to measure overlapping reads.
     const send = streamChatSse(req, res, state, 4096 + turn.ordinal, 4096, 750,
       state.streamStartBarrier, `chatcmpl-${randomUUID()}`);
@@ -167,6 +168,7 @@ async function bodyLatency(t: Thread, turn: Turn, eof: number) {
         if (!(delayed > 0)) errors++;
       }
       turn.session = row.session_context.session_id;
+      turn.createdAt = row.created_at;
       try {
         if (await contents(t, turn)) {
           turn.bodyMs = Math.round(performance.now() - eof);
@@ -187,7 +189,7 @@ async function bodyLatency(t: Thread, turn: Turn, eof: number) {
 }
 
 async function send(t: Thread, round: number) {
-  const ordinal = 2 * threads.indexOf(t) + round;
+  const ordinal = round <= 2 ? 2 * threads.indexOf(t) + round : 32 + round - 2;
   const turn: Turn = { ordinal, question: `Synthetic ${t.label} round ${round}: return fixture ${ordinal}`, pending: 0 };
   t.turns.push(turn);
   const messages = [{ role: 'user', content: turn.question }];
@@ -234,7 +236,7 @@ async function pages(t: Thread) {
   t.pages = 2;
 }
 
-async function isolation(t: Thread) {
+async function isolation(t: Thread, turns = t.turns) {
   for (const [key, id] of [[t.sibling, t.thread], [t.fixture.key, randomUUID()]] as const) {
     const missing = await resolve(t, key, id);
     assert.deepEqual(missing.sessions, []);
@@ -243,7 +245,7 @@ async function isolation(t: Thread) {
     assert.deepEqual(empty.requests, []);
     assert.equal(empty.next_cursor, null);
   }
-  for (const turn of t.turns) {
+  for (const turn of turns) {
     for (const suffix of ['dialogue', 'context']) {
       await assert.rejects(get(t, `${base(turn)}/${suffix}`, t.sibling),
         (err: unknown) => err instanceof HttpFailure && err.status === 404);
@@ -290,19 +292,20 @@ function billing() {
   // records and any orphan usage entries instead of filtering by successful IDs.
   const sql = `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
-      'records',json_agg(json_build_object('id',r.id,'key',r.key_id,'reservation',u.id,
+      'records',json_agg(json_build_object('id',r.id,'key',r.key_id,'reservation',u.id,'createdAt',r.created_at,
         'ok',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=2
           AND r.status_code=200 AND r.completed_at IS NOT NULL AND r.cost_micros=u.actual_micros
           AND f.input_tokens=2 AND f.output_tokens=1 AND f.cost_micros=u.actual_micros
           AND f.currency='USD' AND l.amount_micros=-2 AND l.currency='USD'
           AND l.key_id=u.key_id AND l.account_id=u.account_id
-          AND l.idempotency_key='metered-usage:'||u.id,
+          AND l.idempotency_key='metered-usage:'||u.id AND p.id IS NOT NULL,
         'amount',-l.amount_micros) ORDER BY r.id),
       'reservations',(SELECT count(*) FROM usage_reservations),
       'ledger',(SELECT count(*) FROM ledger_entries),
       'debits',(SELECT count(*) FROM ledger_entries WHERE kind='usage'),
       'settled',(SELECT count(*) FROM usage_reservations WHERE status='settled'))
     FROM request_records r
+    LEFT JOIN request_record_locators p ON p.id=r.id AND p.tenant_id=r.tenant_id AND p.key_id=r.key_id AND p.created_at=r.created_at
     LEFT JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
     LEFT JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id
       AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
@@ -341,18 +344,68 @@ function report() {
   return snapshot;
 }
 
+// Preserve the original gate, then extend just N1. One real send at a time, no SQL seeding,
+// no replay, no changes to the 60 rpm / single-inflight key. The original wave barrier is spent.
+async function extend(t: Thread) {
+  assert.equal(t.label, 'N1');
+  assert.equal(t.turns.length, 2);
+  state.streamStartBarrier = undefined;
+  let next = performance.now() + 1100;
+  for (let round = 3; round <= 101; round++) {
+    await delay(Math.max(0, next - performance.now()));
+    next = performance.now() + 1100;
+    await send(t, round);
+    assert.equal(errors, 0);
+    assert.equal(t.turns.at(-1)?.formal, true);
+  }
+  exactUsage(t, (await resolve(t)).thread_usage, 101);
+  await isolation(t, [t.turns[0]!, t.turns[1]!, t.turns[100]!]);
+  const snapshot = billing();
+  const all = threads.flatMap(thread => thread.turns);
+  const rows = snapshot.records;
+  for (const n of [all.length, new Set(all.map(turn => turn.id)).size, new Set(all.map(turn => turn.reply)).size,
+    rows.length, new Set(rows.map((r: any) => r.reservation)).size, hits.size, upstream, completed,
+    snapshot.reservations, snapshot.debits, snapshot.settled]) assert.equal(n, 131);
+  for (const thread of threads) for (const turn of thread.turns) {
+    assert.equal(hits.get(turn.question), 1);
+    assert(turn.formal && turn.session && Number.isSafeInteger(turn.createdAt));
+    assert(rows.some((row: any) => row.id === turn.id && row.key === thread.fixture.issued.key_id &&
+      row.createdAt === turn.createdAt && row.ok === true));
+  }
+  evidence({ phase: 'paged_fixture', original: 32, appended: 99, upstream, debits: snapshot.debits,
+    settled: snapshot.settled, exact: rows.length, input: t.input, output: t.output });
+  return snapshot;
+}
+
+async function readOnly(before: ReturnType<typeof billing>, paged: boolean, run: () => Promise<void>) {
+  const calls = allUpstream;
+  let passed = false;
+  try {
+    await run();
+    passed = true;
+  } finally {
+    const after = billing();
+    assert.deepEqual(after, before);
+    assert.equal(allUpstream, calls);
+    assert.equal(upstream, paged ? 131 : 32);
+    evidence({ phase: paged ? 'paged_summary' : 'browser_summary', accepted: passed, upstream, debits: after.debits,
+      extraUpstream: allUpstream - calls, extraDebits: after.debits - before.debits, ledgerUnchanged: true });
+  }
+}
+
 const oidc = await serve(width);
 await new Promise<void>(resolve => mock.listen(18082, '127.0.0.1', resolve));
 try {
   const lanes = await Promise.all(Array.from({ length: width }, async () => {
     const fixture = await prepareImageFixture();
     const owner = `image-e2e-${fixture.nonce}`;
-    const sibling = (await fixture.http.post('/internal/v1/keys', {
+    const sibling = await fixture.http.post('/internal/v1/keys', {
       tenant_external_id: owner, principal_external_id: owner, alias: 'other thread key',
       currency: 'USD', initial_balance: '100', route_ids: [], policy: keyPolicy,
-    })).key;
-    assert(typeof sibling === 'string' && sibling && sibling !== fixture.key);
-    return { fixture, sibling };
+    });
+    assert(typeof sibling.key === 'string' && sibling.key && sibling.key !== fixture.key);
+    assert(typeof sibling.key_id === 'string' && sibling.key_id && sibling.key_id !== fixture.issued.key_id);
+    return { fixture, sibling: sibling.key, siblingId: sibling.key_id };
   }));
   assert.equal(new Set(lanes.map(l => l.fixture.issued.key_id)).size, width);
   for (const prefix of ['H', 'N']) lanes.forEach((lane, i) => {
@@ -368,19 +421,9 @@ try {
   })));
   const before = report();
   assert.equal(before.reservations, 32);
-  const calls = allUpstream;
-  let passed = false;
-  try {
-    await verifyBrowser(oidc, old, fresh);
-    passed = true;
-  } finally {
-    const after = billing();
-    assert.deepEqual(after, before);
-    assert.equal(allUpstream, calls);
-    assert.equal(upstream, 32);
-    evidence({ phase: 'browser_summary', accepted: passed, upstream, debits: after.debits,
-      extraUpstream: allUpstream - calls, extraDebits: after.debits - before.debits, ledgerUnchanged: true });
-  }
+  await readOnly(before, false, () => verifyBrowser(oidc, old, fresh));
+  const paged = await extend(fresh[0]!);
+  await readOnly(paged, true, () => verifyBrowser(oidc, old, fresh, true));
 } finally {
   mock.close();
   mock.closeAllConnections();
