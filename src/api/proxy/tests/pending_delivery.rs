@@ -1153,6 +1153,16 @@ async fn provider_reported_authority_arbitration_keeps_durable_bytes_and_release
             financial,
             ("pending".to_owned(), None, "reserved".to_owned(), None, 0)
         );
+        if !already_finished {
+            let enqueued: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM conversation_projection_outbox WHERE request_id = $1",
+            )
+            .bind(record.request_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(enqueued, 0, "the superseded owner must not enqueue");
+        }
         // The execution receipt is visible independently of financial arbitration.
         let finished: Vec<(Option<i64>, i64, i64, i64)> = sqlx::query_as(
             "SELECT status_code, input_tokens, output_tokens, cost_micros FROM request_events \
