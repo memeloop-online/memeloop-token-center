@@ -1944,7 +1944,9 @@ mod tests {
         .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                let metrics = store.readiness_metrics();
+                // Readiness also renders zero-valued canary operations. Only
+                // actual writes on this store belong to the fenced upload.
+                let metrics = store.write_observations.render();
                 assert!(!metrics.contains("operation=\"multipart_complete\""));
                 if metrics.lines().any(|line| {
                     line.ends_with("archive_logical_operations_total{backend=\"configured_archive\",purpose=\"staging\",operation=\"multipart_abort\",outcome=\"success\"} 1")
@@ -1956,6 +1958,9 @@ mod tests {
         })
         .await
         .expect("dropping the fenced spill must abort the unfinished upload");
+        assert!(store.write_observations.render().lines().any(|line| {
+            line.ends_with("archive_logical_operations_total{backend=\"configured_archive\",purpose=\"staging\",operation=\"multipart_begin\",outcome=\"success\"} 1")
+        }));
     }
 
     #[tokio::test]
