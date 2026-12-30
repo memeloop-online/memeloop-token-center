@@ -27,6 +27,8 @@ import {
   summarizeVisibleRequests, typedFiltersActive, typedRequestQueryBody, visibleRequestMetricSeries,
 } from '../traffic/requestTraffic';
 
+type OperationalTarget = { event: RequestEvent; createdAt: number };
+
 export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, streamRevision, streamState, streamError, onOpenSessions, onOpenSession, onOpenGenerations, requestFocus, onRequestFocusHandled, requestDrilldown, onRequestDrilldownHandled, appliedFilters, onApplyFilters, requestRefresh, streamOverflowRevision = 0, onProtectRequests }: {
   token: string;
   tenant: string;
@@ -86,9 +88,8 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     }, ticket => startOverflowRefresh.current(ticket));
   }
   const loadAbort = useRef<AbortController | null>(null);
-  const operationalAbort = useRef<AbortController | null>(null);
+  const operationalRead = useRef<{ controller: AbortController; targets: Map<string, OperationalTarget> } | null>(null);
   const reconciledOperationalEvents = useRef(new Map<string, { eventId: string; eventAt: number }>());
-  const upstreamSequence = useRef(0);
   const detailSequence = useRef(0);
   const detailAbort = useRef<AbortController | null>(null);
   const selectedRequestId = useRef<string | undefined>(undefined);
@@ -124,6 +125,11 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     overflowController.current?.abort();
     overflowController.current = null;
     overflowRefresh.current?.reset(preserveDirty, resetCooldown);
+  }
+
+  function cancelOperationalRead() {
+    operationalRead.current?.controller.abort();
+    operationalRead.current = null;
   }
 
   function syncOverflowRefreshBlocked() {
@@ -193,7 +199,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     // for a completed authoritative refresh while the foreground lane owns it.
     overflowRefresh.current?.setBlocked(true);
     cancelOverflowRefresh(true);
-    operationalAbort.current?.abort();
+    cancelOperationalRead();
     reconciledOperationalEvents.current.clear();
     loadAbort.current?.abort();
     const controller = new AbortController();
@@ -262,12 +268,18 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     errorSource.current = undefined;
     loadingRef.current = false;
     sequence.current += 1; setFilters(filters); setRequests([]); closeRequestDetail(); setHasOlder(false); setLoading(false); setFilteredResultsStale(false); setError(''); setUpstreamError(''); setUpstreamDenied(false);
-    if (!token || !tenant) { setUpstreams([]); return () => { cancelOverflowRefresh(); loadAbort.current?.abort(); }; }
-    const upstreamRequest = ++upstreamSequence.current;
-    void api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token)
-      .then((values) => { if (upstreamRequest === upstreamSequence.current) { setUpstreams(values); setUpstreamError(''); setUpstreamDenied(false); } })
-      .catch((reason) => { if (upstreamRequest === upstreamSequence.current) { setUpstreams([]); const denied = reason instanceof ApiError && reason.status === 403; setUpstreamDenied(denied); setUpstreamError(denied ? '' : apiDiagnosticMessage(reason, t('common.requestFailed'), diagnosticLabels)); } });
-    return () => { upstreamSequence.current += 1; };
+    setUpstreams([]);
+    if (!token || !tenant) return;
+    const controller = new AbortController();
+    void api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token, { signal: controller.signal })
+      .then(values => { if (!controller.signal.aborted) setUpstreams(values); })
+      .catch(reason => {
+        if (controller.signal.aborted) return;
+        const denied = reason instanceof ApiError && reason.status === 403;
+        setUpstreamDenied(denied);
+        setUpstreamError(denied ? '' : apiDiagnosticMessage(reason, t('common.requestFailed'), diagnosticLabels));
+      });
+    return () => controller.abort();
   }, [tenant, token, writeTenant]);
 
   useEffect(() => {
@@ -327,17 +339,19 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     syncOverflowRefreshBlocked();
   }, [filters, loading, streamPaused]);
 
+  // Scope, snapshot and foreground transitions invalidate the whole read.
+  // An unrelated SSE revision must not abort and restart the same SQL window.
+  useEffect(() => cancelOperationalRead, [snapshotRevision, streamPaused, filters, loading, token, tenant, writeTenant]);
+
   useEffect(() => {
     if (!token || !tenant || loadingRef.current || streamPaused || typedFiltersActive(filters)) return;
-    const controller = new AbortController();
-    operationalAbort.current = controller;
     const currentScope = { token, tenant, filters };
     const requestSequence = sequence.current;
     const visibleIds = new Set(requestsRef.current.map(request => request.request_id));
     for (const requestId of reconciledOperationalEvents.current.keys()) {
       if (!visibleIds.has(requestId)) reconciledOperationalEvents.current.delete(requestId);
     }
-    const targets = new Map<string, { event: RequestEvent; createdAt: number }>();
+    const targets = new Map<string, OperationalTarget>();
     for (const request of requestsRef.current) {
       const event = liveEventsRef.current.get(request.request_id);
       const reconciled = reconciledOperationalEvents.current.get(request.request_id);
@@ -348,6 +362,16 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
         || reconciled?.eventId === event.event_id || (reconciled !== undefined && event.event_at < reconciled.eventAt)) continue;
       targets.set(request.request_id, { event, createdAt: request.created_at });
     }
+    const active = operationalRead.current;
+    if (active && active.targets.size === targets.size && [...targets].every(([id, target]) => {
+      const pending = active.targets.get(id);
+      return pending !== undefined && pending.createdAt === target.createdAt
+        && pending.event.event_id === target.event.event_id && pending.event.event_at === target.event.event_at;
+    })) return;
+    cancelOperationalRead();
+    if (!targets.size) return;
+    const controller = new AbortController();
+    operationalRead.current = { controller, targets };
     function accept(rows: RequestView[]) {
       const latest = scope.current;
       if (controller.signal.aborted || paused.current || loadingRef.current || sequence.current !== requestSequence
@@ -399,15 +423,13 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
         remaining -= body.limit;
       }
     }
-    if (targets.size) void reconcile().catch(reason => {
+    void reconcile().catch(reason => {
       if (controller.signal.aborted) return;
       errorSource.current = 'refresh';
       setError(apiDiagnosticMessage(reason, t('common.requestFailed'), diagnosticLabels));
+    }).finally(() => {
+      if (operationalRead.current?.controller === controller) operationalRead.current = null;
     });
-    return () => {
-      controller.abort();
-      if (operationalAbort.current === controller) operationalAbort.current = null;
-    };
   }, [streamRevision, snapshotRevision, streamPaused, filters, loading, token, tenant, writeTenant]);
 
   async function openRequestDetail(requestId: string) {

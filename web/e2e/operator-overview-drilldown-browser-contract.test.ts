@@ -30,6 +30,25 @@ const fixtureNow = Date.UTC(2026, 8, 8, 12, 0, 0);
 const bucketStart = fixtureNow - 3_600_000;
 const fixture = useBrowserFixture('operator-overview-drilldown');
 
+test('late request extensions retain the initial reads and leaving aborts the pending directory', { timeout: 30_000 }, async context => {
+  const { browser, origin } = fixture();
+  if (!browser) return context.skip('Chromium required');
+  const page = await browser.newPage();
+  try {
+    await page.goto(`${origin}/e2e/fixtures/operator-overview-drilldown.html?initial-requests&late-extension`);
+    await page.locator('[data-request-read-freshness] time').waitFor();
+    await page.evaluate(() => window.dispatchEvent(new Event('release-directory')));
+    await page.locator('[aria-label="Late summary data"]').waitFor();
+    const calls = await page.evaluate(() => window.overviewDrilldownFixture.calls);
+    assert.equal(calls.filter(call => call === 'GET /internal/v1/upstreams?tenant_external_id=drilldown-tenant').length, 1);
+    assert.equal(calls.filter(call => call === 'POST /internal/v1/requests/query').length, 1);
+    assert.equal(calls.filter(call => call.startsWith('GET /internal/v1/request-events?')).length, 1);
+    assert.ok(!calls.includes('abort upstreams'));
+    await page.evaluate(() => window.overviewDrilldownFixture.openAccess());
+    await page.waitForFunction(() => window.overviewDrilldownFixture.calls.includes('abort upstreams'));
+  } finally { await page.close(); }
+});
+
 test('hard reload restores applied filters only after current login and tenant revalidation', { timeout: 60_000 }, async (context) => {
   const { browser, origin } = fixture();
   if (!browser) return context.skip('Chromium required');

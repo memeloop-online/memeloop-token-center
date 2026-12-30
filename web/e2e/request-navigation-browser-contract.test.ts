@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 
 declare global {
   interface Window {
@@ -23,6 +24,8 @@ declare global {
     sessionBodyCalls: string[];
     threadRefresh?: 'unlinked' | 'linked';
     terminalBatches: unknown[];
+    releaseTerminalBatch?: () => void;
+    terminalSignal?: AbortSignal | null;
     requestNavigationMutations?: string[];
   }
 }
@@ -109,6 +112,10 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
             })), next_cursor: null });
           }
           window.terminalBatches.push(query.ast.conditions);
+          if (window.terminalBatches.length === 1) {
+            window.terminalSignal = init?.signal;
+            await new Promise<void>(resolve => { window.releaseTerminalBatch = resolve; });
+          }
           return Response.json({ requests: ['other-key', 'repeated'].map(request_id => ({
             request_id, created_at: 2_000, operational_terminal: { completed_at: 2_800, stage: null, financial_state: 'applied' },
             credential_identity: { tenant_external_id: 'fixture-tenant', key_id: request_id === 'repeated' ? 'fixture-key' : 'second-key' },
@@ -125,14 +132,28 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
       };
       window.requestNavigationFixture.releaseQuery(true);
     });
-    const row = page.locator('tbody tr').filter({ hasText: 'model-live' });
+    const table = page.locator('table.request-table');
+    // A dialog restores focus to its opener, not to the next row under test.
+    // Resolve against the current window, including after a tab remount.
+    const requestRow = async (id: string) => {
+      const target = table.locator(`tbody tr[data-request-id="${id}"]`);
+      await revealWindowedTableRow(table, target);
+      return target;
+    };
+    const expectNoSessionAction = async (id: string) => {
+      const cell = (await requestRow(id)).locator('.request-session-cell');
+      await cell.waitFor();
+      assert.equal(await cell.evaluate(element => element.querySelectorAll('button').length), 0, id);
+    };
+    const row = (await requestRow('request-live')).filter({ hasText: 'model-live' });
     await row.waitFor();
     await row.locator('.request-session-cell').filter({ hasText: '深夜调研会话' }).waitFor();
     assert.equal(await row.locator('.request-session-unlinked').count(), 0);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.queryCalls), 1);
     assert.deepEqual(await page.evaluate(() => window.sessionReads), [], 'first paint does not request any session summary or thread');
-    assert.equal(await page.locator('[data-request-id="foreign"] .request-session-cell button, [data-request-id="missing"] .request-session-cell button').count(), 0);
+    for (const id of ['foreign', 'missing']) await expectNoSessionAction(id);
     assert.deepEqual(await page.evaluate(() => window.sessionBodyCalls), []);
+    await revealWindowedTableRow(table, row);
     await row.getByRole('button', { name: '历史正文' }).click();
     const history = page.getByRole('dialog', { name: '历史正文' });
     await history.getByText('语义记录尚未完整发布。', { exact: true }).waitFor();
@@ -142,24 +163,42 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
     await history.getByRole('button', { name: '关闭', exact: true }).click();
     const expectLogicalSession = async (id: string) => {
-      const identity = page.locator(`[data-request-id="${id}"] .request-session-identity`);
+      const identity = (await requestRow(id)).locator('.request-session-identity');
       await identity.filter({ hasText: '逻辑会话 · …on-alpha' }).waitFor();
       assert.equal(await identity.locator('code').getAttribute('title'), 'session-alpha');
     };
     await expectLogicalSession('repeated');
     await page.evaluate(() => window.dispatchEvent(new Event('terminal-burst')));
+    await page.waitForFunction(() => Boolean(window.releaseTerminalBatch));
+    const beforeRows = Number(await table.getAttribute('aria-rowcount'));
+    const beforeProgress = await revision();
+    await page.evaluate(() => window.dispatchEvent(new Event('unrelated-progress')));
+    await waitForPublish(beforeProgress);
+    // The equal-created-at tie break puts background last. Wait for the full
+    // collection to grow, then reveal that row through the virtual table.
+    await page.locator(`table.request-table[aria-rowcount="${beforeRows + 1}"]`).waitFor();
+    await table.locator('tbody tr[data-request-id]').first().press('End');
+    const background = table.locator('[data-request-id="background"]');
+    await background.waitFor();
+    assert.equal(await page.evaluate(() => window.terminalSignal?.aborted), false, 'an unrelated SSE publication keeps the original read');
+    assert.equal(await page.evaluate(() => window.terminalBatches.length), 1);
+    assert.equal(await page.evaluate(() => window.requestNavigationFixture.upstreamCalls), 1);
+    await background.press('Home');
+    await page.evaluate(() => window.releaseTerminalBatch!());
     for (const id of ['other-key', 'repeated']) {
-      await page.locator(`[data-request-id="${id}"] .request-session-cell`).filter({ hasText: `updated-${id}` }).waitFor();
+      const updated = await requestRow(id);
+      await updated.locator('.request-session-cell').filter({ hasText: `updated-${id}` }).waitFor();
     }
     assert.deepEqual(await page.evaluate(() => window.terminalBatches), [[{
       field: 'created_at', operator: 'between', value: { type: 'timestamp', value: 2_000 }, upper: { type: 'timestamp', value: 2_000 },
     }]]);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 0);
     assert.deepEqual(await page.evaluate(() => window.sessionReads), [], 'terminal updates do not launch summaries or thread reads');
-    await page.locator('[data-request-id="repeated"] .request-session-identity').filter({ hasText: '客户端线程 · …56789AbC' }).waitFor();
+    const repeated = await requestRow('repeated');
+    await repeated.locator('.request-session-identity').filter({ hasText: '客户端线程 · …56789AbC' }).waitFor();
     await expectLogicalSession('other-key');
 
-    const threaded = page.locator('tbody tr').filter({ hasText: 'multi-segment' });
+    const threaded = (await requestRow('cccccccc-cccc-4ccc-8ccc-cccccccccccc')).filter({ hasText: 'multi-segment' });
     assert.match(await threaded.locator('.request-session-identity').innerText(), /…56789AbC/);
     await threaded.getByRole('button', { name: '历史正文' }).click();
     // Both linked requests are counted and the latest timestamp matches.
@@ -187,13 +226,9 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     assert.deepEqual(await page.evaluate(() => window.sessionReads), [resolve, index]);
     await history.getByRole('button', { name: '关闭', exact: true }).click();
 
-    for (const id of ['cache-only', 'unknown-source', 'contradiction']) {
-      const cell = page.locator(`[data-request-id="${id}"] .request-session-cell`);
-      await cell.waitFor();
-      assert.equal(await cell.locator('button').count(), 0, id);
-    }
+    for (const id of ['cache-only', 'unknown-source', 'contradiction']) await expectNoSessionAction(id);
     const beforePending = await page.evaluate(() => window.sessionBodyCalls.length);
-    const pending = page.locator('[data-request-id="dddddddd-dddd-4ddd-8ddd-dddddddddddd"] .request-session-cell');
+    const pending = (await requestRow('dddddddd-dddd-4ddd-8ddd-dddddddddddd')).locator('.request-session-cell');
     assert.match(await pending.innerText(), /…56789AbC/);
     await pending.getByRole('button', { name: '查看整线程历史' }).click();
     const openedUnlinked = history.getByText('打开历史时，列表显示该请求尚未关联。 未关联请求不计入，关联并结算后更新总量。', { exact: true });
@@ -227,6 +262,7 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     ]);
     assert.equal(await page.evaluate(() => window.sessionReads.length), 8);
     await history.getByRole('button', { name: '关闭', exact: true }).click();
+    await revealWindowedTableRow(table, row);
     await row.locator('.table-action').click();
     await page.waitForFunction(() => window.requestNavigationFixture.detailHeld === true);
     const heldCellText = await row.locator('.request-session-cell').textContent() ?? '';
@@ -262,7 +298,7 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     await page.waitForFunction(() => window.requestNavigationFixture.queryHeld === true);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.queryCalls), 2, 'exactly one list query per mount');
     await page.evaluate(() => window.requestNavigationFixture.releaseQuery());
-    const remounted = page.locator('tbody tr').filter({ hasText: 'model-live' });
+    const remounted = (await requestRow('request-live')).filter({ hasText: 'model-live' });
     await remounted.waitFor();
     await remounted.locator('.request-session-cell').filter({ hasText: '深夜调研会话' }).waitFor();
     const snapshots = await page.evaluate(() => window.requestNavigationMutations ?? []);
@@ -281,7 +317,8 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     assert.equal(await page.locator('tbody tr').count(), 0);
     assert.equal(await page.locator('.request-session-unlinked').count(), 0);
     await page.evaluate(() => window.requestNavigationFixture.releaseQuery());
-    await page.locator('.request-session-cell').filter({ hasText: '深夜调研会话' }).waitFor();
+    await revealWindowedTableRow(table, row);
+    await row.locator('.request-session-cell').filter({ hasText: '深夜调研会话' }).waitFor();
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.queryCalls), 3);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.streamCalls), 2);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.detailCalls), 1);
