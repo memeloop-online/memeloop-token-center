@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use serde::Deserialize;
@@ -16,15 +16,17 @@ pub(in crate::api) struct TenantIdentifierRequest {
 pub(in crate::api) async fn list_tenant_management(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<super::control_requests::TenantListQuery>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
     let (service, epoch) =
         super::control_requests::require_directory_service(&headers, &state, "tenants:read")
             .await?;
     require_global_service(&service)?;
-    super::control_requests::directory_response(
-        Json(state.db.list_tenant_management().await?),
-        epoch,
-    )
+    let tenants = state
+        .db
+        .managed_tenants(query.selection()?, query.limit, query.active_only)
+        .await?;
+    super::control_requests::directory_response(Json(tenants), epoch)
 }
 
 pub(in crate::api) async fn create_tenant(

@@ -336,12 +336,17 @@ async fn operator_service_credentials_keep_scope_and_tenant_boundaries() {
         .create_tenant("operator-boundary-tenant", None)
         .await
         .unwrap();
+    state
+        .db
+        .create_tenant("another-tenant", None)
+        .await
+        .unwrap();
     let issued = state
         .db
         .create_service_token(
             CreateServiceTokenInput {
                 name: "operator-boundary-reader".to_owned(),
-                scopes: vec!["requests:read".to_owned()],
+                scopes: vec!["requests:read".to_owned(), "tenants:read".to_owned()],
                 tenant_external_id: Some("operator-boundary-tenant".to_owned()),
             },
             state.config.key_pepper.as_bytes(),
@@ -362,6 +367,7 @@ async fn operator_service_credentials_keep_scope_and_tenant_boundaries() {
     }
     for path in [
         "/internal/v1/requests?tenant_external_id=another-tenant",
+        "/internal/v1/tenant-management?external_id=operator-boundary-tenant",
         "/internal/v1/keys",
     ] {
         let response = application
@@ -370,6 +376,36 @@ async fn operator_service_credentials_keep_scope_and_tenant_boundaries() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    for (id, count) in [("operator-boundary-tenant", 1), ("another-tenant", 0)] {
+        let uri = format!("/internal/v1/tenants?external_id={id}&active_only=false");
+        let response = application
+            .clone()
+            .oneshot(authenticated_get(&uri, &issued.token))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|row| row["external_id"] == id));
+    }
+    for invalid in [
+        "other&after_external_id=a",
+        "",
+        "%20",
+        "a%00b",
+        &"a".repeat(201),
+    ] {
+        let uri = format!("/internal/v1/tenants?external_id={invalid}");
+        let response = application
+            .clone()
+            .oneshot(authenticated_get(&uri, &issued.token))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
     }
 }
 

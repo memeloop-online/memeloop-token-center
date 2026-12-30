@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     AppState,
-    db::unix_millis,
+    db::{TenantSelection, unix_millis},
     error::AppError,
     filter_ast::TypedFilterAst,
     model::{AuthenticatedService, RequestListCursor, RequestListResponse, RequestView},
@@ -133,11 +133,12 @@ pub(super) async fn list_tenants(
     Query(query): Query<TenantListQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let (service, epoch) = require_directory_service(&headers, &state, "requests:read").await?;
+    let selection = query.selection()?;
     let tenants = if let Some(scoped_tenant) = service.tenant_external_id {
-        let visible = query
-            .after_external_id
-            .as_deref()
-            .is_none_or(|after| scoped_tenant.as_str() > after);
+        let visible = match selection {
+            TenantSelection::After(after) => scoped_tenant.as_str() > after,
+            TenantSelection::Exact(id) => scoped_tenant == id,
+        };
         if visible {
             vec![crate::model::TenantView {
                 external_id: scoped_tenant,
@@ -146,19 +147,37 @@ pub(super) async fn list_tenants(
             Vec::new()
         }
     } else {
-        state
-            .db
-            .list_tenants_page(query.after_external_id.as_deref(), query.limit)
-            .await?
+        state.db.active_tenants(selection, query.limit).await?
     };
     directory_response(Json(tenants), epoch)
 }
 
 #[derive(Debug, Deserialize)]
 pub(super) struct TenantListQuery {
+    external_id: Option<String>,
     after_external_id: Option<String>,
     #[serde(default = "default_control_list_limit")]
-    limit: i64,
+    pub(super) limit: i64,
+    #[serde(default)]
+    pub(super) active_only: bool,
+}
+
+impl TenantListQuery {
+    pub(super) fn selection(&self) -> Result<TenantSelection<'_>, AppError> {
+        match (
+            self.external_id.as_deref(),
+            self.after_external_id.as_deref(),
+        ) {
+            (Some(_), Some(_)) => Err(AppError::BadRequest(
+                "external_id and after_external_id are mutually exclusive".into(),
+            )),
+            (Some(id), None) => {
+                crate::db::validate_tenant_external_id(id)?;
+                Ok(TenantSelection::Exact(id))
+            }
+            (None, after) => Ok(TenantSelection::After(after.unwrap_or_default())),
+        }
+    }
 }
 
 fn default_control_list_limit() -> i64 {
