@@ -160,8 +160,9 @@ export async function runImageContract(options: {
     await delay(2000);
   }
   if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
-  let rereadPublished: (() => Promise<void>) | undefined;
+  let rereadPublished: ((port?: 18084 | 18085) => Promise<void>) | undefined;
   let readControl: (() => Promise<void>) | undefined;
+  let controlRaw: ((side: 'request' | 'response', primaryFence: boolean) => Promise<number>) | undefined;
   if (retired.length || options.verifyPublished) {
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
     assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
@@ -172,10 +173,41 @@ export async function runImageContract(options: {
     const expected = messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
     const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
     expected.push({ role: 'assistant', text: assistant });
-    const read = () => verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
+    const read = (port?: 18084 | 18085) => verifyPublishedContents(
+      port ? client(`http://127.0.0.1:${port}`, '') : http, key, matched[0]!, requestId, revision, expected);
     await read();
+    const proveRetired = (sides: typeof retired, primaryFence = options.primaryRetirement) => {
+      const identity = fixtureIdentity(requestId, issued.key_id);
+      const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
+      const scope = { ...identity, revision, leaf, stagingWriter: options.stagingWriter,
+        lengths: { request: Buffer.byteLength(requestWire), response: body.length },
+        digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
+      const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
+      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
+      const manifest = boundManifest(publication, scope);
+      for (const side of sides) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`, primaryFence), receipt, publication, manifest);
+      fixtureIdentity(requestId, issued.key_id);
+    };
     if (handoff) {
       rereadPublished = read;
+      controlRaw = async (side, primaryFence) => {
+        const params = new URLSearchParams({ tenant_external_id: tenant, key_id: issued.key_id });
+        const path = `/internal/v1/sessions/${segment(matched[0]!)}/requests/${requestId}/training/raw/${side}?${params}`;
+        let raw;
+        try { raw = await control.request(path); }
+        catch (error) {
+          // A retired side requires a successful exact fence and coverage read
+          // in the isolated proxy as well. An ordinary missing object cannot pass.
+          if (!(error instanceof HttpFailure) || error.status !== 404) throw error;
+          proveRetired([side], primaryFence);
+          return 404;
+        }
+        const expectedBytes = side === 'request' ? Buffer.from(requestWire) : body;
+        assert(raw.status === 200 && raw.raw.equals(expectedBytes));
+        assert.equal(raw.headers.get('x-content-bytes'), String(expectedBytes.length));
+        assert.equal(raw.headers.get('x-content-blake3'), blake3(expectedBytes));
+        return 200;
+      };
       readControl = async () => {
         const params = new URLSearchParams({ tenant_external_id: tenant });
         const detail = object((await control.request(`/internal/v1/requests/${requestId}?${params}`)).raw);
@@ -206,19 +238,12 @@ export async function runImageContract(options: {
         sessionAttemptsLeft--;
         await delay(2000);
       }
-      const identity = fixtureIdentity(requestId, issued.key_id);
-      const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
-      const scope = { ...identity, revision, leaf, stagingWriter: options.stagingWriter, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
-      // Publication and coverage use inner. Only the retirement fence is a routed root.
-      const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
-      const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
-      const manifest = boundManifest(publication, scope);
-      for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`, options.primaryRetirement), receipt, publication, manifest);
-      fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the receipts.
+      proveRetired(retired);
       evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
     }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
   return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives,
-    ...(rereadPublished ? { rereadPublished } : {}), ...(readControl ? { readControl } : {}) };
+    ...(rereadPublished ? { rereadPublished } : {}), ...(readControl ? { readControl } : {}),
+    ...(controlRaw ? { controlRaw } : {}) };
 }

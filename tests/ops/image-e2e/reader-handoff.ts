@@ -334,7 +334,7 @@ async function interrupt(id: string, key: string) {
 
 function settled(id: string, key: string) {
   assert(uuid.test(id) && uuid.test(key));
-  const text = sql(`SELECT json_build_object('claim',${claimDigest},'receipt',p.receipt_id,
+  const text = sql(`SELECT json_build_object('claim',${claimDigest},'receipt',p.receipt_id,'tenant',p.tenant_id,
       'financial',md5(jsonb_build_array(l,u,p.receipt_digest,p.applied_at)::text))
     FROM pending_proxy_settlements p JOIN proxy_operational_terminals o
       USING(request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest)
@@ -441,6 +441,39 @@ async function published(id: string, key: string) {
 }
 
 type Stream = Awaited<ReturnType<typeof runImageContract>>;
+async function controlRootProbe(stream: Stream, tenant: string, generation: 'old' | 'fresh',
+  primary: { Key: string; Size: number }[]) {
+  assert(uuid.test(tenant) && uuid.test(stream.requestId) && stream.controlRaw);
+  const probeUrl = 'http://127.0.0.1:19001/__test__/control-roots';
+  for (const side of ['request', 'response'] as const) {
+    assert.deepEqual([...running.keys()], ['control']);
+    checkProcesses();
+    const arm = await fetch(probeUrl, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(1500),
+      headers: { 'x-fixture-root': `${tenant}:${stream.requestId}:${side}` } });
+    assert.equal(arm.status, 204);
+    const primaryFence = primary.some(o => o.Key ===
+      `archive-primary/v1/tenants/${tenant}/semantic/v2/requests/${stream.requestId}/retired-${side}.json` && o.Size > 0);
+    const store = generation === 'fresh' || primaryFence ? 'active' : 'old';
+    const status = await stream.controlRaw(side, primaryFence);
+    const witness = await fetch(probeUrl, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+    assert.equal(witness.status, 200);
+    const counts = await witness.json() as Record<string, number>;
+    const kind = status === 200 ? 'raw' : 'fence';
+    evidence({ phase, generation, store, side, status, kind, counts });
+    if (primaryFence) assert.equal(status, 404);
+    if (generation === 'fresh' && !primaryFence) assert.equal(status, 200);
+    assert(counts[`${store}_${kind}_200`]! > 0);
+    assert(!Object.keys(counts).some(label => !label.endsWith('_200') && !label.endsWith('_404')));
+    if (status === 404) assert(counts.old_coverage_200! > 0);
+    if (store === 'active') {
+      assert(!counts[`old_${kind}_200`] && !counts[`historical_${kind}_200`]);
+    } else {
+      assert(counts[`active_${kind}_404`]! > 0 && counts[`historical_${kind}_404`]! > 0);
+    }
+    checkProcesses();
+  }
+}
+
 async function checkpoint({ requestId, keyId }: Stream) {
   const payment = settled(requestId, keyId);
   assert(payment);
@@ -649,9 +682,12 @@ async function main() {
     phase = ['original-published', 'original-recovered', 'original-backlog', 'new-request'][index]!;
     assert(stream.rereadPublished && stream.readControl);
     await stream.rereadPublished();
+    await stream.rereadPublished(18084);
+    await stream.rereadPublished(18085);
     await stream.readControl();
     assert.deepEqual(await checkpoint(stream), proof);
-    evidence({ phase, self_body: true, control_dialogue: true, billing_micros: 4, unique_charge: true,
+    evidence({ phase, self_body: true, second_gateway_body: true, surge_body: true,
+      control_dialogue: true, billing_micros: 4, unique_charge: true,
       finished_unchanged: true, history_pair_verified: true });
   }
   assert.equal(new Set(prior.map(row => row.stream.requestId)).size, 4);
@@ -673,6 +709,11 @@ async function main() {
     && traffic.takeover.old_root_get > 0 && traffic.takeover.old_cas_get > 0);
   assert(traffic.fresh.old_staging_write > 0 && traffic.fresh.active_cas > 0 && traffic.fresh.active_raw >= 2);
   assert(traffic.fresh.old_paths.publication > 0 && traffic.fresh.old_paths.coverage > 0);
+  // Freeze application writes before listing, without changing any reader's
+  // backend identity. Only Control can issue S3 reads in this window.
+  phase = 'control-isolation';
+  for (const role of ['worker', 'history', 'gateway-incident-surge', 'gateway-2', 'gateway'] as const) stop(role);
+  phase = 'final-list';
   const primary = storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/');
   const legacy = storage('list-objects-v2', buckets.MTC_S3, 'tenants/');
   for (const { stream } of prior) {
@@ -689,6 +730,16 @@ async function main() {
   }
   evidence({ phase, legacy_publication_pairs: 4, fresh_primary_sides: 2,
     original_staging_keys_read: traffic.takeover.original_staging_keys_read, physical_route_changed: true });
+  phase = 'control-roots';
+  await controlRootProbe(fresh, prior[3]!.proof.payment.tenant, 'fresh', primary);
+  await controlRootProbe(prior[0]!.stream, prior[0]!.proof.payment.tenant, 'old', primary);
+  phase = 'restore-readers';
+  await start(candidate, true, 'worker');
+  launch(candidate, true, 'history');
+  for (const role of ['gateway-incident-surge', 'gateway-2', 'gateway'] as const) await start(candidate, true, role);
+  for (const { stream, proof } of prior) assert.deepEqual(await checkpoint(stream), proof);
+  assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage'`), '4');
+  assert.equal(sql(`SELECT count(*) FROM pending_proxy_settlements WHERE state='pending'`), '0');
   if (forward) {
     phase = 'final-readiness';
     checkProcesses();

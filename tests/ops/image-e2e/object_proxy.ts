@@ -62,6 +62,7 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
   let mode: Mode = 'normal';
   let faults = 0;
   let traffic: ReturnType<typeof receiptTraffic> | undefined;
+  let rootRead: { raw: string; fence: string; semantic: string; counts: Record<string, number> } | undefined;
   let window: 'off' | 'original' | 'takeover' | 'fresh' = 'off';
   const originalStaging = new Set<string>();
   const observedStaging = new Set<string>();
@@ -122,6 +123,20 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
       if (path.startsWith('/__test__/')) {
         const selected = path.slice(path.lastIndexOf('/') + 1);
         incoming.resume();
+        if (process.env.READER === 'true' && path === '/__test__/control-roots') {
+          const target = incoming.headers['x-fixture-root'];
+          if (method === 'POST' && !rootRead && typeof target === 'string'
+              && /^[a-f0-9-]{36}:[a-f0-9-]{36}:(request|response)$/.test(target)) {
+            const [tenant, id, side] = target.split(':');
+            const semantic = `tenants/${tenant}/semantic/v2/requests/${id}/`;
+            rootRead = { raw: `tenants/${tenant}/raw/v1/${id}/${side}.json`,
+              fence: `${semantic}retired-${side}.json`, semantic, counts: {} };
+            outgoing.writeHead(204); outgoing.end();
+          } else if (method === 'GET' && rootRead) {
+            outgoing.writeHead(200); outgoing.end(JSON.stringify(rootRead.counts)); rootRead = undefined;
+          } else { outgoing.writeHead(400); outgoing.end(); }
+          return;
+        }
         if (process.env.READER === 'true' && path === `/__test__/placement/${selected}`) {
           if (method === 'GET' && selected === 'counts') {
             outgoing.writeHead(200); outgoing.end(JSON.stringify(placement)); return;
@@ -159,6 +174,17 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         const cas = /^tenants\/[^/]+\/cas\//.test(key);
         const probe = key.startsWith('readiness/');
         const receipt = key.startsWith('terminal-receipts/');
+        const read = rootRead;
+        if (read && method === 'GET') {
+          const store = old ? 'old' : bucket === 'image-e2e-active' ? 'active' : 'historical';
+          const logical = old ? key : key.startsWith('archive-primary/v1/') ? key.slice('archive-primary/v1/'.length) : '';
+          const kind = logical === read.raw ? 'raw' : logical === read.fence ? 'fence'
+            : logical.startsWith(read.semantic) && logical.endsWith('-coverage.json') ? 'coverage' : null;
+          if (kind) outgoing.once('finish', () => {
+            const label = `${store}_${kind}_${outgoing.statusCode}`;
+            read.counts[label] = (read.counts[label] ?? 0) + 1;
+          });
+        }
         outgoing.once('finish', () => {
           if (outgoing.statusCode < 200 || outgoing.statusCode >= 300) return;
           if (old && method === 'GET') {
