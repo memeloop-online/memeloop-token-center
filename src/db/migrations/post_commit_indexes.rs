@@ -5,6 +5,9 @@ use crate::db::{
 };
 use sqlx::{AnyConnection, Connection};
 
+#[cfg(test)]
+mod tests;
+
 impl Database {
     /// A standalone prerequisite, never a shortened version of migrate().
     pub async fn prepare_178_indexes(&self) -> Result<(), sqlx::Error> {

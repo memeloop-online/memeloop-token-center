@@ -1123,6 +1123,25 @@ mod shutdown_durability_tests;
 mod lifecycle_tests {
     use super::*;
 
+    #[test]
+    fn prepare_178_indexes_cannot_be_combined_with_migration_actions() {
+        let args = ["mtc", "migrate", "--prepare-178-indexes"];
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Command::Migrate {
+                prepare_178_indexes: true,
+                ..
+            }
+        ));
+        for flag in [
+            "--wait-for-started-column",
+            "--retire-legacy-started-publishers",
+        ] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
+            assert!(Cli::try_parse_from(["mtc", "migrate", flag]).is_ok());
+        }
+    }
+
     #[tokio::test]
     async fn all_mode_starts_oauth_drain_before_long_http_drain_and_joins_both() {
         use std::sync::{
