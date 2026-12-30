@@ -372,7 +372,8 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        self.recover_exact_terminal(identity, apply, false).await
+        self.recover_exact_terminal(identity, apply, false, &[])
+            .await
     }
 
     /// Historical projection of one reviewed identity, without draining even
@@ -437,7 +438,7 @@ impl Database {
             return Err(AppError::storage("reviewed_body_event_schema_unverified"));
         }
         publisher
-            .recover_exact_terminal(identity, true, true)
+            .recover_exact_terminal(identity, true, true, &[])
             .await?;
         Ok(())
     }
@@ -447,6 +448,7 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
         events_only: bool,
+        mut cursor_backoff_ms: &[u64],
     ) -> Result<TerminalRecoveryReport, AppError> {
         let inspect = || self.inspect_terminal_with_owner(identity, events_only, None);
         let (mut before, _) = inspect()
@@ -467,6 +469,19 @@ impl Database {
                 ExactEventStep::Published => {
                     (before, _) = inspect().await.inspect_err(|e| {
                         recovery_failure("verify_publication", e.diagnostic_category())
+                    })?;
+                }
+                ExactEventStep::CursorBusy => {
+                    let Some((&delay, rest)) = cursor_backoff_ms.split_first() else {
+                        recovery_failure("publish", "cursor_busy");
+                        return self.unclaimed_terminal_report(identity, events_only).await;
+                    };
+                    // The publisher has rolled back and returned its connection.
+                    // Recheck this identity, never select a replacement.
+                    cursor_backoff_ms = rest;
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    (before, _) = inspect().await.inspect_err(|e| {
+                        recovery_failure("recheck_cursor", e.diagnostic_category())
                     })?;
                 }
                 ExactEventStep::Blocked => {
@@ -586,7 +601,11 @@ impl Database {
             }
         }
         for id in pending {
-            let result = self.recover_exact_terminal(id, true, true).await?;
+            // Only the pinned repair gets a bounded delay for a busy cursor.
+            // Sharing this budget across predecessors prevents a retry loop.
+            let result = self
+                .recover_exact_terminal(id, true, true, &[100, 300, 900])
+                .await?;
             if result.state != "already_done" {
                 recovery_failure("verify_projection", result.state);
                 return Err(AppError::Conflict("terminal event not confirmed".into()));
@@ -688,7 +707,7 @@ impl Database {
                     report.next = Some((identity.created_at, identity.request_id));
                     report.examined += 1;
                     report.record(
-                        self.recover_exact_terminal(identity, true, true).await,
+                        self.recover_exact_terminal(identity, true, true, &[]).await,
                         true,
                     )?;
                 }
