@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { client, evidence, HttpFailure, keyPolicy, object } from '../image-e2e/image-contract.ts';
 import { launchBrowser, serve, withOperator } from './browser.ts';
+import { credentialWrites } from './credential.ts';
 import type { Page } from '../../../web/node_modules/playwright/index.d.ts';
 
 const tenant = `relay-${randomUUID()}`, foreign = `other-${randomUUID()}`;
@@ -290,7 +291,23 @@ async function verify(oidc: Awaited<ReturnType<typeof serve>>) {
   stage = 'billing';
   const result = await billing();
   assert.equal(hits.length, 3);
-  return result;
+  stage = 'credential-login';
+  const writer = await launchBrowser(oidc);
+  try {
+    const { result: credential } = await withOperator(writer, oidc, 2, tenant, http,
+      [...reads, 'schemas:read', 'keys:write', 'credits:write'], page =>
+        credentialWrites(page, oidc.origin, tenant, { id: target.id, name: target.name }, async (key, suspended) => {
+          if (suspended) {
+            await assert.rejects(get('/v1/models', key.key), err => err instanceof HttpFailure && err.status === 401);
+          } else await grants(key, target, route);
+        }, name => { stage = `credential-${name}`; }));
+    for (const path of ['/authorize', '/token']) assert.equal(oidc.receipts.filter(r => r.path === path).length, 3);
+    await grants(oldKey, original, source);
+    await grants(newKey, target, route);
+    assert.equal(hits.length, 3);
+    assert.deepEqual(await billing(), result);
+    return { ...result, credential };
+  } finally { await writer.close(); }
 }
 
 try {
@@ -298,11 +315,11 @@ try {
   assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
   assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/isolated-account-browser-1230');
   await new Promise<void>((resolve, reject) => mock.once('error', reject).listen(18082, '127.0.0.1', resolve));
-  const oidc = await serve(2, true);
+  const oidc = await serve(3, true);
   const result = await verify(oidc).finally(() => oidc.close());
-  evidence({ phase: 'relay', ok: true, logins: 2, writes, hits: hits.length, ...result });
+  evidence({ phase: 'relay', ok: true, logins: 3, writes, hits: hits.length, ...result });
 } catch (err) {
   evidence({ phase: 'relay', ok: false, stage, status: err instanceof HttpFailure ? err.status : undefined,
-    frame: err instanceof Error ? err.stack?.match(/(?:relay|browser|image-contract)\.ts:\d+:\d+/)?.[0] : undefined });
+    frame: err instanceof Error ? err.stack?.match(/(?:relay|credential|browser|image-contract)\.ts:\d+:\d+/)?.[0] : undefined });
   process.exitCode = 1;
 } finally { mock.close(); }
