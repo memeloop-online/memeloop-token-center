@@ -36,22 +36,30 @@ pub(super) async fn wait(location: &str) {
 
 // Inject an unknown ACK after a real provider CompleteMultipart succeeds.
 // Restrict it to an exact archive request and the active typed object.
-static LOST_COMPLETES: LazyLock<Mutex<HashMap<uuid::Uuid, oneshot::Sender<String>>>> =
+static LOST_COMPLETES: LazyLock<Mutex<HashMap<String, oneshot::Sender<String>>>> =
     LazyLock::new(Default::default);
 
 pub(super) fn lose_next_archive_complete(request: uuid::Uuid) -> oneshot::Receiver<String> {
+    lose_complete(request.to_string())
+}
+
+pub(crate) fn lose_next_compressed_cas_complete(locator: &str) -> oneshot::Receiver<String> {
+    assert!(super::path::is_any_v1_cas_location(locator));
+    assert!(locator.ends_with(super::compressed::SUFFIX));
+    lose_complete(locator.to_owned())
+}
+
+fn lose_complete(key: String) -> oneshot::Receiver<String> {
     let (send, receive) = oneshot::channel();
-    assert!(
-        LOST_COMPLETES
-            .lock()
-            .unwrap()
-            .insert(request, send)
-            .is_none()
-    );
+    assert!(LOST_COMPLETES.lock().unwrap().insert(key, send).is_none());
     receive
 }
 
 pub(super) fn archive_complete_ack_lost(locator: &str) -> bool {
+    if super::path::is_any_v1_cas_location(locator) {
+        let send = LOST_COMPLETES.lock().unwrap().remove(locator);
+        return send.is_some_and(|send| send.send(locator.to_owned()).is_ok());
+    }
     let Ok(Some((_, physical))) = super::routing::split_staging(locator) else {
         return false;
     };
@@ -67,6 +75,6 @@ pub(super) fn archive_complete_ack_lost(locator: &str) -> bool {
     let Ok(request) = uuid::Uuid::parse_str(owner) else {
         return false;
     };
-    let send = LOST_COMPLETES.lock().unwrap().remove(&request);
+    let send = LOST_COMPLETES.lock().unwrap().remove(&request.to_string());
     send.is_some_and(|send| send.send(locator.to_owned()).is_ok())
 }

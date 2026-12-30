@@ -31,7 +31,8 @@ async fn rustfs_multipart_cas_promotion_and_restart_reconstruction() {
         blake3_digest: digest,
         size_bytes: chunk.len() as u64 * chunk_count,
     };
-    if std::env::var("MTC_RUSTFS_RESTORE_ONLY").as_deref() != Ok("1") {
+    let restore = std::env::var("MTC_RUSTFS_RESTORE_ONLY").as_deref() == Ok("1");
+    if !restore {
         let staging = format!("migration-staging/rustfs-contract/{}", Uuid::now_v7());
         let mut writer = store.start_writer(&staging).await.unwrap();
         for _ in 0..chunk_count {
@@ -92,6 +93,143 @@ async fn rustfs_multipart_cas_promotion_and_restart_reconstruction() {
     }
     assert_eq!(ranged_bytes, vec![b'x'; 20]);
     assert!(store.delete(&expected.object_locator).await.is_err());
+
+    // Reuse the same two GHA invocations and real RustFS restart.
+    Box::pin(compressed_responses(store, tenant, restore)).await;
+}
+
+async fn compressed_responses(mut store: ArchiveStore, tenant: Uuid, restore: bool) {
+    let body = Bytes::from(b"data: {\"delta\":\"same\"}\r\n\r\n".repeat(13_000));
+    let object = |bytes: &[u8]| {
+        let digest = blake3::hash(bytes).to_hex().to_string();
+        CasArchiveObject {
+            object_locator: super::path::tenant_cas_location(tenant, &digest, true).unwrap(),
+            blake3_digest: digest,
+            size_bytes: bytes.len() as u64,
+        }
+    };
+    let winner = object(&body);
+    if !restore {
+        store.write_observations = Default::default();
+        let mut sources = Vec::new();
+        for _ in 0..2 {
+            let key = store
+                .new_response_staging_key(Uuid::now_v7(), None)
+                .unwrap();
+            let path = format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id);
+            let mut writer = store.start_writer(&path).await.unwrap();
+            writer.write(body.clone()).await.unwrap();
+            sources.push(writer.finish_staged().await.unwrap());
+        }
+        // Both readers have opened distinct sources before either conditional
+        // upload starts. No sleeps or assumption about which side will win.
+        let gate = || super::multipart_test_gate::install(&winner.object_locator);
+        let (first, go_first, _guard) = gate();
+        let publish = |i: usize| {
+            store.promote_compressed_response(tenant, &sources[i], std::sync::Arc::new(()))
+        };
+        let other = async {
+            first.await.unwrap();
+            let (second, go_second, _guard) = gate();
+            let release = async {
+                second.await.unwrap();
+                go_first.send(()).unwrap();
+                go_second.send(()).unwrap();
+            };
+            tokio::join!(publish(1), release).0
+        };
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(publish(0), other)
+        })
+        .await
+        .unwrap();
+        assert_eq!(a.unwrap(), winner);
+        assert_eq!(b.unwrap(), winner);
+        assert_cas_writes(
+            &store,
+            &[
+                ("multipart_begin", "success", 2),
+                ("multipart_complete", "success", 1),
+                ("multipart_complete", "already_exists", 1),
+            ],
+        );
+    }
+    assert_compressed_only(&store, tenant, &winner, &body).await;
+
+    store.write_observations = Default::default();
+    let identity = crate::db::ArchiveSpoolIdentity {
+        tenant_id: tenant,
+        request_id: Uuid::parse_str("00000000-0000-4000-8000-000000000709").unwrap(),
+        reservation_id: Uuid::parse_str("00000000-0000-4000-8000-000000000710").unwrap(),
+    };
+    let wire = Bytes::from(b"data: {\"delta\":\"lost\"}\r\n\r\n".repeat(13_000));
+    let expected = object(&wire);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Box::pin(
+            crate::response_archive_spool::tests::rustfs_response_ack_contract(
+                &store,
+                identity,
+                wire.clone(),
+                &expected,
+                restore,
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_compressed_only(&store, tenant, &expected, &wire).await;
+    if restore {
+        assert_cas_writes(&store, &[]);
+    } else {
+        assert_cas_writes(
+            &store,
+            &[
+                ("multipart_begin", "success", 1),
+                ("multipart_complete", "success", 1),
+            ],
+        );
+    }
+}
+
+async fn assert_compressed_only(
+    store: &ArchiveStore,
+    tenant: Uuid,
+    object: &CasArchiveObject,
+    wire: &Bytes,
+) {
+    use object_store::ObjectStoreExt;
+
+    let decoded = store
+        .get_tenant_content(tenant, object, wire.len())
+        .await
+        .unwrap();
+    assert!(&decoded == wire, "decoded CAS bytes differ from the wire");
+    let plain = super::path::tenant_cas_location(tenant, &object.blake3_digest, false).unwrap();
+    let (backend, path) = store.resolve_read(&plain).unwrap();
+    assert!(matches!(
+        backend.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+}
+
+fn assert_cas_writes(store: &ArchiveStore, expected: &[(&str, &str, u64)]) {
+    let metrics = store.write_observations.render();
+    let calls: Vec<_> = metrics
+        .lines()
+        .filter(|line| {
+            line.starts_with("memeloop_token_center_archive_logical_operations_total{")
+                && line.contains("purpose=\"cas\"")
+        })
+        .collect();
+    assert_eq!(calls.len(), expected.len(), "{calls:?}");
+    for (operation, outcome, count) in expected {
+        let suffix = format!("operation=\"{operation}\",outcome=\"{outcome}\"}} {count}");
+        assert!(
+            calls.iter().any(|line| line.ends_with(&suffix)),
+            "{calls:?}"
+        );
+    }
 }
 
 #[tokio::test]

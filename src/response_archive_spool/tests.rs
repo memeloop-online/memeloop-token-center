@@ -836,6 +836,28 @@ async fn fixture_with_capture_directory(
     sqlx::AnyPool,
     ArchiveSpoolIdentity,
 ) {
+    fixture_for_identity(
+        compression_enabled,
+        directory,
+        ArchiveSpoolIdentity {
+            request_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            reservation_id: Uuid::new_v4(),
+        },
+    )
+    .await
+}
+
+async fn fixture_for_identity(
+    compression_enabled: bool,
+    directory: Option<std::path::PathBuf>,
+    identity: ArchiveSpoolIdentity,
+) -> (
+    tempfile::TempDir,
+    AppState,
+    sqlx::AnyPool,
+    ArchiveSpoolIdentity,
+) {
     let dir = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -848,16 +870,71 @@ async fn fixture_with_capture_directory(
     }
     let state = AppState::initialize(config).await.unwrap();
     let pool = sqlx::AnyPool::connect(&url).await.unwrap();
-    let identity = ArchiveSpoolIdentity {
-        request_id: Uuid::new_v4(),
-        tenant_id: Uuid::new_v4(),
-        reservation_id: Uuid::new_v4(),
-    };
     sqlx::query("INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, input_tokens, output_tokens, cost_micros, request_object, reservation_id) VALUES ($1, $2, $3, 1, 'responses', 'test', 0, 0, 0, 'gap://test/request', $4)")
         .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
         .bind(Uuid::new_v4().to_string()).bind(identity.reservation_id.to_string())
         .execute(&pool).await.unwrap();
     (dir, state, pool, identity)
+}
+
+// Called only by the isolated RustFS restart contract. The producer, not the
+// fixture, must leave the recoverable ownership record before the restart.
+pub(crate) async fn rustfs_response_ack_contract(
+    archive: &crate::archive::ArchiveStore,
+    identity: ArchiveSpoolIdentity,
+    body: Bytes,
+    expected: &crate::archive::CasArchiveObject,
+    restore: bool,
+) {
+    let (_dir, mut state, _pool, _) = fixture_for_identity(false, None, identity).await;
+    let config = Arc::make_mut(&mut state.config);
+    config.archive_backend = crate::config::ArchiveBackend::S3;
+    config.archive_object_compression_enabled = true;
+    state.archive = archive.clone();
+    state.db = state.db.clone().with_archive(archive.clone());
+    state.persistence_db = state.persistence_db.clone().with_archive(archive.clone());
+    let root =
+        || archive.raw_capture_reference(identity.tenant_id, identity.request_id, "response");
+    if !restore {
+        let mut lost = crate::archive::multipart_test_gate::lose_next_compressed_cas_complete(
+            &expected.object_locator,
+        );
+        let mut producer = ResponseArchiveProducer::begin_original(&state, identity)
+            .await
+            .unwrap();
+        assert!(producer.append_with_backpressure(body).await);
+        producer
+            .seal()
+            .unwrap()
+            .wait_result_for_test()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lost.try_recv().unwrap(), expected.object_locator);
+    }
+    assert!(root().await.unwrap().is_none());
+    let prefix = format!(
+        "request-source-recovery/v1/{}/{}/{}/",
+        identity.tenant_id, identity.request_id, identity.reservation_id
+    );
+    let pending = || async {
+        archive
+            .source_recovery_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|key| key.starts_with(&prefix))
+            .collect::<Vec<_>>()
+    };
+    let [key]: [String; 1] = pending().await.try_into().unwrap();
+    let receipt = archive.read_source_recovery(&key).await.unwrap();
+    assert_eq!(receipt.response, Some(CaptureTarget::Response));
+    assert_eq!(&receipt.object, expected);
+    if restore {
+        assert!(state.db.replay_source_receipt(&key).await.unwrap());
+        assert_eq!(root().await.unwrap().as_ref(), Some(expected));
+        assert!(pending().await.is_empty());
+    }
 }
 
 #[tokio::test]
