@@ -1695,7 +1695,7 @@ async fn unknown_failure_retries_operational_write() {
             if receipt["conversation"].is_object() {
                 break receipt;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -1707,7 +1707,8 @@ async fn unknown_failure_retries_operational_write() {
             .pending_terminals
             .requires_arbitration_for_test(receipt_id)
         {
-            tokio::task::yield_now().await;
+            // Before arbitration this also reads the journal synchronously.
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
