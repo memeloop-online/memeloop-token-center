@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 30
     env:
       INPUT_SHA: c718f3e387bf7f8afd846b7d581b25deeef20a09
+      MERGED_SHA: c7dfa04f46fb18c613c37e6d7b9073646dec3835
       INPUT_HEAD: ef8c3270033bd2ecd8ebef1039065d52c63fe79e
       INPUT_BASE: a31d2dfd881347724ad9bc9c374482181bbd4b4a
       INPUT_TREE: e7bb54b226269a0e1ec5d564d48df735464a09d8
@@ -37,18 +38,23 @@ jobs:
         run: |
           set -euo pipefail
           test "$PLAN" = standard-1853
-          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
-            .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
-            [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
-          # The nested pull_request.head.sha moves after push. Pin the run's
-          # own SHA and the signed merge parents, not today's PR tip.
+          # A completed run's PR list can empty after merge. Bind the closed PR
+          # directly and require both signed commits to have the same tree and parents.
+          gh api "repos/$GITHUB_REPOSITORY/pulls/1853" | jq -e '
+            .number==1853 and .state=="closed" and .merged==true and .merge_commit_sha==env.MERGED_SHA
+            and .base.repo.id==1332761055 and .base.repo.full_name==env.GITHUB_REPOSITORY and .base.ref=="master"
+            and .head.repo.id==1332761055 and .head.repo.full_name==env.GITHUB_REPOSITORY
+            and .head.ref=="perf/history-capture-page-1230" and .head.sha==env.INPUT_HEAD'
+          for revision in "$INPUT_SHA" "$MERGED_SHA"; do
+            gh api "repos/$GITHUB_REPOSITORY/git/commits/$revision" | jq -e --arg expected "$revision" '
+              .verification.verified==true and .sha==$expected and .tree.sha==env.INPUT_TREE and
+              [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
+          done
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/attempts/1" | jq -e '
             .id==(env.INPUT_RUN|tonumber) and .head_sha==env.INPUT_HEAD
             and .event=="pull_request" and .run_attempt==1 and .repository.id==1332761055
             and .path==".github/workflows/ci.yml" and .head_repository.full_name==env.GITHUB_REPOSITORY
-            and .head_branch=="perf/history-capture-page-1230" and .head_repository.id==1332761055
-            and any(.pull_requests[]; .number==1853 and .base.repo.id==1332761055 and .base.ref=="master"
-              and .head.repo.id==1332761055 and .head.ref=="perf/history-capture-page-1230")'
+            and .head_branch=="perf/history-capture-page-1230" and .head_repository.id==1332761055'
           gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$INPUT_JOB" | jq -e '
             .id==(env.INPUT_JOB|tonumber) and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1 and .head_sha==env.INPUT_HEAD
             and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
