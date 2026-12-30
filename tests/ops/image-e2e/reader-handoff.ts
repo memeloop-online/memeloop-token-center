@@ -666,7 +666,8 @@ async function main() {
   evidence({ phase, ...traffic });
   for (const sample of [traffic.original, traffic.takeover, traffic.fresh]) {
     assert.equal(sample.historical_write, 0);
-    assert.equal(sample.active_staging, 0);
+    assert.equal(sample.active_staging, (sample.active_paths.media_body ?? 0) + (sample.active_paths.media_page ?? 0));
+    assert.equal(sample.old_staging_write, (sample.old_paths.staging_request ?? 0) + (sample.old_paths.staging_response ?? 0));
   }
   assert(traffic.original.old_staging_write > 0 && traffic.takeover.old_receipt_get > 0
     && traffic.takeover.old_root_get > 0 && traffic.takeover.old_cas_get > 0);

@@ -73,7 +73,19 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
   const placement = { original: counts(), takeover: counts(), fresh: counts() };
   function family(path: string) {
     if (path.startsWith('readiness/')) return 'probe';
-    if (path.startsWith('staging/')) return 'staging';
+    if (path.startsWith('staging/')) {
+      // Session-body extraction explicitly binds its media scratch to the CAS
+      // store. Count that separately from unqualified Gateway capture attempts.
+      const parts = path.split('/');
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+      if (parts[1] !== 'proxy' || !uuid.test(parts[2] ?? '') || !uuid.test(parts[4] ?? '')) return 'staging_unknown';
+      if (parts[3] === 'request' || parts[3] === 'response') return `staging_${parts[3]}`;
+      if (parts[3] === 'media' && parts.length === 6 && parts[5]?.startsWith('body-')
+        && uuid.test(parts[5].slice(5).replace(/\.mtcz1$/, ''))) return 'media_body';
+      if (parts[3] === 'media' && parts.length === 7 && parts[5] === 'scratch'
+        && /^page-[0-9a-f]{16}$/.test(parts[6]!)) return 'media_page';
+      return 'staging_unknown';
+    }
     if (path.startsWith('carrier-owners/')) return 'owner';
     if (path.startsWith('carrier-releases/')) return 'release';
     if (path.startsWith('terminal-receipts/')) return 'terminal';
