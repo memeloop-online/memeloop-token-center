@@ -1285,13 +1285,18 @@ impl Database {
         order: PageOrder,
     ) -> Result<Vec<HistorySnapshot>, HistoryError> {
         let started = std::time::Instant::now();
-        self.history_capture_pending_scoped(page_size, ceiling, scope, order)
+        let captured = self
+            .history_capture_pending_scoped(page_size, ceiling, scope, order)
             .await?;
         let capture_ms = started.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
-        let immutable = self
-            .history_immutable_pending_scoped(page_size, ceiling, scope, order)
-            .await?;
+        let immutable = match captured {
+            Some(rows) => self.prepare_immutable_history_page(rows).await?,
+            None => {
+                self.history_immutable_pending_scoped(page_size, ceiling, scope, order)
+                    .await?
+            }
+        };
         if !immutable.is_empty() {
             tracing::info!(
                 rows = immutable.len(),
@@ -1882,7 +1887,7 @@ fn parse_uuid(value: String) -> Result<Uuid, HistoryError> {
         .map_err(|_| HistoryError::Invalid("stored history identity"))
 }
 
-fn history_identity(row: &AnyRow) -> Result<HistoryIdentity, HistoryError> {
+pub(super) fn history_identity(row: &AnyRow) -> Result<HistoryIdentity, HistoryError> {
     Ok(HistoryIdentity {
         tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
         key_id: parse_uuid(row.try_get("key_id")?)?,
