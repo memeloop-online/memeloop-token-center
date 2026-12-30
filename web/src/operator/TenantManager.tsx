@@ -152,18 +152,24 @@ export function TenantManager({ token, epoch, signingOut, onSessionChanged, onCh
   }
 
   useEffect(() => {
-    tokenRef.current = token;
     setError('');
     setMessage('');
     setDialog(undefined);
     setPage(undefined);
-    void load();
-    return () => { request.current?.abort(); tokenRef.current = ''; };
+    return () => { request.current?.abort(); request.current = null; tokenRef.current = ''; };
   }, [token, epoch]);
 
   useEffect(() => {
-    if (signingOut) { request.current?.abort(); setLoading(false); }
-  }, [signingOut]);
+    tokenRef.current = signingOut ? '' : token;
+    if (signingOut) {
+      request.current?.abort();
+      setLoading(!page);
+    } else if (!request.current || (!page && request.current.signal.aborted)) {
+      // A failed sign-out can resume a missing first page, never a pending
+      // navigation or write. Keep an already validated page and its draft.
+      void load();
+    }
+  }, [token, epoch, signingOut]);
 
   const statusFilter = useResourceListStatusFilter('tenants', '', values ?? [], (value) => value.status === 'active');
   const visible = page?.position.exact ? page.rows : statusFilter.values;
