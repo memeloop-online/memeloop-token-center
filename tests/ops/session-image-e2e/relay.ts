@@ -203,6 +203,14 @@ async function billing() {
 }
 
 async function verify(oidc: Awaited<ReturnType<typeof serve>>) {
+  // The empty tenant has no upstream to create it implicitly. OIDC grants require an active tenant.
+  stage = 'empty-tenant';
+  assert.notEqual(foreign, tenant);
+  const empty = await http.request(`${api}/tenant-management`, 'POST', { external_id: foreign });
+  assert.equal(empty.status, 201);
+  const createdTenant = object(empty.raw);
+  assert.equal(createdTenant.external_id, foreign);
+  assert.equal(createdTenant.status, 'active');
   stage = 'accounts';
   const ids = [await account(sides[0]!), await account(sides[1]!)];
   assert(ids.every(Boolean) && ids[0] !== ids[1]);

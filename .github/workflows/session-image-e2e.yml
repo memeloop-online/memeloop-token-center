@@ -34,9 +34,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$SOURCE" = f44ab7f28ab4fe30885b04f28398736f587eb8b9
-          test "$FORMAL" = 52689804972
-          test "$DIGEST" = sha256:adae4b939695f9d75d62b422a018d7657076a4c8f46a261fd7d37d77c4c1d396
+          test "$SOURCE" = 819ebf0847b7519fa769f51689018446d645ef68
+          test "$FORMAL" = 52702869755
+          test "$DIGEST" = sha256:9da7ee787637d6838c53223d793060da67241611355eebf008d47f0f33f918f5
           [[ "$SOURCE" =~ ^[a-f0-9]{40}$ && "$FORMAL" =~ ^[0-9]+$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/actions/runs/$FORMAL" | jq -e '
