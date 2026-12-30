@@ -4,18 +4,18 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fixtureGroup, startOidcHttpsFixture } from '../../../web/e2e/support/oidc-https-fixture.mjs';
-import { evidence } from '../image-e2e/image-contract.ts';
+import { evidence, type client } from '../image-e2e/image-contract.ts';
 import type { Thread } from './mixed.ts';
-import type { Browser, Page, Locator } from '../../../web/node_modules/playwright/index.d.ts';
+import type { Browser, Page, Locator, Request } from '../../../web/node_modules/playwright/index.d.ts';
 
 const { chromium } = createRequire(new URL('../../../web/package.json', import.meta.url))('playwright');
 const reader = (i: number) => `image-reader-${i}`;
 const scopes = ['requests:read', 'providers:read'];
 type Oidc = Awaited<ReturnType<typeof startOidcHttpsFixture>>;
 
-export async function serve(width: number) {
+export async function serve(width: number, relay = false) {
   const env = process.env;
-  assert.equal(env.GITHUB_REF, 'refs/heads/experiment/signed-thread-browser-1230');
+  assert.equal(env.GITHUB_REF, relay ? 'refs/heads/experiment/isolated-account-browser-1230' : 'refs/heads/experiment/signed-thread-browser-1230');
   assert.equal(env.RUNNER_ENVIRONMENT, 'github-hosted');
   assert(env.RUNNER_TEMP && env.E2E_SERVICE_TOKEN && env.E2E_PG_PASSWORD && env.E2E_S3_PASSWORD && env.E2E_KEY_PEPPER);
   const oidc = await startOidcHttpsFixture({ directory: env.RUNNER_TEMP, controlPort: 18080,
@@ -25,9 +25,15 @@ export async function serve(width: number) {
     const service = {
       ...oidc.environment, SSL_CERT_FILE: '/fixture-ca.pem',
       MTC_LISTEN: '127.0.0.1:18080', MTC_ALLOW_OAUTH_LOOPBACK: 'true',
+      ...(relay ? {
+        MTC_PRICING_MODELS_DEV_URL: 'http://127.0.0.1:18082/prices',
+        MTC_PRICING_LITELLM_URL: 'http://127.0.0.1:18082/prices',
+        MTC_PRICING_OPENROUTER_URL: 'http://127.0.0.1:18082/prices',
+      } : {}),
       MTC_DATABASE_URL: `postgres://token_center:${env.E2E_PG_PASSWORD}@127.0.0.1:5432/token_center_test`,
       MTC_KEY_PEPPER: env.E2E_KEY_PEPPER, MTC_SERVICE_TOKEN: env.E2E_SERVICE_TOKEN,
-      MTC_ARCHIVE_BACKEND: 's3', MTC_S3_BUCKET: 'image-e2e', MTC_S3_ENDPOINT: 'http://127.0.0.1:19001',
+      MTC_ARCHIVE_BACKEND: 's3', MTC_S3_BUCKET: 'image-e2e',
+      MTC_S3_ENDPOINT: relay ? 'http://127.0.0.1:19000' : 'http://127.0.0.1:19001',
       MTC_S3_REGION: 'us-east-1', MTC_S3_ALLOW_HTTP: 'true',
       MTC_S3_ACCESS_KEY: 'rustfs-test-fixture', MTC_S3_SECRET_KEY: env.E2E_S3_PASSWORD,
     };
@@ -48,12 +54,11 @@ const owner = (t: Thread) => `image-e2e-${t.fixture.nonce}`;
 const elapsed = (start: number) => Math.round(performance.now() - start);
 let step = 'launch';
 
-async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread) {
+export async function withOperator<T>(browser: Browser, oidc: Oidc, lane: number, tenant: string,
+  http: ReturnType<typeof client>, scopes: string[], inspect: (page: Page) => Promise<T>,
+  allowCreate?: (request: Request) => boolean) {
   step = 'bind-reader';
-  const tenant = owner(pair[0]!);
-  assert(pair.every(t => owner(t) === tenant) && tenant !== owner(foreign));
   const identity = reader(lane);
-  const { http } = pair[0]!.fixture;
   const principal = await http.post('/internal/v1/service-tokens', {
     name: `Synthetic ${identity}`, tenant_external_id: tenant, scopes,
   });
@@ -72,7 +77,8 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
       const req = route.request(), { origin, pathname } = new URL(req.url());
       const read = req.method() === 'GET' || req.method() === 'HEAD';
       const query = req.method() === 'POST' && ['/internal/v1/requests/query', '/internal/v1/sessions/resolve'].includes(pathname);
-      if (!req.headers().authorization && ((origin === oidc.origin && (read || query))
+      const permitted = () => req.method() === 'POST' && pathname === '/internal/v1/model-routes' && allowCreate?.(req);
+      if (!req.headers().authorization && ((origin === oidc.origin && (read || query || permitted()))
         || (origin === new URL(oidc.issuer).origin && read && pathname === '/authorize'))) return route.continue();
       blocked++;
       return route.abort();
@@ -96,17 +102,9 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
     assert.equal(callback.status(), 303);
     await page.locator('.app-account').waitFor();
     assert.deepEqual(await session(), { status: 200, scope: 'tenant', tenant, scopes: [...scopes].sort() });
-    step = 'requests';
-    const result = await readRequests(page, pair, lane);
-    step = 'foreign-body';
-    const f = foreign.turns[0]!;
-    const params = new URLSearchParams({ tenant_external_id: owner(foreign), key_id: foreign.fixture.issued.key_id });
-    const denied = await page.evaluate(async path => (await fetch(path, { redirect: 'error', cache: 'no-store' })).status,
-      `/internal/v1/sessions/${f.session}/requests/${f.id}/semantic-view?${params}`);
-    assert.equal(denied, 403);
+    const result = await inspect(page);
     assert.equal(blocked, 0);
-    evidence({ phase: 'browser', lane, ok: true, threads: pair.length, turns: pair.flatMap(t => t.turns).length,
-      callback: callback.status(), foreign: denied, blocked, ...result });
+    return { callback: callback.status(), blocked, result };
   } catch (err) {
     const page = context.pages()[0];
     if (page && !page.isClosed()) {
@@ -124,6 +122,24 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
     }
     throw err;
   } finally { await context.close(); }
+}
+
+async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread) {
+  const tenant = owner(pair[0]!);
+  assert(pair.every(t => owner(t) === tenant) && tenant !== owner(foreign));
+  const { callback, blocked, result } = await withOperator(browser, oidc, lane, tenant, pair[0]!.fixture.http, scopes, async page => {
+    step = 'requests';
+    const result = await readRequests(page, pair, lane);
+    step = 'foreign-body';
+    const f = foreign.turns[0]!;
+    const params = new URLSearchParams({ tenant_external_id: owner(foreign), key_id: foreign.fixture.issued.key_id });
+    const denied = await page.evaluate(async path => (await fetch(path, { redirect: 'error', cache: 'no-store' })).status,
+      `/internal/v1/sessions/${f.session}/requests/${f.id}/semantic-view?${params}`);
+    assert.equal(denied, 403);
+    return { foreign: denied, ...result };
+  });
+  evidence({ phase: 'browser', lane, ok: true, threads: pair.length, turns: pair.flatMap(t => t.turns).length,
+    callback, blocked, ...result });
 }
 
 async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
@@ -205,11 +221,13 @@ async function readRequests(page: Page, pair: Thread[], lane: number) {
   return { ...timings, measurements };
 }
 
+export const launchBrowser = (oidc: Oidc): Promise<Browser> => chromium.launch({ headless: true,
+  executablePath: chromium.executablePath(), env: { HOME: oidc.chromiumHome, PATH: process.env.PATH!, LANG: 'en_US.UTF-8' } });
+
 export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[]) {
   let lane = 0;
   try {
-    const browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath(),
-      env: { HOME: oidc.chromiumHome, PATH: process.env.PATH!, LANG: 'en_US.UTF-8' } });
+    const browser = await launchBrowser(oidc);
     try {
       for (; lane < old.length; lane++) {
         await verifyTenant(browser, oidc, lane, [old[lane]!, fresh[lane]!], old[(lane + 1) % old.length]!);

@@ -1,5 +1,5 @@
 name: session-image-e2e
-run-name: "Signed HTTPS browser · ${{ inputs.revision }} · 32 streams"
+run-name: "Isolated HTTPS relay groups · ${{ inputs.revision }} · zero price"
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +11,7 @@ permissions:
   actions: read
 jobs:
   exact-image-e2e:
-    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/signed-thread-browser-1230'
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/isolated-account-browser-1230'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -84,23 +84,23 @@ jobs:
           docker run -d --name image-e2e-rustfs -p 127.0.0.1:19000:9000 --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false --env RUSTFS_OBS_LOG_DIRECTORY= --entrypoint /usr/bin/rustfs rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2 /data
           for n in $(seq 1 60); do curl -fsS --aws-sigv4 'aws:amz:us-east-1:s3' --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" -X PUT http://127.0.0.1:19000/image-e2e && exit 0; sleep 2; done
           exit 1
-      - name: Start loopback fault proxy
-        run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
-      - name: Serve the verified image and check mixed streams, browser and billing
+      - name: Verify tenant login, shared account isolation and zero-cost dispatch
+        timeout-minutes: 8
         run: |
           set -euo pipefail
-          rc=0
-          node tests/ops/session-image-e2e/mixed.ts >"$RUNNER_TEMP/mixed.jsonl" 2>"$RUNNER_TEMP/failure" || rc=$?
-          jq -c 'select(.phase=="mixed_wave" or .phase=="mixed_session" or .phase=="mixed_failure" or .phase=="mixed_summary" or .phase=="mixed_conflict" or .phase=="browser" or .phase=="browser_list" or .phase=="browser_summary" or .phase=="browser_failure")' "$RUNNER_TEMP/mixed.jsonl"
-          if (( rc )); then
-            grep -Eo '(browser|mixed|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true
-            exit "$rc"
-          fi
-          jq -se '([.[]|select(.phase=="mixed_session" and .ok)]|length)==16 and
-            ([.[]|select(.phase=="browser" and .ok and .threads==2 and .turns==4)|.lane]|unique|length)==8 and
-            ([.[]|select(.phase=="browser_summary" and .accepted and .upstream==32 and .debits==32)]|length)==1 and
-            ([.[]|select(.phase=="published_archive_verified" and .formal_content_exact)]|length)==32 and
-            ([.[]|select(.phase=="mixed_summary" and .accepted and .debits==32 and .upstream==32)]|length)==1' "$RUNNER_TEMP/mixed.jsonl"
+          node tests/ops/session-image-e2e/relay.ts 2>/dev/null |
+            jq -sce 'map(select(.phase=="relay") | {phase,stage,ok,logins,writes,hits,settled,micros,status,frame}) |
+              if length==1 and .[0].ok and .[0].logins==2 and .[0].writes==1 and
+                .[0].hits==3 and .[0].settled==3 and .[0].micros==0 then .[0]
+              else ., false end'
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'
+      - name: Dispose of this hosted fixture
+        if: always()
+        run: |
+          for name in image-e2e-service image-e2e-rustfs image-e2e-postgres; do
+            if docker container inspect --format '{{.Id}}' "$name" >/dev/null 2>&1; then
+              docker rm -fv "$name" >/dev/null
+            fi
+          done
