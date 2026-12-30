@@ -22,7 +22,10 @@ const close = server => new Promise(resolve => {
   server.close(resolve); server.closeAllConnections();
 });
 
-export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 0, issuerPort = 0 }) {
+export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 0, issuerPort = 0, readerIds = [] }) {
+  // The image experiment uses only its enumerated readers, never an admin identity.
+  assert.ok(readerIds.every(id => /^image-reader-[0-9]+$/.test(id)));
+  const identities = readerIds.length ? readerIds : ['reader', 'tenant-admin', 'global-admin'];
   const tlsDirectory = join(directory, 'oidc-tls');
   const chromiumHome = join(tlsDirectory, 'chromium-home');
   const nss = join(chromiumHome, '.pki', 'nssdb');
@@ -66,7 +69,7 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
         assert.ok(p.get('state')); assert.ok(p.get('nonce')); assert.ok(p.get('code_challenge'));
         const code = opaque();
         const identity = request.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith('synthetic_identity='))?.split('=')[1] ?? 'reader';
-        assert.ok(['reader', 'tenant-admin', 'global-admin'].includes(identity));
+        assert.ok(identities.includes(identity));
         codes.set(code, { identity, nonce: p.get('nonce'), challenge: p.get('code_challenge'), expires: Date.now() + 60_000 });
         const target = new URL(callback); target.searchParams.set('code', code); target.searchParams.set('state', p.get('state'));
         response.writeHead(302, { location: target.href, 'cache-control': 'no-store' }); return response.end();

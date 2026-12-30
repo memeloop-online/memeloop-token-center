@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MockState, streamChatSse } from '../../load/benchmark-memory.ts';
 import { evidence, expectedContents, HttpFailure, keyPolicy, object, prepareImageFixture, segment,
   verifyImageReadback, verifyStream } from '../image-e2e/image-contract.ts';
+import { serve, verifyBrowser } from './browser.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
@@ -16,7 +17,7 @@ type Turn = {
   ordinal: number; question: string; reply?: string; id?: string; session?: string;
   http?: number; usageMs?: number; bodyMs?: number; formal?: boolean; pending: number;
 };
-type Thread = {
+export type Thread = {
   label: string; thread: string; fixture: Fixture; sibling: string; turns: Turn[];
   input?: number; output?: number; pages?: number; isolated?: boolean; errors: number;
 };
@@ -50,7 +51,7 @@ globalThis.fetch = async (input, init) => {
 const hits = new Map<string, number>();
 const state = new MockState();
 let overlapping = Promise.withResolvers<void>();
-let upstream = 0, completed = 0, errors = 0;
+let upstream = 0, completed = 0, errors = 0, allUpstream = 0;
 let cooled = false;
 async function proxy(mode: 'slow' | 'normal' | 'count') {
   const res = await originalFetch(`http://127.0.0.1:19001/__test__/${mode}`, {
@@ -60,6 +61,7 @@ async function proxy(mode: 'slow' | 'normal' | 'count') {
   return Number(await res.text());
 }
 const mock = createServer((req, res) => {
+  allUpstream++;
   if (req.method !== 'POST' || req.url !== '/scenario/normal/v1/chat/completions') {
     res.writeHead(404); res.end(); return;
   }
@@ -295,7 +297,9 @@ function billing() {
           AND f.currency='USD' AND l.amount_micros=-2 AND l.currency='USD'
           AND l.key_id=u.key_id AND l.account_id=u.account_id
           AND l.idempotency_key='metered-usage:'||u.id,
-        'amount',-l.amount_micros)),
+        'amount',-l.amount_micros) ORDER BY r.id),
+      'reservations',(SELECT count(*) FROM usage_reservations),
+      'ledger',(SELECT count(*) FROM ledger_entries),
       'debits',(SELECT count(*) FROM ledger_entries WHERE kind='usage'),
       'settled',(SELECT count(*) FROM usage_reservations WHERE status='settled'))
     FROM request_records r
@@ -310,7 +314,8 @@ function billing() {
 }
 
 function report() {
-  const { records, debits, settled } = billing();
+  const snapshot = billing();
+  const { records, debits, settled } = snapshot;
   const rows: any[] = records ?? [];
   for (const t of threads) {
     const paid = rows.filter(r => t.turns.some(turn => turn.id === r.id));
@@ -333,8 +338,10 @@ function report() {
     questions: hits.size, replies: new Set(turns.map(t => t.reply).filter(Boolean)).size,
     formal: turns.filter(t => t.formal).length, http200: turns.filter(t => t.http === 200).length });
   assert(accepted);
+  return snapshot;
 }
 
+const oidc = await serve(width);
 await new Promise<void>(resolve => mock.listen(18082, '127.0.0.1', resolve));
 try {
   const lanes = await Promise.all(Array.from({ length: width }, async () => {
@@ -359,8 +366,23 @@ try {
   await Promise.all(threads.map(t => check(t, 'final', async () => {
     await Promise.all([pages(t), resolve(t).then(r => exactUsage(t, r.thread_usage, 2)), isolation(t)]);
   })));
-  report();
+  const before = report();
+  assert.equal(before.reservations, 32);
+  const calls = allUpstream;
+  let passed = false;
+  try {
+    await verifyBrowser(oidc, old, fresh);
+    passed = true;
+  } finally {
+    const after = billing();
+    assert.deepEqual(after, before);
+    assert.equal(allUpstream, calls);
+    assert.equal(upstream, 32);
+    evidence({ phase: 'browser_summary', accepted: passed, upstream, debits: after.debits,
+      extraUpstream: allUpstream - calls, extraDebits: after.debits - before.debits, ledgerUnchanged: true });
+  }
 } finally {
   mock.close();
   mock.closeAllConnections();
+  await oidc.close();
 }

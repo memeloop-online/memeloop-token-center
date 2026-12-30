@@ -1,4 +1,5 @@
 export const fixtureSubject: string;
+export const fixtureGroup: string;
 export interface OidcHttpsFixture {
   origin: string;
   issuer: string;
@@ -13,6 +14,7 @@ export function startOidcHttpsFixture(options: {
   controlPort: number;
   operatorPort?: number;
   issuerPort?: number;
+  readerIds?: string[];
 }): Promise<OidcHttpsFixture>;
 export function seedOidcIdentity(options: {
   controlOrigin: string;

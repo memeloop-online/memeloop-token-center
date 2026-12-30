@@ -1,5 +1,5 @@
 name: session-image-e2e
-run-name: "Codex history · published ${{ inputs.revision }} · 32 streams"
+run-name: "Signed HTTPS browser · ${{ inputs.revision }} · 32 streams"
 on:
   workflow_dispatch:
     inputs:
@@ -11,7 +11,7 @@ permissions:
   actions: read
 jobs:
   exact-image-e2e:
-    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/signed-thread-stream-1230'
+    if: github.repository_id == '1332761055' && github.ref == 'refs/heads/experiment/signed-thread-browser-1230'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -34,6 +34,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$SOURCE" = f44ab7f28ab4fe30885b04f28398736f587eb8b9
+          test "$FORMAL" = 52689804972
+          test "$DIGEST" = sha256:adae4b939695f9d75d62b422a018d7657076a4c8f46a261fd7d37d77c4c1d396
           [[ "$SOURCE" =~ ^[a-f0-9]{40}$ && "$FORMAL" =~ ^[0-9]+$ && "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/actions/runs/$FORMAL" | jq -e '
@@ -45,11 +48,16 @@ jobs:
           gh run download "$FORMAL" -n "ghcr-release-$SOURCE" -D "$RUNNER_TEMP/published"
           jq -e '[.[]|select(.image==env.SERVICE)] | length==1 and .[0].revision==env.SOURCE and
             .[0].tag==("sha-"+env.SOURCE) and .[0].digest==env.DIGEST' "$RUNNER_TEMP/published/release-manifest.json"
-      - name: Install trusted BLAKE3 fixture oracle
+      - name: Prepare locked browser dependencies
+        working-directory: web
+        run: npm ci --ignore-scripts --prefer-offline --no-audit
+      - uses: ./.github/actions/prepare-chromium
+      - name: Prepare fixture tooling and pull only the verified service
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum
+          sudo apt-get install --no-install-recommends -y b3sum libnss3-tools openssl
           b3sum --version
+          docker pull "$SERVICE@$DIGEST"
       - name: Generate isolated credentials
         run: |
           service_token=$(openssl rand -hex 32)
@@ -78,30 +86,19 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
-      - name: Serve the exact published image
-        run: |
-          docker run -d --name image-e2e-service --network host \
-            --cap-drop ALL --security-opt no-new-privileges \
-            -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
-            -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
-            -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
-            -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
-            -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
-            "$SERVICE@$DIGEST"
-          for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
-          exit 1
-      - name: Verify mixed streams, concurrent history, usage, contents and billing
+      - name: Serve the verified image and check mixed streams, browser and billing
         run: |
           set -euo pipefail
           rc=0
           node tests/ops/session-image-e2e/mixed.ts >"$RUNNER_TEMP/mixed.jsonl" 2>"$RUNNER_TEMP/failure" || rc=$?
-          jq -c 'select(.phase=="mixed_wave" or .phase=="mixed_session" or .phase=="mixed_failure" or .phase=="mixed_summary" or .phase=="mixed_conflict")' "$RUNNER_TEMP/mixed.jsonl"
+          jq -c 'select(.phase=="mixed_wave" or .phase=="mixed_session" or .phase=="mixed_failure" or .phase=="mixed_summary" or .phase=="mixed_conflict" or .phase=="browser" or .phase=="browser_summary" or .phase=="browser_failure")' "$RUNNER_TEMP/mixed.jsonl"
           if (( rc )); then
-            grep -Eo '(mixed|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true
+            grep -Eo '(browser|mixed|image-contract|retirement-contract)\.ts:[0-9]+:[0-9]+|fixture HTTP [0-9]{3}' "$RUNNER_TEMP/failure" | head -5 || true
             exit "$rc"
           fi
           jq -se '([.[]|select(.phase=="mixed_session" and .ok)]|length)==16 and
+            ([.[]|select(.phase=="browser" and .ok and .threads==2 and .turns==4)|.lane]|unique|length)==8 and
+            ([.[]|select(.phase=="browser_summary" and .accepted and .upstream==32 and .debits==32)]|length)==1 and
             ([.[]|select(.phase=="published_archive_verified" and .formal_content_exact)]|length)==32 and
             ([.[]|select(.phase=="mixed_summary" and .accepted and .debits==32 and .upstream==32)]|length)==1' "$RUNNER_TEMP/mixed.jsonl"
       - name: Safe diagnostics
