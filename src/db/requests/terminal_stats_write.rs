@@ -110,6 +110,7 @@ pub(super) enum ExactEventStep {
     Clear,
     Published,
     Blocked,
+    CursorBusy,
 }
 
 // Bind positions are selected by the two in-process callers, never input SQL.
@@ -518,26 +519,20 @@ impl Database {
         if rows.is_empty() {
             return Ok(ExactEventStep::Clear);
         }
-        if self
-            .publish_request_event_rows(rows, archives, Some((identity, events_only)))
-            .await?
-        {
-            Ok(ExactEventStep::Published)
-        } else {
-            Ok(ExactEventStep::Blocked)
-        }
+        self.publish_request_event_rows(rows, archives, Some((identity, events_only)))
+            .await
     }
 
-    // True means a frozen request event (possibly an ordered predecessor)
-    // committed. A skipped lock is not progress and must not spin.
+    // Only an exact request can return CursorBusy, after a confirmed rollback
+    // and before any event from this call has committed.
     async fn publish_request_event_rows(
         &self,
         rows: Vec<AnyRow>,
         archives: bool,
         exact: Option<(super::TerminalRecoveryIdentity, bool)>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<ExactEventStep, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
-        let mut published = false;
+        let mut step = ExactEventStep::Blocked;
         let mut rows = rows.into_iter().map(|row| (row, None));
         let mut released = None;
         while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
@@ -783,6 +778,9 @@ impl Database {
                         let last_archive = rest.is_none();
                         if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
+                            if exact.is_some() && matches!(step, ExactEventStep::Blocked) {
+                                return Ok(ExactEventStep::CursorBusy);
+                            }
                             continue;
                         }
                         let ack = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND archive_event_envelope_json=$3")
@@ -791,7 +789,7 @@ impl Database {
                             return Err(AppError::storage("history_archive_event_ack"));
                         }
                         transaction.commit().await?;
-                        published = true;
+                        step = ExactEventStep::Published;
                         // A newer page can displace this live identity before
                         // the next scan. Give only its just-unblocked finished
                         // one fresh transaction, never another archive or retry.
@@ -830,6 +828,9 @@ impl Database {
                     )?;
                     if !delivery.try_publish(&mut transaction).await? {
                         transaction.rollback().await?;
+                        if exact.is_some() && matches!(step, ExactEventStep::Blocked) {
+                            return Ok(ExactEventStep::CursorBusy);
+                        }
                         continue;
                     }
                     let ack_sql = match authority {
@@ -852,13 +853,13 @@ impl Database {
                         return Err(AppError::storage("history_operational_event_ack_conflict"));
                     }
                     transaction.commit().await?;
-                    published = true;
+                    step = ExactEventStep::Published;
                     continue;
                 }
             }
             Self::deliver_pending_start(transaction, &id).await?;
         }
-        Ok(published)
+        Ok(step)
     }
 
     async fn deliver_pending_start(
