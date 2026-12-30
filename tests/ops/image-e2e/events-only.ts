@@ -142,7 +142,8 @@ function report(text: string) {
 
 export function settlementSnapshot(streams: Stream[], times: Row[]) {
   const ids = times.map(r => r.id);
-  assert.equal(new Set(ids).size, 2);
+  assert(streams.length > 0 && streams.length === times.length);
+  assert.equal(new Set(ids).size, streams.length);
   assert(times.every(r => Number.isSafeInteger(r.at)));
   return () => {
     const rows = query(`SELECT json_build_object(
@@ -187,7 +188,7 @@ export function settlementSnapshot(streams: Stream[], times: Row[]) {
     assert.deepEqual(rows.map(({ id, at }) => ({ id, at })), times);
     for (const r of rows) {
       assert(streams.some(s => s.requestId === r.id && s.fixture.issued.key_id === r.key));
-      assert(r.settled && r.charged && r.free && r.debits === 2 && r.cost === 4);
+      assert(r.settled && r.charged && r.free && r.debits === streams.length && r.cost === 4);
     }
     return rows;
   };
@@ -296,7 +297,7 @@ async function history(rows: Row[]) {
     const [, eventId, at] = finished[0];
     expected.set(eventId, ['event', r.tenant, r.key, String(at)]);
   }
-  assert.equal(expected.size, 4);
+  assert(rows.length > 0 && expected.size === 2 * rows.length);
   const keys = list([...expected.keys()]);
   const pg = query(`SELECT json_build_object('id',request_id,'source',source,'tenant',tenant_id,'key',key_id,
       'ts',created_at::text,'rev',head_revision::text,'hash',acknowledged_hash)

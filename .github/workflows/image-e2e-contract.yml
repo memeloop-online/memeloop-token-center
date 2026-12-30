@@ -15,14 +15,19 @@ jobs:
     env:
       IMAGE_EVENTS_ONLY: 'true'
       IMAGE_WAVE: events-only
-      INPUT_HEAD: bf39e51710a1dd64db6c4fc1e06d7bd4f8bf0a18
-      INPUT_BASE: be86f870b0d7ad1b665aab12798b81c7bf50045a
-      INPUT_TREE: dd9d8e9145d21fe0aaafb645af0bde6df9089fa1
-      INPUT_SHA: e59ad894bcb942b553f6ad1a467d62cde3d9f6bb
-      INPUT_RUN: '52777309380'
-      VERIFY_JOB: '163357002246'
-      RELEASE_ID: '18253460952'
-      RELEASE_DIGEST: sha256:266bcc921a5ba0aa222d19f054c74d222afdb3188241756967a3302bfb80f2b0
+      INPUT_HEAD: 818a9fc7bed2cbb7889c96510baadab756bfedaf
+      INPUT_PR: '1864'
+      # The PR event recorded master before #1862. Its test merge already
+      # includes that exact successor, as confirmed by both source artifacts.
+      PR_BASE: b2ee8b05fab5f0ffab0dd4faeaa6b958298a77e2
+      INPUT_BASE: ceb4de6316c2f4f2363e8c2f2ce4364007354e6a
+      INPUT_TREE: 678c3aa6bb794c3263071b4ed1dfe8b99105e0b6
+      INPUT_SHA: 32795f3fd497ab59d844b1e8d7218c900ff0b7a2
+      INPUT_RUN: '52796175075'
+      VERIFY_JOB: '163422303145'
+      RELEASE_ID: '18260898446'
+      RELEASE_BYTES: '115568138'
+      RELEASE_DIGEST: sha256:0fcec40871b6756e6f30322ddc55e26d7fab4146ec2d2b6761af5842499d63a8
       SOURCE: ghcr.io/memeloop-online/memeloop-token-center
       OLD_DIGEST: sha256:b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d
     steps:
@@ -38,20 +43,25 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_REPOSITORY" == memeloop-online/memeloop-token-center ]]
+          [[ "$INPUT_PR" =~ ^[1-9][0-9]*$ && "$RELEASE_BYTES" =~ ^[1-9][0-9]*$ ]]
+          [[ "$INPUT_BASE" =~ ^[a-f0-9]{40}$ && "$INPUT_TREE" =~ ^[a-f0-9]{40}$ ]]
           [[ "$INPUT_SHA" =~ ^[a-f0-9]{40}$ && "$INPUT_RUN" =~ ^[1-9][0-9]*$ ]]
           [[ "$VERIFY_JOB" =~ ^[1-9][0-9]*$ && "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$RELEASE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/pulls/1859" |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$INPUT_PR" |
             jq -e '.state=="open" and .merged==false and .merge_commit_sha==env.INPUT_SHA
-              and .head.repo.id==1332761055 and .head.sha==env.INPUT_HEAD and .head.ref=="fix/control-reader-schema-contract-1230"
-              and .base.repo.id==1332761055 and .base.ref=="master" and .base.sha==env.INPUT_BASE'
+              and .head.repo.id==1332761055 and .head.sha==env.INPUT_HEAD and .head.ref=="fix/worker-inplace-177-1230"
+              and .base.repo.id==1332761055 and .base.ref=="master" and (.base.sha==env.PR_BASE or .base.sha==env.INPUT_BASE)'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_BASE" |
+            jq -e '.verification.verified and .parents[0].sha==env.PR_BASE'
           gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" |
             jq -e '.verification.verified and .tree.sha==env.INPUT_TREE and [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
-          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_HEAD" | jq -e '.tree.sha==env.INPUT_TREE'
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_HEAD" | jq -e '.tree.sha=="b010e1fe140a00d48798894c0ee31d58bbdc8813"'
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
             jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .event == "pull_request" and .run_attempt == 1
               and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .head_branch == "fix/control-reader-schema-contract-1230"'
+              and .head_branch == "fix/worker-inplace-177-1230"
+              and all(.pull_requests[]; .number==(env.INPUT_PR|tonumber) and .head.sha==env.INPUT_HEAD)'
           gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$VERIFY_JOB" |
             jq -e '.run_id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .run_attempt == 1
               and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
@@ -62,7 +72,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$RELEASE_ID" |
             jq -e '.workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_HEAD
               and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-              and .name == ("memory-binary-" + env.INPUT_SHA) and .expired == false and .size_in_bytes==115525126
+              and .name == ("memory-binary-" + env.INPUT_SHA) and .expired == false and .size_in_bytes==(env.RELEASE_BYTES|tonumber)
               and .digest == env.RELEASE_DIGEST'
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
@@ -133,7 +143,7 @@ jobs:
           status=$(curl "${s3[@]}" --retry 30 --retry-all-errors --retry-delay 2 --retry-max-time 75 \
             --write-out '%{http_code}' http://127.0.0.1:19000/)
           [[ "$status" == 200 ]]
-          for bucket in image-e2e image-e2e-active image-e2e-old image-e2e-stage; do
+          for bucket in image-e2e image-e2e-active image-e2e-old; do
             curl "${s3[@]}" -X PUT "http://127.0.0.1:19000/$bucket"
           done
       - name: Start loopback fault proxy
@@ -171,13 +181,15 @@ jobs:
       - name: Enable history capture with the original writer only
         run: |
           docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history start >"$RUNNER_TEMP/history-install.log" 2>&1
-      - name: Read the original two turns through the candidate Control and roll back only Control
+      - name: Preserve the old Gateway across a serialized Worker handoff, operator inference and rollback
         run: |
           set -euo pipefail
           node tests/ops/image-e2e/control-reader.ts | tee "$RUNNER_TEMP/control-reader.jsonl"
-          jq -es 'last == {phase:"accepted", pg:17, schema:177, shadow:true, bodies:2, tokens:6,
-            upstream_calls:2, debits:2, ledger_unchanged:true, catalog_unchanged:true,
-            foreign:403, anonymous:401, quota:"migration_required", old_control_restarted:true}' "$RUNNER_TEMP/control-reader.jsonl"
+          jq -es 'last == {phase:"accepted", pg:17, schema:177, shadow:true, bodies:3, tokens:9,
+            upstream_calls:3, debits:3, micros:12, takeover:true, operator_ack:true, portal_assets:58,
+            original_debits_unchanged:true, catalog_unchanged:true, missing_indexes:6, auto_migrate:false,
+            matched_receipts:3, foreign:403, anonymous:401,
+            quota:"migration_required", old_control_restarted:true, old_worker_restarted:true}' "$RUNNER_TEMP/control-reader.jsonl"
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'
