@@ -18,23 +18,6 @@ pub(crate) struct HistoryWatermarkProof {
 }
 
 impl Database {
-    pub(crate) async fn history_check_export_target(
-        &self,
-        client: &crate::request_history::ClickHouse,
-    ) -> Result<(), HistoryError> {
-        if !matches!(self.backend, DatabaseBackend::PostgreSql) {
-            return Ok(());
-        }
-        let bound:Option<String>=sqlx::query_scalar("SELECT r.target_identity FROM request_history_baseline_runs r JOIN request_history_activation a ON a.id=1 JOIN request_history_delivery_control d ON d.id=1 WHERE r.target_identity IS NOT NULL AND ((r.owner=d.owner AND r.epoch=d.epoch AND r.status='active') OR (r.owner=a.baseline_owner AND r.epoch=a.baseline_epoch AND r.status='source_complete')) ORDER BY CASE WHEN r.owner=d.owner AND r.epoch=d.epoch THEN 0 ELSE 1 END LIMIT 1").fetch_optional(&self.pool).await?.flatten();
-        if let Some(bound) = bound {
-            let expected: crate::request_history::HistoryTargetIdentity =
-                serde_json::from_str(&bound)?;
-            if expected != client.target_identity().await? {
-                return Err(HistoryError::Mismatch);
-            }
-        }
-        Ok(())
-    }
     pub(crate) fn history_uses_watermark_proof(&self) -> bool {
         matches!(self.backend, DatabaseBackend::PostgreSql)
     }

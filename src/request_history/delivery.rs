@@ -10,6 +10,8 @@ use super::{
 use crate::{config::Config, db::Database};
 use serde_json::{Value, json};
 
+pub(super) const BATCH_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(super) async fn command(
     config: &Config,
     enabled: bool,
@@ -71,7 +73,7 @@ where
     loop {
         // Drop a timed-out export (including any delivery lease) before backoff.
         let result = {
-            let batch = tokio::time::timeout(Duration::from_secs(30), export(page_size));
+            let batch = tokio::time::timeout(BATCH_TIMEOUT, export(page_size));
             tokio::pin!(batch);
             tokio::select! {
                 result = &mut batch => result,

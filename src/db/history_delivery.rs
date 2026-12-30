@@ -1,6 +1,17 @@
 //! Delivery-only maintenance fencing. Request capture never locks this row.
 use super::*;
-use crate::request_history::HistoryError;
+use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
+use std::collections::HashSet;
+
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct HistoryDeliveryBinding {
+    epoch: i64,
+    owner: Option<String>,
+    pub(crate) ceiling: Option<i64>,
+    baseline_owner: Option<String>,
+    baseline_epoch: Option<i64>,
+    target: Option<crate::request_history::HistoryTargetIdentity>,
+}
 
 impl Database {
     pub(crate) async fn history_delivery_status(&self) -> Result<Value, HistoryError> {
@@ -14,42 +25,164 @@ impl Database {
             "ceiling":row.try_get::<Option<i64>,_>("ceiling")?,"quiescent":false}))
     }
 
-    pub(crate) async fn history_delivery_ceiling(&self) -> Result<Option<i64>, HistoryError> {
+    // Read the fence and effective target in ONE snapshot. Lock the maintenance
+    // rows only for the actual append/ACK, including an active run whose target
+    // is still NULL: bind_target can install it without changing the fence.
+    async fn history_delivery_binding(
+        &self,
+        lease: Option<&mut Transaction<'_, Any>>,
+    ) -> Result<HistoryDeliveryBinding, HistoryError> {
         if matches!(self.backend, DatabaseBackend::Sqlite) {
-            return Ok(None);
+            return Ok(HistoryDeliveryBinding::default());
         }
-        Ok(
-            sqlx::query_scalar("SELECT ceiling FROM request_history_delivery_control WHERE id=1")
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        let (lock_fence, lock_runs) = if lease.is_some() {
+            ("FOR SHARE OF d,a NOWAIT", "FOR SHARE OF r NOWAIT")
+        } else {
+            ("", "")
+        };
+        let query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "WITH fence AS MATERIALIZED (
+                SELECT d.epoch,d.owner,d.ceiling,a.baseline_owner,a.baseline_epoch
+                FROM request_history_delivery_control d JOIN request_history_activation a ON a.id=1
+                WHERE d.id=1 {lock_fence}
+             ), targets AS MATERIALIZED (
+                SELECT r.target_identity, (r.owner=f.owner AND r.epoch=f.epoch) AS current_run
+                FROM fence f JOIN request_history_baseline_runs r
+                ON (r.owner=f.owner AND r.epoch=f.epoch AND r.status='active')
+                OR (r.owner=f.baseline_owner AND r.epoch=f.baseline_epoch AND r.status='source_complete')
+                {lock_runs}
+             )
+             SELECT f.*, (SELECT target_identity FROM targets WHERE target_identity IS NOT NULL
+                          ORDER BY current_run DESC NULLS LAST LIMIT 1) AS target_identity
+             FROM fence f"
+        )));
+        let row = match lease {
+            Some(tx) => query.fetch_one(&mut **tx).await?,
+            None => query.fetch_one(&self.pool).await?,
+        };
+        Ok(HistoryDeliveryBinding {
+            epoch: row.try_get("epoch")?,
+            owner: row.try_get("owner")?,
+            ceiling: row.try_get("ceiling")?,
+            baseline_owner: row.try_get("baseline_owner")?,
+            baseline_epoch: row.try_get("baseline_epoch")?,
+            target: row
+                .try_get::<Option<String>, _>("target_identity")?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+        })
+    }
+
+    pub(crate) async fn history_check_export_target(
+        &self,
+        client: &crate::request_history::ClickHouse,
+    ) -> Result<HistoryDeliveryBinding, HistoryError> {
+        let binding = self.history_delivery_binding(None).await?;
+        if let Some(expected) = &binding.target
+            && expected != &client.target_identity().await?
+        {
+            return Err(HistoryError::Mismatch);
+        }
+        Ok(binding)
     }
 
     /// Called on a dedicated, reused one-connection maintenance pool. Holding
     /// this transaction across append/ACK cannot occupy a request pool slot.
     pub(crate) async fn history_delivery_lease(
         &self,
-        prepared_ceiling: Option<i64>,
+        prepared: &HistoryDeliveryBinding,
     ) -> Result<Option<Transaction<'static, Any>>, HistoryError> {
         if matches!(self.backend, DatabaseBackend::Sqlite) {
             return Ok(None);
         }
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         // This dedicated lease must survive append and ACK. Preparation
         // never holds this transaction.
         sqlx::query("SET LOCAL idle_in_transaction_session_timeout='0'")
             .execute(&mut *transaction)
             .await?;
-        let ceiling = sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT ceiling FROM request_history_delivery_control WHERE id=1 FOR SHARE",
-        )
-        .fetch_one(&mut *transaction)
-        .await?;
-        if ceiling != prepared_ceiling {
+        if &self
+            .history_delivery_binding(Some(&mut transaction))
+            .await?
+            != prepared
+        {
             transaction.rollback().await?;
             return Err(HistoryError::Changed);
         }
         Ok(Some(transaction))
+    }
+
+    /// Shared by the ordinary worker and scoped deliveries. Never lock source,
+    /// journal or identity rows during HTTP. Independent revisions can proceed.
+    pub(crate) async fn history_claim_delivery(
+        lease: &mut Transaction<'_, Any>,
+        snapshots: &[HistorySnapshot],
+        indices: &[usize],
+        scoped: bool,
+    ) -> Result<HashSet<usize>, HistoryError> {
+        #[derive(serde::Serialize)]
+        struct Wanted<'a> {
+            pos: usize,
+            #[serde(flatten)]
+            identity: &'a HistoryIdentity,
+            revision: i64,
+        }
+        let wanted = indices
+            .iter()
+            .map(|&index| {
+                let row = &snapshots[index];
+                Wanted {
+                    pos: index,
+                    identity: &row.identity,
+                    revision: row.revision,
+                }
+            })
+            .collect::<Vec<_>>();
+        let input = serde_json::to_string(&wanted)?;
+        // Scope the key to the actual control table, including isolated schemas.
+        let locked = sqlx::query_scalar::<_, i64>(
+            "SELECT pos FROM jsonb_to_recordset($1::text::jsonb) AS w(pos bigint,revision bigint)
+             WHERE pg_try_advisory_xact_lock(hashtextextended(
+                'mtc:history:delivery:' || 'request_history_delivery_control'::regclass::oid::text,
+                revision))",
+        )
+        .bind(&input)
+        .fetch_all(&mut **lease)
+        .await?;
+        if locked.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // A separate READ COMMITTED statement is essential: another exporter
+        // may have committed between our preparation (or lock query snapshot)
+        // and acquiring the lock. A newer compact ACK does NOT cover an older
+        // still-journaled revision. Only scoped native exports require the head.
+        let pending = sqlx::query_scalar::<_, i64>(
+            "SELECT w.pos FROM jsonb_to_recordset($1::text::jsonb) AS w(
+                pos bigint,revision bigint,source text,request_id text,tenant_id text,key_id text,created_at bigint)
+             LEFT JOIN request_history_immutable_outbox o
+                USING (revision,source,request_id,tenant_id,key_id,created_at)
+             LEFT JOIN request_history_export e
+                USING (revision,source,request_id,tenant_id,key_id,created_at)
+             LEFT JOIN request_history_identities h ON h.source=w.source AND h.request_id=w.request_id
+             WHERE (o.delivery_snapshot IS NOT NULL OR e.snapshot IS NOT NULL)
+               AND (h.request_id IS NULL OR (h.tenant_id,h.key_id,h.created_at)=(w.tenant_id,w.key_id,w.created_at))
+               AND h.acknowledged_revision IS DISTINCT FROM w.revision
+               AND (NOT $2 OR w.source <> 'native' OR h.head_revision=w.revision)",
+        )
+        .bind(input)
+        .bind(scoped)
+        .fetch_all(&mut **lease)
+        .await?;
+        let locked: HashSet<_> = locked.into_iter().collect();
+        Ok(pending
+            .into_iter()
+            .filter(|pos| locked.contains(pos))
+            .map(|pos| pos as usize)
+            .collect())
     }
 
     /// Existing source triggers hold state FOR SHARE through commit. Obtaining
@@ -272,15 +405,29 @@ mod tests {
         assert_eq!(delivery.await.unwrap().unwrap(), 1);
         assert_eq!(*sent.lock().unwrap(), vec![first]);
         let second = reserve(&database).await;
+        let prepared = database.history_check_export_target(&client).await.unwrap();
         let fence = database.history_fence_delivery(owner).await.unwrap();
         // A fence installed while preparing the page invalidates the old
         // selection before any append, even on a one-connection pool.
         assert!(matches!(
-            database.history_delivery_lease(None).await,
+            database.history_delivery_lease(&prepared).await,
             Err(HistoryError::Changed)
         ));
         assert_eq!(fence["ceiling"], second);
         assert_eq!(fence["quiescent"], false);
+        // Two sub-batches can have the same owner and ceiling but straddle
+        // resume + fence. The original page must not adopt the newer epoch.
+        let previous = database.history_check_export_target(&client).await.unwrap();
+        database
+            .history_resume_delivery(owner, previous.epoch)
+            .await
+            .unwrap();
+        let fence = database.history_fence_delivery(owner).await.unwrap();
+        assert_eq!(fence["ceiling"], second);
+        assert!(matches!(
+            database.history_delivery_lease(&previous).await,
+            Err(HistoryError::Changed)
+        ));
         let epoch = fence["epoch"].as_i64().unwrap();
         let third = reserve(&database).await;
         assert!(
@@ -332,6 +479,36 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), vec![first, second, third]);
         assert_eq!(database.history_pending_count().await.unwrap(), 0);
         assert!(database.history_delivery_status().await.unwrap()["ceiling"].is_null());
+        // A baseline can acquire its first target without advancing the fence.
+        // Protect even the as-yet unbound run until the HTTP/ACK lease ends.
+        database.history_fence_delivery(owner).await.unwrap();
+        sqlx::query(
+            "INSERT INTO request_history_baseline_runs
+                (owner,epoch,ceiling,source_snapshot,status,created_at,updated_at)
+             SELECT owner,epoch,ceiling,'fixture','active',1,1 FROM request_history_delivery_control WHERE id=1",
+        )
+        .execute(&database.pool).await.unwrap();
+        let unbound = database.history_check_export_target(&client).await.unwrap();
+        let lease = database
+            .history_delivery_lease(&unbound)
+            .await
+            .unwrap()
+            .unwrap();
+        let conflict =
+            sqlx::query("SELECT owner FROM request_history_baseline_runs FOR UPDATE NOWAIT")
+                .execute(&writer_database.pool)
+                .await
+                .unwrap_err();
+        assert_nowait(conflict.into());
+        lease.rollback().await.unwrap();
+        sqlx::query("UPDATE request_history_baseline_runs SET target_identity=$1 WHERE status='active'")
+            .bind(serde_json::json!({"database":"test","table":"request_history_v1","authority":"table:B","schema_hash":"test"}).to_string())
+            .execute(&database.pool).await.unwrap();
+        assert!(matches!(
+            database.history_delivery_lease(&unbound).await,
+            Err(HistoryError::Changed)
+        ));
+        assert_eq!(*sent.lock().unwrap(), vec![first, second, third]);
         reopened.close().await;
         writer_database.close().await;
         database.close().await;

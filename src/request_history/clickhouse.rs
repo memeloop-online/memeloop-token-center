@@ -330,11 +330,19 @@ impl ClickHouse {
     pub(super) fn prepare_append(
         snapshots: &[HistorySnapshot],
     ) -> Result<Vec<AppendBatch>, HistoryError> {
+        Self::prepare_append_indices(snapshots, 0..snapshots.len())
+    }
+
+    pub(super) fn prepare_append_indices(
+        snapshots: &[HistorySnapshot],
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Result<Vec<AppendBatch>, HistoryError> {
         let mut batches: Vec<AppendBatch> = Vec::new();
         let mut body = String::new();
         let mut current_indices = Vec::new();
         let mut identities = std::collections::BTreeMap::<_, (String, usize)>::new();
-        for (snapshot_index, snapshot) in snapshots.iter().enumerate() {
+        for snapshot_index in indices {
+            let snapshot = &snapshots[snapshot_index];
             if snapshot.revision <= 0 {
                 return Err(HistoryError::Invalid("durable revision is required"));
             }
