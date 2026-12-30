@@ -26,13 +26,14 @@ export async function prepareLiveCredentials() {
       let stage = 'create';
       let create_ms: number | undefined;
       try {
+        // Preserve dispatch evidence on failure, outside the measured POST.
+        evidence({ phase: 'wave_credential_start', trigger, triggered_at, dispatch_at: Date.now() });
         const during = overlap();
         const start = Date.now(), began = performance.now();
         const response = await http.request('/internal/v1/keys', 'POST', body, undefined, 15_000, principal);
         const end = Date.now(), issuedAt = performance.now();
         create_ms = issuedAt - began;
         const reads = during();
-        evidence({ phase: 'wave_credential_start', trigger, triggered_at, start });
         const issued = object(response.raw);
         assert(response.status === 201 && typeof issued.key === 'string' && issued.key.length > 0
           && issued.key_id && issued.account_id && issued.credential_generation === 1

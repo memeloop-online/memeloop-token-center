@@ -302,8 +302,9 @@ export async function run64(waveSql: (ids: string[]) => string,
       while (credentials && live && !submitted && settled < width && probes < 32) {
         const windowMs = credentials.settlementWindowMs();
         if (!windowMs) {
-          if (rows.length === width || now() + 100 >= next) break;
-          await delay(100);
+          // Check local readiness within the shortest (60 ms) window. No SQL yet.
+          if (rows.length === width || now() + 15 >= next) break;
+          await delay(15);
           continue;
         }
         const beganProbe = now();
@@ -331,9 +332,10 @@ export async function run64(waveSql: (ids: string[]) => string,
             break;
           }
         }
-        // Reserve probes for a later burst if the early commits stall.
+        // Even before the first commit, leave room for a quarter-window
+        // follow-up. Slow back down on a stall without resetting the budget.
         const last = progress.at(-1);
-        const interval = last && now() - last.at < windowMs ? Math.ceil(windowMs / 4) : 200;
+        const interval = last && now() - last.at < windowMs ? Math.ceil(windowMs / 4) : Math.ceil(2 * windowMs / 3);
         if (rows.length === width || probes === 32 || now() + interval >= next) break;
         await delay(interval);
       }
