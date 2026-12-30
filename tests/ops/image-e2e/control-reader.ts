@@ -327,20 +327,24 @@ function complete(rows: Row[]) {
   for (const r of rows) {
     assert(r.ack && r.stats === 'applied' && r.matches && r.body && r.projected && !r.pending &&
       !r.envelope && !r.tail && !r.archive && r.outcome === 'session_body');
-    // Both normal Workers publish projected twice. Bind each publication to
-    // its own ACK transaction and payload, not its position in the stream.
-    const events: [string, string, number, boolean, boolean, boolean, boolean, boolean][] = r.events;
+    // Coverage confirmation rewrites the body ACK. Check both obligations,
+    // not its mutable xmin. Either publisher can win the cursor after finished.
+    const events: [string, string, number, boolean, boolean, boolean, boolean][] = r.events;
     const finished = events.filter(e => e[0] === 'finished');
     const projected = events.filter(e => e[0] === 'projected');
-    const terminal = projected.filter(e => e[3] && !e[5]);
-    const body = projected.filter(e => e[5] && !e[3]);
+    const terminal = projected.filter(e => e[3]);
     evidence({ phase, finished: finished.length, projected_events: projected.length,
-      terminal_ack: terminal.length, body_ack: body.length,
-      finished_status: finished[0]?.[7], terminal_payload: terminal[0]?.[4], body_payload: body[0]?.[6] });
+      terminal_xmin: terminal.length, body_observation: r.observed, finished_status: finished[0]?.[5],
+      terminal_payloads: projected.filter(e => e[4]).length, body_payloads: projected.filter(e => e[6]).length });
+    assert.deepEqual(events.map(e => e[0]).filter(k => !['archive_bound', 'archive_gap'].includes(k)),
+      ['started', 'finished', 'projected', 'projected']);
     assert.equal(new Set(events.map(e => e[1])).size, events.length);
-    assert(finished.length === 1 && finished[0]![4] && finished[0]![7]);
-    assert(projected.length === 2 && terminal.length === 1 && body.length === 1);
-    assert(terminal[0]![4] && body[0]![6]);
+    assert(events.every(e => e[1] && e[2] >= r.at));
+    assert(finished.length === 1 && finished[0]![4] && finished[0]![5]);
+    assert(projected.length === 2 && terminal.length <= 1 && r.observed);
+    // A terminal xmin match fixes the assignment when present. Never count
+    // one event twice, including when the successful payloads are identical.
+    assert(projected.some((t, i) => (!terminal.length || t[3]) && t[4] && projected[1 - i]![6]));
   }
 }
 

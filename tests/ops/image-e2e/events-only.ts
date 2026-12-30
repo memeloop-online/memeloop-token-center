@@ -168,14 +168,16 @@ export function settlementSnapshot(streams: Stream[], times: Row[]) {
       'pending',o.finished_event_pending,'envelope',o.finished_event_envelope_json IS NOT NULL,
       'tail',p.finished_event_envelope_json IS NOT NULL,'archive',p.archive_event_envelope_json IS NOT NULL,
       'body',c.projected_at,'outcome',c.statistics_outcome,
+      'observed',(SELECT count(*)=1 FROM conversation_observations a
+        WHERE a.request_id=r.id AND a.key_id=r.key_id AND a.cluster_id=r.conversation_cluster_id
+          AND a.leaf_node_hash IS NOT NULL),
       'events',(SELECT coalesce(json_agg(json_build_array(e.event_kind,e.event_id,e.event_at,e.event_kind='projected' AND e.xmin=t.xmin,
         (e.tenant_id,e.key_id)=(r.tenant_id,r.key_id) AND CASE WHEN e.event_kind='projected' THEN
           (e.cost_micros,e.input_tokens,e.output_tokens,e.status_code)=(t.cost_micros,t.input_tokens,t.output_tokens,t.status_code)
           ELSE true END,
-        e.event_kind='projected' AND e.xmin=c.xmin,
+        e.status_code=o.status_code,
         (e.tenant_id,e.key_id,e.cost_micros,e.input_tokens,e.output_tokens,e.status_code)=
-          (r.tenant_id,r.key_id,r.cost_micros,r.input_tokens,r.output_tokens,coalesce(o.status_code,r.status_code)),
-        e.status_code=o.status_code)
+          (r.tenant_id,r.key_id,r.cost_micros,r.input_tokens,r.output_tokens,coalesce(o.status_code,r.status_code)))
         ORDER BY e.event_at,e.event_id),'[]') FROM request_events e
         WHERE e.request_id=r.id))
       FROM request_records r JOIN request_record_locators p ON p.id=r.id AND p.created_at=r.created_at
