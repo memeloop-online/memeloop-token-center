@@ -73,12 +73,12 @@ export async function runImageContract(options: {
   messages?: (nonce: string) => Value[];
   linkedSession?: boolean;
   beforeStream?: () => Promise<void>;
-  afterStream?: (requestId: string, keyId: string) => Promise<void>;
+  afterStream?: (requestId: string, keyId: string, requestWire: string) => Promise<void>;
   primaryRetirement?: boolean;
   exerciseStaging?: boolean;
   verifyPublished?: boolean;
   /** Gateway that staged the originals, not the Worker that later published the manifest. */
-  stagingWriter?: 'legacy' | 'reader';
+  stagingWriter?: 'legacy' | 'reader' | 'legacy-restaged-request';
   captured?: (requestId: string) => void;
   contract?: 'strict-live-raw';
 } = {}) {
@@ -114,7 +114,7 @@ export async function runImageContract(options: {
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
   if (options.exerciseStaging) assert(body.length > 256 * 1024);
-  if (options.afterStream) await options.afterStream(requestId, issued.key_id);
+  if (options.afterStream) await options.afterStream(requestId, issued.key_id, requestWire);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
   let record: Value | undefined;
   for (let attempt = 0; attempt < 90; attempt++) {

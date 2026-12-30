@@ -41,10 +41,13 @@ export function verifyRetirementProof(scope: Value, side: 'request' | 'response'
   assert.deepEqual(receipt.coverage, manifest.coverage); assert.deepEqual(receipt.raw_sources, manifest.raw_sources);
   // staged_cas_reference preserves the original attempt's identity. A CAS-only
   // default qualifies the semantic manifest, not an unqualified staged source.
-  if (readerIdentity) assert(scope.stagingWriter === 'legacy' || scope.stagingWriter === 'reader');
+  if (readerIdentity) assert(scope.stagingWriter === 'legacy' || scope.stagingWriter === 'reader'
+    || (process.env.BARE_STAGING === 'true' && scope.stagingWriter === 'legacy-restaged-request'));
   else assert.equal(scope.stagingWriter, undefined);
-  const rawPrefix = scope.stagingWriter === 'reader' ? casPrefix : '';
   for (const name of ['request', 'response']) {
+    // Only the unfinished request side passed through Worker Media restaging.
+    const rawPrefix = scope.stagingWriter === 'reader'
+      || (name === 'request' && scope.stagingWriter === 'legacy-restaged-request') ? casPrefix : '';
     const source = manifest.raw_sources[name]; assert(source && digest.test(source.blake3_digest));
     assert(Number.isSafeInteger(source.size_bytes) && source.size_bytes > 0);
     assert.equal(source.object_locator, `${rawPrefix}tenants/${scope.tenant_id}/cas/v1/blake3/${source.blake3_digest.slice(0, 2)}/${source.blake3_digest}` + (source.object_locator.endsWith('.mtcz1') ? '.mtcz1' : ''));

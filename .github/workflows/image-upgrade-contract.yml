@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'cas-only-178-f44ab: isolated 177→178, unchanged placement settings; CI test only'
+        description: 'bare-staging-178-f44ab: isolated 177→178, lost request staging ACK; CI test only'
         required: true
         type: string
 permissions:
@@ -16,6 +16,7 @@ jobs:
     timeout-minutes: 30
     env:
       READER: 'true'
+      BARE_STAGING: 'true'
       INPUT_SHA: f44ab7f28ab4fe30885b04f28398736f587eb8b9
       INPUT_HEAD: 4f58fae5ec246d28c7b34bfe8bdf66191e5a7909
       INPUT_BASE: 1a5414ce9f1dc4a13307a372dc5ec7af1aa90dda
@@ -37,7 +38,7 @@ jobs:
           PLAN: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          test "$PLAN" = cas-only-178-f44ab
+          test "$PLAN" = bare-staging-178-f44ab
           gh api "repos/$GITHUB_REPOSITORY/git/commits/$INPUT_SHA" | jq -e '
             .verification.verified and .sha==env.INPUT_SHA and .tree.sha==env.INPUT_TREE and
             [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'

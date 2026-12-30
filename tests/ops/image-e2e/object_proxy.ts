@@ -65,8 +65,10 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
   let rootRead: { raw: string; fence: string; semantic: string; counts: Record<string, number> } | undefined;
   let window: 'off' | 'original' | 'takeover' | 'fresh' = 'off';
   const originalStaging = new Set<string>();
+  const lostAck = new Map<string, string>();
   const observedStaging = new Set<string>();
   const counts = () => ({ old_probe_put: 0, old_staging_get: 0, original_staging_keys_read: 0,
+    request_acks_withheld: 0, original_request_version_get: 0, original_request_delete: 0,
     old_root_get: 0, old_cas_get: 0, old_receipt_get: 0, old_delete: 0, old_receipt_retirement: 0,
     old_staging_write: 0, old_cas_write: 0, old_root_write: 0, old_other_write: 0, historical_write: 0,
     active_staging: 0, active_cas: 0, active_root: 0, active_raw: 0, active_semantic: 0, active_receipt: 0,
@@ -143,6 +145,14 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
           }
           if (method === 'POST' && ((window === 'off' && selected === 'original')
             || (window === 'original' && selected === 'takeover') || (window === 'takeover' && selected === 'fresh'))) {
+            if (selected === 'takeover' && process.env.BARE_STAGING === 'true') {
+              const id = incoming.headers['x-bare-request'], etag = incoming.headers['x-bare-etag'];
+              const locator = `staging/proxy/${id}/request/${id}/body.json`;
+              if (typeof etag !== 'string' || !etag || lostAck.size !== 1 || !lostAck.has(locator)) {
+                outgoing.writeHead(409); outgoing.end(); return;
+              }
+              lostAck.set(locator, etag);
+            }
             window = selected;
             outgoing.writeHead(204); outgoing.end(); return;
           }
@@ -164,6 +174,7 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         return;
       }
       if (method === 'GET') traffic?.observe(path, outgoing);
+      let withhold: string | undefined;
       if (window !== 'off') {
         const sample = placement[window];
         const [pathname, query] = path.split('?', 2);
@@ -171,6 +182,12 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         const key = parts.join('/');
         const old = bucket === 'image-e2e';
         const staging = key.startsWith('staging/');
+        if (process.env.BARE_STAGING === 'true' && window === 'original' && old
+          && /^staging\/proxy\/([a-f0-9-]{36})\/request\/\1\/body\.json$/.test(key)
+          && ((method === 'PUT' && !new URLSearchParams(query).has('partNumber'))
+            || (method === 'POST' && new URLSearchParams(query).has('uploadId')))) {
+          withhold = key;
+        }
         const cas = /^tenants\/[^/]+\/cas\//.test(key);
         const probe = key.startsWith('readiness/');
         const receipt = key.startsWith('terminal-receipts/');
@@ -193,6 +210,8 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
               if (sample === placement.takeover && originalStaging.has(key)) {
                 observedStaging.add(key);
                 sample.original_staging_keys_read = observedStaging.size;
+                const version = lostAck.get(key);
+                if (version && version === reply?.headers.etag) sample.original_request_version_get++;
               }
             }
             else if (cas) sample.old_cas_get++;
@@ -200,6 +219,7 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
             else if (key.startsWith('tenants/')) sample.old_root_get++;
           }
           if (old && method === 'DELETE' && !probe) sample.old_delete++;
+          if (old && method === 'DELETE' && lostAck.has(key)) sample.original_request_delete++;
           const params = new URLSearchParams(query);
           if (method !== 'PUT' && !(method === 'POST' && params.has('uploadId'))) return;
           if (params.has('partNumber')) return;
@@ -242,6 +262,17 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         headers: forwardedHeaders(incoming), agent: false }, (response) => {
         reply = response;
         if (controller.signal.aborted) { response.destroy(); return; }
+        // Storage commits normally. Suppress only the ACK, not the write,
+        // for the old writer's canonical request. Never hide an S3 failure.
+        if (withhold && response.statusCode === 200) {
+          lostAck.set(withhold, '');
+          originalStaging.add(withhold);
+          placement.original.request_acks_withheld++;
+          response.resume();
+          const expiry = setTimeout(() => outgoing.destroy(), 65_000);
+          outgoing.once('close', () => clearTimeout(expiry));
+          return;
+        }
         outgoing.sendDate = false;
         outgoing.writeHead(response.statusCode ?? 502, forwardedHeaders(response, true));
         pipeline(response, outgoing, (error) => { if (error && !controller.signal.aborted) failTransport('response'); });

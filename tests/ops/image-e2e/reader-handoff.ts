@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { evidence, HttpFailure, runImageContract, sha256 } from './image-contract.ts';
-import { readerIdentity } from './retirement-contract.ts';
+import { blake3, boundManifest, exactFixtureMetadata, readerIdentity } from './retirement-contract.ts';
 
 assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && readerIdentity);
 const { E2E_PG_PASSWORD: pg, E2E_S3_PASSWORD: s3, E2E_KEY_PEPPER: pepper, E2E_SERVICE_TOKEN: service } = process.env;
@@ -17,7 +17,8 @@ const forward = next === process.env.INPUT_SHA;
 type Role = keyof typeof ports;
 type ProcessRole = Role | 'history';
 const drainFirst = process.env.IMAGE_DRAIN_FIRST === 'true';
-const plan = 'drain-before-178-cas-only-shadow';
+const plan = 'drain-before-178-bare-request-staging';
+let stagedVersion: string | undefined;
 const running = new Map<ProcessRole, string>();
 const psql = ['image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test'];
 let phase = 'input';
@@ -296,13 +297,35 @@ function pending(id: string, key: string) {
   return row as { tenant: string; receipt: string; claim: string };
 }
 
-function durable(id: string, key: string) {
+type Bare = { digest: string; bytes: number };
+const stagingPrefix = (id: string) => `staging/proxy/${id}/request/${id}/`;
+function bareSource(id: string, key: string, source: Bare) {
+  assert(uuid.test(id) && uuid.test(key) && /^[0-9a-f]{64}$/.test(source.digest) && Number.isSafeInteger(source.bytes));
+  return sql(`SELECT count(*) FROM request_records r
+    JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.request_created_at=r.created_at
+      AND o.tenant_id=r.tenant_id AND o.key_id=r.key_id AND o.reservation_id=r.reservation_id
+    JOIN request_archive_spools q ON q.request_id=r.id AND q.tenant_id=r.tenant_id AND q.reservation_id=r.reservation_id
+    JOIN archive_staging_attempts a ON a.attempt_id=r.id AND a.owner_id=r.id AND a.writer_token=r.id
+    WHERE r.id='${id}' AND r.key_id='${key}' AND r.request_object='${stagingPrefix(id)}body.json'
+      AND q.state='capturing' AND q.bound_locator IS NULL AND q.cipher_bytes=0 AND q.chunk_count=0
+      AND q.body_byte_count=${source.bytes} AND q.body_blake3='${source.digest}'
+      AND a.owner_kind='proxy_request' AND a.purpose='request' AND a.backend_identity IS NULL
+      AND a.writer_owner='gateway-source' AND a.state='writing' AND a.intent_digest=q.body_blake3`) === '1';
+}
+function durable(id: string, key: string, source: Bare) {
   const row = pending(id, key);
-  if (!row) return null;
+  if (!row || !bareSource(id, key, source)) return null;
   const receipts = storage('list-objects-v2', buckets.MTC_S3, 'terminal-receipts/v1/')
     .filter(entry => entry.Key.endsWith(`/${row.receipt}.json`) && entry.Size > 0);
-  if (receipts.length !== 1 || !rawRoots(row.tenant, id)) return null;
-  return { ...row, version: receipts[0]!.ETag };
+  if (receipts.length !== 1) return null;
+  const prefix = `tenants/${row.tenant}/raw/v1/${id}/`;
+  const roots = storage('list-objects-v2', buckets.MTC_S3, prefix);
+  const staging = storage('list-objects-v2', buckets.MTC_S3, stagingPrefix(id));
+  if (!roots.some(e => e.Key === `${prefix}response.json` && e.Size > 0)
+    || staging.length !== 1 || staging[0]!.Key !== `${stagingPrefix(id)}body.json`
+    || staging[0]!.Size !== source.bytes || !staging[0]!.ETag) return null;
+  assert(!roots.some(e => e.Key === `${prefix}request.json`));
+  return { ...row, version: receipts[0]!.ETag, staged: staging[0]!.ETag };
 }
 function rawRoots(tenant: string, id: string) {
   assert(uuid.test(tenant) && uuid.test(id));
@@ -311,24 +334,76 @@ function rawRoots(tenant: string, id: string) {
   return ['request', 'response'].every(side => roots.some(entry => entry.Key === `${prefix}${side}.json` && entry.Size > 0));
 }
 
+// Observe the real coverage CAS and raw locator guards, not just "projected".
+// A pending historical hold is never ordinary reaper eligibility.
+function coverage(id: string, key: string) {
+  assert(uuid.test(id) && uuid.test(key));
+  const prefix = stagingPrefix(id).slice(0, -1);
+  const text = sql(`WITH witness AS (
+    SELECT p.semantic_snapshot_json::jsonb AS s,p.tenant_id,p.request_id,p.projected_at,o.leaf_node_hash AS leaf,
+      a.state,a.historical_retirement,a.empty_observed_at,a.cleaned_at,a.next_cleanup_at,a.lease_expires_at,
+      (r.request_object='${prefix}' OR r.request_object LIKE '${prefix}/%'
+       OR COALESCE(r.response_object='${prefix}' OR r.response_object LIKE '${prefix}/%',false)) AS pointed
+    FROM conversation_projection_outbox p
+    JOIN conversation_observations o ON o.request_id=p.request_id AND o.key_id=p.key_id
+    JOIN conversation_clusters c ON c.id=o.cluster_id AND c.tenant_id=p.tenant_id
+    JOIN request_records r ON r.id=p.request_id AND r.key_id=p.key_id AND r.tenant_id=p.tenant_id
+    JOIN archive_staging_attempts a ON a.attempt_id=r.id AND a.owner_id=r.id
+      AND a.owner_kind='proxy_request' AND a.purpose='request' AND a.backend_identity IS NULL
+    WHERE p.request_id='${id}' AND p.key_id='${key}' AND p.statistics_outcome='session_body'
+      AND p.projected_at IS NOT NULL AND length(p.semantic_snapshot_json)<=8192 AND length(o.leaf_node_hash)>0
+      AND (p.lease_owner IS NULL OR p.lease_owner='semantic-raw-retire-v1')
+  ) SELECT json_build_object('revision',s->'semantic_coverage_pending'->>'revision','leaf',leaf,
+    'ack',s->'semantic_coverage_ack'->'publication'=s->'semantic_coverage_pending'
+      AND s->'semantic_coverage_ack'->>'leaf_node_hash'=leaf
+      AND s->'semantic_coverage_ack'->>'projected_at'=projected_at::text
+      AND s->'semantic_coverage_pending'->>'tenant_id'=tenant_id::text
+      AND s->'semantic_coverage_pending'->>'request_id'=request_id::text
+      AND s->'semantic_coverage_pending'->>'format_version'='2'
+      AND (s->'semantic_coverage_pending'->>'archive_format_version')::int>0,
+    'state',state,'hold',CASE WHEN historical_retirement IS NULL THEN 'none'
+      WHEN historical_retirement LIKE 'verified:%' THEN 'verified' ELSE 'protected' END,
+    'pointed',pointed,'other_references',
+      EXISTS(SELECT FROM generation_assets WHERE request_id='${id}' AND (object_locator='${prefix}' OR object_locator LIKE '${prefix}/%'))
+      OR EXISTS(SELECT FROM conversation_media_parts WHERE object_locator='${prefix}' OR object_locator LIKE '${prefix}/%'
+        OR '${prefix}' LIKE ('%/'||content_blake3)),
+    'first_empty',empty_observed_at IS NOT NULL,'stable',cleaned_at-empty_observed_at>=60000,
+    'due',next_cleanup_at<=extract(epoch FROM clock_timestamp())*1000,
+    'leased',lease_expires_at>extract(epoch FROM clock_timestamp())*1000) FROM witness`);
+  return text ? JSON.parse(text) : null;
+}
+
 // The live writer must no longer be able to settle when the gate is released.
 async function drained() {
   await until(30, () => sql(`SELECT count(*) FROM pg_stat_activity
     WHERE datname=current_database() AND usename='mtc_fixture'`) === '0');
 }
-async function interrupt(id: string, key: string) {
+async function interrupt(id: string, key: string, source: Bare) {
   phase = 'old-remote-receipt';
-  await until(60, () => durable(id, key) !== null && sql(`SELECT EXISTS(
+  await until(60, () => durable(id, key, source) !== null && sql(`SELECT EXISTS(
     SELECT FROM pg_locks WHERE relation='ledger_entries'::regclass AND NOT granted
       AND mode='RowExclusiveLock' AND (${barrier})=ANY(pg_blocking_pids(pid)))`) === 't');
-  const before = pending(id, key);
+  const before = durable(id, key, source);
   assert(before);
   stop('gateway', true);
   await drained();
-  const proof = durable(id, key);
-  assert(proof && proof.claim === before.claim && proof.version);
+  const proof = durable(id, key, source);
+  assert(proof && proof.version);
+  assert.deepEqual(proof, before);
+  stagedVersion = proof.staged;
+  const original = (await placement('counts')).original;
+  assert(original.request_acks_withheld > 0 && !original.old_paths.source_recovery);
+  const cas = `tenants/${proof.tenant}/cas/v1/blake3/${source.digest.slice(0, 2)}/${source.digest}`;
+  for (const bucket of Object.values(buckets)) {
+    assert.equal(storage('list-objects-v2', bucket, cas).length, 0);
+    if (bucket !== buckets.MTC_S3) {
+      assert.equal(storage('list-objects-v2', bucket, `archive-primary/v1/tenants/${proof.tenant}/raw/v1/${id}/`).length, 0);
+      assert.equal(storage('list-objects-v2', bucket, stagingPrefix(id)).length, 0);
+    }
+  }
   assert(/^\d+$/.test(sql(barrier)));
-  evidence({ phase, raw_sides: 2, remote_receipts: 1, charged: 0, old_connections: 0, ledger_wait_confirmed: true });
+  evidence({ phase, bare_request: true, request_cas: 0, request_root: 0, response_root: 1,
+    staging_ack_lost: true, exact_bytes_and_intent: true, remote_receipts: 1, charged: 0, old_connections: 0, ledger_wait_confirmed: true });
   return proof;
 }
 
@@ -377,8 +452,9 @@ function recoveryState(id: string, key: string) {
 }
 
 const trafficUrl = 'http://127.0.0.1:19001/__test__/receipt-traffic';
-async function placement(stage: 'original' | 'takeover' | 'fresh' | 'counts') {
+async function placement(stage: 'original' | 'takeover' | 'fresh' | 'counts', bare?: { id: string; etag: string }) {
   const response = await fetch(`http://127.0.0.1:19001/__test__/placement/${stage}`, {
+    headers: bare ? { 'x-bare-request': bare.id, 'x-bare-etag': bare.etag } : undefined,
     method: stage === 'counts' ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(2000),
   });
   assert.equal(response.status, stage === 'counts' ? 200 : 204);
@@ -482,6 +558,29 @@ async function checkpoint({ requestId, keyId }: Stream) {
   return { payment, event };
 }
 
+async function checkCleanup({ requestId, keyId }: Stream) {
+  phase = 'bare-staging-cleanup';
+  const proof = coverage(requestId, keyId);
+  assert(proof?.ack === true && proof.pointed === false && proof.other_references === false);
+  const objects = storage('list-objects-v2', buckets.MTC_S3, stagingPrefix(requestId));
+  const counts = await placement('counts');
+  const deletes = counts.takeover.original_request_delete + counts.fresh.original_request_delete;
+  const retained = Boolean(stagedVersion && objects.length === 1 && objects[0]!.ETag === stagedVersion
+    && objects[0]!.Key === `${stagingPrefix(requestId)}body.json`);
+  const protectedSource = proof.hold === 'protected';
+  evidence({ phase, state: proof.state, historical: proof.hold, covered: proof.ack, referenced: false,
+    same_staging_retained: retained, exact_deletes: deletes, first_empty: proof.first_empty,
+    stable: proof.stable, due: proof.due, leased: proof.leased ?? false });
+  assert(proof.state === 'cleanup_pending' || proof.state === 'cleaned');
+  if (protectedSource) {
+    assert(proof.state === 'cleanup_pending' && !proof.first_empty && retained && deletes === 0);
+  } else {
+    assert(proof.hold === 'verified');
+    if (proof.state === 'cleaned') assert(proof.stable && !objects.length);
+    else assert(retained || !objects.length);
+  }
+}
+
 async function prepare(oldImage: string, candidate: string) {
   phase = 'old-177';
   for (const bucket of Object.values(buckets).slice(1)) storage('create-bucket', bucket);
@@ -566,17 +665,18 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
   phase = 'gate-after-grant';
   return runImageContract({
     verifyPublished: true,
-    stagingWriter: 'legacy',
+    stagingWriter: 'legacy-restaged-request',
     primaryRetirement: true, exerciseStaging: true,
     beforeStream: async () => {
       stop('control');
       release = await holdBilling();
       await placement('original');
     },
-    afterStream: async (id, key) => {
+    afterStream: async (id, key, wire) => {
       assert(release);
-      const proof = await interrupt(id, key);
-      await placement('takeover');
+      const source = { digest: blake3(Buffer.from(wire)), bytes: Buffer.byteLength(wire) };
+      const proof = await interrupt(id, key, source);
+      await placement('takeover', { id, etag: proof.staged });
       await release();
       release = undefined;
       phase = 'migrate-178';
@@ -588,7 +688,7 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       launch(candidate, true, 'migrate');
       assert.deepEqual(schema(178), upgraded);
       await drained();
-      assert.deepEqual(durable(id, key), proof);
+      assert.deepEqual(durable(id, key, source), proof);
       assert.equal(sql('SELECT mode FROM request_history_state WHERE id=1'), 'shadow');
       evidence({ phase, history_mode: 'shadow', old_writer_connections: 0 });
       phase = 'worker-only-recovery';
@@ -615,7 +715,8 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
         evidence({ phase, still_pending: Boolean(pending(id, key)),
           unknown: sql(`SELECT EXISTS(SELECT FROM pending_proxy_settlements
             WHERE request_id='${id}' AND unknown_reason IS NOT NULL)`) === 't',
-          remote_still_present: Boolean(durable(id, key)) });
+          remote_still_present: storage('list-objects-v2', buckets.MTC_S3, 'terminal-receipts/v1/')
+            .some(e => e.Key.endsWith(`/${proof.receipt}.json`) && e.ETag === proof.version) });
         await recoveryProbe(id, key, started, 'failed');
         throw new Error('settlement not proved');
       }
@@ -623,6 +724,28 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       const recovered = settled(id, key);
       assert(recovered.claim === proof.claim && recovered.receipt === proof.receipt);
       evidence({ phase, recovered: 1, original_receipt: true, usage_entries: 1, cost_micros: 4 });
+      phase = 'worker-only-bare-source';
+      assert.deepEqual([...running.keys()], ['worker']);
+      await until(90, async () => (await placement('counts')).takeover.original_request_version_get > 0);
+      const observed = (await placement('counts')).takeover;
+      evidence({ phase, same_version_get: observed.original_request_version_get });
+      await until(90, () => coverage(id, key)?.ack === true);
+      const witness = coverage(id, key);
+      assert(witness?.ack && /^[1-9][0-9]*$/.test(witness.revision));
+      const prefix = `tenants/${proof.tenant}/semantic/v2/requests/${id}/${witness.revision}`;
+      const publication = exactFixtureMetadata(`${prefix}.json`);
+      const receipt = exactFixtureMetadata(`${prefix}-coverage.json`);
+      const manifest = boundManifest(publication, { request_id: id, tenant_id: proof.tenant, revision: witness.revision });
+      assert.deepEqual(receipt.publication, publication);
+      assert.deepEqual(receipt.raw_sources, manifest.raw_sources);
+      assert.equal(receipt.binding.node_hash, witness.leaf);
+      const raw = manifest.raw_sources.request;
+      assert(raw.blake3_digest === source.digest && raw.size_bytes === source.bytes);
+      const cas = `tenants/${proof.tenant}/cas/v1/blake3/${source.digest.slice(0, 2)}/${source.digest}`;
+      assert([cas, `${cas}.mtcz1`].some(path => raw.object_locator === `stores/training/${readerIdentity}/${path}`));
+      assert(manifest.raw_sources.response.object_locator.startsWith(`tenants/${proof.tenant}/cas/v1/`));
+      assert.deepEqual(settled(id, key), recovered);
+      evidence({ phase, source_digest_match: true, request_cas: 'active', response_cas: 'legacy', coverage_ack: true });
       phase = 'reader-on-178';
       launch(candidate, true, 'history');
       await start(candidate, true, 'control');
@@ -635,7 +758,7 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
 }
 
 async function main() {
-  assert(forward && drainFirst && next === process.env.INPUT_SHA);
+  assert(forward && drainFirst && next === process.env.INPUT_SHA && process.env.BARE_STAGING === 'true');
   evidence({ phase, plan, old, next });
   const oldImage = image(registry + 'b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d', old);
   const candidate = image('reader-control:verified', next);
@@ -707,6 +830,7 @@ async function main() {
   }
   assert(traffic.original.old_staging_write > 0 && traffic.takeover.old_receipt_get > 0
     && traffic.takeover.old_root_get > 0 && traffic.takeover.old_cas_get > 0);
+  assert(traffic.original.request_acks_withheld > 0 && traffic.takeover.original_request_version_get > 0);
   assert(traffic.fresh.old_staging_write > 0 && traffic.fresh.active_cas > 0 && traffic.fresh.active_raw >= 2);
   assert(traffic.fresh.old_paths.publication > 0 && traffic.fresh.old_paths.coverage > 0);
   // Freeze application writes before listing, without changing any reader's
@@ -733,6 +857,7 @@ async function main() {
   phase = 'control-roots';
   await controlRootProbe(fresh, prior[3]!.proof.payment.tenant, 'fresh', primary);
   await controlRootProbe(prior[0]!.stream, prior[0]!.proof.payment.tenant, 'old', primary);
+  await checkCleanup(prior[1]!.stream);
   phase = 'restore-readers';
   await start(candidate, true, 'worker');
   launch(candidate, true, 'history');
@@ -753,7 +878,9 @@ async function main() {
     checkProcesses();
   }
   assert.equal(schema(178).prefix, base.prefix);
+  await checkCleanup(prior[1]!.stream);
   evidence({ phase: 'accepted', plan, old, next, upgrade: '177->178', indexes: forward ? 6 : 5, recovered: 1,
+    original_staging_version_read: true, original_request_digest_verified: true,
     streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0,
     history_mode: 'shadow', control_dialogues: 4, old_store_still_writable_required: true });
 }
