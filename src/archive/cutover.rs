@@ -146,23 +146,57 @@ pub(super) fn split_memory(previous: &super::ArchiveStore) -> super::ArchiveStor
 #[cfg(test)]
 pub(super) fn split_for_test(
     previous: &super::ArchiveStore,
+    store: super::ArchiveStore,
+) -> super::ArchiveStore {
+    frozen_for_test(previous, store, false)
+}
+
+#[cfg(test)]
+impl super::ArchiveStore {
+    /// Reopen the very same stores; optionally rotate the former durable writer.
+    pub(crate) fn frozen_reader_for_test(&self, rotate: bool) -> Self {
+        let mut store = self.clone();
+        if rotate {
+            store.historical_objects =
+                store
+                    .bound_objects
+                    .replace(super::routing::BoundObjectBackend {
+                        store: Arc::new(object_store::memory::InMemory::new()),
+                        identity: "b".repeat(64),
+                    });
+        }
+        frozen_for_test(self, store, true)
+    }
+}
+
+#[cfg(test)]
+fn frozen_for_test(
+    previous: &super::ArchiveStore,
     mut store: super::ArchiveStore,
+    frozen_reader: bool,
 ) -> super::ArchiveStore {
     let durable = store.bound_objects.as_ref().unwrap();
-    let cache = super::routing::BoundObjectBackend {
-        store: Arc::new(object_store::memory::InMemory::new()),
-        identity: "c".repeat(64),
-    };
-    let input = serde_json::json!({
+    let cache =
+        store
+            .staging_objects
+            .take()
+            .unwrap_or_else(|| super::routing::BoundObjectBackend {
+                store: Arc::new(object_store::memory::InMemory::new()),
+                identity: "c".repeat(64),
+            });
+    let mut rules = serde_json::json!({
         "version": 1, "rules": [], "defaults": {
             "cas_backend_identity": durable.identity,
             "staging_backend_identity": cache.identity,
         }
-    })
-    .to_string();
+    });
+    if frozen_reader {
+        rules["staging_rollout"] = "frozen_reader".into();
+        rules["defaults"]["staging_backend_identity"] = durable.identity.as_str().into();
+    }
     store.write_rules = Arc::new(
         super::routing::ArchiveWriteRules::parse_backends(
-            Some(&input),
+            Some(&rules.to_string()),
             Some(&durable.identity),
             Some(&cache.identity),
         )
@@ -175,13 +209,13 @@ pub(super) fn split_for_test(
 }
 
 #[cfg(test)]
-pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
+pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore, frozen_reader: bool) {
     use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
     use bytes::Bytes;
     use futures_util::TryStreamExt;
     use uuid::Uuid;
 
-    let old = super::tests::memory_store();
+    let (old, freeze, rejected_writes) = super::ArchiveStore::freezable_for_test();
     let tenant = Uuid::now_v7();
     let request = Uuid::now_v7();
     let body = Bytes::from_static(b"original");
@@ -202,8 +236,10 @@ pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
     before.write(body.clone()).await.unwrap();
     let before = before.finish_staged().await.unwrap();
     let frozen = old.inner.list(None).try_collect::<Vec<_>>().await.unwrap();
-    let archive = split_for_test(&old, durable);
+    freeze();
+    let archive = frozen_for_test(&old, durable, frozen_reader);
     archive.readiness_check().await.unwrap();
+    assert!(archive.delete_archive_staging_segment(key).await.is_err());
     assert_eq!(
         archive
             .raw_capture_reference(tenant, request, "request")
@@ -271,7 +307,9 @@ pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
     );
     let key = archive.new_response_staging_key(new, None).unwrap();
     let cache = archive.staging_objects.as_ref().unwrap();
-    assert_eq!(key.backend_identity_text().as_ref(), Some(&cache.identity));
+    let active = archive.bound_objects.as_ref().unwrap();
+    let owner = if frozen_reader { active } else { cache };
+    assert_eq!(key.backend_identity_text().as_ref(), Some(&owner.identity));
     let data = Bytes::from(vec![42; super::compressed::BLOCK + 1]);
     let mut writer = archive
         .start_compressed_writer(&format!("{}/body", key.canonical_prefix()))
@@ -279,6 +317,8 @@ pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
         .unwrap();
     writer.write(data.clone()).await.unwrap();
     let staged = writer.finish_staged().await.unwrap();
+    let (source, _) = archive.resolve_read(&staged.object_locator).unwrap();
+    assert!(Arc::ptr_eq(source, &owner.store));
     let mut corrupt = staged.clone();
     corrupt.blake3_digest = "0".repeat(64);
     assert!(
@@ -327,10 +367,12 @@ pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
     );
     assert_eq!(archive.get(&staged.object_locator).await.unwrap(), data);
     archive.delete_archive_staging_segment(key).await.unwrap();
+    assert!(archive.archive_staging_segment_is_empty(key).await.unwrap());
     assert!(cache.store.list(None).next().await.is_none());
     assert_eq!(archive.get(&cas.object_locator).await.unwrap(), data);
     assert_eq!(
         old.inner.list(None).try_collect::<Vec<_>>().await.unwrap(),
         frozen
     );
+    assert_eq!(rejected_writes(), 0, "attempted a frozen-store mutation");
 }

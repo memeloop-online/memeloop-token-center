@@ -103,7 +103,7 @@ pub use semantic_manifest::{
     SemanticManifestV2, SemanticNode, SemanticTurnInstance,
 };
 pub(crate) use session_body_archive::PreparedSessionBody;
-pub use staging::ArchiveStagingObjectStore;
+pub use staging::{ArchiveStagingObjectStore, StagingCleanupScope};
 
 #[derive(Clone)]
 pub struct ArchiveStore {

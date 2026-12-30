@@ -7873,6 +7873,7 @@ async fn exact_request_archive_case(
                 ArchiveStagingLeaseOwner::new("request-only-proof").unwrap(),
                 staging,
                 &marker,
+                crate::archive::ArchiveStagingObjectStore::staging_cleanup_scope(archive),
             )
             .await
             .unwrap()
@@ -8031,6 +8032,7 @@ async fn exact_request_archive_case(
                 ArchiveStagingLeaseOwner::new("stale-request-proof").unwrap(),
                 staging,
                 &marker,
+                crate::archive::ArchiveStagingObjectStore::staging_cleanup_scope(archive),
             )
             .await
             .unwrap()

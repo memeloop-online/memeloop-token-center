@@ -395,8 +395,35 @@ mod exact_read_tests {
         puts: AtomicUsize,
         miss_once: AtomicBool,
         fail_once: AtomicBool,
+        read_only: AtomicBool,
+        rejected_writes: AtomicUsize,
+    }
+    impl ObservedStore {
+        fn writable(&self) -> object_store::Result<()> {
+            if self.read_only.load(Ordering::SeqCst) {
+                self.rejected_writes.fetch_add(1, Ordering::SeqCst);
+                return Err(object_store::Error::Generic {
+                    store: "frozen",
+                    source: "read-only archive".into(),
+                });
+            }
+            Ok(())
+        }
     }
     impl ArchiveStore {
+        pub(in crate::archive) fn freezable_for_test() -> (Self, impl FnOnce(), impl Fn() -> usize)
+        {
+            let store = Arc::new(ObservedStore::default());
+            let mut archive = Self::memory_for_test();
+            archive.inner = store.clone();
+            let guard = store.clone();
+            (
+                archive,
+                move || guard.read_only.store(true, Ordering::SeqCst),
+                move || store.rejected_writes.load(Ordering::SeqCst),
+            )
+        }
+
         pub(crate) fn counting_body_reads_for_test() -> (Self, impl Fn() -> usize) {
             let store = Arc::new(ObservedStore::default());
             let mut archive = super::super::tests::memory_store();
@@ -419,6 +446,7 @@ mod exact_read_tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
+            self.writable()?;
             self.puts.fetch_add(1, Ordering::SeqCst);
             self.inner.put_opts(path, payload, opts).await
         }
@@ -427,7 +455,15 @@ mod exact_read_tests {
             path: &Path,
             opts: PutMultipartOptions,
         ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.writable()?;
             self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn put_multipart_create(
+            &self,
+            path: &Path,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.writable()?;
+            self.inner.put_multipart_create(path).await
         }
         async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
             // ObjectStore::head also delegates to get_opts(head=true).
@@ -468,6 +504,9 @@ mod exact_read_tests {
             &self,
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
+            if let Err(error) = self.writable() {
+                return Box::pin(futures_util::stream::once(async move { Err(error) }));
+            }
             self.inner.delete_stream(locations)
         }
         fn list(
@@ -490,6 +529,7 @@ mod exact_read_tests {
             to: &Path,
             opts: CopyOptions,
         ) -> object_store::Result<()> {
+            self.writable()?;
             self.inner.copy_opts(from, to, opts).await
         }
     }

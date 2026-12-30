@@ -6,6 +6,7 @@
 use sqlx::{Any, AnyConnection, Row, Transaction, any::AnyRow};
 use uuid::Uuid;
 
+use crate::archive::{ArchiveStagingObjectStore, StagingCleanupScope};
 use crate::archive_staging::{
     ARCHIVE_STAGING_CLAIM_BATCH, ARCHIVE_STAGING_CLEANUP_LEASE_MILLIS,
     ARCHIVE_STAGING_EMPTY_STABILITY_MILLIS, ARCHIVE_STAGING_STALE_DELETE_GRACE_MILLIS,
@@ -399,20 +400,19 @@ impl Database {
         Ok(promoted)
     }
 
-    fn attached_staging_frozen(&self) -> bool {
-        self.archive
-            .as_ref()
-            .is_some_and(|archive| archive.legacy_staging_frozen())
-    }
-
     /// Claims one cleanup candidate. Different PostgreSQL replicas receive
     /// disjoint rows; an expired cleanup token is fenced before it can mutate.
     pub async fn claim_archive_staging_cleanup(
         &self,
         owner: ArchiveStagingLeaseOwner,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        let scope = self
+            .archive
+            .as_ref()
+            .map(|archive| archive.staging_cleanup_scope())
+            .unwrap_or_default();
         Ok(self
-            .claim_archive_staging_cleanup_batch(owner, 1, self.attached_staging_frozen())
+            .claim_archive_staging_cleanup_batch(owner, 1, scope)
             .await?
             .pop())
     }
@@ -423,7 +423,7 @@ impl Database {
         &self,
         owner: ArchiveStagingLeaseOwner,
         remaining: usize,
-        legacy_frozen: bool,
+        scope: StagingCleanupScope<'_>,
     ) -> Result<Vec<ArchiveStagingCleanupLease>, AppError> {
         let width = match self.backend {
             DatabaseBackend::Sqlite => 1,
@@ -433,7 +433,7 @@ impl Database {
                 .min(self.pool.options().get_max_connections().saturating_sub(1))
                 .max(1) as usize,
         };
-        self.claim_archive_staging_cleanup_scoped(owner, None, remaining.min(width), legacy_frozen)
+        self.claim_archive_staging_cleanup_scoped(owner, None, remaining.min(width), scope)
             .await
     }
 
@@ -442,10 +442,13 @@ impl Database {
         owner: ArchiveStagingLeaseOwner,
         key: ArchiveStagingKey,
         marker: &str,
+        scope: StagingCleanupScope<'_>,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
-        let frozen = self.attached_staging_frozen();
+        if !marker.starts_with("verified:") || !scope.allows(key) {
+            return Ok(None);
+        }
         Ok(self
-            .claim_archive_staging_cleanup_scoped(owner, Some((key, marker)), 1, frozen)
+            .claim_archive_staging_cleanup_scoped(owner, Some((key, marker)), 1, scope)
             .await?
             .pop())
     }
@@ -455,7 +458,7 @@ impl Database {
         owner: ArchiveStagingLeaseOwner,
         exact: Option<(ArchiveStagingKey, &str)>,
         limit: usize,
-        legacy_frozen: bool,
+        scope: StagingCleanupScope<'_>,
     ) -> Result<Vec<ArchiveStagingCleanupLease>, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = archive_database_now(&mut transaction, self.backend).await?;
@@ -464,11 +467,8 @@ impl Database {
             DatabaseBackend::Sqlite => "",
         };
         let rows = if let Some((key, marker)) = exact {
-            if !marker.starts_with("verified:") || (legacy_frozen && key.backend_identity.is_none())
-            {
-                return Ok(Vec::new());
-            }
             let statement = format!("SELECT * FROM archive_staging_attempts WHERE attempt_id=$3 AND historical_retirement=$4
+                AND backend_identity IS NOT DISTINCT FROM $5
                 AND state='cleanup_pending' AND next_cleanup_at <= $1
                 AND (lease_expires_at IS NULL OR lease_expires_at <= $2){lock}");
             let row = sqlx::query(sqlx::AssertSqlSafe(statement))
@@ -476,6 +476,7 @@ impl Database {
                 .bind(now)
                 .bind(key.attempt_id.to_string())
                 .bind(marker)
+                .bind(key.backend_identity_text())
                 .fetch_optional(&mut *transaction)
                 .await?;
             if let Some(row) = &row
@@ -485,21 +486,21 @@ impl Database {
             }
             row.into_iter().collect()
         } else {
-            // Exclude bare attempts before locking or limiting the batch. Their
-            // pending receipts must not consume leases or accrue failure backoff.
-            let eligible = if legacy_frozen {
-                " AND backend_identity IS NOT NULL"
-            } else {
-                ""
-            };
+            // Frozen and unknown bindings must not consume a page, lock or lease.
+            let [durable, cache, historical] = scope.qualified;
             let query = format!("SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending'
                 AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%')
-                AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2){eligible}
+                AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2)
+                AND ((backend_identity IS NULL AND CAST($4 AS BIGINT)=1) OR backend_identity IN ($5,$6,$7))
                 ORDER BY next_cleanup_at, lease_expires_at, attempt_id{lock} LIMIT $3");
             sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(now)
                 .bind(now)
                 .bind(limit as i64)
+                .bind(i64::from(!scope.legacy_frozen))
+                .bind(durable)
+                .bind(cache)
+                .bind(historical)
                 .fetch_all(&mut *transaction)
                 .await?
         };

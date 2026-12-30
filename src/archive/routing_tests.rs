@@ -250,6 +250,65 @@ async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     assert!(writer.legacy_staging.is_none());
     assert_eq!(&writer.staging_writer().unwrap().identity, id);
     assert!(writer.cas_backend_identity().unwrap().is_none());
+
+    let mut active = config.archive_staging_s3.clone().unwrap();
+    active.bucket = "durable".into();
+    active.endpoint = "https://durable.invalid".into();
+    let mut historical = active.clone();
+    historical.bucket = "historical".into();
+    config.archive_historical_object_s3 = Some(historical);
+    config.archive_object_s3 = Some(active);
+    super::backend::set_backend_defaults_for_test(&mut config, true, true);
+    let mut rules: serde_json::Value =
+        serde_json::from_str(config.archive_response_write_rules.as_ref().unwrap()).unwrap();
+    rules["staging_rollout"] = "frozen_reader".into();
+    config.archive_response_write_rules = Some(rules.to_string());
+    let frozen = super::ArchiveStore::from_config(&config).await.unwrap();
+    assert!(frozen.legacy_staging_frozen());
+    assert!(frozen.staging_writer().is_none());
+    let key = frozen
+        .new_response_staging_key(Uuid::now_v7(), None)
+        .unwrap();
+    let durable = frozen.bound_objects.as_ref().unwrap().identity.as_str();
+    assert_eq!(key.backend_identity_text().as_deref(), Some(durable));
+    assert_eq!(frozen.root_backend_identity().unwrap(), Some(durable));
+    assert_eq!(frozen.cas_backend_identity().unwrap(), Some(durable));
+    let fresh = format!("{}/body", key.canonical_prefix());
+    assert!(Arc::ptr_eq(
+        frozen.resolve(&fresh).unwrap().0,
+        &frozen.bound_objects.as_ref().unwrap().store
+    ));
+    for (previous, expected) in [
+        (&reader, frozen.legacy_staging.as_ref().unwrap()),
+        (&writer, &frozen.staging_objects.as_ref().unwrap().store),
+    ] {
+        let prior = previous
+            .new_response_staging_key(Uuid::now_v7(), None)
+            .unwrap();
+        let path = format!("{}/body", prior.canonical_prefix());
+        assert!(Arc::ptr_eq(frozen.resolve_read(&path).unwrap().0, expected));
+        assert!(frozen.resolve(&path).is_err());
+        assert!(frozen.resolve_staging_cleanup(&path).is_err());
+    }
+    for (name, value) in [
+        ("legacy_root_writes", true.into()),
+        ("staging_backend_identity", serde_json::Value::Null),
+        ("staging_backend_identity", serde_json::json!(id)),
+        ("cas_backend_identity", serde_json::Value::Null),
+    ] {
+        let mut invalid = rules.clone();
+        invalid["defaults"][name] = value;
+        config.archive_response_write_rules = Some(invalid.to_string());
+        assert!(super::ArchiveStore::from_config(&config).await.is_err());
+    }
+    let mut cleanup = rules.clone();
+    cleanup["historical_staging_cleanup_identity"] =
+        serde_json::json!(frozen.historical_objects.as_ref().unwrap().identity);
+    config.archive_response_write_rules = Some(cleanup.to_string());
+    assert!(super::ArchiveStore::from_config(&config).await.is_err());
+    config.archive_staging_s3 = None;
+    config.archive_response_write_rules = Some(rules.to_string());
+    assert!(super::ArchiveStore::from_config(&config).await.is_err());
 }
 
 #[tokio::test]
@@ -807,8 +866,20 @@ async fn cutover_retires_frozen_roots_without_rewriting_the_originals() {
 
 #[tokio::test]
 async fn cutover_keeps_old_roots_and_promotes_only_to_durable_cas() {
-    super::cutover::exercise_split_promotion(super::ArchiveStore::bound_object_memory_for_test())
-        .await;
+    super::cutover::exercise_split_promotion(
+        super::ArchiveStore::bound_object_memory_for_test(),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn frozen_reader_promotes_on_durable_storage_without_legacy_mutations() {
+    super::cutover::exercise_split_promotion(
+        super::ArchiveStore::bound_object_memory_for_test(),
+        true,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -889,7 +960,7 @@ async fn training_cas_real_s3_configuration_and_reader() {
     changed.archive_response_write_rules = None;
     let wrong = super::ArchiveStore::from_config(&changed).await.unwrap();
     assert!(wrong.head_size(&reference.object_locator).await.is_err());
-    super::cutover::exercise_split_promotion(archive).await;
+    super::cutover::exercise_split_promotion(archive, false).await;
 }
 
 #[tokio::test]

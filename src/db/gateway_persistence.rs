@@ -834,7 +834,7 @@ impl Database {
         let mut held_carrier = false;
         if let Some(owner) = receipt.cleanup_owner()? {
             let key = owner.key()?;
-            if !entry.carrier_held(archive, key) {
+            if !entry.carrier_held(archive, key)? {
                 held_carrier = self.historical_staging_retirement_held(key).await?;
                 if !held_carrier {
                     archive.release_carrier_object(&owner).await?;

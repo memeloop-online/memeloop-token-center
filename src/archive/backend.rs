@@ -98,10 +98,15 @@ impl ArchiveStore {
 
     #[cfg(test)]
     pub(crate) fn bound_object_memory_for_test() -> Self {
+        Self::bound_object_memory_with_identity_for_test("a".repeat(64))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_object_memory_with_identity_for_test(identity: String) -> Self {
         let mut archive = super::tests::memory_store();
         archive.bound_objects = Some(super::routing::BoundObjectBackend {
             store: Arc::new(SinglePutMemoryTransport::default()),
-            identity: "a".repeat(64),
+            identity,
         });
         archive.set_write_defaults_for_test(Some(true), None);
         archive
