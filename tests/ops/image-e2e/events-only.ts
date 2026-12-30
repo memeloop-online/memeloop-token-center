@@ -336,35 +336,89 @@ async function pilot(streams: Stream[], times: Row[]) {
   return { snapshot, beforeWorker: snapshot() };
 }
 
-// One native and one finished event per request. The shadow reader does not
-// use ClickHouse for the HTTP detail, so compare the target independently.
-async function history(rows: Row[]) {
-  const expected = new Map<string, string[]>();
-  for (const r of rows) {
-    expected.set(r.id, ['native', r.tenant, r.key, String(r.at)]);
-    const finished = r.events.filter(([kind]: string[]) => kind === 'finished');
-    assert.equal(finished.length, 1);
-    const [, eventId, at] = finished[0];
-    expected.set(eventId, ['event', r.tenant, r.key, String(at)]);
-  }
-  assert.equal(expected.size, 4);
-  const keys = list([...expected.keys()]);
-  const pg = query(`SELECT json_build_object('id',request_id,'source',source,'tenant',tenant_id,'key',key_id,
-      'ts',created_at::text,'rev',head_revision::text,'hash',acknowledged_hash)
-    FROM request_history_identities WHERE request_id IN (${keys}) AND source IN ('native','event')
-      AND head_revision>0 AND head_revision=acknowledged_revision AND length(acknowledged_hash)=64
-      AND (SELECT mode FROM request_history_state WHERE id=1)='shadow' ORDER BY request_id`);
-  if (pg.length !== expected.size) return false;
-  assert.deepEqual(new Set(pg.map(r => r.id)), new Set(expected.keys()));
-  for (const r of pg) assert.deepEqual([r.source, r.tenant, r.key, r.ts], expected.get(r.id));
+// An event's export revision can advance before its compact identity does.
+// Observe both fences and the immutable deliveries in one read-only snapshot.
+// xmin is diagnostic only: compare it inside this disposable PG, never use it
+// as an identity, revision, or ACK. No values from business rows are logged.
+function historyProbe() {
+  const seen = new Map<string, Row>();
+  return (rows: Row[], step: string) => {
+    const slots = rows.flatMap((r, i) => {
+      const finished = r.events.filter(([kind]: string[]) => kind === 'finished');
+      assert.equal(finished.length, Number(step !== 'before_worker' || i === 1));
+      const make = (source: string, id: string, ts: number) => {
+        assert(Number.isSafeInteger(ts));
+        return { slot: `${i ? 'target' : 'neighbor'}_${source}`, source, id, ts: String(ts),
+          parent: r.id, tenant: r.tenant, key: r.key };
+      };
+      return [make('native', r.id, r.at), ...finished.map((e: any[]) => make('event', e[1], e[2]))];
+    });
+    assert.equal(new Set(slots.map(s => s.id)).size, slots.length);
+    const ids = slots.map((s, i) =>
+      `(${i},'${s.source}',${list([s.id])},${list([s.parent])},${list([s.tenant])},${list([s.key])},${s.ts}::bigint)`);
+    const dependencies = ['request_records', 'request_stats_facts', 'conversation_observations',
+      'request_archive_spools', 'response_archive_spools', 'terminal_projection_outbox',
+      'proxy_operational_terminals', 'request_egress_attempts', 'request_upstream_transport_diagnostics'];
+    const pg = query(`WITH wanted(pos,source,request_id,parent,tenant_id,key_id,created_at) AS (VALUES ${ids.join(',')}),
+      deps AS (${dependencies.map(table => `SELECT '${table}' AS tbl, xmin::text AS tx,
+        ${table === 'request_records' ? 'id' : 'request_id'} AS parent FROM ${table}
+        WHERE ${table === 'request_records' ? 'id' : 'request_id'} IN (SELECT parent FROM wanted)`).join(' UNION ALL ')})
+      SELECT json_build_object('pos',w.pos,'shadow',(SELECT mode='shadow' FROM request_history_state WHERE id=1),
+        'head',h.head_revision::text,'ack',h.acknowledged_revision::text,'hash',h.acknowledged_hash,
+        'export',e.revision::text,'queue',q.n,'latest',q.rev::text,
+        'owned',(h.request_id IS NULL OR (h.source,h.tenant_id,h.key_id,h.created_at)=(w.source,w.tenant_id,w.key_id,w.created_at))
+          AND (e.request_id IS NULL OR (e.source,e.tenant_id,e.key_id,e.created_at)=(w.source,w.tenant_id,w.key_id,w.created_at))
+          AND COALESCE(q.owned,true),
+        'writers',ARRAY(SELECT DISTINCT tbl FROM deps WHERE parent=w.parent AND tx=e.xmin::text ORDER BY tbl),
+        'deps',(SELECT json_object_agg(tbl,txs) FROM (SELECT tbl,array_agg(tx ORDER BY tx) txs
+          FROM deps WHERE parent=w.parent GROUP BY tbl) d))
+      FROM wanted w LEFT JOIN request_history_identities h ON h.request_id=w.request_id AND h.source IN ('native','event')
+      LEFT JOIN request_history_export e ON e.request_id=w.request_id AND e.source IN ('native','event')
+      CROSS JOIN LATERAL (SELECT count(*) n,max(o.revision) rev,
+        bool_and((o.source,o.tenant_id,o.key_id,o.created_at)=(w.source,w.tenant_id,w.key_id,w.created_at)) owned
+        FROM request_history_immutable_outbox o WHERE o.request_id=w.request_id AND o.source IN ('native','event')) q
+      ORDER BY w.pos`);
+    assert.equal(pg.length, slots.length);
+    return pg.map((p, i) => {
+      const s = slots[i]!, prev = seen.get(s.slot);
+      const changed = prev && dependencies.filter(name =>
+        JSON.stringify(p.deps[name]) !== JSON.stringify(prev.deps[name]));
+      const current = p.head !== null && p.head === p.ack && p.export === null && p.queue === 0;
+      const state = { head: p.head, ack: p.ack, journal: p.export, immutable: p.queue, latest: p.latest };
+      if (!prev || prev.signature !== JSON.stringify(state) || changed?.length || !p.owned || !p.shadow
+        || (p.ack === prev.ack && p.hash !== prev.hash)) {
+        evidence({ phase: 'history_pg', step, slot: s.slot, ...state, current, owned: p.owned, shadow: p.shadow,
+          journal_same_tx: p.writers, changed: changed ?? [] });
+      }
+      assert(p.pos === i && p.shadow === true && p.owned === true);
+      if (p.head !== null) assert(BigInt(p.head) > 0n);
+      if (p.ack === null) assert.equal(p.hash, null);
+      else {
+        assert(BigInt(p.ack) > 0n && BigInt(p.ack) <= BigInt(p.head));
+        assert.match(p.hash, /^[0-9a-f]{64}$/);
+      }
+      if (prev) {
+        assert.deepEqual(prev.identity, s);
+        assert(BigInt(p.head ?? 0) >= BigInt(prev.head ?? 0) && BigInt(p.ack ?? 0) >= BigInt(prev.ack ?? 0));
+        if (p.ack === prev.ack) assert.equal(p.hash, prev.hash);
+      }
+      const ceiling = [p.head, p.export, p.latest].reduce((max, v) => BigInt(v ?? 0) > max ? BigInt(v) : max, 0n);
+      assert(ceiling >= (prev?.ceiling ?? 0n));
+      seen.set(s.slot, { ...p, identity: s, signature: JSON.stringify(state), ceiling });
+      const { slot, parent, ...identity } = s;
+      return { slot, current, ceiling, receipt: { ...identity, rev: p.head, hash: p.hash } };
+    });
+  };
+}
+
+async function historyFinal(keys: string) {
   const ch = await fetch('http://127.0.0.1:8123/', { method: 'POST', signal: AbortSignal.timeout(5000),
     body: `SELECT toString(request_id) AS id,source,toString(tenant_id) AS tenant,toString(key_id) AS key,
       toString(created_at) AS ts,toString(revision) AS rev,snapshot_hash AS hash
       FROM request_history_v1 FINAL WHERE deleted=0 AND request_id IN (${keys}) AND source IN ('native','event')
       ORDER BY id FORMAT JSONEachRow` });
   assert.equal(ch.status, 200);
-  assert.deepEqual((await ch.text()).trim().split('\n').map(line => JSON.parse(line)), pg);
-  return true;
+  return (await ch.text()).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Row);
 }
 
 // Use the real old producer and its original background publisher. Keep the
@@ -442,12 +496,18 @@ export async function runEventsOnly() {
   assert.deepEqual(schema177(), initial);
 
   // No ordinary consumer until after the entire single-manifest proof.
+  const observe = historyProbe();
+  observe(proof.beforeWorker, 'before_worker');
   await start('worker', 18083);
   evidence({ phase: 'old_worker_ready', schema: schema177().version });
   await until(180, () => query(`SELECT json_build_object('done',count(*)) FROM conversation_projection_outbox c
     JOIN terminal_projection_outbox t USING(request_id,tenant_id,key_id)
     WHERE c.request_id IN (${keys}) AND t.projected_at IS NOT NULL
       AND c.projected_at IS NOT NULL AND c.statistics_outcome='session_body'`)[0]!.done === 2);
+  const published = proof.snapshot();
+  observe(published, 'body_projected');
+  evidence({ phase: 'history_sources', session_changed: published.map((r,i) => r.session !== proof.beforeWorker[i]!.session),
+    usage_unchanged: published.every((r,i) => r.fact === proof.beforeWorker[i]!.fact) });
   for (const { fixture, requestId, body } of streams) {
     await until(60, async () => {
       const observed = await diagnosePublished(fixture, requestId, body);
@@ -457,20 +517,64 @@ export async function runEventsOnly() {
       return true;
     });
   }
-  await until(120, async () => history(proof.snapshot()));
-  const final = proof.snapshot();
-  for (const [i, r] of final.entries()) {
-    const prev = proof.beforeWorker[i]!;
-    for (const field of ['id','at','tenant','key','account','reservation','receipt','cost','charged','debits',
-      'ledger','lifetime','fact','matches','ack','stats']) assert.deepEqual(r[field], prev[field]);
-    assert(r.projected && r.body && r.outcome === 'session_body' && !r.pending && !r.envelope && !r.tail && !r.archive);
-    if (i === 1) assert.deepEqual([r.projected, r.attempts], [prev.projected, prev.attempts]);
-    assert.equal(new Set(r.events.map((e: any[]) => e[1])).size, r.events.length);
-    for (const [kind,id,at] of prev.events) {
-      assert(r.events.some((e: any[]) => e[0] === kind && e[1] === id && e[2] === at));
+  function finalSnapshot() {
+    const final = proof.snapshot();
+    for (const [i, r] of final.entries()) {
+      const prev = proof.beforeWorker[i]!;
+      for (const field of ['id','at','tenant','key','account','reservation','receipt','cost','charged','debits',
+        'ledger','lifetime','fact','matches','ack','stats']) assert.deepEqual(r[field], prev[field]);
+      assert(r.projected && r.body && r.outcome === 'session_body' && !r.pending && !r.envelope && !r.tail && !r.archive);
+      if (i === 1) assert.deepEqual([r.projected, r.attempts], [prev.projected, prev.attempts]);
+      assert.equal(new Set(r.events.map((e: any[]) => e[1])).size, r.events.length);
+      for (const [kind,id,at] of prev.events) {
+        assert(r.events.some((e: any[]) => e[0] === kind && e[1] === id && e[2] === at));
+      }
     }
+    return final;
   }
-  assert(await history(final));
+  // Two fresh PG -> FINAL -> PG rounds on the same four heads. An intervening
+  // revision invalidates the round, never an identity or same-revision hash error.
+  let previous: string | undefined;
+  await until(120, async () => {
+    const before = observe(finalSnapshot(), 'pre_final');
+    if (!before.every(r => r.current)) {
+      previous = undefined;
+      return false;
+    }
+    const ch = await historyFinal(list(before.map(r => r.receipt.id)));
+    const after = observe(finalSnapshot(), 'post_final');
+    if (ch.length !== 4) evidence({ phase: 'history_count', expected: 4, found: ch.length });
+    assert.equal(ch.length, 4);
+    const advanced: string[] = [];
+    for (const [i, { slot, receipt }] of before.entries()) {
+      const next = after[i]!;
+      const found = ch.filter(row => row.id === receipt.id);
+      assert.equal(found.length, 1);
+      const { rev, hash, ...identity } = found[0]!;
+      const { rev: prior, hash: priorHash, ...expected } = receipt;
+      const same = next.current && next.receipt.rev === prior;
+      if (!same) advanced.push(slot);
+      if (!same || rev !== prior || hash !== priorHash) evidence({ phase: 'history_crossing',
+        slot, before: prior, ch: /^\d+$/.test(rev) ? rev : null, after: next.receipt.rev,
+        same_revision: same, prior_hash_match: hash === priorHash, next_hash_match: hash === next.receipt.hash });
+      assert.deepEqual(identity, expected);
+      assert.match(hash, /^[0-9a-f]{64}$/);
+      assert(BigInt(rev) >= BigInt(prior) && BigInt(rev) <= next.ceiling);
+      if (rev === prior) assert.equal(hash, priorHash);
+      if (next.current && rev === next.receipt.rev) assert.equal(hash, next.receipt.hash);
+      if (same) assert.deepEqual(found[0], receipt);
+    }
+    if (advanced.length) {
+      previous = undefined;
+      return false;
+    }
+    const signature = JSON.stringify(after.map(r => r.receipt));
+    const stable = previous === signature;
+    evidence({ phase: 'history_round', stable, pairs: ch.length, pg_unchanged: true,
+      heads: after.map(r => r.receipt.rev), pending: 0 });
+    previous = signature;
+    return stable;
+  });
   onceUpstream(streams);
   assert.deepEqual(schema177(), initial);
   evidence({ phase: 'old_worker_177_accepted', schema: 177, shadow: true, finished: 2, bodies: 2,
