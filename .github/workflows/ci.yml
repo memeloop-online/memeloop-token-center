@@ -139,6 +139,8 @@ jobs:
       rust: ${{ steps.scope.outputs.rust }}
       unit_only: ${{ steps.scope.outputs.unit_only }}
       skip_host: ${{ steps.scope.outputs.skip_host }}
+      loader: ${{ steps.scope.outputs.loader }}
+      vectors: ${{ steps.scope.outputs.vectors }}
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
@@ -427,7 +429,7 @@ jobs:
             grep -Fx "test $name ... ok" "$RUNNER_TEMP/proxy-case.log"
           done
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
-        if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        if: needs.changes.outputs.vectors == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
           # Path dependencies do not resolve their own dev dependencies in the
           # product lock. Exercise the upstream tests in a standalone copy.
@@ -648,6 +650,9 @@ jobs:
           cat "$HOST_BUILD_DIR/log"
           [[ -f "$HOST_BUILD_DIR/status" ]] || exit 1
           exit "$(<"$HOST_BUILD_DIR/status")"
+      - name: Verify plugin loader policy for default builds
+        if: needs.changes.outputs.loader == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+        run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Run the signed model-guard through the real host
         env:
           MTC_MODEL_GUARD_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-model-guard
