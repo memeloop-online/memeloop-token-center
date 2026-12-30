@@ -10,6 +10,7 @@ on:
         required: true
         type: choice
         options:
+          - pg-terminal-ack-1855
           - arc-helm168
           - arc-duration-compat
           - request-events-997
@@ -39,6 +40,52 @@ on:
 permissions:
   contents: read
 jobs:
+  pg-terminal-ack-1855:
+    if: >-
+      github.repository == 'memeloop-online/memeloop-token-center' &&
+      github.ref == 'refs/heads/experiment/pg-ack-1855-1ca9f1363b' &&
+      github.run_attempt == '1' && inputs.contract == 'pg-terminal-ack-1855' &&
+      inputs.source_revision == '1ca9f1363bbb386ff4768041c7b6e329776d31d9'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: token_center
+          POSTGRES_PASSWORD: token_center
+          POSTGRES_DB: token_center_test
+        ports: ['127.0.0.1:5432:5432']
+        options: --health-cmd "pg_isready -U token_center -d token_center_test" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 1ca9f1363bbb386ff4768041c7b6e329776d31d9
+          persist-credentials: false
+      - run: |
+          test '${{ runner.environment }}' = github-hosted
+          test "$(git rev-parse HEAD)" = 1ca9f1363bbb386ff4768041c7b6e329776d31d9
+          test "$(git rev-parse 'HEAD^{tree}')" = 05012d1b9f624531139fd2e5cf5188271d1d9f4a
+      - uses: ./.github/actions/checkout-plugin-examples
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
+        with:
+          toolchain: 1.95.0
+      - name: Require both exact terminal ACK cases
+        env:
+          MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/token_center_test
+        run: |
+          set -euo pipefail
+          sqlite=db::tests::terminal_stats_write::sqlite_terminal_ack_failure_recovers_across_pools_without_recharging
+          pg=db::tests::terminal_stats_write::postgres_terminal_ack_failure_recovers_across_pools_without_recharging
+          log="$RUNNER_TEMP/terminal-ack.log"
+          cargo test --locked --all-features --lib -- --exact "$sqlite" "$pg" --test-threads=1 --format=pretty --color=never 2>&1 | tee "$log"
+          grep -Fx "test $sqlite ... ok" "$log"
+          grep -Fx "test $pg ... ok" "$log"
+          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured;' "$log"
   arc-duration-compat:
     if: github.repository == 'memeloop-online/memeloop-token-center' && github.ref == 'refs/heads/master' && inputs.contract == 'arc-duration-compat' && inputs.source_revision == '001fd63a90979e737fa86973fb9fcd6017b46f24'
     runs-on: k3s-staging-runner
