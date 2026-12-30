@@ -10,7 +10,7 @@ permissions:
   contents: read
 jobs:
   frozen-reader:
-    if: github.ref == 'refs/heads/experiment/frozen-reader-rustfs-1230' && inputs.image == 'memory-binary-c4a3eb05dd84e3ea477c1fe240aa75f36a3e904f'
+    if: github.ref == 'refs/heads/experiment/frozen-reader-rustfs-1230' && inputs.image == 'memory-binary-bf432529be37a3386cabcb151da4fe16dd3b4013'
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     permissions:
@@ -23,23 +23,24 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify the exact merged tree and previously sealed binary
+      - name: Verify the PR test merge, parents and sealed CI binary (isolated experiment only)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          revision=c4a3eb05dd84e3ea477c1fe240aa75f36a3e904f
-          merged=a9f5262fb61a11b05f91ca630cfe0f5742af250b
-          for rev in "$revision" "$merged"; do
-            test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$rev" --jq .tree.sha)" = 825c66c09b0f5cefbdfc3615dc4ad241640b3b8c
-          done
-          artifact="repos/$GITHUB_REPOSITORY/actions/artifacts/18217083028"
-          test "$(gh api "$artifact" --jq '[.name,.workflow_run.id,.workflow_run.head_sha,.expired]|@tsv')" = "$(printf 'memory-binary-%s\t52691788602\t5ac25a668261254cc92bb3d81e0f0e6ffe97eab6\tfalse' "$revision")"
+          revision=bf432529be37a3386cabcb151da4fe16dd3b4013
+          base=a31d2dfd881347724ad9bc9c374482181bbd4b4a
+          head=c027a18748746afc1b3d1a4cabfe6e728b78a3a8
+          tree=ad567c76e8db0721119b26eb8646d861ab776033
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$revision" --jq '[.tree.sha,.parents[].sha]|@tsv')" = "$(printf '%s\t%s\t%s' "$tree" "$base" "$head")"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/52715634858" --jq '[.event,.path,.head_sha,.run_attempt]|@tsv')" = "$(printf 'pull_request\t.github/workflows/ci.yml\t%s\t1' "$head")"
+          artifact="repos/$GITHUB_REPOSITORY/actions/artifacts/18226747148"
+          test "$(gh api "$artifact" --jq '[.name,.workflow_run.id,.workflow_run.head_sha,.expired]|@tsv')" = "$(printf 'memory-binary-%s\t52715634858\t%s\tfalse' "$revision" "$head")"
           gh api "$artifact/zip" > "$RUNNER_TEMP/binary.zip"
-          echo "935e47a2fb3eb44627a2813d6d0b76e3a617b68630115914b983336ca77740fa  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
+          echo "b161ba34dfd53f5525f433ae8b11743405b12e6243202e967f700b467289a782  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
           unzip -q "$RUNNER_TEMP/binary.zip" memory-binary.json memeloop-token-center -d "$RUNNER_TEMP/verified-input"
           node scripts/ci/install-memory-binary.ts "$RUNNER_TEMP/verified-input" "$revision" "$RUNNER_TEMP/mtc"
-          echo "9ffef6779c70cceeaba339e914e3f25027353a02a2832325943ace67fc404e1c  $RUNNER_TEMP/mtc" | sha256sum --strict -c -
+          echo "30b59d51fadc62c887be3943088ed7b8174a7a723f54ffb841dd60bd0743d9dd  $RUNNER_TEMP/mtc" | sha256sum --strict -c -
       - name: Start isolated dependencies
         run: |
           if ! command -v b3sum; then
