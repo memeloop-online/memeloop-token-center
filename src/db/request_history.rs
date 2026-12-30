@@ -1352,7 +1352,22 @@ impl Database {
         snapshots: &[&HistorySnapshot],
         expected_native_head: Option<i64>,
     ) -> Result<usize, HistoryError> {
-        let mut transaction = self.pool.begin().await?;
+        self.history_acknowledge_leased(None, snapshots, expected_native_head)
+            .await
+    }
+
+    /// Commit the ACK on the same connection that owns the delivery locks.
+    /// A cancelled/ambiguous COMMIT must not release them on another connection.
+    pub(crate) async fn history_acknowledge_leased(
+        &self,
+        lease: Option<Transaction<'static, Any>>,
+        snapshots: &[&HistorySnapshot],
+        expected_native_head: Option<i64>,
+    ) -> Result<usize, HistoryError> {
+        let mut transaction = match lease {
+            Some(transaction) => transaction,
+            None => self.pool.begin().await?,
+        };
         let acknowledged = acknowledgement::remove_deliveries(&mut transaction, snapshots).await?;
         // Keep the normal journal -> identity lock order. A source update can
         // advance the head during CH I/O; roll back both journal removals if

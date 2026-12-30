@@ -1,6 +1,7 @@
 //! Delivery-only maintenance fencing. Request capture never locks this row.
 use super::*;
-use crate::request_history::HistoryError;
+use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
+use std::collections::HashSet;
 
 impl Database {
     pub(crate) async fn history_delivery_status(&self) -> Result<Value, HistoryError> {
@@ -34,7 +35,10 @@ impl Database {
         if matches!(self.backend, DatabaseBackend::Sqlite) {
             return Ok(None);
         }
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
         // This dedicated lease must survive append and ACK. Preparation
         // never holds this transaction.
         sqlx::query("SET LOCAL idle_in_transaction_session_timeout='0'")
@@ -50,6 +54,75 @@ impl Database {
             return Err(HistoryError::Changed);
         }
         Ok(Some(transaction))
+    }
+
+    /// Shared by the ordinary worker and scoped deliveries. Never lock source,
+    /// journal or identity rows during HTTP. Independent revisions can proceed.
+    pub(crate) async fn history_claim_delivery(
+        lease: &mut Transaction<'_, Any>,
+        snapshots: &[HistorySnapshot],
+        indices: &[usize],
+        scoped: bool,
+    ) -> Result<HashSet<usize>, HistoryError> {
+        #[derive(serde::Serialize)]
+        struct Wanted<'a> {
+            pos: usize,
+            #[serde(flatten)]
+            identity: &'a HistoryIdentity,
+            revision: i64,
+        }
+        let wanted = indices
+            .iter()
+            .map(|&index| {
+                let row = &snapshots[index];
+                Wanted {
+                    pos: index,
+                    identity: &row.identity,
+                    revision: row.revision,
+                }
+            })
+            .collect::<Vec<_>>();
+        let input = serde_json::to_string(&wanted)?;
+        // Scope the key to the actual control table, including isolated schemas.
+        let locked = sqlx::query_scalar::<_, i64>(
+            "SELECT pos FROM jsonb_to_recordset($1::text::jsonb) AS w(pos bigint,revision bigint)
+             WHERE pg_try_advisory_xact_lock(hashtextextended(
+                'mtc:history:delivery:' || 'request_history_delivery_control'::regclass::oid::text,
+                revision))",
+        )
+        .bind(&input)
+        .fetch_all(&mut **lease)
+        .await?;
+        if locked.is_empty() {
+            return Ok(HashSet::new());
+        }
+        // A separate READ COMMITTED statement is essential: another exporter
+        // may have committed between our preparation (or lock query snapshot)
+        // and acquiring the lock. A newer compact ACK does NOT cover an older
+        // still-journaled revision. Only scoped native exports require the head.
+        let pending = sqlx::query_scalar::<_, i64>(
+            "SELECT w.pos FROM jsonb_to_recordset($1::text::jsonb) AS w(
+                pos bigint,revision bigint,source text,request_id text,tenant_id text,key_id text,created_at bigint)
+             LEFT JOIN request_history_immutable_outbox o
+                USING (revision,source,request_id,tenant_id,key_id,created_at)
+             LEFT JOIN request_history_export e
+                USING (revision,source,request_id,tenant_id,key_id,created_at)
+             LEFT JOIN request_history_identities h ON h.source=w.source AND h.request_id=w.request_id
+             WHERE (o.delivery_snapshot IS NOT NULL OR e.snapshot IS NOT NULL)
+               AND (h.request_id IS NULL OR (h.tenant_id,h.key_id,h.created_at)=(w.tenant_id,w.key_id,w.created_at))
+               AND h.acknowledged_revision IS DISTINCT FROM w.revision
+               AND (NOT $2 OR w.source <> 'native' OR h.head_revision=w.revision)",
+        )
+        .bind(input)
+        .bind(scoped)
+        .fetch_all(&mut **lease)
+        .await?;
+        let locked: HashSet<_> = locked.into_iter().collect();
+        Ok(pending
+            .into_iter()
+            .filter(|pos| locked.contains(pos))
+            .map(|pos| pos as usize)
+            .collect())
     }
 
     /// Existing source triggers hold state FOR SHARE through commit. Obtaining

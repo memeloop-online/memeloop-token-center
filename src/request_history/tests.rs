@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use uuid::Uuid;
 
+mod delivery_lease;
+
 fn batchable_snapshot(revision: i64, payload_bytes: usize) -> HistorySnapshot {
     let id = Uuid::from_u128(revision as u128);
     HistorySnapshot {

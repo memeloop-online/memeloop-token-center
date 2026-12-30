@@ -464,7 +464,8 @@ pub(super) async fn export_page_with_lease(
 ) -> Result<usize, HistoryError> {
     export_batch(database, lease_database, client, page_size)
         .await
-        .map(|report| report.attempted)
+        // A page owned entirely by another exporter is not drain progress.
+        .map(|report| report.acked)
         .map_err(|failure| failure.error)
 }
 
@@ -612,26 +613,63 @@ async fn export_ordered(
         revision: snapshots.first().map(|row| row.revision),
         error,
     };
-    // Archive reads can be slow. Only the append/ACK interval needs to
-    // exclude fence changes; recheck the selection under the shared lock.
-    let phase = std::time::Instant::now();
-    let lease = lease_database
-        .history_delivery_lease(ceiling)
-        .await
-        .map_err(|error| failure("lease_validate", Some(0), error))?;
-    let lease_ms = phase.elapsed().as_millis() as u64;
+    // Validate the entire page before acquiring any delivery locks. Each
+    // bounded HTTP request independently rechecks the prepared ceiling.
     let prepared = ClickHouse::prepare_append(&snapshots)
         .map_err(|error| failure("append", Some(0), error))?;
-    let append_batches = prepared.len();
+    let mut lease_ms = 0_u64;
+    let mut append_batches = 0_usize;
     let mut append_ms = 0_u64;
     let mut acknowledge_ms = 0_u64;
     let mut acked = 0_usize;
-    for batch in prepared {
+    for mut batch in prepared {
         let phase = std::time::Instant::now();
-        let indices = client
-            .append_prepared(batch)
+        let mut lease = lease_database
+            .history_delivery_lease(ceiling)
             .await
-            .map_err(|error| failure("append", Some(acked), error))?;
+            .map_err(|error| failure("lease_validate", Some(acked), error))?;
+        if let Some(transaction) = &mut lease {
+            let claimed = Database::history_claim_delivery(
+                transaction,
+                &snapshots,
+                &batch.snapshot_indices,
+                !scopes.is_empty(),
+            )
+            .await
+            .map_err(|error| failure("lease_validate", Some(acked), error))?;
+            if claimed.is_empty() {
+                lease_ms += phase.elapsed().as_millis() as u64;
+                continue;
+            }
+            // Preserve page order and the original ACK indices. Only mixed
+            // batches need re-encoding; contested rows remain deferred.
+            if claimed.len() != batch.snapshot_indices.len() {
+                let retained = batch
+                    .snapshot_indices
+                    .into_iter()
+                    .filter(|i| claimed.contains(i));
+                let filtered = ClickHouse::prepare_append_indices(&snapshots, retained)
+                    .map_err(|error| failure("append", Some(acked), error))?;
+                let [only]: [_; 1] = filtered
+                    .try_into()
+                    .map_err(|_| failure("append", Some(acked), HistoryError::Mismatch))?;
+                batch = only;
+            }
+        }
+        lease_ms += phase.elapsed().as_millis() as u64;
+        append_batches += 1;
+        let phase = std::time::Instant::now();
+        let append = client.append_prepared(batch);
+        let indices = if lease.is_some() {
+            // Ordinary workers do not have the incremental command's outer
+            // deadline. Never hold delivery locks on a stalled HTTP response.
+            tokio::time::timeout(super::delivery::BATCH_TIMEOUT, append)
+                .await
+                .unwrap_or(Err(HistoryError::Unavailable))
+        } else {
+            append.await
+        }
+        .map_err(|error| failure("append", Some(acked), error))?;
         append_ms += phase.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
         let acknowledged = indices
@@ -639,16 +677,10 @@ async fn export_ordered(
             .map(|index| &snapshots[index])
             .collect::<Vec<_>>();
         acked += database
-            .history_acknowledge_refs(&acknowledged, pin.map(|pin| pin.revision))
+            .history_acknowledge_leased(lease, &acknowledged, pin.map(|pin| pin.revision))
             .await
             .map_err(|error| failure("acknowledge", None, error))?;
         acknowledge_ms += phase.elapsed().as_millis() as u64;
-    }
-    if let Some(lease) = lease {
-        lease
-            .rollback()
-            .await
-            .map_err(|error| failure("lease_release", Some(acked), error.into()))?;
     }
     if !snapshots.is_empty() {
         tracing::info!(
