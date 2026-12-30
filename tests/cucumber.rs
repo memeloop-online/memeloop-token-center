@@ -7777,13 +7777,22 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
         loop {
             // Don't repeatedly authenticate and hydrate request history while
             // the terminal writer is still committing this credential's usage.
-            let snapshot: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            let snapshot: (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
                 "SELECT (SELECT COUNT(completed_at) FROM request_records WHERE key_id=$1),
-                        COUNT(*), COUNT(CASE WHEN attempts > 0 THEN 1 END),
-                        COUNT(lease_owner), COUNT(account_projected_at), COUNT(statistics_outcome)
-                 FROM terminal_projection_outbox WHERE key_id=$1 AND projected_at IS NULL",
+                        COUNT(*), COUNT(CASE WHEN t.attempts > 0 THEN 1 END),
+                        COUNT(t.lease_owner), COUNT(t.account_projected_at), COUNT(t.statistics_outcome),
+                        COUNT(CASE WHEN t.lease_expires_at > $2 THEN t.lease_owner END),
+                        COUNT(CASE WHEN o.finished_event_pending=1 THEN 1 END),
+                        COUNT(CASE WHEN l.finished_event_envelope_json IS NOT NULL
+                                     OR l.archive_event_envelope_json IS NOT NULL THEN 1 END)
+                 FROM terminal_projection_outbox t
+                 LEFT JOIN proxy_operational_terminals o ON o.request_id=t.request_id
+                     AND o.request_created_at=t.created_at AND o.tenant_id=t.tenant_id AND o.key_id=t.key_id
+                 LEFT JOIN request_record_locators l ON l.id=t.request_id
+                 WHERE t.key_id=$1 AND t.projected_at IS NULL",
             )
             .bind(&key)
+            .bind(memeloop_token_center::db::unix_millis())
             .fetch_one(&mut inspection)
             .await
             .expect("pending account and statistics buckets");
@@ -7820,7 +7829,7 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending,attempted,leased,accounted,stats_decided)={progress:?}, history_reads={history_reads}"
+            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending,attempted,leased,accounted,stats_decided,live_lease,finished_waiting,locator_waiting)={progress:?}, history_reads={history_reads}"
         )
     });
     let response = world
