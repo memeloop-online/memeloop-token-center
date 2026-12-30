@@ -105,12 +105,46 @@ pub(super) async fn readiness(State(state): State<AppState>) -> Response {
     (status, Json(body)).into_response()
 }
 
+// This is only eligibility for the database's live, startup-bound PG 177
+// recheck. The original S3 layout still needs its writer probe and journal.
+fn existing_control_layout(role: Option<RuntimeRole>, config: &crate::config::Config) -> bool {
+    if role != Some(RuntimeRole::Control)
+        || config.run_migrations_on_start
+        || config.archive_backend != crate::config::ArchiveBackend::S3
+        || config.archive_staging_s3.is_some()
+        || config.archive_response_write_rules.is_some()
+    {
+        return false;
+    }
+    let (Some(endpoint), Some(bucket), Some(active)) = (
+        config.s3_endpoint.as_deref(),
+        config.s3_bucket.as_deref(),
+        config.archive_object_s3.as_ref(),
+    ) else {
+        return false;
+    };
+    let distinct = |store: &crate::config::ArchiveObjectS3Config| {
+        !store.bucket.trim().is_empty()
+            && !store.endpoint.trim().is_empty()
+            && (store.bucket != bucket
+                || store.endpoint.trim_end_matches('/') != endpoint.trim_end_matches('/'))
+    };
+    !endpoint.trim().is_empty()
+        && !bucket.trim().is_empty()
+        && distinct(active)
+        && config
+            .archive_historical_object_s3
+            .as_ref()
+            .is_none_or(distinct)
+}
+
 pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
     let observation = state.observation_db.clone();
     let serve = state.db.clone();
     let archive = state.archive.clone();
-    let reader =
+    let archive_reader =
         state.service_auth_role == Some(RuntimeRole::Control) && archive.legacy_root_bridge();
+    let reader = archive_reader || existing_control_layout(state.service_auth_role, &state.config);
     let (database_ready, archive_ready) = state
         .metrics
         .readiness(reader, move || async move {
@@ -132,7 +166,7 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
                     async {
-                        if reader {
+                        if archive_reader {
                             archive.reader_readiness_check().await
                         } else {
                             archive.readiness_check().await
@@ -407,6 +441,73 @@ pub(super) async fn security_headers(request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn original_control_layout_only_changes_database_readiness() {
+        use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config, RuntimeRole::*};
+
+        let mut config = Config::for_test("sqlite::memory:".into());
+        config.run_migrations_on_start = false;
+        config.archive_backend = ArchiveBackend::S3;
+        config.s3_endpoint = Some("https://storage.invalid/".into());
+        config.s3_bucket = Some("root".into());
+        config.s3_access_key = Some("fixture".into());
+        config.s3_secret_key = Some("fixture".into());
+        let binding = |bucket: &str| ArchiveObjectS3Config {
+            endpoint: "https://storage.invalid".into(),
+            bucket: bucket.into(),
+            region: "other-region".into(),
+            access_key: "fixture".into(),
+            secret_key: "fixture".into(),
+            allow_http: false,
+        };
+        let eligible = |config: &Config| existing_control_layout(Some(Control), config);
+        assert!(!eligible(&config));
+        config.archive_object_s3 = Some(binding("active"));
+        assert!(eligible(&config));
+        config.archive_historical_object_s3 = Some(binding("historical"));
+        assert!(eligible(&config));
+        let archive = crate::archive::ArchiveStore::from_config(&config)
+            .await
+            .unwrap();
+        assert!(!archive.legacy_root_bridge());
+        assert_eq!(
+            crate::pending_recovery_role(
+                Some(Control),
+                archive.legacy_root_bridge(),
+                std::path::Path::new("unused")
+            )
+            .await
+            .unwrap(),
+            Some(Control)
+        );
+        for role in [
+            None,
+            Some(All),
+            Some(Gateway),
+            Some(Worker),
+            Some(ConversationProjector),
+        ] {
+            assert!(!existing_control_layout(role, &config));
+        }
+        config.run_migrations_on_start = true;
+        assert!(!eligible(&config));
+        config.run_migrations_on_start = false;
+        config.archive_response_write_rules = Some("{}".into());
+        assert!(!eligible(&config));
+        config.archive_response_write_rules = None;
+        config.archive_staging_s3 = Some(binding("cache"));
+        assert!(!eligible(&config));
+        config.archive_staging_s3 = None;
+        config.archive_historical_object_s3 = Some(binding("root"));
+        assert!(!eligible(&config));
+        config.archive_historical_object_s3 = None;
+        config.archive_object_s3 = Some(binding("root"));
+        assert!(!eligible(&config));
+        config.archive_object_s3 = Some(binding("active"));
+        config.archive_backend = ArchiveBackend::Memory;
+        assert!(!eligible(&config));
+    }
 
     #[test]
     fn dependency_readiness_checks_have_a_bounded_six_second_deadline() {
