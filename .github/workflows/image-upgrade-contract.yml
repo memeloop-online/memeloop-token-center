@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'standard-1853: isolated four-store handoff with the pinned PR test merge'
+        description: 'compression-1857: four-store paired Responses capture on one sealed executable'
         required: true
         type: string
 permissions:
@@ -15,15 +15,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      INPUT_SHA: c718f3e387bf7f8afd846b7d581b25deeef20a09
-      MERGED_SHA: c7dfa04f46fb18c613c37e6d7b9073646dec3835
-      INPUT_HEAD: ef8c3270033bd2ecd8ebef1039065d52c63fe79e
-      INPUT_BASE: a31d2dfd881347724ad9bc9c374482181bbd4b4a
-      INPUT_TREE: e7bb54b226269a0e1ec5d564d48df735464a09d8
-      INPUT_RUN: '52730743826'
-      INPUT_JOB: '163199366403'
-      INPUT_ID: '18233009608'
-      INPUT_DIGEST: 5d212a2f819f61d66a6a55591c477564c66cf94df97bdeb7fd1bfe5946d79bd9
+      # Bind only after the corrected producer succeeds. No caller-provided revisions.
+      INPUT_SHA: 'UNBOUND'
+      MERGED_SHA: ''
+      INPUT_HEAD: 'UNBOUND'
+      INPUT_BASE: 'UNBOUND'
+      INPUT_TREE: 'UNBOUND'
+      INPUT_RUN: 'UNBOUND'
+      INPUT_JOB: 'UNBOUND'
+      INPUT_ID: 'UNBOUND'
+      INPUT_SIZE: 'UNBOUND'
+      INPUT_DIGEST: 'UNBOUND'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -31,21 +33,31 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify PR 1853 test merge and exact hosted producer; download once
+      - name: Verify PR 1857 test merge and exact hosted producer; download once
         env:
           GH_TOKEN: ${{ github.token }}
           PLAN: ${{ inputs.image }}
         run: |
           set -euo pipefail
-          test "$PLAN" = standard-1853
-          # A completed run's PR list can empty after merge. Bind the closed PR
-          # directly and require both signed commits to have the same tree and parents.
-          gh api "repos/$GITHUB_REPOSITORY/pulls/1853" | jq -e '
-            .number==1853 and .state=="closed" and .merged==true and .merge_commit_sha==env.MERGED_SHA
+          test "$PLAN" = compression-1857
+          for sha in "$INPUT_SHA" "$INPUT_HEAD" "$INPUT_BASE" "$INPUT_TREE"; do
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$INPUT_HEAD" != b33a1be26006010a25999adffd9279b2c5318deb
+          [[ "$INPUT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          for number in "$INPUT_RUN" "$INPUT_JOB" "$INPUT_ID" "$INPUT_SIZE"; do
+            [[ "$number" =~ ^[1-9][0-9]*$ ]]
+          done
+          gh api "repos/$GITHUB_REPOSITORY/pulls/1857" | jq -e '
+            .number==1857 and
+            (if env.MERGED_SHA=="" then .state=="open" and .merged==false and .merge_commit_sha==env.INPUT_SHA and .base.sha==env.INPUT_BASE
+             else .state=="closed" and .merged==true and .merge_commit_sha==env.MERGED_SHA end)
             and .base.repo.id==1332761055 and .base.repo.full_name==env.GITHUB_REPOSITORY and .base.ref=="master"
             and .head.repo.id==1332761055 and .head.repo.full_name==env.GITHUB_REPOSITORY
-            and .head.ref=="perf/history-capture-page-1230" and .head.sha==env.INPUT_HEAD'
+            and .head.ref=="fix/response-archive-compression-1230" and .head.sha==env.INPUT_HEAD'
           for revision in "$INPUT_SHA" "$MERGED_SHA"; do
+            if [[ -z "$revision" ]]; then continue; fi
+            [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
             gh api "repos/$GITHUB_REPOSITORY/git/commits/$revision" | jq -e --arg expected "$revision" '
               .verification.verified==true and .sha==$expected and .tree.sha==env.INPUT_TREE and
               [.parents[].sha]==[env.INPUT_BASE,env.INPUT_HEAD]'
@@ -54,7 +66,7 @@ jobs:
             .id==(env.INPUT_RUN|tonumber) and .head_sha==env.INPUT_HEAD
             and .event=="pull_request" and .run_attempt==1 and .repository.id==1332761055
             and .path==".github/workflows/ci.yml" and .head_repository.full_name==env.GITHUB_REPOSITORY
-            and .head_branch=="perf/history-capture-page-1230" and .head_repository.id==1332761055'
+            and .head_branch=="fix/response-archive-compression-1230" and .head_repository.id==1332761055'
           gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$INPUT_JOB" | jq -e '
             .id==(env.INPUT_JOB|tonumber) and .run_id==(env.INPUT_RUN|tonumber) and .run_attempt==1 and .head_sha==env.INPUT_HEAD
             and .name=="memory-binary" and .labels==["ubuntu-latest"] and .conclusion=="success"
@@ -67,7 +79,7 @@ jobs:
               .expired==false and .name==("memory-binary-"+env.INPUT_SHA)
               and .workflow_run.id==(env.INPUT_RUN|tonumber) and .workflow_run.head_sha==env.INPUT_HEAD
               and .workflow_run.repository_id==1332761055 and .workflow_run.head_repository_id==1332761055
-              and .id==(env.INPUT_ID|tonumber) and .size_in_bytes==115503823
+              and .id==(env.INPUT_ID|tonumber) and .size_in_bytes==(env.INPUT_SIZE|tonumber)
               and .digest==("sha256:"+env.INPUT_DIGEST))'
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID/zip" > "$RUNNER_TEMP/binary.zip"
           echo "$INPUT_DIGEST  $RUNNER_TEMP/binary.zip" | sha256sum --strict -c -
@@ -84,7 +96,7 @@ jobs:
           sha256sum "$RUNNER_TEMP/mtc"
       - name: Start only the synthetic loopback upstream
         env:
-          IMAGE_WAVE: '64'
+          IMAGE_WAVE: 'compression'
         run: |
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -y b3sum postgresql-client iproute2
@@ -94,8 +106,10 @@ jobs:
         env:
           LAB_RUNNER: ${{ runner.environment }}
           IMAGE_ROOT_AUDIT: 'true'
-          IMAGE_WAVE: '64'
+          IMAGE_WAVE: 'compression'
         run: |
           set -euo pipefail
           node tests/ops/image-e2e/frozen-reader.ts | tee "$RUNNER_TEMP/standard.jsonl"
-          jq -se '([.[] | select(.standardHandoffVerified==true)]|length)==1 and last.standardHandoffVerified==true' "$RUNNER_TEMP/standard.jsonl"
+          jq -se '([.[] | select(.standardHandoffVerified==true)]|length)==1 and
+            (last | .standardHandoffVerified==true and .off==5 and .on==5 and .compressedRetry==true
+              and .exactSessionsAfterRestart==13 and .historyFinal==26 and .usageCharges==13)' "$RUNNER_TEMP/standard.jsonl"

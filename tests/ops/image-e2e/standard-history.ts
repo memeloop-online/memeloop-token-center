@@ -1,5 +1,5 @@
 // Reuse the original settlement proof and the two-source FINAL comparison.
-// Only the 67 in-memory synthetic identities can enter this observer.
+// Two old fixtures, two groups of five and one separate fault sample.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -19,7 +19,7 @@ async function pg(sql: string) {
 
 export async function history(scope: Scope[]) {
   const ids = scope.map(x => x.id);
-  assert(ids.length > 0 && ids.length <= 67 && ids.every(id => uuid.test(id)));
+  assert(ids.length > 0 && ids.length <= 13 && ids.every(id => uuid.test(id)));
   assert(scope.every(x => uuid.test(x.fixture.issued.key_id)));
   assert.equal(new Set(ids).size, ids.length);
   const keys = new Map(scope.map(x => [x.id, x.fixture.issued.key_id]));
@@ -68,22 +68,47 @@ export async function history(scope: Scope[]) {
   throw new Error('history ACK deadline');
 }
 
+export async function projection(scope: Scope[]) {
+  const ids = scope.map(x => x.id);
+  assert((ids.length === 5 || ids.length === 1) && ids.every(id => uuid.test(id)));
+  const deadline = Date.now() + 180_000;
+  do {
+    const rows = await pg(`SELECT json_build_object('id',request_id,'key',key_id,'at',projected_at)
+      FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}')
+      AND projected_at IS NOT NULL AND statistics_outcome='session_body'`);
+    if (rows.length === ids.length) {
+      for (const sample of scope) {
+        const row = rows.find(r => r.id === sample.id && r.key === sample.fixture.issued.key_id);
+        assert(row && Number.isSafeInteger(row.at));
+      }
+      return new Map<string, number>(rows.map(r => [r.id, r.at]));
+    }
+    assert(rows.length < ids.length);
+    await delay(500);
+  } while (Date.now() < deadline);
+  throw new Error('projection deadline');
+}
+
 export async function business(scope: Scope[], phase: string) {
-  assert.equal(scope.length, 67);
+  assert.equal(scope.length, 13);
   const rows = await history(scope);
-  for (const group of [scope.slice(0, 3), scope.slice(3)]) {
+  for (const group of [scope.slice(0, 2), scope.slice(2)]) {
     const ids = group.map(x => x.id);
     const facts = await pg(waveSql(ids));
     assertWave(ids, group.map(x => ({ requestId: x.id, keyId: x.fixture.issued.key_id })), facts,
-      phase + (ids.length === 64 ? '-wave' : '-handoff'));
+      phase + (ids.length === 11 ? '-responses' : '-handoff'));
     assert(facts.every(r => r.reservation_id === rows.find(h => h.original === r.request_id)?.reservation));
-    if (ids.length === 64) assert(facts.every(r => r.leases_clear && r.protected === 0 && r.pending_cleanup === 0));
+    // Unlike the old tiny wave, a spilled body can carry a historical hold.
+    // Verify both raw roots and that exact protection again in retirement().
+    if (ids.length === 11) assert(facts.every(r => r.protected > 0
+      ? r.cleanup_stage === 'semantic-raw-retire-v1'
+      : r.leases_clear && r.pending_cleanup === 0));
   }
   const [totals] = await pg(`SELECT json_build_object(
     'requests',(SELECT count(*) FROM request_records),
     'finished',(SELECT count(*) FROM request_events WHERE event_kind='finished'),
     'charges',(SELECT count(*) FROM ledger_entries WHERE kind='usage'))`);
-  assert.deepEqual(totals, { requests: 67, finished: 67, charges: 67 });
+  assert.deepEqual(totals, { requests: 13, finished: 13, charges: 13 });
   console.log(JSON.stringify({ phase, ...totals, historyFinal: rows.length }));
   return rows;
 }

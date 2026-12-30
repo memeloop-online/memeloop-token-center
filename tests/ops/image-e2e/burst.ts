@@ -6,7 +6,7 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.E2E_REQUIRE_RETIRED, undefined);
 assert.equal(process.env.E2E_FAULT_MODE, undefined);
 assert.equal(process.env.LAB_RUNNER, 'github-hosted');
-assert.equal(process.env.IMAGE_WAVE, '64');
+assert.equal(process.env.IMAGE_WAVE, 'compression');
 
 export function waveSql(ids: string[]) {
   assert(ids.length > 0 && ids.length <= 64);

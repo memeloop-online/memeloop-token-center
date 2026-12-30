@@ -32,10 +32,14 @@ server.prependListener('request',(req,res)=>{
   }
   if (req.headers['x-image-wave'] === 'stop') state.streamStartBarrier = undefined;
  }
- if (!req.url?.includes('/chat/completions')) return;
+ if (!req.url?.includes('/chat/completions') && !req.url?.endsWith('/responses')) return;
  const chunks:Buffer[]=[];req.on('data',(c:Buffer)=>chunks.push(Buffer.from(c)));
  req.on('end',()=>{
-  const body=Buffer.concat(chunks);let marker='';try{marker=JSON.parse(body.toString()).messages[0].content}catch{}
+  const body=Buffer.concat(chunks);let marker='';try{
+   const value=JSON.parse(body.toString());
+   const content=value.messages?.[0]?.content ?? value.input?.[0]?.content;
+   marker=typeof content === 'string' ? content : content[0].text;
+  }catch{}
   appendFileSync('/tmp/mtc-image-e2e-mock.jsonl',JSON.stringify({marker_sha256:createHash('sha256').update(marker).digest('hex'),bytes:body.length})+'\n');
  });
 });

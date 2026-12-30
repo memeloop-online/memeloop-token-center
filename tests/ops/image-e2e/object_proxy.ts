@@ -79,7 +79,12 @@ function rootMeter() {
   };
 }
 
-export function createObjectProxy(options: { upstreamPort?: number; slowMillis?: number; denyFrozen?: boolean; onTransportError?: (kind: 'request' | 'response') => void } = {}) {
+export function createObjectProxy(options: {
+  upstreamPort?: number; slowMillis?: number; denyFrozen?: boolean;
+  rejectCompletion?: (path: string) => boolean;
+  observeRead?: (path: string, response: IncomingMessage) => void;
+  onTransportError?: (kind: 'request' | 'response') => void;
+} = {}) {
   const upstreamPort = options.upstreamPort ?? 19000;
   const slowMillis = options.slowMillis ?? 3000;
   let mode: Mode = 'normal';
@@ -116,6 +121,10 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         }
       }
       if (!methods.has(method)) { incoming.resume(); outgoing.writeHead(501); outgoing.end(); return; }
+      // Count the rejected completion in both independent attempt meters.
+      if (method === 'POST' && options.rejectCompletion?.(path)) {
+        incoming.resume(); outgoing.writeHead(403); outgoing.end(); return;
+      }
       if (path.startsWith('/__test__/')) {
         const selected = path.slice(path.lastIndexOf('/') + 1);
         incoming.resume();
@@ -138,6 +147,7 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         headers: forwardedHeaders(incoming), agent: false }, (response) => {
         reply = response;
         if (controller.signal.aborted) { response.destroy(); return; }
+        if (method === 'GET' && (response.statusCode === 200 || response.statusCode === 206)) options.observeRead?.(path, response);
         outgoing.sendDate = false;
         outgoing.writeHead(response.statusCode ?? 502, forwardedHeaders(response, true));
         pipeline(response, outgoing, (error) => { if (error && !controller.signal.aborted) failTransport('response'); });

@@ -58,6 +58,9 @@ function inventory(role: Store) {
 
 function checkConfiguration() {
   const expected = new Map([['MTC_ARCHIVE_BACKEND', 's3'], ['MTC_ARCHIVE_RESPONSE_WRITE_RULES', JSON.stringify(rules)]]);
+  const compression = process.env.LAB_COMPRESSION;
+  assert(compression === 'false' || compression === '1');
+  expected.set('MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED', compression);
   const prefixes = { legacy: 'MTC_S3', active: 'MTC_ARCHIVE_OBJECT_S3',
     historical: 'MTC_ARCHIVE_HISTORICAL_OBJECT_S3', staging: 'MTC_ARCHIVE_STAGING_S3' };
   for (const role of stores) {
@@ -74,7 +77,7 @@ function checkConfiguration() {
   const lines = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
     .filter(line => expected.has(line.split('=', 1)[0]!));
   assert(lines.length === expected.size && [...expected].every(([key, value]) => lines.includes(`${key}=${value}`)));
-  console.log(JSON.stringify({ phase: 'root_configuration', role: process.env.LAB_ROLE, matched: true, stores: stores.length }));
+  console.log(JSON.stringify({ phase: 'root_configuration', role: process.env.LAB_ROLE, compression, matched: true, stores: stores.length }));
 }
 
 async function meter() {

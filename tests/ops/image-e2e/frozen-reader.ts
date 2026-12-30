@@ -1,27 +1,26 @@
 // Dispatch-only: fresh loopback services, no user-supplied URLs or credentials.
 import assert from 'node:assert/strict';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createObjectProxy } from './object_proxy.ts';
-import { bothSidesRetired, expectedContents, HttpFailure, matchingSession, object, prepareImageFixture, sha256, verifyImageReadback, verifySingleDispatch, verifyStream } from './image-contract.ts';
+import { bothSidesRetired, expectedContents, HttpFailure, matchingSession, object, prepareImageFixture, sha256, verifySingleDispatch, verifyStream } from './image-contract.ts';
 import { blake3, fixtureIdentity, preciseJson, verifyPublishedContents } from './retirement-contract.ts';
 import { buckets, placement, stores } from './root-layout.ts';
 import { roleMeter, type Role } from './role-meter.ts';
-import { assertWave, waveSql } from './burst.ts';
-import { run64 } from './wave64.ts';
-import { business, history } from './standard-history.ts';
+import { checkObject, checkStream, large, small } from './compression.ts';
+import { business, history, projection } from './standard-history.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
 assert.equal(process.env.LAB_RUNNER, 'github-hosted');
 assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/standard-1853-1230');
 assert.equal(process.env.IMAGE_ROOT_AUDIT, 'true');
-assert.equal(process.env.IMAGE_WAVE, '64');
+assert.equal(process.env.IMAGE_WAVE, 'compression');
 const binary = `${process.env.RUNNER_TEMP}/mtc`;
 const spool = mkdtempSync(`${process.env.RUNNER_TEMP}/request-spool-`);
 const paths = { gateway: spool, control: mkdtempSync(`${process.env.RUNNER_TEMP}/control-`),
@@ -46,9 +45,10 @@ let phase = 'fixture';
 let service: ChildProcess | undefined;
 let delivery: ChildProcess | undefined;
 let historicalWriter = false;
+let compression = false;
 const log = (values: object) => console.log(JSON.stringify({ phase, ...values }));
 function run(cmd: string, args: string[], env = {}) {
-  const result = spawnSync(cmd, args, { env: { ...safeEnv, ...env }, timeout: 120_000, maxBuffer: 2 ** 20 });
+  const result = spawnSync(cmd, args, { env: { ...safeEnv, ...env }, timeout: 120_000, maxBuffer: cmd === 'curl' ? 32 * 2 ** 20 : 2 ** 20 });
   assert.equal(result.status, 0);
   return result.stdout;
 }
@@ -109,14 +109,35 @@ let inFlight = 0;
 const terminalIo: Record<string, number> = {};
 const attempts = { any: 0, put: 0, copy: 0, probe: 0, post: 0, delete: 0 };
 const rawActions: { key: string; method: string; conditional: boolean; status: number }[] = [];
-const successful: { bucket: string; key: string; method: string; frozen: boolean }[] = [];
+const successful: { bucket: string; key: string; method: string; frozen: boolean; at: number; upload: string | null }[] = [];
 const relay = createObjectProxy();
-const standardRelay = createObjectProxy({ denyFrozen: true });
+const cacheReads: { key: string; bytes: number; hash: string; at: number }[] = [];
+let rejected: { key: string; upload: string; at: number } | undefined;
+const standardRelay = createObjectProxy({
+  denyFrozen: true,
+  observeRead(path, response) {
+    const key = decodeURIComponent(path.split('?')[0]!).slice(cache.length + 2);
+    if (!path.startsWith(`/${cache}/`) || !/^staging\/proxy\/[a-f0-9-]{36}\/response\//.test(key)) return;
+    const hash = createHash('sha256');
+    let bytes = 0;
+    response.on('data', (data: Buffer) => { bytes += data.length; hash.update(data); });
+    response.once('end', () => cacheReads.push({ key, bytes, hash: hash.digest('hex'), at: Date.now() }));
+  },
+  rejectCompletion(path) {
+    if (phase !== 'fault-compressed' || rejected || !path.startsWith(`/${active}/`)) return false;
+    const url = new URL(path, endpoint);
+    const key = decodeURIComponent(url.pathname).slice(active.length + 2);
+    const upload = url.searchParams.get('uploadId');
+    if (!upload || !/^tenants\/[a-f0-9-]+\/cas\/v1\/blake3\/[a-f0-9]{2}\/[a-f0-9]{64}\.mtcz1$/.test(key)) return false;
+    rejected = { key, upload, at: Date.now() };
+    return true;
+  },
+});
 async function audit(action: 'markers' | 'seed' | 'config' | 'verify', role?: Role) {
   // Separate process: its signed marker GETs need the live event loop here.
   const child = spawn(process.execPath, ['tests/ops/image-e2e/root-audit.ts', action], {
     env: { ...safeEnv, GITHUB_ACTIONS: 'true', IMAGE_ROOT_AUDIT: 'true', E2E_S3_PASSWORD: password,
-      LAB_PID: role ? String(processes.get(role)?.pid) : '', LAB_ROLE: role, RUNNER_TEMP: process.env.RUNNER_TEMP },
+      LAB_COMPRESSION: compression ? '1' : 'false', LAB_PID: role ? String(processes.get(role)?.pid) : '', LAB_ROLE: role, RUNNER_TEMP: process.env.RUNNER_TEMP },
     stdio: ['ignore', 'inherit', 'ignore'], timeout: 120000,
   });
   assert.deepEqual(await once(child, 'exit'), [0, null]);
@@ -153,11 +174,11 @@ const fence = createServer((req, res) => {
     withheld.add(key);
     return deny(403);
   }
-  const event = { bucket, key, method, frozen };
+  const upload = method === 'POST' || method === 'DELETE' ? new URL(req.url!, endpoint).searchParams.get('uploadId') : null;
   inFlight++;
   res.once('close', () => { inFlight--; });
   res.once('finish', () => {
-    if (res.statusCode >= 200 && res.statusCode < 300) successful.push(event);
+    if (res.statusCode >= 200 && res.statusCode < 300) successful.push({ bucket, key, method, frozen, upload, at: Date.now() });
     if (key.includes('terminal-receipt') && ['PUT', 'GET', 'HEAD', 'DELETE'].includes(method)) {
       const label = `${method}:${res.statusCode}`;
       terminalIo[label] = (terminalIo[label] ?? 0) + 1;
@@ -227,6 +248,7 @@ async function start() {
     ...safeEnv, MTC_LISTEN: '127.0.0.1:18080', MTC_ALLOW_OAUTH_LOOPBACK: 'true',
     MTC_DATABASE_URL: `postgres://token_center:${pgpass}@127.0.0.1:5432/token_center_test`,
     MTC_SERVICE_TOKEN: token, MTC_KEY_PEPPER: pepper, MTC_ARCHIVE_BACKEND: 's3',
+    MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED: compression ? '1' : 'false',
     MTC_RESPONSES_REQUEST_SPOOL_PATH: spool,
     MTC_RUN_MIGRATIONS_ON_START: historicalWriter || frozen ? 'false' : 'true',
     MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123', MTC_DEFERRED_REQUEST_EVENTS: 'terminal',
@@ -322,14 +344,19 @@ async function stop() {
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-async function submit(large = false) {
-  const fixture = await prepareImageFixture();
-  if (large) {
+async function submit(legacyLarge = false, prepared?: Awaited<ReturnType<typeof prepareImageFixture>>, bytes = 0) {
+  const fixture = prepared ?? await prepareImageFixture();
+  if (bytes) {
+    const { model } = JSON.parse(fixture.requestWire);
+    fixture.requestWire = JSON.stringify({ model, input: fixture.messages, metadata: { session_id: fixture.session },
+      stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes, chunk_bytes: 4096, delay_ms: 0 } });
+  } else if (legacyLarge) {
     const wire = JSON.parse(fixture.requestWire);
     wire.benchmark.bytes = 272 * 1024;
     fixture.requestWire = JSON.stringify(wire);
   }
-  const response = await fetch(`${url}/v1/chat/completions`, {
+  const started = Date.now();
+  const response = await fetch(`${url}/v1/${bytes ? 'responses' : 'chat/completions'}`, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000), body: fixture.requestWire,
     headers: { authorization: `Bearer ${fixture.key}`, 'content-type': 'application/json',
       'x-mtc-conversation-id': fixture.session, 'accept-encoding': 'identity' },
@@ -337,12 +364,24 @@ async function submit(large = false) {
   assert.equal(response.status, 200);
   const id = response.headers.get('x-mtc-request-id')!;
   assert(uuid.test(id) && uuid.test(fixture.issued.key_id));
-  const body = Buffer.from(await response.arrayBuffer());
-  verifyStream(body);
-  if (large) assert(body.length > 256 * 1024);
-  verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
-  log({ stream: true, upstreamDispatches: 1 });
-  return { fixture, id, body, retired: new Set<string>() };
+  let first = 0, size = 0;
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of response.body!) {
+    if (!chunk.length) continue;
+    first ||= Date.now();
+    size += chunk.length;
+    assert(size < 32 * 1024 * 1024);
+    chunks.push(chunk);
+  }
+  const eof = Date.now();
+  assert(first && chunks.length);
+  const body = Buffer.concat(chunks);
+  if (!bytes) {
+    verifyStream(body);
+    if (legacyLarge) assert(body.length > 256 * 1024);
+    verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
+  }
+  return { fixture, id, body, retired: new Set<string>(), bytes, started, first, eof, compression };
 }
 type Sample = Awaited<ReturnType<typeof submit>>;
 function state({ fixture, id }: Sample) {
@@ -432,6 +471,9 @@ function publication(sample: Sample, row: Record<string, any>, kind: string) {
     assert.equal(raw.blake3_digest, digest);
     assert.equal(raw.object_locator, `${qualified}tenants/${row.tenant}/cas/v1/blake3/${digest.slice(0, 2)}/${digest}`
       + (raw.object_locator.endsWith('.mtcz1') ? '.mtcz1' : ''));
+    if (sample.bytes && side === 'response') {
+      assert.equal(raw.object_locator.endsWith('.mtcz1'), sample.compression);
+    }
   }
   return manifest;
 }
@@ -453,7 +495,9 @@ async function verify(sample: Sample, kind: 'old' | 'interrupted' | 'new') {
   const revision = String(row.pending.revision);
   const { matched, sessionStatus } = await matchingSession(fixture, { waveSnapshot: true }, id);
   assert.equal(sessionStatus, 200);
-  await verifyPublishedContents(fixture.http, fixture.key, matched[0]!, id, revision, expectedContents(fixture, body), row.leaf);
+  const expected = sample.bytes ? [{ role: 'user', text: fixture.messages[0]!.content },
+    { role: 'assistant', text: 'x'.repeat(sample.bytes) }] : expectedContents(fixture, body);
+  await verifyPublishedContents(fixture.http, fixture.key, matched[0]!, id, revision, expected, row.leaf);
   log({ kind, verifiedCoverage: true, ledgerCount: row.usage, semanticRevisionAndLeaf: true, exact: true });
   await verifyRaw(sample, revision, row.leaf, deadline);
   verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
@@ -596,6 +640,65 @@ function retirement(sample: Sample, kind: string, expected: Record<string, any>)
   return pending;
 }
 
+// LIST size is the sum of completed object lengths, not filesystem blocks,
+// incomplete multipart storage, a capacity forecast, or cumulative traffic.
+function sizes() {
+  return [cache, active].map(bucket => inventory(bucket).reduce((sum, entry) => {
+    const bytes = Number(entry!.match(/<Size>(\d+)<\/Size>/)?.[1]);
+    assert(Number.isSafeInteger(bytes));
+    return sum + bytes;
+  }, 0));
+}
+async function group(fault = false) {
+  phase = fault ? 'fault-compressed' : compression ? 'compression-on' : 'compression-off';
+  const plan = fault ? [[0, large]] : [[0, large], [1, large], [2, large], [25, small], [100, small]];
+  const fixtures = [];
+  for (const _ of plan) fixtures.push(await prepareImageFixture());
+  const before = sizes();
+  const samples = await Promise.all(plan.map(async ([offset, bytes], lane) => {
+    if (offset) await delay(offset);
+    return submit(false, fixtures[lane], bytes);
+  }));
+  assert.equal(new Set(samples.map(x => x.id)).size, plan.length);
+  const times = await projection(samples);
+  // Neither verification hashes nor semantic HTTP reads run during the timed window.
+  const results = [];
+  for (const [lane, sample] of samples.entries()) {
+    checkStream(sample.body, sample.bytes);
+    const binding = await verify(sample, 'new');
+    assert.equal(binding.projected, times.get(sample.id));
+    assert(binding.projected >= sample.started && binding.projected <= Date.now());
+    const hash = sha256(sample.body);
+    const stages = cacheReads.filter(r => r.key.startsWith(`staging/proxy/${sample.id}/response/`)
+      && r.bytes === sample.body.length && r.hash === hash);
+    assert(stages.length > 0 && stages.every(r => !r.key.endsWith('.mtcz1') && pushes(cache, r.key, true) > 0));
+    const digest = blake3(sample.body);
+    const path = `tenants/${binding.tenant}/cas/v1/blake3/${digest.slice(0, 2)}/${digest}`;
+    const key = path + (compression ? '.mtcz1' : '');
+    const commits = successful.filter(e => e.bucket === active && e.key === key && e.method === 'POST' && e.upload);
+    assert.equal(commits.length, 1);
+    const committed = commits[0]!;
+    assert(stages[0]!.at <= committed.at);
+    if (fault) {
+      assert(rejected && rejected.key === key && rejected.upload !== committed.upload);
+      assert(stages.length >= 2 && stages[0]!.at <= rejected.at && stages.at(-1)!.at >= rejected.at);
+      assert(successful.some(e => e.bucket === active && e.key === key && e.method === 'DELETE'
+        && e.upload === rejected!.upload && e.at >= rejected!.at));
+      assert(rejected.at <= committed.at);
+    }
+    log({ lane, compression, fault, textBytes: sample.bytes, rawBytes: sample.body.length,
+      startOffsetMs: sample.started - samples[0]!.started, firstBodyMs: sample.first - sample.started,
+      streamMs: sample.eof - sample.started, eofToCasMs: committed.at - sample.eof,
+      eofToProjectionMs: binding.projected - sample.eof, cacheFullReads: stages.length,
+      matchedCacheBytes: stages[0]!.bytes, abortedFailedUpload: fault, retryAfter403: fault, casCompletions: commits.length });
+    results.push({ sample, binding, path, key, digest, fault, lane });
+  }
+  const after = sizes();
+  log({ compression, fault, requests: samples.length, cacheObjectDelta: after[0]! - before[0]!,
+    activeObjectDelta: after[1]! - before[1]! });
+  return results;
+}
+
 async function handoff() {
   await dependencies();
   await audit('markers');
@@ -642,31 +745,35 @@ async function handoff() {
   assert.equal(recovered.leaf, obligation.leaf);
   phase = 'old-read';
   assert.deepEqual(await verify(old, 'old'), previous);
-  phase = 'new-session';
-  const fresh = await submit(true);
-  const current = await verify(fresh, 'new');
-  assert.equal(new Set([old.id, pending.id, fresh.id]).size, 3);
-  phase = 'standard-64';
-  const prior = [old, pending, fresh];
-  const wave = await run64(waveSql, assertWave, [...processes].map(([role, child]) => [role, child.pid!]), prior);
-  const all = [...prior, ...wave];
-  assert.equal(new Set(all.map(x => x.fixture.issued.key_id)).size, 67);
+  const off = await group();
+  phase = 'switch-compression';
+  await stop();
+  compression = true;
+  await start();
+  assert.deepEqual(await verify(pending, 'interrupted'), recovered);
+  assert.deepEqual(await verify(old, 'old'), previous);
+  const on = await group();
+  assert.deepEqual(on.map(s => s.sample.body.length), off.map(s => s.sample.body.length));
+  const extra = await group(true);
+  assert(rejected);
+  const measured = [...off, ...on, ...extra];
+  const { sample: fresh, binding: current } = on[0]!;
+  const all = [old, pending, ...measured.map(x => x.sample)];
+  assert.equal(new Set(all.map(x => x.fixture.issued.key_id)).size, 13);
+  assert.equal(new Set(all.map(x => x.id)).size, 13);
   phase = 'before-restart';
   const baseline = await business(all, phase);
   phase = 'restart-standard';
   await stop();
   const restart = successful.length;
   await start();
-  for (const [sample, kind, row] of [[old, 'old', previous], [pending, 'interrupted', recovered], [fresh, 'new', current]] as const) {
+  for (const [sample, kind, row] of [[old, 'old', previous], [pending, 'interrupted', recovered]] as const) {
     phase = `restart-read-${kind}`;
     assert.deepEqual(await verify(sample, kind), row);
   }
-  phase = 'restart-read-wave';
-  for (let i = 0; i < wave.length; i += 2) {
-    await Promise.all(wave.slice(i, i + 2).map(async ({ fixture, id, body }) => {
-      verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
-      await verifyImageReadback(fixture, { verifyPublished: true, waveSnapshot: true }, id, body);
-    }));
+  phase = 'restart-read-responses';
+  for (const { sample, binding } of measured) {
+    assert.deepEqual(await verify(sample, 'new'), binding);
   }
   phase = 'after-restart';
   assert.deepEqual(await business(all, phase), baseline);
@@ -678,7 +785,7 @@ async function handoff() {
   assert.deepEqual(observed.sort(), all.map(x => sha256(`synthetic image e2e ${x.fixture.nonce}`)).sort());
   await audit('verify');
   const response = await fetch(`${endpoint}/__test__/roots`, { signal: AbortSignal.timeout(3000) });
-  assert(response.ok && reports.length === 2);
+  assert(response.ok && reports.length === 3);
   const { traffic } = await response.json();
   for (const store of stores) {
     const totals = reports.flatMap(report => Object.values(report.counts).map(row => row[store]!));
@@ -708,15 +815,35 @@ async function handoff() {
   const outstanding = [
     retirement(old, 'old', previous),
     retirement(pending, 'interrupted', recovered),
-    retirement(fresh, 'new', current),
+    ...measured.map(({ sample, binding }) => retirement(sample, 'new', binding)),
   ].filter(Boolean).length;
-  log({ standardHandoffVerified: true, exactSessionsAfterRestart: all.length, faultFixtureCoverage: prior.length,
-    historyFinal: baseline.length, usageCharges: all.length, faultFixtureRetirementOutstanding: outstanding, deletionAuthorized: false });
+  phase = 'physical-cas';
+  const objects = inventory(active);
+  const scratch = inventory(cache);
+  const totals = { plain: 0, compressed: 0 };
+  for (const { sample, path, key, digest, fault, lane } of measured) {
+    const stored = s3(active, key);
+    const copies = objects.filter(entry => entry!.includes(`<Key>${path}</Key>`) || entry!.includes(`<Key>${path}.mtcz1</Key>`));
+    assert.equal(copies.length, 1);
+    assert(copies[0]!.includes(`<Key>${key}</Key>`) && copies[0]!.includes(`<Size>${stored.length}</Size>`));
+    checkObject(stored, sample.body, digest, sample.compression);
+    const residual = scratch.filter(item => item!.includes(`<Key>staging/proxy/${sample.id}/response/`));
+    const cacheBytes = residual.reduce((sum, item) => sum + Number(item!.match(/<Size>(\d+)<\/Size>/)?.[1]), 0);
+    assert(Number.isSafeInteger(cacheBytes));
+    if (!protection(sample).protected) assert.equal(residual.length, 0);
+    if (!fault) totals[sample.compression ? 'compressed' : 'plain'] += stored.length;
+    log({ lane, fault, compression: sample.compression, responseCasBytes: stored.length, rawBytes: sample.body.length,
+      exactRawStream: true, singleFormat: true, remainingCacheObjects: residual.length, remainingCacheBytes: cacheBytes });
+  }
+  assert(totals.compressed > 0 && totals.compressed < totals.plain);
+  log({ standardHandoffVerified: true, exactSessionsAfterRestart: all.length, coverageRecovery: true,
+    off: off.length, on: on.length, compressedRetry: true, fiveResponseCasBytes: totals,
+    historyFinal: baseline.length, usageCharges: all.length, retirementOutstanding: outstanding, deletionAuthorized: false });
 }
 
 try { await handoff(); }
 catch (error) {
-  const line = error instanceof Error ? error.stack?.match(/(?:frozen-reader|standard-history|wave64|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+  const line = error instanceof Error ? error.stack?.match(/(?:frozen-reader|standard-history|compression|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
   log({ accepted: false, line, generation, storageByRole: meter.report(), status: error instanceof HttpFailure ? error.status : undefined,
     attempts, invalid, rejectedCoverage, serviceExit: service?.exitCode,
     oldReady: pushes(primary, 'readiness/', false), oldCache: pushes(cache, 'staging/', false),
