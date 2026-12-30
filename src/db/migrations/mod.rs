@@ -1938,6 +1938,7 @@ impl Database {
         &self,
         connection: &mut AnyConnection,
         progress: &DatabaseReadinessProgress,
+        control_reader: bool,
     ) -> Result<DatabaseSchemaStatus, sqlx::Error> {
         if matches!(self.backend, DatabaseBackend::PostgreSql) && !self.legacy163_mode()? {
             // The ledger query itself proves connectivity on the acquired connection.
@@ -1947,7 +1948,10 @@ impl Database {
                     DatabaseReadinessPhase::Query,
                 )
                 .await;
-            return started_duty::readiness(connection, progress).await;
+            let prior = self.schema_track.get().copied().filter(|track| {
+                control_reader && track.linear_generation() == MODEL_ROUTE_CONTEXT_WINDOW.version
+            });
+            return started_duty::readiness(connection, progress, prior).await;
         }
         sqlx::query("SELECT 1").execute(&mut *connection).await?;
         let status = if matches!(self.backend, DatabaseBackend::PostgreSql) {
