@@ -76,6 +76,12 @@ enum RecoveryAttempt {
     Verify { applied: bool },
 }
 
+// Exact recovery is operator-initiated. Never log the manifest, envelope,
+// SQL, or error Display: any of these can contain customer data.
+fn recovery_failure(stage: &'static str, category: &'static str) {
+    tracing::warn!(stage, category, "exact terminal recovery incomplete");
+}
+
 impl TerminalRecoveryBatchReport {
     fn record(
         &mut self,
@@ -443,7 +449,9 @@ impl Database {
         events_only: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
         let inspect = || self.inspect_terminal_with_owner(identity, events_only, None);
-        let (mut before, _) = inspect().await?;
+        let (mut before, _) = inspect()
+            .await
+            .inspect_err(|e| recovery_failure("inspect", e.diagnostic_category()))?;
         // Each commit may expose another ordered predecessor of projected.
         // On lock contention leave the writer lease and attempt count alone.
         while apply && matches!(before.state, "eligible" | "event_pending") {
@@ -452,11 +460,17 @@ impl Database {
             }
             match self
                 .publish_exact_request_event(identity, events_only)
-                .await?
+                .await
+                .inspect_err(|e| recovery_failure("publish", e.diagnostic_category()))?
             {
                 ExactEventStep::Clear => break,
-                ExactEventStep::Published => (before, _) = inspect().await?,
+                ExactEventStep::Published => {
+                    (before, _) = inspect().await.inspect_err(|e| {
+                        recovery_failure("verify_publication", e.diagnostic_category())
+                    })?;
+                }
                 ExactEventStep::Blocked => {
+                    recovery_failure("publish", "blocked");
                     return self.unclaimed_terminal_report(identity, events_only).await;
                 }
             }
@@ -468,6 +482,7 @@ impl Database {
         };
         self.finish_terminal_recovery(identity, apply, mode, before)
             .await
+            .inspect_err(|e| recovery_failure("project", e.diagnostic_category()))
     }
 
     #[cfg(test)]
@@ -549,23 +564,31 @@ impl Database {
 
         // One snapshot checks every identity, settlement and fact before any
         // lease or event. Retain no database locks across independent writes.
-        let rows = self.inspect_terminal_window(identities, true).await?;
+        let rows = self
+            .inspect_terminal_window(identities, true)
+            .await
+            .inspect_err(|e| recovery_failure("read_manifest", e.diagnostic_category()))?;
         let mut report = TerminalRecoveryBatchReport::default();
         let mut pending = Vec::new();
         for &id in identities {
-            let (before, _) = Self::decode_terminal_inspection(rows.get(&id.request_id))?;
+            let (before, _) = Self::decode_terminal_inspection(rows.get(&id.request_id))
+                .inspect_err(|e| recovery_failure("verify_manifest", e.diagnostic_category()))?;
             report.examined += 1;
             report.next = Some((id.created_at, id.request_id));
             match before.state {
                 "already_done" => {}
                 "event_pending" if batch.apply => pending.push(id),
                 "event_pending" => report.record(Ok(before), true)?,
-                _ => return Err(AppError::Conflict("terminal event not ready".into())),
+                state => {
+                    recovery_failure("verify_manifest", state);
+                    return Err(AppError::Conflict("terminal event not ready".into()));
+                }
             }
         }
         for id in pending {
             let result = self.recover_exact_terminal(id, true, true).await?;
             if result.state != "already_done" {
+                recovery_failure("verify_projection", result.state);
                 return Err(AppError::Conflict("terminal event not confirmed".into()));
             }
             report.record(Ok(result), true)?;
