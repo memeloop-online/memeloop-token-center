@@ -52,6 +52,9 @@ export function apiRequestInit(path: string, credential: string, init: RequestIn
   if (!prefix || !(url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) throw new Error('API path escaped its scope');
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (url.pathname === '/self/v1/stats' && (init.method ?? 'GET') === 'GET' && init.signal) {
+    headers.set('X-MTC-Cancel-On-Close', '1');
+  }
   if (prefix === '/internal/v1') {
     if (isWrite(init)
       && (!operatorWrites?.sessionKey || operatorWrites.sessionKey !== credential)) throw new Error(operatorWrites?.message ?? 'Operator session is not confirmed');
