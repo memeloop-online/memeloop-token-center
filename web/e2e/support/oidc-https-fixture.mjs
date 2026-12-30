@@ -109,7 +109,13 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
       }
       upstream.pipe(response);
     });
-    proxy.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });
+    // Forward a real browser disconnect even before Control has sent headers.
+    response.once('close', () => { if (!response.writableFinished) proxy.destroy(); });
+    proxy.on('error', () => {
+      if (response.destroyed) return;
+      if (!response.headersSent) response.writeHead(502);
+      response.end();
+    });
     request.pipe(proxy);
   });
   await listen(operator, operatorPort);

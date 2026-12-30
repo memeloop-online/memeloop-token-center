@@ -16,7 +16,7 @@ type Oidc = Awaited<ReturnType<typeof startOidcHttpsFixture>>;
 
 export async function serve(width: number) {
   const env = process.env;
-  assert.equal(env.GITHUB_REF, 'refs/heads/experiment/signed-thread-browser-1230');
+  assert.equal(env.GITHUB_REF, 'refs/heads/experiment/signed-chromium-live-1230');
   assert.equal(env.RUNNER_ENVIRONMENT, 'github-hosted');
   assert(env.RUNNER_TEMP && env.E2E_SERVICE_TOKEN && env.E2E_PG_PASSWORD && env.E2E_S3_PASSWORD && env.E2E_KEY_PEPPER);
   const oidc = await startOidcHttpsFixture({ directory: env.RUNNER_TEMP, controlPort: 18080,
@@ -49,10 +49,11 @@ const owner = (t: Thread) => `image-e2e-${t.fixture.nonce}`;
 const elapsed = (start: number) => Math.round(performance.now() - start);
 let step = 'launch';
 
-async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread, paged: boolean) {
+async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Thread[], foreign: Thread | undefined,
+  paged: boolean, live?: (page: Page) => Promise<void>) {
   step = 'bind-reader';
   const tenant = owner(pair[0]!);
-  assert(pair.every(t => owner(t) === tenant) && tenant !== owner(foreign));
+  assert(pair.every(t => owner(t) === tenant) && (live || (foreign && tenant !== owner(foreign))));
   const identity = reader(lane);
   if (!paged) {
     const { http } = pair[0]!.fixture;
@@ -99,6 +100,13 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
     assert.equal(callback.status(), 303);
     await page.locator('.app-account').waitFor();
     assert.deepEqual(await session(), { status: 200, scope: 'tenant', tenant, scopes: [...scopes].sort() });
+    if (live) {
+      step = 'live';
+      await live(page);
+      assert.equal(blocked, 0);
+      return;
+    }
+    assert(foreign);
     step = 'requests';
     const result = await readRequests(page, pair, lane, paged);
     step = 'foreign-body';
@@ -129,7 +137,7 @@ async function verifyTenant(browser: Browser, oidc: Oidc, lane: number, pair: Th
   } finally { await context.close(); }
 }
 
-async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
+export async function readTurn(dialog: Locator, turn: Thread['turns'][number]) {
   assert(turn.id && turn.reply);
   assert.equal(await dialog.locator('select').inputValue(), turn.id);
   for (const [role, content] of [['user', turn.question], ['assistant', turn.reply]] as const) {
@@ -216,7 +224,8 @@ async function readRequests(page: Page, pair: Thread[], lane: number, paged: boo
   return { ...timings, measurements };
 }
 
-export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[], paged = false) {
+export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[], paged = false,
+  live?: (page: Page) => Promise<void>) {
   let lane = 0;
   const count = paged ? 1 : old.length;
   const start = oidc.receipts.length;
@@ -225,13 +234,14 @@ export async function verifyBrowser(oidc: Oidc, old: Thread[], fresh: Thread[], 
       env: { HOME: oidc.chromiumHome, PATH: process.env.PATH!, LANG: 'en_US.UTF-8' } });
     try {
       for (; lane < count; lane++) {
-        await verifyTenant(browser, oidc, lane, [old[lane]!, fresh[lane]!], old[(lane + 1) % old.length]!, paged);
+        const pair = live ? [old[lane]!] : [old[lane]!, fresh[lane]!];
+        await verifyTenant(browser, oidc, lane, pair, live ? undefined : old[(lane + 1) % old.length], paged, live);
       }
       for (const path of ['/authorize', '/token']) assert.equal(oidc.receipts.slice(start).filter(r => r.path === path).length, count);
     } finally { await browser.close(); }
   } catch (err) {
     evidence({ phase: 'browser_failure', lane, step, timeout: err instanceof Error && err.name === 'TimeoutError',
-      frame: err instanceof Error ? err.stack?.match(/(?:browser|paged)\.ts:\d+:\d+/)?.[0] : null,
+      frame: err instanceof Error ? err.stack?.match(/(?:browser|paged|live)\.ts:\d+:\d+/)?.[0] : null,
       authorize: oidc.receipts.filter(r => r.path === '/authorize').length,
       exchange: oidc.receipts.filter(r => r.path === '/token').length });
     throw new Error(`browser failed at ${step}`);

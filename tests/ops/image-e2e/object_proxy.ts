@@ -24,7 +24,9 @@ function forwardedHeaders(message: IncomingMessage, response = false): string[] 
   return result;
 }
 
-export function createObjectProxy(options: { upstreamPort?: number; slowMillis?: number; onTransportError?: (kind: 'request' | 'response') => void } = {}) {
+export function createObjectProxy(options: { upstreamPort?: number; slowMillis?: number;
+  beforePut?: (path: string, signal: AbortSignal) => Promise<void>;
+  onTransportError?: (kind: 'request' | 'response') => void } = {}) {
   const upstreamPort = options.upstreamPort ?? 19000;
   const slowMillis = options.slowMillis ?? 3000;
   let mode: Mode = 'normal';
@@ -56,6 +58,7 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
         return;
       }
       const selected = mode;
+      if (method === 'PUT' && options.beforePut) await options.beforePut(path.split('?')[0]!, controller.signal);
       if (method === 'PUT' && selected !== 'normal') {
         faults += 1;
         if (selected === 'fail') { incoming.resume(); outgoing.writeHead(503); outgoing.end(); return; }

@@ -8,10 +8,11 @@ import { MockState, streamChatSse } from '../../load/benchmark-memory.ts';
 import { evidence, expectedContents, HttpFailure, keyPolicy, object, prepareImageFixture, segment,
   verifyImageReadback, verifyStream } from '../image-e2e/image-contract.ts';
 import { serve, verifyBrowser } from './browser.ts';
+import { live } from './live.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
-const width = 8;
+const width = live ? 1 : 8;
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 export type Turn = {
   ordinal: number; question: string; reply?: string; id?: string; session?: string;
@@ -76,6 +77,7 @@ const mock = createServer((req, res) => {
     hits.set(question, (hits.get(question) ?? 0) + 1);
     const turn = threads.flatMap(t => t.turns).find(t => t.question === question);
     assert(turn && stream);
+    if (live) await live.beforeReply();
     // Equal-length SSE metadata, distinct payload lengths for every reply.
     // Keep each stream open after the first chunk to measure overlapping reads.
     const send = streamChatSse(req, res, state, 4096 + turn.ordinal, 4096, 750,
@@ -188,7 +190,7 @@ async function bodyLatency(t: Thread, turn: Turn, eof: number) {
   assert.fail('body');
 }
 
-async function send(t: Thread, round: number) {
+async function dispatch(t: Thread, round: number) {
   const ordinal = round <= 2 ? 2 * threads.indexOf(t) + round : 32 + round - 2;
   const turn: Turn = { ordinal, question: `Synthetic ${t.label} round ${round}: return fixture ${ordinal}`, pending: 0 };
   t.turns.push(turn);
@@ -210,11 +212,16 @@ async function send(t: Thread, round: number) {
   const sent = { ...t.fixture, messages, requestWire };
   turn.reply = expectedContents(sent, bytes)[1]!.text;
   assert.equal(bytes.length, 4096 + ordinal);
+  return { turn, sent, bytes, eof };
+}
+
+async function send(t: Thread, round: number) {
+  const { turn, sent, bytes, eof } = await dispatch(t, round);
   await Promise.all([
     check(t, `usage${round}`, () => usageLatency(t, turn, round, eof)),
     check(t, `body${round}`, () => bodyLatency(t, turn, eof)),
   ]);
-  const formal = await verifyImageReadback(sent, { linkedSession: true, verifyPublished: true }, turn.id, bytes);
+  const formal = await verifyImageReadback(sent, { linkedSession: true, verifyPublished: true }, turn.id!, bytes);
   assert.equal(formal.sessionId, turn.session);
   turn.formal = true;
 }
@@ -393,6 +400,7 @@ async function readOnly(before: ReturnType<typeof billing>, paged: boolean, run:
   }
 }
 
+if (live) await live.listen();
 const oidc = await serve(width);
 await new Promise<void>(resolve => mock.listen(18082, '127.0.0.1', resolve));
 try {
@@ -412,19 +420,47 @@ try {
     threads.push({ ...lane, thread: randomUUID(), label: `${prefix}${i + 1}`, turns: [], errors: 0 });
   });
   const old = threads.slice(0, width), fresh = threads.slice(width);
-  // Delay only initial synthetic S3 PUTs; revert at the first confirmed link.
-  await proxy('slow');
-  for (const round of [1, 2]) await wave(old, round, []);
-  for (const round of [1, 2]) await wave(fresh, round, old);
-  await Promise.all(threads.map(t => check(t, 'final', async () => {
-    await Promise.all([pages(t), resolve(t).then(r => exactUsage(t, r.thread_usage, 2)), isolation(t)]);
-  })));
-  const before = report();
-  assert.equal(before.reservations, 32);
-  await readOnly(before, false, () => verifyBrowser(oidc, old, fresh));
-  const paged = await extend(fresh[0]!);
-  await readOnly(paged, true, () => verifyBrowser(oidc, old, fresh, true));
+  if (live) {
+    const current = old[0]!;
+    await verifyBrowser(oidc, [current], [], false, async page => {
+      const before = billing();
+      assert.equal(before.reservations, 0);
+      assert.equal(before.debits, 0);
+      const { turn, bytes, sent } = await live.observe(page, current, () => dispatch(current, 1));
+      const formal = await verifyImageReadback(sent, { linkedSession: true, verifyPublished: true }, turn.id!, bytes);
+      assert.equal(formal.sessionId, turn.session);
+      exactUsage(current, (await resolve(current)).thread_usage, 1);
+      const paid = billing();
+      assert.equal(paid.records.length, 1);
+      const [row] = paid.records;
+      assert(row.ok && row.id === turn.id && row.key === current.fixture.issued.key_id && row.reservation && row.amount === 2);
+      assert.equal(paid.reservations, 1);
+      assert.equal(paid.debits, 1);
+      assert.equal(paid.settled, 1);
+      assert.equal(paid.ledger, before.ledger + 1);
+      await live.cancelOnLeave(page);
+      assert.deepEqual(billing(), paid);
+      assert.equal(hits.get(turn.question), 1);
+    });
+    for (const n of [upstream, allUpstream, completed, hits.size]) assert.equal(n, 1);
+    assert.equal(errors, 0);
+    evidence({ phase: 'live_summary', accepted: true, upstream, debits: 1, usd_micros: 2, tokens: 3, unchanged: true });
+  } else {
+    // Delay only initial synthetic S3 PUTs; revert at the first confirmed link.
+    await proxy('slow');
+    for (const round of [1, 2]) await wave(old, round, []);
+    for (const round of [1, 2]) await wave(fresh, round, old);
+    await Promise.all(threads.map(t => check(t, 'final', async () => {
+      await Promise.all([pages(t), resolve(t).then(r => exactUsage(t, r.thread_usage, 2)), isolation(t)]);
+    })));
+    const before = report();
+    assert.equal(before.reservations, 32);
+    await readOnly(before, false, () => verifyBrowser(oidc, old, fresh));
+    const paged = await extend(fresh[0]!);
+    await readOnly(paged, true, () => verifyBrowser(oidc, old, fresh, true));
+  }
 } finally {
+  live?.close();
   mock.close();
   mock.closeAllConnections();
   await oidc.close();
