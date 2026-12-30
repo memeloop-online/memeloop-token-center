@@ -1411,7 +1411,7 @@ impl Database {
             // Retention advanced after claim. Only the event-fenced lane can
             // publish a pruned acknowledgement.
             transaction.rollback().await?;
-            self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+            self.release_terminal_stats_write_lease(&request_id, &owner, None).await?;
             return Ok(false);
         }
         if let Some(identity) = exact_stats {
@@ -1552,7 +1552,8 @@ impl Database {
                 if matches!(mode, TerminalWriteMode::Worker) && !defer_notification =>
             {
                 transaction.rollback().await?;
-                self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+                // A persistent rejection must back off after one fast handback.
+                self.release_terminal_stats_write_lease(&request_id, &owner, Some(1)).await?;
                 return Err(error.into());
             }
             result => result?,
@@ -1655,7 +1656,7 @@ impl Database {
                     timings.enter(StatsWriteStage::EventPublish);
                     let published = self.publish_queued_notification(&owner, &task, event, exact_events).await?;
                     if !published {
-                        self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+                        self.release_terminal_stats_write_lease(&request_id, &owner, None).await?;
                     }
                     return Ok(published);
                 }
@@ -1674,7 +1675,7 @@ impl Database {
                     let reason = if cursor_busy { "event_cursor_busy" } else { "terminal_events_pending" };
                     tracing::warn!(%request_id, reason, retries, "exact terminal statistics write deferred");
                 }
-                self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+                self.release_terminal_stats_write_lease(&request_id, &owner, None).await?;
                 return Ok(false);
             }
         }
@@ -1695,12 +1696,18 @@ impl Database {
         &self,
         request_id: &str,
         owner: &str,
+        expected_attempt: Option<i64>,
     ) -> Result<(), AppError> {
-        sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL WHERE request_id=$1 AND lease_owner=$2 AND projected_at IS NULL")
-            .bind(request_id)
-            .bind(owner)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL
+                     WHERE request_id=$1 AND lease_owner=$2 AND projected_at IS NULL
+                       AND (CAST($3 AS BIGINT) IS NULL OR attempts=$3)",
+        )
+        .bind(request_id)
+        .bind(owner)
+        .bind(expected_attempt)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

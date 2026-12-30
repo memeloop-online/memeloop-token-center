@@ -1037,6 +1037,11 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
         .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
+    let (other_key, other_reservation, other_id) = admitted(&database, true).await;
+    database
+        .finish_proxy_request_deferred(finish(&other_key, &other_reservation, other_id))
+        .await
+        .unwrap();
     sqlx::raw_sql(
         "CREATE TRIGGER reject_terminal_lock_write BEFORE UPDATE OF lease_owner ON terminal_projection_outbox
          WHEN NEW.lease_owner IS OLD.lease_owner
@@ -1046,6 +1051,38 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     .await
     .unwrap();
     sqlx::raw_sql("CREATE TRIGGER reject_terminal_ack BEFORE UPDATE OF projected_at ON terminal_projection_outbox BEGIN SELECT RAISE(ABORT, 'injected ack failure'); END;").execute(&database.pool).await.unwrap();
+    // The first request is still leased. A sibling gets one immediate retry,
+    // then must keep its second lease instead of crowding out the first.
+    let second = Uuid::now_v7();
+    for worker in [Uuid::now_v7(), second] {
+        let claims = database
+            .claim_terminal_stats_batch(worker, 32)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].request_id, other_id);
+        let (result, timings) = database
+            .write_claimed_terminal_stats_with_timings(worker, claims[0])
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            TERMINAL_STATS_STAGE_NAMES[timings.failure_stage.unwrap()],
+            "ack_update"
+        );
+    }
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox
+         WHERE request_id=$1 AND lease_owner=$2 AND lease_expires_at>$3 AND attempts=2
+           AND projected_at IS NULL AND statistics_outcome IS NULL AND account_projected_at IS NOT NULL",
+    )
+    .bind(other_id.to_string())
+    .bind(second.to_string())
+    .bind(unix_millis())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
+    assert_financial_counts(&database, other_id, other_reservation.id, 0).await;
     assert!(
         database
             .write_claimed_terminal_stats_task(owner, request_id)
