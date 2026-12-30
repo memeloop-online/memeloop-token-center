@@ -155,11 +155,21 @@ test('held REST gates cached unlinked SSE and tab remounts keep confirmed sessio
     await expectLogicalSession('repeated');
     await page.evaluate(() => window.dispatchEvent(new Event('terminal-burst')));
     await page.waitForFunction(() => Boolean(window.releaseTerminalBatch));
+    const table = page.locator('table.request-table');
+    const beforeRows = Number(await table.getAttribute('aria-rowcount'));
+    const beforeProgress = await revision();
     await page.evaluate(() => window.dispatchEvent(new Event('unrelated-progress')));
-    await page.locator('[data-request-id="background"]').waitFor();
+    await waitForPublish(beforeProgress);
+    // The equal-created-at tie break puts background last. Wait for the full
+    // collection to grow, then reveal that row through the virtual table.
+    await page.locator(`table.request-table[aria-rowcount="${beforeRows + 1}"]`).waitFor();
+    await table.locator('tbody tr[data-request-id]').first().press('End');
+    const background = table.locator('[data-request-id="background"]');
+    await background.waitFor();
     assert.equal(await page.evaluate(() => window.terminalSignal?.aborted), false, 'an unrelated SSE publication keeps the original read');
     assert.equal(await page.evaluate(() => window.terminalBatches.length), 1);
     assert.equal(await page.evaluate(() => window.requestNavigationFixture.upstreamCalls), 1);
+    await background.press('Home');
     await page.evaluate(() => window.releaseTerminalBatch!());
     for (const id of ['other-key', 'repeated']) {
       await page.locator(`[data-request-id="${id}"] .request-session-cell`).filter({ hasText: `updated-${id}` }).waitFor();
