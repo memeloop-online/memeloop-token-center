@@ -1,0 +1,372 @@
+// Dispatch-only: fresh loopback services, no user-supplied URLs or credentials.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createObjectProxy } from './object_proxy.ts';
+import { diagnosePublished, HttpFailure, object, prepareImageFixture, verifySingleDispatch, verifyStream } from './image-contract.ts';
+import { blake3, fixtureIdentity, preciseJson } from './retirement-contract.ts';
+
+assert.equal(process.env.GITHUB_ACTIONS, 'true');
+assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
+assert.equal(process.env.LAB_RUNNER, 'github-hosted');
+assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/frozen-reader-rustfs-1230');
+const binary = `${process.env.RUNNER_TEMP}/mtc`;
+const spool = mkdtempSync(`${process.env.RUNNER_TEMP}/request-spool-`);
+const url = 'http://127.0.0.1:18080';
+const endpoint = 'http://127.0.0.1:19001';
+const primary = 'image-e2e', cache = 'frozen-cache', active = 'frozen-active';
+const access = 'rustfs-test-fixture';
+const secret = () => randomBytes(32).toString('hex');
+const pgpass = secret(), password = secret(), pepper = secret(), token = secret();
+process.env.E2E_SERVICE_TOKEN = token;
+const safeEnv = { PATH: process.env.PATH, LANG: 'C.UTF-8' };
+let phase = 'fixture';
+let service: ChildProcess | undefined;
+const log = (values: object) => console.log(JSON.stringify({ phase, ...values }));
+function run(cmd: string, args: string[], env = {}) {
+  const result = spawnSync(cmd, args, { env: { ...safeEnv, ...env }, timeout: 120_000, maxBuffer: 2 ** 20 });
+  assert.equal(result.status, 0);
+  return result.stdout;
+}
+async function until(check: () => boolean | Promise<boolean>, seconds = 120) {
+  const end = Date.now() + seconds * 1000;
+  do {
+    if (service) assert.equal(service.exitCode ?? service.signalCode, null);
+    if (await check()) return;
+    await delay(500);
+  } while (Date.now() < end);
+  throw new Error('deadline');
+}
+function s3(bucket: string, key: string, create = false) {
+  assert([primary, cache, active].includes(bucket));
+  assert(!key.includes('..') && !key.startsWith('/'));
+  if (create) assert.equal(phase, 'fixture');
+  return run('curl', ['-fsS', '--max-time', '12', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+    '--user', `${access}:${password}`, ...(create ? ['-X', 'PUT'] : []),
+    `http://127.0.0.1:19000/${bucket}${key ? '/' + key : ''}`]);
+}
+async function dependencies() {
+  run('docker', ['run', '-d', '--name', 'image-e2e-postgres', '-p', '127.0.0.1:5432:5432',
+    '-e', 'POSTGRES_USER=token_center', '-e', 'POSTGRES_PASSWORD', '-e', 'POSTGRES_DB=token_center_test',
+    'postgres:16-alpine'], { POSTGRES_PASSWORD: pgpass });
+  run('docker', ['run', '-d', '--name', 'image-e2e-rustfs', '-p', '127.0.0.1:19000:9000', '--memory', '1g',
+    '-e', 'RUSTFS_ACCESS_KEY', '-e', 'RUSTFS_SECRET_KEY', '-e', 'RUSTFS_ADDRESS=:9000',
+    '-e', 'RUSTFS_CONSOLE_ENABLE=false', '-e', 'RUSTFS_OBS_LOG_DIRECTORY=', '--entrypoint', '/usr/bin/rustfs',
+    'rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2', '/data'],
+    { RUSTFS_ACCESS_KEY: access, RUSTFS_SECRET_KEY: password });
+  await until(() => {
+    try { run('docker', ['exec', 'image-e2e-postgres', 'pg_isready', '-U', 'token_center', '-d', 'token_center_test']); return true; }
+    catch { return false; }
+  });
+  for (const bucket of [primary, cache, active]) {
+    await until(() => { try { s3(bucket, '', true); return true; } catch { return false; } });
+  }
+}
+
+let frozen = false, interruptCoverage = false, rejectedCoverage = 0, invalid = 0;
+let inFlight = 0;
+const attempts = { any: 0, put: 0, copy: 0, probe: 0, post: 0, delete: 0 };
+const successful: { bucket: string; key: string; method: string; frozen: boolean }[] = [];
+const relay = createObjectProxy();
+const fence = createServer((req, res) => {
+  const method = req.method ?? '';
+  const deny = (status: number) => { req.resume(); res.writeHead(status); res.end(); };
+  let path: string;
+  try { path = decodeURIComponent((req.url ?? '').split('?')[0]!); }
+  catch { invalid++; return deny(403); }
+  const [, bucket, ...parts] = path.split('/');
+  if (!bucket || ![primary, cache, active].includes(bucket) || parts.includes('..')) {
+    invalid++; return deny(403);
+  }
+  const key = parts.join('/');
+  if (frozen && bucket !== active && !['GET', 'HEAD'].includes(method)) {
+    attempts.any++;
+    if (method === 'PUT') attempts.put++;
+    if (method === 'POST') attempts.post++;
+    if (method === 'DELETE') attempts.delete++;
+    if (req.headers['x-amz-copy-source']) attempts.copy++;
+    if (key.includes('readiness/')) attempts.probe++;
+    return deny(403);
+  }
+  if (interruptCoverage && bucket === primary && method === 'PUT' && key.endsWith('-coverage.json')) {
+    rejectedCoverage++;
+    return deny(403);
+  }
+  const event = { bucket, key, method, frozen };
+  inFlight++;
+  res.once('close', () => { inFlight--; });
+  res.once('finish', () => {
+    if (res.statusCode >= 200 && res.statusCode < 300) successful.push(event);
+  });
+  relay.emit('request', req, res);
+});
+function pushes(bucket: string, path: string, after: boolean) {
+  return successful.filter(e => e.frozen === after && e.bucket === bucket && e.key.includes(path)
+    && (e.method === 'PUT' || e.method === 'POST')).length;
+}
+function inventory(bucket: string) {
+  const xml = s3(bucket, '?list-type=2').toString();
+  assert(xml.includes('<IsTruncated>false</IsTruncated>'));
+  return [...xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)].map(m => m[1]).sort();
+}
+const identity = (bucket: string) => blake3(Buffer.from(JSON.stringify(['mtc-training-s3-v1', endpoint, bucket, 'us-east-1'])));
+function backend(name: string, bucket: string) {
+  return { [`${name}_ENDPOINT`]: endpoint, [`${name}_BUCKET`]: bucket,
+    [`${name}_REGION`]: 'us-east-1', [`${name}_ACCESS_KEY`]: access, [`${name}_SECRET_KEY`]: password,
+    [`${name}_ALLOW_HTTP`]: 'true' };
+}
+async function start() {
+  assert(!service);
+  const staging_rollout = frozen ? 'frozen_reader' : 'writer';
+  const defaults = frozen ? { cas_backend_identity: identity(active), staging_backend_identity: identity(active) }
+    : { staging_backend_identity: identity(cache) };
+  service = spawn(binary, ['serve', '--role', 'all'], { stdio: 'ignore', env: {
+    ...safeEnv, MTC_LISTEN: '127.0.0.1:18080', MTC_ALLOW_OAUTH_LOOPBACK: 'true',
+    MTC_DATABASE_URL: `postgres://token_center:${pgpass}@127.0.0.1:5432/token_center_test`,
+    MTC_SERVICE_TOKEN: token, MTC_KEY_PEPPER: pepper, MTC_ARCHIVE_BACKEND: 's3',
+    MTC_RESPONSES_REQUEST_SPOOL_PATH: spool,
+    MTC_RUN_MIGRATIONS_ON_START: frozen ? 'false' : 'true',
+    ...backend('MTC_S3', primary), ...backend('MTC_ARCHIVE_STAGING_S3', cache),
+    ...(frozen ? backend('MTC_ARCHIVE_OBJECT_S3', active) : {}),
+    MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({ version: 1, staging_rollout, defaults, rules: [] }),
+  } });
+  await until(async () => {
+    try {
+      const r = await fetch(`${url}/readyz`, { signal: AbortSignal.timeout(5000) });
+      await r.arrayBuffer(); return r.status === 200;
+    } catch { return false; }
+  }, 180);
+  log({ staging_rollout, ready: true });
+}
+async function stop() {
+  assert(service && service.exitCode === null && service.signalCode === null);
+  const done = once(service, 'exit', { signal: AbortSignal.timeout(90000) });
+  service.kill('SIGTERM');
+  assert.deepEqual(await done, [0, null]);
+  service = undefined;
+  await until(() => inFlight === 0, 20);
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+async function submit(large = false) {
+  const fixture = await prepareImageFixture();
+  if (large) {
+    const wire = JSON.parse(fixture.requestWire);
+    wire.benchmark.bytes = 272 * 1024;
+    fixture.requestWire = JSON.stringify(wire);
+  }
+  const response = await fetch(`${url}/v1/chat/completions`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(60000), body: fixture.requestWire,
+    headers: { authorization: `Bearer ${fixture.key}`, 'content-type': 'application/json',
+      'x-mtc-conversation-id': fixture.session, 'accept-encoding': 'identity' },
+  });
+  assert.equal(response.status, 200);
+  const id = response.headers.get('x-mtc-request-id')!;
+  assert(uuid.test(id) && uuid.test(fixture.issued.key_id));
+  const body = Buffer.from(await response.arrayBuffer());
+  verifyStream(body);
+  if (large) assert(body.length > 256 * 1024);
+  verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
+  log({ stream: true, upstreamDispatches: 1 });
+  return { fixture, id, body };
+}
+type Sample = Awaited<ReturnType<typeof submit>>;
+function state({ fixture, id }: Sample) {
+  assert(uuid.test(id) && uuid.test(fixture.issued.key_id));
+  const query = `BEGIN READ ONLY; SET LOCAL statement_timeout='3s';
+    SELECT json_build_object('owner',o.lease_owner,'tenant',o.tenant_id,'projected',o.projected_at,
+      'pending',COALESCE(o.semantic_payload_snapshot_json,o.semantic_snapshot_json)::json->'semantic_coverage_pending',
+      'ack',COALESCE(o.semantic_payload_snapshot_json,o.semantic_snapshot_json)::json->'semantic_coverage_ack','leaf',v.leaf_node_hash,
+      'usage',(SELECT count(*) FROM ledger_entries l WHERE l.source=r.reservation_id AND l.kind='usage'))
+    FROM request_records r JOIN conversation_projection_outbox o
+      ON o.request_id=r.id AND o.tenant_id=r.tenant_id AND o.key_id=r.key_id
+    JOIN conversation_observations v ON v.request_id=r.id AND v.key_id=r.key_id
+    JOIN conversation_clusters c ON c.id=v.cluster_id AND c.tenant_id=r.tenant_id
+    WHERE r.id='${id}' AND r.key_id='${fixture.issued.key_id}'
+      AND o.projected_at IS NOT NULL AND o.statistics_outcome='session_body'; ROLLBACK;`;
+  const raw = run('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+    '-U', 'token_center', '-d', 'token_center_test', '-c', query]).toString().trim();
+  return raw ? preciseJson(raw) : undefined;
+}
+async function waitAck(sample: Sample, pending = false) {
+  let previous = '';
+  await until(() => {
+    const row = state(sample);
+    const gate = !row ? 'waiting-projection' : !row.pending ? 'missing-publication'
+      : row.owner === 'semantic-coverage-v2' ? 'coverage-pending'
+      : row.owner === 'semantic-raw-retire-v1' ? 'retirement-pending'
+      : !row.owner && row.ack ? 'acknowledged' : 'other';
+    if (gate !== previous) { log({ gate, billedOnce: row?.usage === 1 }); previous = gate; }
+    if (!row?.pending || row.usage !== 1) return false;
+    return pending ? rejectedCoverage > 0 && row.owner === 'semantic-coverage-v2' && !row.ack
+      : row.ack && row.owner === null;
+  }, 180);
+  const row = state(sample)!;
+  assert.equal(row.pending.tenant_id, row.tenant);
+  assert.equal(row.pending.request_id, sample.id);
+  assert.match(String(row.pending.revision), /^[1-9]\d*$/);
+  assert.match(row.leaf, /^[a-f0-9]{64}$/);
+  assert.equal(row.usage, 1);
+  if (pending) {
+    assert.equal(row.owner, 'semantic-coverage-v2');
+    assert.equal(row.ack, null);
+  } else {
+    assert.deepEqual(row.ack.publication, row.pending);
+    assert.equal(row.ack.leaf_node_hash, row.leaf);
+    assert.equal(row.ack.projected_at, row.projected);
+    fixtureIdentity(sample.id, sample.fixture.issued.key_id);
+  }
+  return row;
+}
+
+const overlay = 'archive-primary/v1/';
+function locations(sample: Sample, row: Record<string, any>) {
+  const prefix = `tenants/${row.tenant}/semantic/v2/requests/${sample.id}/${row.pending.revision}`;
+  return { root: prefix + '.json', proof: prefix + '-coverage.json' };
+}
+function publication(sample: Sample, row: Record<string, any>, fresh: boolean) {
+  const { root } = locations(sample, row);
+  const bucket = fresh ? active : primary;
+  const published = preciseJson(s3(bucket, (fresh ? overlay : '') + root).toString());
+  assert.deepEqual(published, row.pending);
+  const ref = published.manifest;
+  assert.match(ref.blake3_digest, /^[0-9a-f]{64}$/);
+  const qualified = fresh ? `stores/training/${identity(active)}/` : '';
+  const path = `tenants/${row.tenant}/cas/v1/blake3/${ref.blake3_digest.slice(0, 2)}/${ref.blake3_digest}`;
+  assert.equal(ref.object_locator, qualified + path);
+  const bytes = s3(bucket, path);
+  assert.equal(bytes.length, ref.size_bytes);
+  assert.equal(blake3(bytes), ref.blake3_digest);
+  const manifest = preciseJson(bytes.toString());
+  assert.equal(manifest.tenant_id, row.tenant);
+  assert.equal(manifest.request_id, sample.id);
+  assert.equal(manifest.revision, published.revision);
+  assert.equal(manifest.semantic_head.node_hash, row.leaf);
+  assert.equal(manifest.coverage.observed_terminal, true);
+  assert.equal(manifest.coverage.projection_state, 'complete');
+  assert.deepEqual(manifest.coverage.gaps, []);
+  for (const side of ['request', 'response']) {
+    const raw = manifest.raw_sources[side];
+    const data = side === 'request' ? Buffer.from(sample.fixture.requestWire) : sample.body;
+    const digest = blake3(data);
+    assert.equal(raw.size_bytes, data.length);
+    assert.equal(raw.blake3_digest, digest);
+    assert.equal(raw.object_locator, `${qualified}tenants/${row.tenant}/cas/v1/blake3/${digest.slice(0, 2)}/${digest}`
+      + (raw.object_locator.endsWith('.mtcz1') ? '.mtcz1' : ''));
+  }
+  return manifest;
+}
+async function verify(sample: Sample, kind: 'old' | 'interrupted' | 'new') {
+  const { fixture, id, body } = sample;
+  const row = await waitAck(sample);
+  const { proof } = locations(sample, row);
+  const manifest = publication(sample, row, kind === 'new');
+  const receipt = preciseJson(s3(kind === 'old' ? primary : active, (kind === 'old' ? '' : overlay) + proof).toString());
+  assert.equal(receipt.format_version, 2);
+  assert.deepEqual(receipt.publication, row.pending);
+  assert.deepEqual(receipt.binding, { tenant_id: row.tenant, request_id: id, projected_at: row.projected, node_hash: row.leaf });
+  assert.deepEqual(receipt.coverage, manifest.coverage);
+  assert.deepEqual(receipt.raw_sources, manifest.raw_sources);
+  const detail = object((await fixture.http.request(`/self/v1/requests/${id}`, 'GET', undefined, fixture.key)).raw);
+  assert.equal(detail.request_id, id);
+  assert.equal(detail.usage.tokens.input_tokens, 2);
+  assert.equal(detail.usage.tokens.output_tokens, 1);
+  assert.equal(detail.semantic_archive.manifest_revision, String(row.pending.revision));
+  assert.equal(detail.semantic_archive.semantic_head.node_hash, row.leaf);
+  const result = await diagnosePublished(fixture, id, body);
+  log({ kind, ...result, verifiedCoverage: true, ledgerCount: row.usage });
+  assert.equal(result.http, 200);
+  for (const flag of [result.identity, result.archive, result.completed, result.tokens, result.revision,
+    result.request, result.response, result.session, result.exact]) assert(flag);
+  verifySingleDispatch(`synthetic image e2e ${fixture.nonce}`);
+  return row;
+}
+
+async function handoff() {
+  await dependencies();
+  fence.listen(19001, '127.0.0.1');
+  await once(fence, 'listening');
+  phase = 'writer-start';
+  await start();
+  phase = 'old-session';
+  const old = await submit(true);
+  const previous = await verify(old, 'old');
+  phase = 'withhold-coverage';
+  interruptCoverage = true;
+  const pending = await submit();
+  const obligation = await waitAck(pending, true);
+  phase = 'stop-writer';
+  await stop();
+  assert.deepEqual(state(pending), obligation);
+  const { proof } = locations(pending, obligation);
+  publication(pending, obligation, false);
+  const oldObjects = inventory(primary), cacheObjects = inventory(cache);
+  assert(oldObjects.length > 0 && !oldObjects.some(x => x!.includes(proof)));
+  assert.equal(inventory(active).length, 0);
+  log({ stopped: true, withheld: rejectedCoverage, persistedObligation: true,
+    oldCount: oldObjects.length, cacheCount: cacheObjects.length });
+
+  frozen = true;
+  interruptCoverage = false;
+  phase = 'frozen-start';
+  await start();
+  phase = 'recover-coverage';
+  const recovered = await verify(pending, 'interrupted');
+  assert.deepEqual(recovered.pending, obligation.pending);
+  assert.equal(recovered.projected, obligation.projected);
+  assert.equal(recovered.leaf, obligation.leaf);
+  phase = 'old-read';
+  assert.deepEqual(await verify(old, 'old'), previous);
+  phase = 'new-session';
+  const fresh = await submit(true);
+  const current = await verify(fresh, 'new');
+  assert.equal(new Set([old.id, pending.id, fresh.id]).size, 3);
+  phase = 'restart-frozen';
+  await stop();
+  await start();
+  for (const [sample, kind, row] of [[old, 'old', previous], [pending, 'interrupted', recovered], [fresh, 'new', current]] as const) {
+    phase = `restart-read-${kind}`;
+    assert.deepEqual(await verify(sample, kind), row);
+  }
+  phase = 'stop-frozen';
+  await stop();
+  phase = 'audit';
+  assert.deepEqual(inventory(primary), oldObjects);
+  assert.deepEqual(inventory(cache), cacheObjects);
+  const target = locations(fresh, current);
+  const counts = {
+    oldCacheStage: pushes(cache, `staging/proxy/${old.id}/`, false),
+    newStage: pushes(active, `staging/proxy/${fresh.id}/`, true),
+    newReadiness: pushes(active, `${overlay}readiness/`, true),
+    newRoot: pushes(active, overlay + target.root, true),
+    newCoverage: pushes(active, overlay + target.proof, true),
+    resumedCoverage: pushes(active, overlay + proof, true),
+    oldRead: successful.filter(e => e.frozen && e.bucket === primary && e.method === 'GET'
+      && e.key.startsWith(`tenants/${previous.tenant}/cas/v1/`)).length,
+    newRead: successful.filter(e => e.frozen && e.bucket === active && e.method === 'GET'
+      && e.key.startsWith(`tenants/${current.tenant}/cas/v1/`)).length,
+  };
+  log({ ...counts, oldObjectsUnchanged: true, cacheUnchanged: true, attempts, invalid });
+  assert.equal(invalid, 0);
+  assert.equal(attempts.any, 0);
+  assert(Object.values(counts).every(n => n > 0));
+  log({ accepted: true, exactSessionsAfterRestart: 3, coverageAcknowledged: 3, usageCharges: 3 });
+}
+
+try { await handoff(); }
+catch (error) {
+  const line = error instanceof Error ? error.stack?.match(/(?:frozen-reader|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+  log({ accepted: false, line, status: error instanceof HttpFailure ? error.status : undefined,
+    attempts, invalid, rejectedCoverage, serviceExit: service?.exitCode,
+    oldReady: pushes(primary, 'readiness/', false), oldCache: pushes(cache, 'staging/', false),
+    activeReady: pushes(active, 'readiness/', true), activeStage: pushes(active, 'staging/', true) });
+  process.exitCode = 1;
+} finally {
+  service?.kill('SIGTERM');
+  fence.close();
+  fence.closeAllConnections();
+}
