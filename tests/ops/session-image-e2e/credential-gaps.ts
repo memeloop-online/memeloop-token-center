@@ -182,28 +182,46 @@ async function traffic(http: Http, key: Receipt, model: string) {
   do {
     if (check(`EXISTS (SELECT FROM conversation_projection_outbox WHERE request_id='${ok}'
         AND key_id='${key.key_id}' AND projected_at IS NOT NULL AND statistics_outcome='session_body')
-      AND (SELECT count(*)=3 AND count(DISTINCT r.id)=3 AND count(*) FILTER (WHERE
+      AND (SELECT count(*)=2 AND sum(amount_micros)=-13 FROM ledger_entries
+        WHERE account_id='${key.account_id}' AND kind='usage')
+      AND (SELECT count(*)=2 AND sum(amount_micros)=13 FROM key_budget_usage_events
+        WHERE account_id='${key.account_id}')
+      AND (SELECT count(*)=3 AND count(DISTINCT r.id)=3 AND count(DISTINCT u.id)=3 AND count(*) FILTER (WHERE
         (SELECT count(*)=1 AND bool_and(e.status_code=o.status_code AND e.error_code IS NOT DISTINCT FROM o.error_code)
           FROM request_events e WHERE e.request_id=r.id AND e.tenant_id=r.tenant_id
           AND e.key_id=r.key_id AND e.event_kind='finished')
+        AND o.status_code=x.status_code AND o.error_code IS NOT DISTINCT FROM x.error_code
+        AND NOT EXISTS (SELECT FROM metered_usage_projection_outbox WHERE reservation_id=u.id)
         AND CASE WHEN x.amount IS NULL THEN
-          o.status_code=502 AND o.error_code='upstream_invalid_usage' AND r.completed_at IS NULL AND r.usage_basis IS NULL
-          AND u.status='reserved' AND u.actual_micros IS NULL AND u.settled_at IS NULL
+          r.completed_at IS NULL AND r.usage_basis IS NULL
+          AND u.status='reserved' AND u.reserved_micros>0 AND u.actual_micros IS NULL AND u.settled_at IS NULL
           AND p.state='pending' AND p.unknown_reason='authoritative_usage_unavailable'
           AND p.cost_micros IS NULL AND p.receipt_id IS NULL AND p.receipt_digest IS NULL
           -- Wait for the failure placeholder. Its numeric zeros are not a financial receipt.
           AND f.status_class='failure' AND f.error_code=o.error_code AND f.cost_micros=0
           AND f.input_tokens=0 AND f.output_tokens=0 AND f.cached_input_tokens=0 AND f.cache_write_tokens=0
-          AND NOT EXISTS (SELECT FROM metered_usage_projection_outbox WHERE reservation_id=u.id)
+          AND NOT EXISTS (SELECT FROM key_budget_usage_events WHERE reservation_id=u.id)
           AND NOT EXISTS (SELECT FROM ledger_entries WHERE source=u.id)
+          AND a.reserved_micros=u.reserved_micros AND b.reserved_micros=u.reserved_micros
+          AND a.available_micros+a.reserved_micros=3000000-13 AND b.settled_lifetime_micros=13
         ELSE u.status='settled' AND u.actual_micros=x.amount AND u.settled_at IS NOT NULL
+          AND r.usage_basis='provider_reported' AND r.input_tokens=x.inputs AND r.output_tokens=x.outputs
           AND r.completed_at IS NOT NULL AND r.cost_micros=x.amount AND f.cost_micros=x.amount
-          AND (SELECT count(*)=1 AND bool_and(amount_micros=-x.amount AND currency='USD'
-            AND key_id=r.key_id AND account_id=u.account_id AND idempotency_key='metered-usage:'||u.id)
-            FROM ledger_entries WHERE source=u.id AND kind='usage') END)=3
-      FROM (VALUES ('${ok}',3),('${known}',10),('${unknown}',NULL)) x(id,amount)
+          -- Prepaid links the debit and budget event by entry ID, not a metered usage key.
+          AND (SELECT count(*)=1 FROM key_budget_usage_events WHERE reservation_id=u.id)
+          AND (SELECT count(*)=1 AND bool_and(l.kind='usage' AND l.amount_micros=-x.amount AND l.currency='USD'
+            AND l.key_id=r.key_id AND l.account_id=u.account_id AND l.idempotency_key IS NULL
+            AND l.created_at=u.settled_at AND v.reservation_id=u.id AND v.key_id=r.key_id
+            AND v.account_id=u.account_id AND v.amount_micros=x.amount AND v.settled_at=u.settled_at)
+            FROM ledger_entries l LEFT JOIN key_budget_usage_events v ON v.usage_entry_id=l.id
+            WHERE l.source=u.id) END)=3
+      FROM (VALUES ('${ok}',3,200,NULL,2,1),('${known}',10,502,'upstream_incomplete_response',3,7),
+          ('${unknown}',NULL,502,'upstream_invalid_usage',NULL,NULL)) x(id,amount,status_code,error_code,inputs,outputs)
       JOIN request_records r ON r.id=x.id AND r.key_id='${key.key_id}'
       JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id AND u.account_id='${key.account_id}'
+        AND u.enforcement_mode='prepaid'
+      JOIN credit_accounts a ON a.id=u.account_id AND a.tenant_id=r.tenant_id AND a.currency='USD'
+      JOIN key_budget_state b ON b.key_id=r.key_id
       JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.request_created_at=r.created_at
         AND o.key_id=r.key_id AND o.tenant_id=r.tenant_id AND o.reservation_id=u.id AND o.account_id=u.account_id AND o.completed_at IS NOT NULL
       LEFT JOIN pending_proxy_settlements p ON p.request_id=r.id AND p.reservation_id=u.id
@@ -243,6 +261,8 @@ async function pages(page: Page, http: Http, tenant: string, key: Receipt, ids: 
         const bad = r.request_id === ids.known;
         assert(r.completed_at > 0 && r.status_code === (bad ? 502 : 200)
           && r.error_code === (bad ? 'upstream_incomplete_response' : null)
+          && r.usage_basis === 'provider_reported' && r.usage.tokens.input_tokens === (bad ? 3 : 2)
+          && r.usage.tokens.output_tokens === (bad ? 7 : 1)
           && r.cost === (bad ? '0.00001' : '0.000003') && r.currency === 'USD');
       }
     }
@@ -284,8 +304,13 @@ async function pages(page: Page, http: Http, tenant: string, key: Receipt, ids: 
   const then = performance.now();
   const directory = await self('sessions?limit=100');
   const sessionsMs = Math.round(performance.now() - then);
-  assert(directory.sessions.length && directory.next_cursor === null
-    && directory.sessions.every((s: Row) => s.key_id === key.key_id && uuid.test(s.session_id)));
+  const confirmed = full.requests.find((r: Row) => r.request_id === ids.ok).session_context;
+  assert(confirmed?.association === 'confirmed' && uuid.test(confirmed.session_id));
+  assert(directory.next_cursor === null && directory.sessions.some((s: Row) => s.session_id === confirmed.session_id)
+    && new Set(directory.sessions.map((s: Row) => s.session_id)).size === directory.sessions.length
+    && directory.sessions.every((s: Row) => s.key_id === key.key_id && (s.unlinked === true
+      ? s.cluster_id === null && s.session_id === `unlinked:${key.key_id}`
+      : s.unlinked === false && uuid.test(s.session_id) && s.cluster_id === s.session_id)));
   return { firstMs, secondMs: second.ms, sessionsMs, rows: full.requests.length, unknown: 1, knownFailure: 1 };
 }
 
