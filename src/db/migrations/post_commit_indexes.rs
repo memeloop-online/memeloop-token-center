@@ -24,12 +24,13 @@ impl Database {
         {
             return Err(sqlx::Error::Protocol("migration lock busy".into()));
         }
-        // Unlike the offline upgrade, do not wait behind a partition
-        // maintainer that can itself be waiting for our advisory lock.
-        sqlx::query("SET lock_timeout = '500ms'")
+        self.check_177_source(&mut connection, true).await?;
+        // As in migrate(), let statement_timeout bound each entire build.
+        // A short lock_timeout also interrupts waits for old virtual XIDs
+        // after PostgreSQL has committed the invalid catalog entry.
+        sqlx::query("SET lock_timeout = 0")
             .execute(&mut *connection)
             .await?;
-        self.check_177_source(&mut connection, true).await?;
         for index in INDEXES.iter().filter(|index| index.added_in_178) {
             index.install(&mut connection, false).await?;
         }
@@ -43,6 +44,9 @@ impl Database {
     ) -> Result<(), sqlx::Error> {
         let mut tx = connection.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL lock_timeout = '500ms'")
             .execute(&mut *tx)
             .await?;
         // Use the read-only capability checks; index ownership is checked
@@ -68,11 +72,9 @@ impl Database {
                 None if allow_missing && index.added_in_178 => {
                     index.check_build_target(&mut tx).await?;
                 }
-                _ => {
-                    return Err(sqlx::Error::Protocol(format!(
-                        "{} is missing or unusable",
-                        index.name
-                    )));
+                Some((false, _)) => return Err(index.invalid()),
+                None => {
+                    return Err(sqlx::Error::Protocol(format!("{} is missing", index.name)));
                 }
             }
         }
@@ -232,24 +234,52 @@ pub(super) const INDEXES: &[Index] = &[
 ];
 
 impl Index {
+    fn invalid(&self) -> sqlx::Error {
+        tracing::error!(
+            index = self.name,
+            "INVALID index; independent inspection required before retry"
+        );
+        sqlx::Error::Protocol(format!(
+            "{} is INVALID; independent inspection required",
+            self.name
+        ))
+    }
+
     async fn check_build_target(&self, connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
-        let available: bool = sqlx::query_scalar(
+        // CIC waits for both target writers and older snapshots anywhere in
+        // this database. A hidden start time cannot prove a snapshot is young.
+        let (available, blocked): (bool, bool) = sqlx::query_as(
             "SELECT EXISTS (SELECT FROM pg_class c WHERE c.oid=to_regclass($1)
                AND c.relnamespace=to_regnamespace(current_schema()) AND c.relkind='r' AND c.relpersistence='p'
                AND pg_has_role(c.relowner,'USAGE') AND has_schema_privilege(c.relnamespace,'CREATE')
-               AND NOT EXISTS (SELECT FROM pg_locks l WHERE l.relation=c.oid
+               AND NOT EXISTS (SELECT FROM pg_locks l WHERE l.locktype='relation' AND l.relation=c.oid
                  AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
                  AND l.pid IS DISTINCT FROM pg_backend_pid()
-                 AND l.mode NOT IN ('AccessShareLock','RowShareLock','RowExclusiveLock')))",
+                 AND l.mode NOT IN ('AccessShareLock','RowShareLock'))),
+             EXISTS (SELECT FROM pg_stat_activity a
+               WHERE a.datname=current_database() AND a.pid <> pg_backend_pid()
+                 AND (a.xact_start <= statement_timestamp() - interval '500 ms'
+                   OR (a.backend_xmin IS NOT NULL AND (a.xact_start IS NULL
+                     OR a.state IS DISTINCT FROM 'active' OR a.wait_event='advisory'))))",
         )
         .bind(self.table)
         .fetch_one(connection)
         .await?;
         if !available {
+            tracing::warn!(table = self.table, "index target unavailable or busy");
             return Err(sqlx::Error::Protocol(format!(
                 "{} is unavailable for preparation",
                 self.table
             )));
+        }
+        if blocked {
+            tracing::warn!(
+                index = self.name,
+                "defer preparation until old transactions finish"
+            );
+            return Err(sqlx::Error::Protocol(
+                "transaction may block concurrent build".into(),
+            ));
         }
         Ok(())
     }
@@ -265,12 +295,7 @@ impl Index {
     ) -> Result<(), sqlx::Error> {
         let ddl = match self.status(connection).await? {
             Some((true, _)) => return Ok(()),
-            Some((false, _)) if !repair => {
-                return Err(sqlx::Error::Protocol(format!(
-                    "{} is not usable",
-                    self.name
-                )));
-            }
+            Some((false, _)) if !repair => return Err(self.invalid()),
             Some((false, qualified)) => {
                 // A cancelled concurrent build can leave a live INVALID index.
                 // The migration lock serializes deploys, not external builders.
@@ -292,6 +317,11 @@ impl Index {
                 format!("REINDEX INDEX CONCURRENTLY {qualified}")
             }
             None => {
+                if !repair {
+                    // Earlier builds may have taken minutes. Recheck outside
+                    // the original snapshot immediately before each CREATE.
+                    self.check_build_target(connection).await?;
+                }
                 let mut ddl = format!(
                     "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})",
                     self.name, self.table, self.keys
@@ -305,7 +335,15 @@ impl Index {
         };
         sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&mut *connection)
-            .await?;
+            .await
+            .inspect_err(|_| {
+                if !repair {
+                    tracing::error!(
+                        index = self.name,
+                        "build failed; independently check for an INVALID index before retry"
+                    );
+                }
+            })?;
         if matches!(self.status(connection).await?, Some((true, _))) {
             return Ok(());
         }

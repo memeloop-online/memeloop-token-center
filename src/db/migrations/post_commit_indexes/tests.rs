@@ -40,6 +40,16 @@ async fn objects(db: &Database) -> Vec<(String, i64, bool)> {
     .unwrap()
 }
 
+async fn blocked_before_ddl(db: &Database, setup: &Database, reason: &str) {
+    let before = objects(setup).await;
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), db.prepare_178_indexes())
+        .await
+        .expect("preparation must not wait on an existing blocker")
+        .unwrap_err();
+    assert!(error.to_string().contains(reason), "{error}");
+    assert_eq!(objects(setup).await, before);
+}
+
 #[tokio::test]
 async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("isolated PG fixture required");
@@ -55,7 +65,6 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
     let original = ledger(&setup).await;
     assert_eq!(original.last().unwrap().0, 177);
     let business = business_snapshot(&setup).await;
-    let before = objects(&setup).await;
 
     // A real 177 ledger is insufficient when a required capability is broken.
     sqlx::query("ALTER TABLE model_routes RENAME COLUMN context_window TO fixture_window")
@@ -78,13 +87,25 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
     assert!(error.to_string().contains("migration lock busy"), "{error}");
     gate.rollback().await.unwrap();
     let mut blocker = setup.pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE archive_staging_attempts IN SHARE MODE")
+    sqlx::query("LOCK TABLE terminal_projection_outbox IN SHARE MODE")
         .execute(&mut *blocker)
         .await
         .unwrap();
-    assert!(db.prepare_178_indexes().await.is_err());
+    blocked_before_ddl(&db, &setup, "terminal_projection_outbox is unavailable").await;
     blocker.rollback().await.unwrap();
-    assert_eq!(objects(&setup).await, before);
+
+    // No target locks: even an unrelated transaction can hold an old xmin.
+    let mut reader = setup.pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    sqlx::query("SELECT version FROM schema_migrations WHERE version=177")
+        .fetch_one(&mut *reader)
+        .await
+        .unwrap();
+    blocked_before_ddl(&db, &setup, "transaction may block").await;
+    reader.commit().await.unwrap();
 
     // A conflict on the last item must be caught before building the first.
     sqlx::query(
@@ -102,14 +123,27 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
         .await
         .unwrap();
 
-    // A writer predating the concurrent build can outlive its lock timeout.
-    // PostgreSQL, not a catalog edit, creates the INVALID object.
+    // The prebuild must reject the existing writer before publishing anything.
     let mut writer = setup.pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE terminal_projection_outbox IN ROW EXCLUSIVE MODE")
         .execute(&mut *writer)
         .await
         .unwrap();
-    let error = db.prepare_178_indexes().await.unwrap_err();
+    blocked_before_ddl(&db, &setup, "terminal_projection_outbox is unavailable").await;
+
+    // Independently interrupt a real concurrent build on a disposable
+    // fixture connection. Only this fault injector has a short DDL timeout.
+    // Keep an ordinary transaction open across that wait to exercise the
+    // age check without a sleep or a lock on an indexed table.
+    let ordinary = setup.pool.begin().await.unwrap();
+    let mut builder = setup.pool.acquire().await.unwrap();
+    builder.close_on_drop();
+    sqlx::query("SET lock_timeout = '500ms'")
+        .execute(&mut *builder)
+        .await
+        .unwrap();
+    let error = TERMINAL_FACT_ORDER.ensure(&mut builder).await.unwrap_err();
+    drop(builder);
     writer.rollback().await.unwrap();
     assert_eq!(
         error.as_database_error().unwrap().code().as_deref(),
@@ -121,7 +155,8 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
             .iter()
             .any(|(name, _, valid)| name == TERMINAL_FACT_ORDER.name && !valid)
     );
-    assert!(db.prepare_178_indexes().await.is_err());
+    let error = db.prepare_178_indexes().await.unwrap_err();
+    assert!(error.to_string().contains("INVALID"), "{error}");
     assert_eq!(objects(&setup).await, invalid);
     assert_eq!(ledger(&setup).await, original);
     assert_eq!(business_snapshot(&setup).await, business);
@@ -129,6 +164,8 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
         .execute(&setup.pool)
         .await
         .unwrap();
+    blocked_before_ddl(&db, &setup, "transaction may block").await;
+    ordinary.rollback().await.unwrap();
 
     // Simulate a clean process exit after one completed concurrent build.
     TERMINAL_FACT_ORDER
