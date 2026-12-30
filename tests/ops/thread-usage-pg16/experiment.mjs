@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.GITHUB_EVENT_NAME, 'workflow_dispatch');
 assert.equal(process.env.LAB_RUNNER, 'github-hosted');
-assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/pg16-thread-index-178-1229');
+assert.equal(process.env.GITHUB_REF, 'refs/heads/experiment/thread-locality-1230');
 const container = process.env.PG_SERVICE_CONTAINER;
 assert.match(container, /^[a-f0-9]{64}$/);
 const run = (name, ...args) => execFileSync(name, args, { encoding: 'utf8', timeout: 45000 }).trim();
@@ -60,19 +60,24 @@ const baseline = expand(fragment('thread_usage_scoped')
   .replace('__usage_totals__', () => fragment('usage_totals'))
   .replaceAll('__threads__', () => '$7'));
 assert.doesNotMatch(baseline, /__[a-z_]+__/);
-// Same seven binds, no additional indexes. B keeps the uncorrelated set
-// predicate out of semi-join pull-up. C probes the exact cluster keys per hit.
+// A is #1848 (a9ff541a94), previously arm B. Keep all seven binds.
 const membership = 'i.cluster_id IN (SELECT cluster_id FROM authorized)';
 assert.ok(baseline.includes(membership));
 const setCheck = baseline.replace(membership, `(${membership}) IS TRUE`);
-const authStart = baseline.indexOf('), candidates AS MATERIALIZED');
-const authEnd = baseline.indexOf('), eligible AS MATERIALIZED');
-const guardStart = baseline.indexOf('(SELECT c.tenant_id', authStart);
-assert.ok(authStart > 0 && authStart < guardStart && guardStart < authEnd);
-const perHit = (baseline.slice(0, authStart) + baseline.slice(authEnd))
-  .replace(membership, () => baseline.slice(guardStart, authEnd).trim().replaceAll('d.cluster_id', 'i.cluster_id'))
-  .replace('(SELECT COUNT(*) FROM authorized)', 'COUNT(DISTINCT e.cluster_id)');
-assert.doesNotMatch(perHit, /authorized|candidates AS MATERIALIZED/);
+// B: sort only the authorized IDs before all three primary-key probes.
+// No assumption that UUID ordering proves chronology or membership.
+const members = `FROM hits i\n    WHERE (${membership}) IS TRUE`;
+const ordered = setCheck.replace(members, `FROM (SELECT i.* ${members} ORDER BY i.request_id) i`);
+assert.notEqual(ordered, setCheck);
+// C: independent of B. Expose the exact open-fact predicate to the planner.
+// No row and FALSE both take the eligible branch of the original CASE.
+const scoped = setCheck
+  .replace('SELECT t.projected_at IS NULL AND t.statistics_outcome IS NULL', 'SELECT TRUE')
+  .replace('AND t.key_id = $2)', () => 'AND t.key_id = $2 AND t.projected_at IS NULL AND t.statistics_outcome IS NULL)');
+assert.match(scoped, /SELECT TRUE\s+FROM terminal_projection_outbox/);
+assert.match(scoped, /AND t\.projected_at IS NULL AND t\.statistics_outcome IS NULL\)/);
+const indexes = [...lab('indexes.sql').matchAll(/^CREATE INDEX (thread_pending_\w+)\s+ON\b[^;]+;/gm)];
+assert.deepEqual(indexes.map(([, name]) => name), ['thread_pending_settlement_idx', 'thread_pending_fact_idx']);
 
 // As in the earlier PG16 lab, extract the participating tables only. Build
 // secondary indexes after the synthetic load to avoid incremental index churn.
@@ -128,7 +133,7 @@ const summary = text => {
   console.log(text);
   appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
 };
-summary('### Scoped PG16 thread — schema 178 / f44ab7f28a\n');
+summary('### Scoped PG16 thread — schema 178 fixture / #1848 membership guard\n');
 console.log('Loading synthetic tables; no external database.');
 sql(`CREATE SCHEMA thread_lab;
 SET search_path=thread_lab,pg_catalog;
@@ -196,9 +201,9 @@ function shape(label, root) {
 }
 const attempts = [];
 const arms = [
-  ['A', baseline],
-  ['B', setCheck],
-  ['C', perHit],
+  ['A', setCheck],
+  ['B', ordered],
+  ['C', scoped],
 ];
 
 // Retain an over-budget measurement and continue to the next arm. Never
@@ -250,6 +255,9 @@ function measure(label, raw) {
 
 const missingChecks = [];
 for (const [arm, query] of arms) {
+  if (arm === 'C') {
+    for (const [ddl] of indexes) sql(ddl);
+  }
   const literals = sources;
   const execute = (tenant, key, id) => {
     const args = [`:'${tenant}'`, `:'${key}'`, ...literals, `:'${id}'`];
@@ -292,7 +300,7 @@ EXPLAIN (FORMAT JSON) ${target}`));
 }
 assert.equal(attempts.length, 12);
 summary(`
-A: unmodified query; B: uncorrelated membership test; C: exact point checks per hit. No added indexes.
+A: #1848; B: A with authorized IDs in request order (no DDL); C: A with scoped open predicates and two lab-only partial indexes.
 First after PostgreSQL restart (OS cache retained); repeat after full readback.
 31,073 observations / 14,004 clusters / ${n} eligible / 1 failed unknown.
 SQL only, 4500ms per statement. Exact readback is checked independently.
@@ -304,3 +312,6 @@ ${attempts.map(r => `| ${r.label} | ${r.planning ?? '-'} | ${r.ms ?? 'timeout'} 
 Timeouts: ${missingChecks.join(', ') || 'none'}. Per-relation access and candidate index use are in ACCESS / MEASURE.
 `);
 assert.deepEqual(missingChecks, [], 'Incomplete samples: do not declare acceptance');
+for (const row of attempts.filter(r => r.label.startsWith('C/'))) {
+  for (const [, name] of indexes) assert.ok(row.used.includes(name), `${row.label} did not use ${name}`);
+}

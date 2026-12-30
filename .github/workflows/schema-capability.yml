@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   thread-index-178:
-    if: github.ref == 'refs/heads/experiment/pg16-thread-index-178-1229'
+    if: github.ref == 'refs/heads/experiment/thread-locality-1230'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -39,7 +39,7 @@ jobs:
         run: node tests/ops/thread-usage-pg16/experiment.mjs
 
   postgres-contract:
-    if: github.ref != 'refs/heads/experiment/pg16-thread-index-178-1229'
+    if: github.ref != 'refs/heads/experiment/thread-locality-1230'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
