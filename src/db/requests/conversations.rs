@@ -5184,12 +5184,17 @@ async fn flush_conversation_batches(
             let index = seen
                 .remove(&hash)
                 .ok_or_else(|| AppError::storage("conversation_object_invalid"))?;
+            // Request atom hashes cover exactly the canonical serialized
+            // value. A readable object belonging to another turn is not a hit.
+            let source = &mut atoms[index].content_json;
+            if binding.conversation_body_v1.blake3_digest != hash
+                || binding.conversation_body_v1.size_bytes != source.len() as u64
+                || binding.chars != source.chars().count() as u64
+            {
+                return Err(AppError::storage("conversation_atom_binding_mismatch").into());
+            }
             archive
-                .verify_or_restore_atom(
-                    tenant,
-                    &binding.conversation_body_v1,
-                    &mut atoms[index].content_json,
-                )
+                .verify_or_restore_atom(tenant, &binding.conversation_body_v1, source)
                 .await?;
         }
         atoms.retain(|atom| seen.contains_key(&atom.content_hash));
@@ -5692,29 +5697,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owned_nodes, expected_nodes);
+        let other: String = sqlx::query_scalar(
+            "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 AND content_json<>$2 LIMIT 1",
+        ).bind(&tenant).bind(&encoded).fetch_one(&db.pool).await.unwrap();
+        let original_hash = binding.conversation_body_v1.blake3_digest.clone();
         let mut corrupt = binding;
         corrupt.conversation_body_v1.size_bytes += 1;
-        sqlx::query(
-            "UPDATE semantic_atoms SET content_json=$1 WHERE tenant_id=$2 AND content_json=$3",
-        )
-        .bind(serde_json::to_string(&corrupt).unwrap())
-        .bind(&tenant)
-        .bind(&encoded)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-        assert!(
-            db.store_streamed_conversation_content(
-                Uuid::now_v7(),
-                Uuid::now_v7(),
-                &tenant,
-                text,
-                7,
-                None
+        for invalid in [other, serde_json::to_string(&corrupt).unwrap()] {
+            sqlx::query(
+                "UPDATE semantic_atoms SET content_json=$1 WHERE tenant_id=$2 AND content_hash=$3",
             )
+            .bind(invalid)
+            .bind(&tenant)
+            .bind(&original_hash)
+            .execute(&db.pool)
             .await
-            .is_err()
-        );
+            .unwrap();
+            assert!(matches!(
+                db.store_streamed_conversation_content(
+                    Uuid::now_v7(),
+                    Uuid::now_v7(),
+                    &tenant,
+                    text.clone(),
+                    7,
+                    None
+                )
+                .await,
+                Err(AppError::Storage {
+                    code: "conversation_atom_binding_mismatch",
+                    ..
+                })
+            ));
+        }
         db.pool.close().await;
     }
 
