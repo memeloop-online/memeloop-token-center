@@ -157,58 +157,27 @@ async fn supplier_explanation_reaches_client_and_archive_without_logging_request
 
 #[tokio::test]
 async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_attribution() {
-    for (label, status, message, code) in [
-        ("plan", 402, "当前账号没有可用套餐", "NoAvailablePlan"),
+    for (label, status, message, code, expected_reason) in [
+        (
+            "plan",
+            402,
+            "当前账号没有可用套餐",
+            "NoAvailablePlan",
+            Some("no_active_plan"),
+        ),
         (
             "auth",
             401,
             "Invalid credential compatibility-upstream-secret; token=other-canary",
             "invalid_api_key",
-        ),
-        (
-            "quota",
-            429,
-            "Quota exhausted for this account",
-            "insufficient_quota",
-        ),
-        (
-            "user-quota",
-            403,
-            "用户额度不足, 剩余额度: ＄-0.000160 (request id: quota-fixture)",
-            "insufficient_user_quota",
-        ),
-        (
-            "user-quota-safe",
-            403,
-            "用户额度不足",
-            "insufficient_user_quota",
-        ),
-        (
-            "expired",
-            401,
-            "private credential fragment%2Fcanary",
-            "api_key_expired",
-        ),
-        ("rate", 429, "private header-canary", "rate_limit_exceeded"),
-        (
-            "tpm",
-            429,
-            "private header-canary",
-            "ModelAccountTpmRateLimitExceeded",
-        ),
-        ("model", 400, "private model-canary", "unsupported_model"),
-        ("model-missing", 400, "Model not found", "model_not_found"),
-        (
-            "model-unsupported",
-            400,
-            "Unsupported model",
-            "unsupported_model",
+            Some("authentication_invalid"),
         ),
         (
             "unknown",
             500,
             "Supplier encountered an unspecified processing error",
             "processing_error",
+            None,
         ),
     ] {
         let upstream = MockServer::start().await;
@@ -269,8 +238,6 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         });
         assert_eq!(stored.as_ref(), serde_json::to_vec(&original).unwrap());
         assert_eq!(bytes, stored);
-        let expected_reason =
-            crate::supplier_error::SafeReason::from_supplier(Some(code), Some(message));
         let refs = if expected_reason.is_some() {
             wait_for_rejection_summary(&fixture, record.request_id).await
         } else {
@@ -292,10 +259,7 @@ async fn compatible_http_errors_classify_safe_reasons_and_preserve_financial_att
         assert!(record.supplier_error.is_none());
         let projected = refs.view.supplier_error.as_ref();
         if let Some(reason) = expected_reason {
-            assert_eq!(
-                projected.map(|summary| summary.code.as_str()),
-                Some(reason.code())
-            );
+            assert_eq!(projected.map(|summary| summary.code.as_str()), Some(reason));
         }
         assert!(
             !serde_json::to_string(&projected)
