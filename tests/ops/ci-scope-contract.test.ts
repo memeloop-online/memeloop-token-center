@@ -175,6 +175,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const docs = '.github/workflows/docs.yml';
     const requestOnly = { ...full, browser_contracts: 'false' };
     const requestTestsOnly = { ...requestOnly, web: 'false', migration: 'false' };
+    const requestFixtures = { ...requestTestsOnly, memory: 'false' };
     const proxyTests = 'src/api/proxy/tests.rs';
     const statsTests = 'src/db/tests/terminal_stats_write.rs';
     const readinessTests = 'src/db/requests/conversations/archive_readiness_tests.rs';
@@ -212,10 +213,12 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[cache, 'src/runtime.rs'], fullPlugin],
       [[cache, 'web/App.tsx'], full, full],
       [['src/api/proxy/tests/soonest_reset.rs'], requestTestsOnly],
+      [['src/api/proxy/tests/claude_wire_recovery.rs', archiveTest], requestTestsOnly],
+      [['src/api/proxy/tests/group_routing.rs'], requestTestsOnly],
       [[proxyTests], requestTestsOnly],
-      [[statsTests], requestTestsOnly],
-      [[statsTest], requestTestsOnly],
-      [[archiveTest], requestTestsOnly],
+      [[statsTests], requestFixtures],
+      [[statsTest], requestFixtures],
+      [[archiveTest], requestFixtures],
       [[proxyTests, 'src/api/proxy/tests/cancellation.rs', 'src/api/proxy/tests/chat_sse_usage/settlement.rs',
         statsTests, statsTest], requestTestsOnly],
       [[statsTests, terminal], requestOnly],
@@ -291,7 +294,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
         assert.equal(result.vectors, 'false');
       }
       if (paths.includes('src/plugin/provider_forward.rs')) assert.equal(result.loader, 'true');
-      if (paths.includes('src/api/proxy/tests/soonest_reset.rs') || paths.includes('src/plugin/provider_forward.rs')) {
+      if (expected === requestFixtures) assert.equal(result.skip_host, 'true');
+      if (expected === requestTestsOnly || paths.includes('src/plugin/provider_forward.rs')) {
         assert.equal(result.skip_host, 'false');
       }
       if (paths.includes(deployment)) {
@@ -414,8 +418,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [sql, 'migrations/moved.sql', fullPlugin, false], ['migrations/moved.sql', sql, fullPlugin, false],
       [statsLock, 'src/config.rs', rustWithoutBrowser, true], ['src/config.rs', statsLock, rustWithoutBrowser, true],
       [proxyTests, statsTest, requestTestsOnly, true],
-      [archiveTest, 'src/api/proxy/tests/renamed.rs', requestTestsOnly, false],
-      [recovery, semantic, requestTestsOnly, true], [semantic, recovery, requestTestsOnly, true],
+      [archiveTest, 'src/api/proxy/tests/renamed.rs', requestFixtures, false],
+      [recovery, semantic, requestFixtures, true], [semantic, recovery, requestFixtures, true],
       [terminal, statsTests, requestOnly, true], [statsTests, terminal, requestOnly, true],
       [proxyTests, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', proxyTests, fullPlugin, false],
       [proxyTests, 'web/e2e/moved.rs', full, false], ['src/bin/install-plugin-oci.rs', proxyTests, rustWithoutBrowser, false],
