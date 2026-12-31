@@ -24,6 +24,7 @@ const required = [
   'third-party-licenses/humantime-duration-LICENSE-APACHE',
   'third-party-licenses/humantime-duration-LICENSE-MIT',
   'web/index.html',
+  'web/operator.html',
 ] as const;
 const paths: string[] = [];
 const visit = (parent: string): void => {

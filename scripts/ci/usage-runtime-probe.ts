@@ -158,7 +158,7 @@ async function run() {
         credential: { type: "api_key", value: "MTC_USAGE_SYNTHETIC_CREDENTIAL" },
       });
       const route = await control("/internal/v1/model-routes", {
-        public_model: phase.name, upstream_account_id: account.id, upstream_model: MODEL,
+        public_model: phase.name, upstream_account_ids: [account.id], upstream_model: MODEL,
         protocol: "openai", custom_model_confirmed: true,
       });
       await control(`/internal/v1/prices/USD/${phase.name}`, {

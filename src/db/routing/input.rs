@@ -8,7 +8,7 @@ use super::super::{AppError, parse_uuid};
 const MAX_GROUP_NAME_BYTES: usize = 100;
 const MAX_GROUP_MEMBERS: usize = 500;
 
-pub(super) fn bounded_unique_ids(ids: Vec<Uuid>, label: &str) -> Result<Vec<Uuid>, AppError> {
+pub(crate) fn bounded_unique_ids(ids: Vec<Uuid>, label: &str) -> Result<Vec<Uuid>, AppError> {
     if ids.len() > MAX_GROUP_MEMBERS {
         return Err(AppError::BadRequest(format!(
             "{label} cannot contain more than {MAX_GROUP_MEMBERS} entries"

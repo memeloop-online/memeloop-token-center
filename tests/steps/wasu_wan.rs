@@ -247,7 +247,7 @@ async fn create_wasu_wan_video_route_and_key(world: &mut TokenCenterWorld) {
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": "wasu-wan-video-public",
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": "wan3.0-video",
             "protocol": "generation",
             "custom_model_confirmed": true

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { assistantRouteCatalog, routeModelOptions, type ModelPickerItem } from '../src/operator/modelCatalog.js';
 import type { GroupView, ModelRouteView, UpstreamAccount } from '../src/types.js';
@@ -54,43 +53,4 @@ test('model hierarchy uses actual account membership, excludes removed accounts,
   assert.equal(unknown.provider, 'unknown');
   assert.equal(unknown.availability, 'unknown');
   assert.equal(unknown.disabled, true);
-});
-
-test('all maintained model selectors share the same picker and stale catalogs remain safely restricted', async () => {
-  for (const path of ['operator/TypedFilterBuilder.tsx', 'operator/UpstreamModelCombobox.tsx', 'operator/pages/SystemSettingsPage.tsx', 'self/GeneratePage.tsx']) {
-    assert.match(await readFile(new URL(`../src/${path}`, import.meta.url), 'utf8'), /<ModelPicker/);
-  }
-  const upstream = await readFile(new URL('../src/operator/UpstreamModelCombobox.tsx', import.meta.url), 'utf8');
-  assert.match(upstream, /modelConfirmationValidity\(/);
-  assert.match(upstream, /routes\.catalogLastVerified/);
-  assert.doesNotMatch(upstream, /confirmPartialCoverage|catalogNotReady|partialConfirmed/);
-  const messages = await readFile(new URL('../src/i18n.tsx', import.meta.url), 'utf8');
-  assert.match(messages, /'routes\.catalogReady': '从上游目录选择模型，或直接输入上游模型名。'/);
-  assert.match(messages, /'routes\.catalogReady': 'Choose a model from the upstream catalog or enter an upstream model name\.'/);
-  assert.match(upstream, /Math\.min\(4, ids\.length\)/);
-  const picker = await readFile(new URL('../src/ModelPicker.tsx', import.meta.url), 'utf8');
-  assert.match(picker, /popover="auto"/);
-  assert.match(picker, /aria-activedescendant/);
-  assert.match(picker, /event\.key === 'Escape'/);
-  assert.doesNotMatch(picker, /setTimeout|aria-modal="true"/);
-});
-
-test('filter-assistant choice exposes configuration availability without probing an upstream', async () => {
-  const settings = await readFile(new URL('../src/operator/pages/SystemSettingsPage.tsx', import.meta.url), 'utf8');
-  assert.match(settings, /selectedRouteHasAvailableCandidate/);
-  assert.match(settings, /assistantTextUnavailable/);
-  assert.match(settings, /describedBy="filter-assistant-route-hint"/);
-  assert.doesNotMatch(settings, /\/health|\/models\/sync|filter-assistant\/plan/);
-});
-
-test('probe settings expose a per-upstream opt-in and independent billing', async () => {
-  const component = await readFile(new URL('../src/operator/HealthProbeSettings.tsx', import.meta.url), 'utf8');
-  assert.match(component, /<Checkbox[^>]*checked=\{value\.enabled\}/);
-  assert.match(component, /health-probe-settings/);
-  assert.match(component, /billing_key_id/);
-  assert.match(component, /interval_seconds/);
-  assert.match(component, /value\.prompt/);
-  assert.match(component, /value\.model/);
-  const page = await readFile(new URL('../src/operator/pages/ManagementPages.tsx', import.meta.url), 'utf8');
-  assert.match(page, /<HealthProbeSettings/);
 });

@@ -72,6 +72,7 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
       writeFileSync(join(input, name), `${name}\n`);
     }
     mkdirSync(join(input, 'web')); writeFileSync(join(input, 'web/index.html'), '<!doctype html>\n');
+    writeFileSync(join(input, 'web/operator.html'), '<!doctype html>\n');
     mkdirSync(join(input, 'third-party-licenses'));
     writeFileSync(join(input, 'third-party-licenses/cosign-LICENSE'), 'Apache-2.0\n');
     writeFileSync(join(input, 'third-party-licenses/rust_decimal-LICENSE'), 'MIT\n');

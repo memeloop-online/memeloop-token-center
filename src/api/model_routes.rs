@@ -13,7 +13,7 @@ use crate::{
     AppState,
     db::{
         CreateRoutedModelRouteInput, RouteCreateDisposition, RouteCreateIdempotencyKey,
-        UpdateRoutedModelRouteInput,
+        UpdateRoutedModelRouteInput, bounded_route_ids,
     },
     error::AppError,
 };
@@ -24,8 +24,6 @@ pub(super) struct CreateModelRouteRequest {
     #[serde(default = "default_tenant")]
     tenant_external_id: String,
     public_model: String,
-    #[serde(default)]
-    upstream_account_id: Option<Uuid>,
     #[serde(default)]
     upstream_account_ids: Vec<Uuid>,
     #[serde(default)]
@@ -57,6 +55,26 @@ const fn default_enabled() -> bool {
     true
 }
 
+async fn validate_route_protocol(
+    state: &AppState,
+    tenant: &str,
+    ids: &[Uuid],
+    protocol: &str,
+) -> Result<(), AppError> {
+    for driver in state.db.route_account_drivers(tenant, ids).await? {
+        let provider = state
+            .providers
+            .get(&driver)
+            .ok_or_else(|| AppError::BadRequest(format!("unknown provider driver: {driver}")))?;
+        if !provider.protocols.iter().any(|value| value == protocol) {
+            return Err(AppError::BadRequest(format!(
+                "provider {driver} does not support the {protocol} protocol"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn create_model_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -66,12 +84,7 @@ pub(super) async fn create_model_route(
     require_service_tenant(&service, &body.tenant_external_id)?;
     let idempotency_key = route_create_idempotency_key(&headers, &state)?;
     let state = state.pin_application_plugins().await?;
-    let mut upstream_account_ids = body.upstream_account_ids;
-    if let Some(legacy_account_id) = body.upstream_account_id {
-        upstream_account_ids.push(legacy_account_id);
-    }
-    upstream_account_ids.sort_unstable();
-    upstream_account_ids.dedup();
+    let upstream_account_ids = bounded_route_ids(body.upstream_account_ids, "upstream accounts")?;
     let input = CreateRoutedModelRouteInput {
         custom_model_confirmed_accounts: body.custom_model_confirmed_accounts,
         upstream_models_by_account: body.upstream_models_by_account,
@@ -98,31 +111,16 @@ pub(super) async fn create_model_route(
     } else {
         None
     };
-    if owned_replay.is_none() {
-        for account_id in &input.upstream_account_ids {
-            state
-                .db
-                .require_upstream_tenant(*account_id, &input.tenant_external_id)
-                .await?;
-            let driver = state.db.upstream_driver(*account_id).await?;
-            let provider = state.providers.get(&driver).ok_or_else(|| {
-                AppError::BadRequest(format!("unknown provider driver: {driver}"))
-            })?;
-            if !provider
-                .protocols
-                .iter()
-                .any(|value| value == &input.protocol)
-            {
-                return Err(AppError::BadRequest(format!(
-                    "provider {driver} does not support the {} protocol",
-                    input.protocol
-                )));
-            }
-        }
-    }
     let created = match owned_replay {
         Some(replay) => replay,
         None => {
+            validate_route_protocol(
+                &state,
+                &input.tenant_external_id,
+                &input.upstream_account_ids,
+                &input.protocol,
+            )
+            .await?;
             state
                 .db
                 .create_routed_model_route_with_idempotency(input, idempotency_key)
@@ -257,8 +255,6 @@ pub(super) struct UpdateModelRouteRequest {
     tenant_external_id: String,
     public_model: String,
     #[serde(default)]
-    upstream_account_id: Option<Uuid>,
-    #[serde(default)]
     upstream_account_ids: Vec<Uuid>,
     upstream_models_by_account: Option<std::collections::BTreeMap<Uuid, String>>,
     custom_model_confirmed_accounts: Option<Vec<Uuid>>,
@@ -292,33 +288,8 @@ pub(super) async fn update_model_route(
     let tenant = management_tenant(&service, Some(body.tenant_external_id))?
         .ok_or_else(|| AppError::BadRequest("tenant_external_id is required".into()))?;
     let state = state.pin_application_plugins().await?;
-    let mut upstream_account_ids = body.upstream_account_ids;
-    if let Some(legacy_account_id) = body.upstream_account_id {
-        upstream_account_ids.push(legacy_account_id);
-    }
-    upstream_account_ids.sort_unstable();
-    upstream_account_ids.dedup();
-    for account_id in &upstream_account_ids {
-        state
-            .db
-            .require_upstream_tenant(*account_id, &tenant)
-            .await?;
-        let driver = state.db.upstream_driver(*account_id).await?;
-        let provider = state
-            .providers
-            .get(&driver)
-            .ok_or_else(|| AppError::BadRequest(format!("unknown provider driver: {driver}")))?;
-        if !provider
-            .protocols
-            .iter()
-            .any(|value| value == &body.protocol)
-        {
-            return Err(AppError::BadRequest(format!(
-                "provider {driver} does not support the {} protocol",
-                body.protocol
-            )));
-        }
-    }
+    let upstream_account_ids = bounded_route_ids(body.upstream_account_ids, "upstream accounts")?;
+    validate_route_protocol(&state, &tenant, &upstream_account_ids, &body.protocol).await?;
     let (route, routing) = state
         .db
         .update_routed_model_route(

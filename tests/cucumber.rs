@@ -709,7 +709,7 @@ async fn create_siliconflow_video_route_and_key(world: &mut TokenCenterWorld) {
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": "siliconflow-video-public",
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": "Wan-AI/Wan2.2-T2V-A14B",
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -1152,7 +1152,7 @@ async fn create_seedance_route_and_key(world: &mut TokenCenterWorld) {
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": "seedance-public",
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": "seedance-upstream",
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -1776,7 +1776,7 @@ async fn create_metered_comfyui_route_and_key(
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": public_model,
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": workflow_id,
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -1856,7 +1856,7 @@ async fn create_megapixel_comfyui_route_and_key(world: &mut TokenCenterWorld) {
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": "comfy-megapixel-public",
-            "upstream_account_id": upstream["id"],
+            "upstream_account_ids": [upstream["id"]],
             "upstream_model": "workflow-megapixel-v1",
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -2246,7 +2246,7 @@ async fn assert_generation_admission_matrix(
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": model,
-            "upstream_account_id": upstream["id"],
+            "upstream_account_ids": [upstream["id"]],
             "upstream_model": if driver == "comfyui" { "admission-workflow" } else { "seedance-admission" },
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -3534,7 +3534,7 @@ async fn create_openai_image_route_and_key(world: &mut TokenCenterWorld) {
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": "gpt-image-public",
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": "gpt-image-upstream",
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -4845,7 +4845,7 @@ async fn create_codex_responses_image_route_and_key(world: &mut TokenCenterWorld
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": "codex-image-public",
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": "gpt-image-2",
             "protocol": "generation",
             "custom_model_confirmed": true
@@ -5937,7 +5937,7 @@ async fn create_route(
         .bearer_auth("test-service-token")
         .json(&json!({
             "public_model": public_model,
-            "upstream_account_id": upstream_account_id,
+            "upstream_account_ids": [upstream_account_id],
             "upstream_model": upstream_model,
             "protocol": "openai",
             "custom_model_confirmed": true
@@ -5995,7 +5995,7 @@ async fn ensure_fixture_route(
         .json(&json!({
             "tenant_external_id": tenant_external_id,
             "public_model": public_model,
-            "upstream_account_id": account["id"],
+            "upstream_account_ids": [account["id"]],
             "upstream_model": public_model,
             "protocol": protocol,
             "custom_model_confirmed": true

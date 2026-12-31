@@ -438,7 +438,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
     let update = json!({
         "tenant_external_id": "route-tenant-a",
         "public_model": "public-a-v2",
-        "upstream_account_id": upstream.id,
+        "upstream_account_ids": [upstream.id],
         "upstream_model": "upstream-a-v2",
         "protocol": "openai",
         "priority": 10,
@@ -479,7 +479,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
         Some(json!({
             "tenant_external_id": "route-tenant-a",
             "public_model": "stale-change",
-            "upstream_account_id": upstream.id,
+            "upstream_account_ids": [upstream.id],
             "upstream_model": "upstream-a-v3",
             "protocol": "openai",
             "priority": 11,
@@ -535,7 +535,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
     let global_create = json!({
         "tenant_external_id": "route-tenant-a",
         "public_model": "global-managed-public",
-        "upstream_account_id": upstream.id,
+        "upstream_account_ids": [upstream.id],
         "upstream_model": "global-managed-upstream",
         "protocol": "openai",
         "priority": 12,

@@ -21,10 +21,10 @@ use crate::{
 };
 
 pub const FLOW: &str = "generic_authorization_code";
-mod adoption;
 #[cfg(test)]
 pub(crate) mod contract_tests;
-pub(crate) use adoption::{adopt_for_reauthorization, adopt_legacy, revoke};
+mod revocation;
+pub(crate) use revocation::revoke;
 pub(crate) fn supports_managed_transport(credential: &UpstreamCredential) -> bool {
     credential.auth_kind() == "oauth" && installed_state(credential).is_ok()
 }
@@ -44,7 +44,7 @@ pub(crate) fn validate_contribution(adapter: &OAuthAdapterContribution) -> Resul
     if let Some(identity) = &adapter.identity {
         validate_identity_contribution(identity)?;
     }
-    adoption::validate(adapter)?;
+    revocation::validate(adapter)?;
     if let Some(client) = adapter
         .authorization_code
         .as_ref()
@@ -84,27 +84,21 @@ pub(crate) fn validate_installed_contribution(
     credential: &UpstreamCredential,
     adapter: &OAuthAdapterContribution,
 ) -> Result<(), AppError> {
+    validated_state(credential, adapter).map(|_| ())
+}
+
+fn validated_state(
+    credential: &UpstreamCredential,
+    adapter: &OAuthAdapterContribution,
+) -> Result<RefreshState, AppError> {
     validate_contribution(adapter)?;
     let installed = installed_state(credential)?;
-    if installed
-        .adapter
-        .as_ref()
-        .is_some_and(|original| original != adapter)
-        || (installed.adapter.is_none()
-            && (adapter.authorization_code.is_some()
-                || adapter.identity.as_ref().is_some_and(|identity| {
-                    !identity.headers.is_empty()
-                        || installed
-                            .provider_identity
-                            .as_ref()
-                            .is_none_or(|original| original.url != identity.url)
-                })))
-    {
+    if &installed.adapter != adapter {
         return Err(AppError::Conflict(
             "OAuth contribution changed; reconnect this account".into(),
         ));
     }
-    Ok(())
+    Ok(installed)
 }
 
 /// Deployment-owned Secret injection. Values never appear in config debug or
@@ -143,8 +137,7 @@ pub struct ClientConfig {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RefreshState {
-    #[serde(default)]
-    adapter: Option<OAuthAdapterContribution>,
+    adapter: OAuthAdapterContribution,
     client_id: String,
     client_secret: Option<String>,
     refresh_url: String,
@@ -176,11 +169,10 @@ const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 const GOOGLE_USERINFO: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
 
 fn installed_state(credential: &UpstreamCredential) -> Result<RefreshState, AppError> {
-    serde_json::from_value(
+    RefreshState::deserialize(
         credential
             .adapter_state()
             .and_then(|value| value.get("authorization_code"))
-            .cloned()
             .ok_or_else(|| {
                 AppError::Conflict(
                     "original OAuth identity and client settings are unavailable".into(),
@@ -193,18 +185,20 @@ fn installed_state(credential: &UpstreamCredential) -> Result<RefreshState, AppE
 }
 
 pub(crate) fn supports_reauthorization(credential: &UpstreamCredential) -> bool {
-    installed_state(credential).is_ok_and(|state| {
-        state.login_client.as_ref().is_some_and(|client| {
-            validate_client(client).is_ok()
-                && client.client_id == state.client_id
-                && client.client_secret == state.client_secret
-        }) && (state.identity.as_ref().is_some_and(|identity| {
-            identity.issuer == GOOGLE_ISSUER && valid_google_subject(&identity.subject)
-        }) || state
-            .provider_identity
-            .as_ref()
-            .is_some_and(|identity| valid_provider_identity_id(&identity.id)))
-    })
+    installed_state(credential).is_ok_and(|state| reauthorizable(&state))
+}
+
+fn reauthorizable(state: &RefreshState) -> bool {
+    state.login_client.as_ref().is_some_and(|client| {
+        validate_client(client).is_ok()
+            && client.client_id == state.client_id
+            && client.client_secret == state.client_secret
+    }) && (state.identity.as_ref().is_some_and(|identity| {
+        identity.issuer == GOOGLE_ISSUER && valid_google_subject(&identity.subject)
+    }) || state
+        .provider_identity
+        .as_ref()
+        .is_some_and(|identity| valid_provider_identity_id(&identity.id)))
 }
 
 fn valid_google_subject(subject: &str) -> bool {
@@ -414,35 +408,22 @@ pub(crate) fn same_reauthorization_identity(
     current: &UpstreamCredential,
     next: &UpstreamCredential,
 ) -> bool {
-    supports_reauthorization(current)
-        && supports_reauthorization(next)
-        && installed_state(next).is_ok_and(|state| match state.adapter {
-            Some(adapter) => validate_installed_contribution(current, &adapter).is_ok(),
-            None => installed_state(current).is_ok_and(|state| state.adapter.is_none()),
-        })
-        && installed_state(current).ok().map(|state| state.refresh_url)
-            == installed_state(next).ok().map(|state| state.refresh_url)
-        && installed_state(current)
-            .ok()
-            .and_then(|state| state.login_client)
-            == installed_state(next)
-                .ok()
-                .and_then(|state| state.login_client)
-        && installed_state(current)
-            .ok()
-            .and_then(|state| state.identity)
-            == installed_state(next).ok().and_then(|state| state.identity)
-        && installed_state(current)
-            .ok()
-            .and_then(|state| state.provider_identity)
-            == installed_state(next)
-                .ok()
-                .and_then(|state| state.provider_identity)
+    let (Ok(current), Ok(next)) = (installed_state(current), installed_state(next)) else {
+        return false;
+    };
+    reauthorizable(&current)
+        && reauthorizable(&next)
+        && current.adapter == next.adapter
+        && validate_contribution(&next.adapter).is_ok()
+        && current.refresh_url == next.refresh_url
+        && current.login_client == next.login_client
+        && current.identity == next.identity
+        && current.provider_identity == next.provider_identity
 }
 
 fn refresh_state(input: &StartInput) -> Result<Value, AppError> {
     let state = json!({"authorization_code": RefreshState {
-        adapter: Some(input.adapter.clone()),
+        adapter: input.adapter.clone(),
         client_id: input.client.client_id.clone(),
         client_secret: input.client.client_secret.clone(),
         refresh_url: input.adapter.refresh_url.clone(),
@@ -455,46 +436,29 @@ fn refresh_state(input: &StartInput) -> Result<Value, AppError> {
     Ok(state)
 }
 
-/// Reuse the proven original identity and complete OAuth client. Legacy
-/// credentials cannot establish missing callbacks/scopes from a new default.
+/// Reuse the proven original identity and complete OAuth client.
 pub(crate) fn reauthorization_client(
     credential: &UpstreamCredential,
     requested: Option<ClientConfig>,
     _provider_driver: &str,
     refresh_url: &str,
 ) -> Result<ClientConfig, AppError> {
-    if !supports_reauthorization(credential) {
+    let state = installed_state(credential)?;
+    if !reauthorizable(&state) {
         return Err(AppError::Conflict(
             "original OAuth account identity and client settings are required for reauthorization"
                 .into(),
         ));
     }
-    let state = installed_state(credential)?;
-    let client = match (state.login_client, requested) {
-        (Some(installed), None) => installed,
-        (Some(installed), Some(requested)) => {
-            if serde_json::to_value(&installed)
-                .map_err(|_| AppError::internal("authorization_code_reauthorization_client_1"))?
-                != serde_json::to_value(&requested).map_err(|_| {
-                    AppError::internal("authorization_code_reauthorization_client_2")
-                })?
-            {
-                return Err(AppError::BadRequest(
-                    "reauthorization cannot change the installed OAuth client or scopes".into(),
-                ));
-            }
-            installed
-        }
-        (None, _) => {
-            return Err(AppError::Conflict(
-                "original OAuth client settings are unavailable".into(),
-            ));
-        }
-    };
-    if client.client_id != state.client_id
-        || client.client_secret != state.client_secret
-        || refresh_url != state.refresh_url
-    {
+    let client = state.login_client.ok_or_else(|| {
+        AppError::Conflict("original OAuth client settings are unavailable".into())
+    })?;
+    if requested.is_some_and(|requested| requested != client) {
+        return Err(AppError::BadRequest(
+            "reauthorization cannot change the installed OAuth client or scopes".into(),
+        ));
+    }
+    if refresh_url != state.refresh_url {
         return Err(AppError::Conflict(
             "reauthorization must use the installed OAuth client and refresh endpoint".into(),
         ));
@@ -984,7 +948,7 @@ pub async fn refresh(
     allow_test_loopback: bool,
     guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
-    validate_installed_contribution(current, active_adapter)?;
+    let input = validated_state(current, active_adapter)?;
     let UpstreamCredential::OAuth {
         refresh_token: Some(refresh),
         adapter_state: Some(state),
@@ -995,13 +959,6 @@ pub async fn refresh(
             "OAuth refresh state is missing".into(),
         ));
     };
-    let input: RefreshState = serde_json::from_value(
-        state
-            .get("authorization_code")
-            .cloned()
-            .ok_or(AppError::internal("authorization_code_refresh_1"))?,
-    )
-    .map_err(|_| AppError::BadRequest("invalid OAuth refresh state".into()))?;
     if active_adapter.flow_kind != OAuthFlowKind::AuthorizationCodePkce
         || active_adapter.refresh_url != input.refresh_url
     {
@@ -1330,6 +1287,7 @@ mod tests {
     fn provider_identity_drives_same_account_reauthorization() {
         let credential = |url: &str, id: &str| {
             let state = json!({"authorization_code": {
+                "adapter":input("https://tokens.example.com/token".into()).adapter,
                 "client_id": "client",
                 "client_secret": null,
                 "refresh_url": "https://tokens.example.com/token",
@@ -1529,18 +1487,9 @@ mod tests {
             )
             .is_err()
         );
-        let _key = b"generic reauthorization fixture encryption key";
         let cipher = encode_handle(&original).unwrap();
         let restored: StartInput = decode_handle(&cipher).unwrap();
         assert_eq!(restored.reauthorize, Some(target));
-        let mut legacy = serde_json::to_value(&original).unwrap();
-        legacy.as_object_mut().unwrap().remove("reauthorize");
-        assert!(
-            serde_json::from_value::<StartInput>(legacy)
-                .unwrap()
-                .reauthorize
-                .is_none()
-        );
     }
     #[tokio::test]
     async fn issued_ready_result_recovers_after_authorization_expiry_without_reexchange() {
@@ -2536,162 +2485,6 @@ mod tests {
         assert!(default_client("fixture-provider", &adapter).is_err());
         adapter.flow_kind = OAuthFlowKind::PollingPkce;
         assert!(validate_contribution(&adapter).is_err());
-    }
-
-    #[tokio::test]
-    async fn legacy_authorization_refresh_and_reauthorization_keep_the_account() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST")).and(path("/token"))
-            .and(wiremock::matchers::body_json(json!({
-                "client_id":"fixture-client", "grant_type":"refresh_token", "refresh_token":"original"
-            })))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "access_token":"renewed", "refresh_token":"rotated", "expires_in":3600
-            }))).expect(1).mount(&server).await;
-        let url = format!("{}/token", server.uri());
-        let mut setup = input(url.clone());
-        let lifecycle = "anthropic_claude_manual_pkce";
-        let client = json!({"client_id":"fixture-client","redirect_uri":"https://provider.example/callback","scopes":["profile"]});
-        setup.adapter.identity = Some(OAuthIdentityContribution {
-            url: "https://provider.example/profile".into(),
-            id_pointer: "/account/id".into(),
-            headers: Default::default(),
-        });
-        setup.adapter.authorization_code = Some(
-            serde_json::from_value(json!({
-                "client_default":client, "token_encoding":"json",
-                "legacy_credentials":[{
-                    "provider_driver":setup.provider_driver, "oauth_driver":lifecycle,
-                    "original_refresh_url":url, "original_client":client,
-                    "schema":"legacy-v1", "identity_pointer":"/account_id"
-                }]
-            }))
-            .unwrap(),
-        );
-        let now = crate::db::unix_millis();
-        let old = credential_with_state(
-            TokenResponse {
-                access_token: "initial".into(),
-                refresh_token: Some("original".into()),
-                expires_in: 3600,
-                token_type: None,
-            },
-            json!({"schema":"legacy-v1","account_id":"original-id"}),
-            now,
-            None,
-        )
-        .unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let db = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("adoption.db").display()
-        ))
-        .await
-        .unwrap();
-        db.migrate().await.unwrap();
-        let key = b"fixture-secret-material-for-adoption";
-        let account = db
-            .create_upstream_account(
-                crate::db::CreateUpstreamAccountInput {
-                    tenant_external_id: setup.tenant_external_id.clone(),
-                    name: setup.account_name,
-                    driver: setup.provider_driver.clone(),
-                    config: setup.provider_config,
-                    credential: old.clone(),
-                    oauth_session_id: Some(Uuid::now_v7()),
-                    oauth_driver: Some(lifecycle.into()),
-                    oauth_refresh_url: Some(url.clone()),
-                },
-                key,
-            )
-            .await
-            .unwrap();
-        let adopted = adopt_legacy(
-            &old,
-            &setup.adapter,
-            &setup.provider_driver,
-            lifecycle,
-            &url,
-        )
-        .unwrap();
-        let operation = "legacy-rotation";
-        assert!(
-            db.begin_upstream_oauth_refresh(account.id, operation, key)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let guard = crate::oauth::DurableOAuthRefreshRequestGuard::new(
-            &db,
-            account.id,
-            operation,
-            account.credential_generation,
-        );
-        let renewed = refresh(
-            &reqwest::Client::new(),
-            &adopted,
-            &setup.adapter,
-            now,
-            true,
-            &guard,
-        )
-        .await
-        .unwrap();
-        let committed = db
-            .finish_upstream_oauth_refresh(account.id, renewed.clone(), operation, key)
-            .await
-            .unwrap();
-        let replay = db
-            .begin_upstream_oauth_refresh(account.id, operation, key)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            replay.credential_generation,
-            account.credential_generation + 1
-        );
-        let reauthorize = |id: &str| {
-            let mut credential = renewed.clone();
-            let UpstreamCredential::OAuth {
-                adapter_state: Some(state),
-                ..
-            } = &mut credential
-            else {
-                unreachable!()
-            };
-            *state = json!({"authorization_code":state["authorization_code"]});
-            state["authorization_code"]["provider_identity"]["id"] = json!(id);
-            crate::db::ReauthorizeUpstreamAccountInput {
-                tenant_external_id: setup.tenant_external_id.clone(),
-                driver: setup.provider_driver.clone(),
-                expected_updated_at: committed.updated_at,
-                expected_credential_generation: committed.credential_generation,
-                oauth_session_id: Uuid::now_v7(),
-                oauth_driver: FLOW.into(),
-                oauth_refresh_url: Some(url.clone()),
-                provider_config: None,
-                credential,
-            }
-        };
-        assert!(
-            db.reauthorize_upstream_account(account.id, reauthorize("other-id"), key)
-                .await
-                .is_err()
-        );
-        let result = db
-            .reauthorize_upstream_account(account.id, reauthorize("original-id"), key)
-            .await
-            .unwrap();
-        assert_eq!(result.id, account.id);
-        assert_eq!(
-            result.credential_generation,
-            account.credential_generation + 2
-        );
-        assert_eq!(
-            db.upstream_oauth_lifecycle(account.id).await.unwrap(),
-            (FLOW.into(), url)
-        );
-        server.verify().await;
     }
 
     #[tokio::test]

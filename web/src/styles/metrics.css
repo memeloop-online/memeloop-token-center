@@ -62,29 +62,6 @@
   line-height: inherit;
 }
 
-.metric-compact {
-  color: #70858d;
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
-  font-size: 0.75rem;
-  font-variant-numeric: lining-nums tabular-nums;
-  font-weight: 600;
-  letter-spacing: 0;
-  line-height: 1.35;
-  white-space: nowrap;
-}
-
-/* Dense analytics surfaces lead with the localized compact value while the
-   exact grouped value remains in the DOM for copy, accessibility, and tests. */
-.metric-number.has-compact {
-  align-items: baseline;
-}
-
-.metric-number.has-compact .metric-exact {
-  color: inherit;
-  font: inherit;
-  font-variant-numeric: inherit;
-}
-
 /* Operator monitoring and traffic summaries use the same metric primitive as
    the rest of the product, while reserving enough inline width for precise
    locale-formatted numbers. */
@@ -146,8 +123,7 @@
   align-items: baseline;
 }
 
-:root[data-theme='light'] .metric > .metric-label,
-:root[data-theme='light'] .metric-compact {
+:root[data-theme='light'] .metric > .metric-label {
   color: #566d73;
 }
 

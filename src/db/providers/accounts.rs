@@ -332,6 +332,42 @@ impl Database {
         Ok((account, credential))
     }
 
+    fn selected_accounts(&self) -> &'static str {
+        match self.backend {
+            DatabaseBackend::PostgreSql => {
+                "SELECT selected.item FROM jsonb_array_elements_text(CAST($2 AS jsonb)) AS selected(item)"
+            }
+            DatabaseBackend::Sqlite => "SELECT value FROM json_each($2)",
+        }
+    }
+
+    /// Check the full direct membership before disclosing any driver. Never
+    /// fetch credentials just to validate a route's protocol.
+    pub(crate) async fn route_account_drivers(
+        &self,
+        tenant: &str,
+        ids: &[Uuid],
+    ) -> Result<Vec<String>, AppError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = format!(
+            "SELECT a.driver FROM upstream_accounts a JOIN tenants t ON t.id=a.tenant_id
+             WHERE t.external_id=$1 AND a.id IN ({}) ORDER BY a.driver",
+            self.selected_accounts()
+        );
+        let mut drivers = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(query))
+            .bind(tenant)
+            .bind(serde_json::to_string(ids).map_err(|_| AppError::internal("route_account_ids"))?)
+            .fetch_all(&self.pool)
+            .await?;
+        if drivers.len() != ids.len() {
+            return Err(AppError::Forbidden);
+        }
+        drivers.dedup();
+        Ok(drivers)
+    }
+
     /// Loads one bounded operator page of accounts and current credentials in
     /// one statement. The optional tenant is taken from the authenticated
     /// service scope; callers never supply a second tenant selector in the
@@ -345,23 +381,15 @@ impl Database {
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let account_ids =
-            serde_json::to_string(&account_ids.iter().map(Uuid::to_string).collect::<Vec<_>>())
-                .map_err(|_| {
-                    AppError::internal("accounts_upstream_accounts_with_credentials_batch_1")
-                })?;
-        let selected_accounts = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT selected.item FROM jsonb_array_elements_text(CAST($2 AS jsonb)) AS selected(item)"
-            }
-            DatabaseBackend::Sqlite => "SELECT value FROM json_each($2)",
-        };
+        let account_ids = serde_json::to_string(account_ids).map_err(|_| {
+            AppError::internal("accounts_upstream_accounts_with_credentials_batch_1")
+        })?;
         let statement = format!(
             crate::db::routing::route_sql!(
                 "SELECT a.id, a.tenant_id, t.external_id AS tenant_external_id, a.name, a.notes, a.driver, a.auth_kind, a.config_json, a.status, a.credential_generation, a.oauth_session_id, a.oauth_driver, a.oauth_refresh_url, a.created_at, a.updated_at, c.expires_at, c.credential_ciphertext, (SELECT COUNT(DISTINCT candidate.model_route_id) FROM ",
                 " candidate JOIN model_routes counted_route ON counted_route.tenant_id = candidate.tenant_id AND counted_route.id = candidate.model_route_id AND counted_route.archived_at IS NULL WHERE candidate.tenant_id = a.tenant_id AND candidate.upstream_account_id = a.id) AS route_count FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id LEFT JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE ($1 = '' OR t.external_id = $1) AND a.id IN ({selected_accounts}) ORDER BY a.id"
             ),
-            selected_accounts = selected_accounts
+            selected_accounts = self.selected_accounts()
         );
         // `selected_accounts` is chosen solely from these two audited static
         // fragments above; every caller-controlled value remains a bind.

@@ -26,7 +26,7 @@ export function RouteMemberQuota({ token, tenant, routes, accounts, members }: {
       if (!route || !candidates?.length || candidates.some(value => value !== candidates[0])) continue;
       const account = accounts.get(candidates[0]);
       if (!account || !Number.isSafeInteger(account.credential_generation) || account.credential_generation <= 0) continue;
-      const direct = (route.upstream_account_ids ?? [route.upstream_account_id]).includes(account.id);
+      const direct = (route.upstream_account_ids ?? []).includes(account.id);
       const model = routeAccountModel(tenant, route, account, direct);
       if (model) result.push({ id: route.id, label: `${member.label} · ${account.name}`, account, model });
     }

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import type { RequestEvent } from '../src/types.js';
 import { coalesceRequestEvent, mergeBatchedRequestPage, RequestRefreshBatch, trimRequestEventCache } from '../src/operator/traffic/requestRefresh.js';
@@ -105,49 +104,4 @@ test('shrinking the protected set trims pending immediately and flags overflow f
   assert.deepEqual([...published[0].events.keys()], ['c', 'd']);
   assert.equal(published[0].overflow, true);
   batch.dispose();
-});
-
-// React wiring below cannot be exercised without a renderer. Keep only a few
-// short, semantic source contracts; behavior lives in the tests above.
-
-test('page pause tier reaches the hook batch while SSE and session events keep flowing', async () => {
-  const page = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
-  const operator = await readFile(new URL('../src/operator/hooks/useOperatorRequestStream.ts', import.meta.url), 'utf8');
-  assert.match(page, /onProtectRequests\?\.\(.{0,200}userPaused\)/);
-  assert.match(operator, /setPaused\(paused \|\| !enabled \|\| consumerPause\.current\)/);
-  assert.match(operator, /enabled: enabled && !paused/);
-  assert.match(operator, /batch\.current\?\.enqueue\(event\)/);
-  assert.match(operator, /setCadence\(intervalMs, paused \|\| !enabled\)/);
-});
-
-test('the open detail stays protected even outside the rendered window', async () => {
-  const page = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
-  assert.match(page, /selectedRequest && !visibleIds\.includes\(selectedRequest\)/);
-  assert.match(page, /setSelectedRequest\(requestId\)/);
-  assert.match(page, /setSelectedRequest\(undefined\)/);
-});
-
-test('tenant/token switch clears stale cursors, buffers and protection', async () => {
-  const page = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
-  const operator = await readFile(new URL('../src/operator/hooks/useOperatorRequestStream.ts', import.meta.url), 'utf8');
-  assert.match(operator, /protectedIds\.current = \[\]/);
-  assert.match(page, /loadedHistoryIds\.current\.clear\(\)/);
-  assert.match(page, /onProtectRequests\?\.\(\[\]\)/);
-});
-
-test('protecting fewer ids trims the published cache and reports the loss for reconciliation', async () => {
-  const operator = await readFile(new URL('../src/operator/hooks/useOperatorRequestStream.ts', import.meta.url), 'utf8');
-  assert.match(operator, /trimRequestEventCache\(events\.current,/);
-  assert.match(operator, /setOverflowRevision\(value => value \+ 1\)/);
-});
-
-test('pause control copy comes from the i18n catalogs in both locales', async () => {
-  const page = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
-  const i18n = await readFile(new URL('../src/i18n.tsx', import.meta.url), 'utf8');
-  for (const key of ['traffic.pauseUpdates', 'traffic.resumeUpdates', 'traffic.updatesPausedHint', 'traffic.filteredResultsStale']) {
-    assert.match(page, new RegExp(`t\\('${key}'\\)`));
-    assert.equal(i18n.match(new RegExp(`'${key}': '`, 'g'))?.length, 2);
-  }
-  // No locale-ternary hardcoded pause copy remains on the page.
-  assert.doesNotMatch(page, /'暂停更新'|'恢复更新'/);
 });

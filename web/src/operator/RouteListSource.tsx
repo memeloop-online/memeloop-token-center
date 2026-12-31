@@ -18,7 +18,7 @@ export function RouteListSource({ route, groups, accounts, providers = [], sourc
   const directory = useMemo(() => sourceIndex ?? routeSourceIndex(accounts, groups, providers, locale), [sourceIndex, accounts, groups, providers, locale]);
   const groupName = (id: string) => directory.groupNames.get(id) ?? t('routes.listUnknownGroup');
   const accountName = (id: string) => directory.accountNames.get(id) ?? t('routes.listUnknownAccount');
-  const direct = [...new Set(route.upstream_account_ids ?? (route.upstream_account_id && route.upstream_account_id !== '00000000-0000-0000-0000-000000000000' ? [route.upstream_account_id] : []))];
+  const direct = [...new Set(route.upstream_account_ids ?? [])];
   const included = route.included_provider_group_ids ?? [];
   const excluded = route.excluded_provider_group_ids ?? [];
   const candidates = route.candidate_upstream_account_ids === undefined ? undefined : [...new Set(route.candidate_upstream_account_ids)];

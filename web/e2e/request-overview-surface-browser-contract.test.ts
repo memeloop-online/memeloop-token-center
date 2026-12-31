@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
-import { formatCurrencyDisplay, formatDurationDisplay, formatNumber, formatPercent } from '../src/format.js';
+import { formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatNumber, formatPercent } from '../src/format.js';
 import { analyticsDuration, histogramP95 } from '../src/operator/analyticsPresentation.js';
 import { requestOverviewFacts } from './fixtures/request-overview-facts.js';
 
@@ -26,6 +26,18 @@ test('request popover stays non-modal across themes, locales and widths; models 
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/request-overview-surface.html`);
       const trigger = page.getByRole('button', { name: locale === 'en' ? 'Filter' : '筛选', exact: true });
       await trigger.waitFor();
+      const metric = (label: string) => page.locator('.operator-monitoring-metrics .metric')
+        .filter({ has: page.getByText(label, { exact: true }) });
+      const tokens = metric(locale === 'en' ? 'Total tokens' : '总词元');
+      const expected = formatMetricDisplay(4096, locale);
+      assert.equal(await tokens.locator('strong').innerText(), expected.text);
+      assert.equal(await tokens.locator('strong').getAttribute('title'), expected.title ?? null);
+      assert.notEqual(await tokens.getAttribute('role'), 'slider', 'no trend control without time series');
+      const cache = metric(locale === 'en' ? 'Cache rate' : '缓存率');
+      assert.equal(await cache.locator('strong').innerText(), '—', 'missing cache rate is not zero');
+      const health = page.locator('.monitoring-heading .status');
+      assert.equal(await health.textContent(), locale === 'en' ? 'No current signal' : '未有当前信号');
+      assert.equal(await health.evaluate(node => node.classList.contains('ok')), false);
       assert.equal(await page.locator('[data-upstream-model="shared-model"]').count(), 1);
       assert.equal(await page.locator('[data-upstream-account-id]').count(), 4, 'all synthetic facts survive, including duplicate pairs');
       assert.equal(await page.locator('ol.monitoring-top-list, ol.monitoring-account-models').count(), 0, 'model grouping must not imply aggregate or globally ordered pair ranks');

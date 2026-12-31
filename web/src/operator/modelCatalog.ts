@@ -82,7 +82,7 @@ export function routeModelOptions(routes: ModelRouteView[], accounts: UpstreamAc
   return routes.flatMap((route) => {
     const included = groups.filter((group) => route.included_provider_group_ids?.includes(group.id)).flatMap((group) => group.member_ids);
     const excluded = new Set(groups.filter((group) => route.excluded_provider_group_ids?.includes(group.id)).flatMap((group) => group.member_ids));
-    const ids = [...new Set([...(route.upstream_account_ids ?? []), ...(route.upstream_account_id ? [route.upstream_account_id] : []), ...included])].filter((id) => !excluded.has(id));
+    const ids = [...new Set([...(route.upstream_account_ids ?? []), ...included])].filter((id) => !excluded.has(id));
     return (ids.length ? ids : ['']).map((id) => {
       const account = accounts.find((candidate) => candidate.id === id);
       const memberships = groups.filter((group) => group.member_ids.includes(id));

@@ -41,7 +41,7 @@ export async function configurePhase(phase: Phase, control: (path: string, body:
     credential: { type: "api_key", value: "MTC_COMPACT_SYNTHETIC_CREDENTIAL" },
   });
   const route = await control("/internal/v1/model-routes", {
-    public_model: phase.name, upstream_account_id: account.id,
+    public_model: phase.name, upstream_account_ids: [account.id],
     upstream_model: MODEL, protocol: "openai", custom_model_confirmed: true,
   });
   for (const model of [phase.name, MODEL]) {

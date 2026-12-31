@@ -39,7 +39,7 @@ export function ModelRouteTable({ token, routes, tenant, upstreams, providers, p
     ...(!tenant ? [{ id: 'tenant', label: t('credentials.tenant'), value: (route: ModelRouteView) => tenantDisplayName(route.tenant_external_id ?? '—', locale) }] : []),
     { id: 'model', label: t('routes.publicModel'), value: route => route.public_model },
     { id: 'today', label: todayLabel, value: route => routeModelRequestCount(todayIndex, route) },
-    { id: 'source', label: t('routes.upstream'), value: route => [...(route.upstream_account_ids ?? (route.upstream_account_id ? [route.upstream_account_id] : [])).map(id => sourceIndex.accountNames.get(id) ?? t('routes.listUnknownAccount')), ...(route.included_provider_group_ids ?? []).map(id => sourceIndex.groupNames.get(id) ?? t('routes.listUnknownGroup'))].join(' · ') },
+    { id: 'source', label: t('routes.upstream'), value: route => [...(route.upstream_account_ids ?? []).map(id => sourceIndex.accountNames.get(id) ?? t('routes.listUnknownAccount')), ...(route.included_provider_group_ids ?? []).map(id => sourceIndex.groupNames.get(id) ?? t('routes.listUnknownGroup'))].join(' · ') },
     { id: 'groups', label: t('routes.groups'), value: route => (route.route_group_ids ?? []).map(id => routeGroupNames.get(id) ?? t('routes.listUnknownGroup')).join(' · ') },
     { id: 'upstreamModel', label: t('routes.upstreamModel'), value: upstreamNames },
     { id: 'protocol', label: t('routes.protocol'), value: route => route.protocol },
