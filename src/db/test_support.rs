@@ -27,13 +27,17 @@ async fn publish_schema(template: &std::path::Path) {
     }
 }
 
-pub(crate) async fn sqlite_database() -> (tempfile::TempDir, String) {
+pub(crate) async fn fixture_sqlite_url(path: std::path::PathBuf) -> String {
     if let Some(template) = fixture_schema::template() {
         publish_schema(&template).await;
     }
+    Database::sqlite_database_url(&fixture_schema::fixture_url(path))
+}
+
+pub(crate) async fn sqlite_database() -> (tempfile::TempDir, String) {
     let directory = tempfile::tempdir().unwrap();
-    let url = fixture_schema::fixture_url(directory.path().join("test.db"));
-    (directory, Database::sqlite_database_url(&url))
+    let url = fixture_sqlite_url(directory.path().join("test.db")).await;
+    (directory, url)
 }
 
 pub(crate) use super::requests::pending_settlement::tests::Fixture as DispatchFixture;
