@@ -69,15 +69,8 @@ enum Command {
     },
     Migrate {
         /// Prebuild only the additive PostgreSQL indexes on a verified 177 database.
-        #[arg(
-            long = "prepare-178-indexes",
-            conflicts_with = "retire_legacy_started_publishers"
-        )]
+        #[arg(long = "prepare-178-indexes")]
         prepare_178_indexes: bool,
-        /// Confirm every legacy started-event producer and publisher has stopped;
-        /// request the bounded final marker sweep, then remain thin-table-only.
-        #[arg(long, default_value_t = false)]
-        retire_legacy_started_publishers: bool,
     },
     /// Recover one reviewed pending session body through the normal projector.
     RecoverSessionBody {
@@ -790,7 +783,6 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         }
         Command::Migrate {
             prepare_178_indexes,
-            retire_legacy_started_publishers,
         } => {
             if prepare_178_indexes
                 && !config.database_url.starts_with("postgres://")
@@ -866,12 +858,6 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             if prepare_178_indexes {
                 info!("PostgreSQL indexes verified; schema remains at 177");
                 return Ok(());
-            }
-            if retire_legacy_started_publishers {
-                database
-                    .retire_legacy_started_publishers()
-                    .await
-                    .map_err(|_| "started_duty_handoff_failed")?;
             }
             if let Err(error) = database
                 .convert_sealed_state(config.key_pepper.as_bytes())
@@ -1124,9 +1110,6 @@ mod lifecycle_tests {
                 ..
             }
         ));
-        let flag = "--retire-legacy-started-publishers";
-        assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
-        assert!(Cli::try_parse_from(["mtc", "migrate", flag]).is_ok());
     }
 
     #[tokio::test]

@@ -1097,7 +1097,7 @@ impl Database {
         {
             let owner = ProxyRequestOwner::new(&started_request);
             let lease_started = tokio::time::Instant::now();
-            let legacy = precommit!(
+            precommit!(
                 self.insert_owned_proxy_record(
                     &mut transaction,
                     &started_request,
@@ -1107,7 +1107,7 @@ impl Database {
                 )
                 .await
             );
-            Some((owner, lease_started, legacy))
+            Some((owner, lease_started))
         } else {
             precommit!(
                 insert_started_record_with_receipt(
@@ -1203,7 +1203,7 @@ impl Database {
             );
         }
         let mut duty = None;
-        let initial_owner = if let Some((owner, lease_started, legacy)) = inserted_owner {
+        let initial_owner = if let Some((owner, lease_started)) = inserted_owner {
             duty = precommit!(
                 super::started_duty::enqueue_proxy(
                     &mut transaction,
@@ -1211,7 +1211,6 @@ impl Database {
                     now,
                     upstream_model,
                     input.key,
-                    legacy,
                 )
                 .await
                 .map_err(|error| admission_failure(
@@ -3177,7 +3176,7 @@ impl Database {
         now: i64,
         upstream_model: Option<&str>,
         owner: &ProxyRequestOwner,
-    ) -> Result<bool, AppError> {
+    ) -> Result<(), AppError> {
         let claim = if Self::tracks_request_source(request) {
             CLAIM_SOURCE_LOCATOR
         } else {
@@ -3188,11 +3187,10 @@ impl Database {
              INSERT INTO request_records ({RECORD_COLUMNS}, proxy_owner_token, proxy_owner_expires_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
                     COALESCE((SELECT currency FROM key_records WHERE id=$3), ''),0,0,0,$12,{} + $13
-             FROM claimed RETURNING ({})",
+             FROM claimed",
             self.request_owner_clock_sql(),
-            super::started_duty::LEGACY_WRITERS_SQL,
         );
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(request.request_id.to_string())
             .bind(request.tenant_id.to_string())
             .bind(request.key_id.to_string())
@@ -3206,7 +3204,7 @@ impl Database {
             .bind(upstream_model)
             .bind(owner.token.to_string())
             .bind(REQUEST_OWNER_LEASE_MILLIS)
-            .fetch_optional(&mut **tx)
+            .execute(&mut **tx)
             .await
             .map_err(|error| {
                 admission_failure(
@@ -3214,10 +3212,13 @@ impl Database {
                     "owner_insert_with_route_snapshot",
                     error.into(),
                 )
-            })?
-            .ok_or_else(|| {
-                AppError::BadRequest("request id is already owned by an existing request".into())
-            })
+            })?;
+        if inserted.rows_affected() != 1 {
+            return Err(AppError::BadRequest(
+                "request id is already owned by an existing request".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

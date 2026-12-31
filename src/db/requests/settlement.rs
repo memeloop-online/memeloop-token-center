@@ -882,7 +882,7 @@ async fn reserve_usage_contract_with_id_in_transaction(
             format!(
             "WITH started AS (
                 INSERT INTO request_started_event_duties(request_id,created_at,tenant_id,key_id,reservation_id,protocol,model,request_object,legacy_marker,event_envelope_json)
-                VALUES($14,$11,$15,$3,$1,$16,$17,$18,$19,$20)
+                VALUES($14,$11,$15,$3,$1,$16,$17,$18,false,$19)
                 ON CONFLICT(request_id) DO NOTHING RETURNING 1
              ) {RESERVE} RETURNING (SELECT COUNT(*) FROM started) AS duties"
         )
@@ -913,14 +913,11 @@ async fn reserve_usage_contract_with_id_in_transaction(
                 .bind(&request.protocol)
                 .bind(&request.model)
                 .bind(&request.request_object)
-                .bind(duty.legacy)
                 .bind(&duty.envelope)
                 .fetch_one(&mut **tx)
                 .await?;
             if row.try_get::<i64, _>("duties")? == 0 {
-                // Reuse the existing identity check and legacy marker handoff.
-                super::started_duty::insert_envelope(tx, request, now, duty.legacy, duty.envelope)
-                    .await?;
+                super::started_duty::insert_envelope(tx, request, now, duty.envelope).await?;
             }
         } else {
             query.execute(&mut **tx).await?;

@@ -541,11 +541,10 @@ impl Database {
             .await?;
         self.publish_request_event_rows(rows, archives, None)
             .await?;
-        self.recover_legacy_started_duty_page().await?;
         Ok(())
     }
 
-    // Select only this request, never a backlog page or legacy start sweep.
+    // Select only this request, never a backlog page.
     // The publisher takes the projection lock inside each publication transaction.
     pub(super) async fn publish_exact_request_event(
         &self,
