@@ -91,7 +91,6 @@ async fn postgres_bridged169_adopts_same_table_and_preserves_old_writer_and_rebi
         .execute(&mut *connection)
         .await
         .unwrap();
-    online164::prepare(&mut connection).await.unwrap();
     let mut transaction = connection.begin().await.unwrap();
     operator_identity_convergence::preserve_legacy_receipt(
         &mut transaction,

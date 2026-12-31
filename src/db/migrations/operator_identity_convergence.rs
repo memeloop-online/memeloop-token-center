@@ -144,9 +144,7 @@ pub(super) async fn classify_registered(
 }
 
 /// The caller owns the existing migration advisory lock and the transaction.
-/// This module never commits, acquires a second lock or runs online164 itself:
-/// online164::prepare belongs before the transaction, and its apply step remains
-/// owned by the existing apply_migration_range implementation.
+/// This module never commits, acquires a second lock or applies migrations.
 pub(super) async fn inspect_locked(
     transaction: &mut Transaction<'_, sqlx::Any>,
     backend: DatabaseBackend,

@@ -20,8 +20,6 @@ mod online147;
 #[cfg(test)]
 mod online147_tests;
 mod online164;
-#[cfg(test)]
-mod online164_tests;
 mod online165;
 mod online173;
 #[cfg(test)]
@@ -1981,16 +1979,6 @@ impl Database {
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
-        self.migrate_with_started_column_wait(false).await
-    }
-
-    /// Compatibility entry for the former bounded-column migration option.
-    /// PostgreSQL now installs the forward duty catalog without parent DDL;
-    /// the legacy flag never reintroduces the partition-index prerequisite.
-    pub async fn migrate_with_started_column_wait(
-        &self,
-        _wait_for_parent: bool,
-    ) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
         let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();

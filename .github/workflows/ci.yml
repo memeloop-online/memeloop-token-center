@@ -153,6 +153,7 @@ jobs:
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
+      migration_contracts: ${{ steps.scope.outputs.migration_contracts }}
       archive: ${{ steps.scope.outputs.archive }}
       memory: ${{ steps.scope.outputs.memory }}
       backup: ${{ steps.scope.outputs.backup }}
@@ -926,6 +927,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      - name: Verify migration and admission on the suite PostgreSQL instance
+        if: matrix.name == 'suite' && needs.changes.outputs.migration_contracts != 'false'
+        run: |
+          set -euo pipefail
+          cases=(
+            db::requests::started_duty::tests::postgres_started_duty_replaces_partial164_without_parent_or_leaf_ddl
+            db::requests::lifecycle::admission_lock_tests::postgres_thin_started_admission_commits_while_cursor_held_and_publishes_once
+            api::proxy::tests::postgres_transient_record_insert_failure_dispatches_responses_once
+            db::migrations::online174::tests::postgres174_prepares_partial_indexes_and_verifies_before_ledger_commit
+            db::migrations::online173_tests::postgres_terminal_claim_reuses_ordered_index_and_avoids_sort
+            db::migrations::online173_tests::postgres_edge_probe_reuses_source_index_and_rejects_partial_index
+          )
+          cargo test --locked --all-features --lib -- --exact --ignored --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/migration-contracts.log"
+          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/migration-contracts.log"
       - name: Run ${{ matrix.name }} of the locked test suite
         run: |
           set -euo pipefail
