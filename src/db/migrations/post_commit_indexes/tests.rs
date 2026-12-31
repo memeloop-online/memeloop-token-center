@@ -185,8 +185,15 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
     db.migrate().await.unwrap();
     let after = ledger(&setup).await;
     assert_eq!(&after[..original.len()], original.as_slice());
-    assert_eq!(after.len(), original.len() + 1);
-    assert_eq!(after.last().unwrap().0, 178);
+    assert!(
+        after[original.len()..]
+            .iter()
+            .map(|row| row.0)
+            .eq(POSTGRES_MIGRATIONS
+                .iter()
+                .map(|migration| migration.version)
+                .filter(|version| *version > 177))
+    );
     assert_eq!(objects(&setup).await, prepared);
     assert_eq!(business_snapshot(&setup).await, business);
     assert!(db.prepare_178_indexes().await.is_err());
