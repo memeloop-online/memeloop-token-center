@@ -1356,8 +1356,8 @@ async fn client_summary_adaptations_follow_active_models_without_account_binding
         "id":"client-fixture","version":"1.0.0","wit_version":"0.2.0","wasm":null,
         "contributions":{"client_compaction":{
             "protocol":"responses_v2","summary_instruction":"Summarize the conversation.",
-            "developer_as_system_models":["compat"],
-            "omit_unreferenced_tool_search_models":["search-only"]
+            "developer_as_system_models":["compat","both"],
+            "omit_unreferenced_tool_search_models":["search-only","both"]
         }}
     });
     std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
@@ -1397,6 +1397,7 @@ async fn client_summary_adaptations_follow_active_models_without_account_binding
     );
     for (model, roles, search) in [
         ("compat", true, false),
+        ("both", true, true),
         ("search-only", false, true),
         ("search-only-extra", false, false),
         ("Compat", false, false),
@@ -1412,7 +1413,7 @@ async fn client_summary_adaptations_follow_active_models_without_account_binding
     authority.refresh_current().await.unwrap();
     let disabled = authority.request_snapshot().await.unwrap().unwrap();
     assert_eq!(disabled.providers.client_summary_instruction(), None);
-    for model in ["compat", "search-only"] {
+    for model in ["compat", "search-only", "both"] {
         let policy = disabled.providers.responses_adaptations(model);
         assert!(!policy.developer_as_system);
         assert!(!policy.omit_unreferenced_tool_search);

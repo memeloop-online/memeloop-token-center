@@ -995,17 +995,12 @@ async fn logical_session_api_is_stable_key_scoped_and_cursor_paginated() {
     assert_eq!(second_page.len(), 1);
     assert_ne!(second_page[0]["session_id"], cursor_session);
 
-    let (legacy_status, legacy_page) = fixture
+    let (partial_status, _) = fixture
         .get(&format!(
             "/self/v1/sessions?limit=1&before_last_activity_at={cursor_at}&before_session_id={cursor_session}"
         ))
         .await;
-    assert_eq!(legacy_status, StatusCode::OK, "{legacy_page}");
-    assert_ne!(
-        legacy_page["sessions"][0]["session_id"], cursor_session,
-        "a key-scoped legacy cursor must infer its key and advance strictly"
-    );
-    assert_eq!(legacy_page["sessions"][0], second_page[0]);
+    assert_eq!(partial_status, StatusCode::BAD_REQUEST);
 
     let (status, detail) = fixture
         .get(&format!("/self/v1/sessions/{first_cluster}"))

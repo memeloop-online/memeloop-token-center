@@ -738,11 +738,11 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
             &tenant_external_id,
             LogicalSessionListFilter {
                 limit: 5,
-                cursor: Some((
-                    cursor.last_activity_at,
-                    cursor.session_id.clone(),
-                    cursor.key_id.to_string(),
-                )),
+                cursor: Some(crate::model::LogicalSessionListCursor {
+                    before_last_activity_at: cursor.last_activity_at,
+                    before_session_id: cursor.session_id.clone(),
+                    before_key_id: cursor.key_id,
+                }),
                 state: "all".into(),
                 ..Default::default()
             },
@@ -763,26 +763,6 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
         7,
         "full cursor must neither lose nor repeat rows"
     );
-
-    let legacy_error = state
-        .db
-        .operator_recent_sessions(
-            &tenant_external_id,
-            LogicalSessionListFilter {
-                limit: 4,
-                cursor: Some((base, shared_session.to_string(), String::new())),
-                legacy_cursor: true,
-                state: "all".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("unscoped legacy cursor must fail closed");
-    assert!(matches!(
-        legacy_error,
-        AppError::BadRequest(message)
-            if message == "legacy session cursor requires key_id; refresh and use the returned three-field cursor"
-    ));
 
     // A terminal 2xx response can still carry client-side failure evidence. The
     // session detail stats write must apply the same displayed-cost rule as the
