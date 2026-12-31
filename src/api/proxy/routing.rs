@@ -135,7 +135,9 @@ pub(super) fn plan_proxy_route(
     let new_api = crate::provider::is_new_api_driver(&route.driver);
     let passthrough_responses = http_json || new_api;
     let responses_protocol = matches!(protocol, Protocol::OpenAiResponses);
-    let compact_input = if responses_protocol {
+    let responses_input =
+        responses_protocol || matches!(protocol, Protocol::OpenAiResponsesCompact);
+    let compact_input = if responses_input {
         crate::api::new_api_transport::compact_input(request_json)
     } else {
         Default::default()
@@ -215,7 +217,7 @@ pub(super) fn plan_proxy_route(
     if native {
         set_upstream_model(&route, &mut forwarded_json);
     }
-    if http_json && responses_protocol && responses_chat.is_none() && !responses_via_anthropic {
+    if http_json && responses_input && responses_chat.is_none() && !responses_via_anthropic {
         let adaptations = state.providers.responses_adaptations(&route.upstream_model);
         if adaptations.developer_as_system {
             adapt_developer_messages(&mut forwarded_json);
@@ -494,7 +496,10 @@ fn prepare_compact_bridge(
 ) -> Result<CompactBridge, AppError> {
     let instruction = instruction.filter(|_| {
         passthrough_responses
-            && matches!(protocol, Protocol::OpenAiResponses)
+            && matches!(
+                protocol,
+                Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact
+            )
             && crate::provider::is_openai_compatible_http_driver(&route.driver)
     });
     let bridge = if !passthrough_responses
@@ -533,11 +538,8 @@ fn prepare_compact_bridge(
         }
         *forwarded_json = Arc::new(compact);
     }
-    if input.checkpoint && instruction.is_some() {
-        crate::api::new_api_transport::restore_checkpoints(forwarded_json)?;
-    }
-    if input.thread_messages && instruction.is_some() {
-        crate::api::new_api_transport::restore_thread_messages(forwarded_json);
+    if input.restore_context && instruction.is_some() {
+        crate::api::new_api_transport::restore_client_context(forwarded_json)?;
     }
     Ok(bridge)
 }
@@ -1228,7 +1230,7 @@ mod compact_bridge_tests {
         let mut request = Arc::new(original.clone());
         crate::api::new_api_transport::detach_checkpoint_parent(Arc::make_mut(&mut request));
         assert_eq!(*request, original);
-        crate::api::new_api_transport::restore_checkpoints(&mut request).unwrap();
+        crate::api::new_api_transport::restore_client_context(&mut request).unwrap();
         assert_eq!(*request, original);
     }
 
@@ -1287,15 +1289,20 @@ mod compact_bridge_tests {
     }
 
     #[test]
-    fn explicit_compact_protocol_keeps_its_existing_path() {
+    fn explicit_compact_uses_client_context_without_triggering_a_second_summary() {
         let route = route("http-json", json!({}));
-        let mut forwarded = Arc::new(json!({"model": "upstream-model", "input": "history"}));
+        let mut forwarded = Arc::new(json!({"model": "upstream-model", "input": [
+            {"type":"compaction","summary":"history"},
+            {"type":"function_call_output","namespace":"agent","name":"goal_objective","output":"goal"},
+            {"type":"function_call_output","call_id":"call","output":"paired"},
+            {"type":"compaction_trigger"}
+        ]}));
         let bridge = prepare_compact_bridge(
             &route,
             Protocol::OpenAiResponsesCompact,
-            &Default::default(),
+            &crate::api::new_api_transport::compact_input(&forwarded),
             true,
-            None,
+            Some("Summarize this conversation."),
             &mut forwarded,
         )
         .unwrap();
@@ -1304,6 +1311,11 @@ mod compact_bridge_tests {
             upstream_path_for(Protocol::OpenAiResponsesCompact, bridge, false),
             "/v1/responses/compact"
         );
-        assert_eq!(forwarded["input"][0]["content"], "history");
+        let items = forwarded["input"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert!(items[0]["content"].as_str().unwrap().ends_with("history"));
+        assert_eq!(items[1]["role"], "user");
+        assert_eq!(items[1]["content"][1]["text"], "goal");
+        assert_eq!(items[2]["call_id"], "call");
     }
 }

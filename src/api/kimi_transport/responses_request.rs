@@ -633,10 +633,11 @@ fn validate_strict_top_level_fields(request: &Value) -> Result<(), AppError> {
 /// Enforce the declared Responses-to-Chat capability boundary. Model-visible
 /// tools require an exact mapping. Reviewed host-managed declarations may be
 /// omitted while idle because Chat transports cannot execute them.
-pub(super) fn validate_bridge_features(request: &Value) -> Result<(), AppError> {
+fn validated_tools(request: &Value) -> Result<ToolRegistry, AppError> {
     validate_image_details(request)?;
     validate_call_pairs(request)?;
-    ToolRegistry::from_request(request).validate()?;
+    let registry = ToolRegistry::from_request(request);
+    registry.validate()?;
     if request.get("tools").is_some() {
         validate_tools(request, &request["tools"])?;
     }
@@ -647,7 +648,7 @@ pub(super) fn validate_bridge_features(request: &Value) -> Result<(), AppError> 
             }
         }
     }
-    Ok(())
+    Ok(registry)
 }
 
 fn combine(existing: &mut String, incoming: &str) {
@@ -716,7 +717,7 @@ pub(in crate::api) fn convert_owned_with_dialect(
         // Native Codex thread context is a message, not an unpaired tool result.
         crate::api::new_api_transport::restore_owned_thread_messages(&mut request);
     }
-    validate_bridge_features(&request)?;
+    let registry = validated_tools(&request)?;
     if dialect == ResponsesViaChatDialect::OpenAiChatV1 {
         validate_strict_top_level_fields(&request)?;
     }
@@ -731,7 +732,6 @@ pub(in crate::api) fn convert_owned_with_dialect(
             AppError::BadRequest(detail.into())
         });
     }
-    let registry = ToolRegistry::from_request(&request);
     // The registry owns translated declarations; discard their consumed
     // working source instead of retaining a second complete schema tree.
     drop(take_field(&mut request, "tools"));
