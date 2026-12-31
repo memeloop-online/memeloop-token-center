@@ -79,7 +79,7 @@ export function OverviewPage({ credential, credentialView, onError, onOpenReques
     <DataSurface className="self-history self-overview-recent">
       <div className="panel-title"><h2>{t('self.recent')}</h2>{recentRequests && <span>{locale === 'zh-CN' ? '不限时间 · ' : 'All time · '}{t('self.loadedRequests', { count: formatNumber(recentRequests.length, locale) })}</span>}</div>
       {recentRequests === undefined && <LoadingState label={t('common.loading')} variant="detail" />}
-      {recentRequests && <RequestTable requests={recentRequests} currency={currentKey.currency} credentialAlias={currentKey.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
+      {recentRequests && <RequestTable requests={recentRequests} sessionAccess={{ token: credential, self: currentKey }} currency={currentKey.currency} credentialAlias={currentKey.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
     </DataSurface>
   </div>;
 }

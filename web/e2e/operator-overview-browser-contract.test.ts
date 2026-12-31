@@ -84,6 +84,9 @@ test('Overview keeps current sections visible through independent endpoint failu
     await nextPaint(page);
     assert.equal(await page.getByText('alpha-stale-model', { exact: true }).count(), 0, 'a late response from the previous tenant must not replace beta data');
     assert.equal(await page.getByText('beta-current-model', { exact: true }).count(), 1);
+    const recent = page.locator('.operator-overview-recent');
+    assert.equal(await recent.locator('.request-session-identity code').getAttribute('title'), 'tenant-beta-session');
+    assert.equal(await recent.locator('.request-session-history').count(), 1);
     const metricCards = page.locator('.operator-monitoring-metrics .analytics-metric');
     const tokenMetric = metricCards.first();
     assert.equal(await tokenMetric.locator('.metric-label').textContent(), 'Total tokens');
