@@ -190,9 +190,14 @@ impl ArchiveStore {
     ) -> Result<CasArchiveObject, AppError> {
         manifest.validate(manifest.tenant_id)?;
         page.validate(manifest)?;
+        // Repeated turns keep their identities. Only share the immutable
+        // object verification within this validated, single-tenant page.
+        let mut verified = std::collections::HashSet::with_capacity(page.instances.len());
         for instance in &page.instances {
-            self.verify_tenant_content(manifest.tenant_id, &instance.body)
-                .await?;
+            if verified.insert(&instance.body) {
+                self.verify_tenant_content(manifest.tenant_id, &instance.body)
+                    .await?;
+            }
         }
         if let Some(previous) = &page.previous {
             let previous_page = self.get_semantic_instance_page(manifest, previous).await?;
@@ -1186,6 +1191,38 @@ mod exact_read_tests {
         );
         store.inner.delete(&Path::from(node_path)).await.unwrap();
         assert!(archive.prepare_semantic_manifest(&manifest).await.is_err());
+
+        let mut repeated = page;
+        let mut next = repeated.instances[0].clone();
+        next.instance_id = "two".into();
+        next.ordinal = 1;
+        next.node_hash = crate::conversation::digest_parts(Some(&leaf), &next.atom_hash);
+        repeated.instances.push(next);
+        store.gets.lock().unwrap().clear();
+        let object = archive
+            .put_semantic_instance_page(&manifest, &repeated)
+            .await
+            .unwrap();
+        let (_, path) = archive
+            .resolve(&repeated.instances[0].body.object_locator)
+            .unwrap();
+        let reads = std::mem::take(&mut *store.gets.lock().unwrap());
+        assert_eq!(
+            reads.iter().filter(|p| p.as_str() == path.as_ref()).count(),
+            1
+        );
+        let stored = archive
+            .get_semantic_instance_page(&manifest, &object)
+            .await
+            .unwrap();
+        assert_eq!(stored.instances.len(), 2);
+        repeated.instances[1].body.size_bytes += 1;
+        assert!(
+            archive
+                .put_semantic_instance_page(&manifest, &repeated)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

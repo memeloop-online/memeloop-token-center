@@ -158,7 +158,11 @@ const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const staticOnly = staticContractsOnly || staticPr || helmOnlyPr;
-const web = fullCoverage || !(staticOnly || rustUnitLane || requestTestsOnly);
+// Only the two node --test globs in web-browser are independent of the
+// service. A fixture, feature, step or source change still needs the gateway.
+const browserTestsOnly = verifiedPr && paths.every(path =>
+  /^web\/e2e\/(?:live\/)?\w[\w.-]*-contract\.test\.ts$/.test(path));
+const web = fullCoverage || !(staticOnly || rustUnitLane || requestTestsOnly || browserTestsOnly);
 const rust = fullCoverage || !(staticOnly || presentationOnly);
 // Narrow individual jobs only for verified PRs, including both sides of moves.
 // Service E2E, Rust and memory coverage do not depend on these exclusions.
@@ -234,7 +238,7 @@ const browserSourceInputs = new Set([
 ]);
 const browserUnchanged = verifiedPr && paths.every(path =>
   !browserSourceInputs.has(path) && (/^src\/.+\.rs$/.test(path) || path.startsWith('tests/ops/') || runtimeInputs.has(path) || forwardingInputs.has(path)));
-const browserContracts = web && !browserUnchanged;
+const browserContracts = browserTestsOnly || (web && !browserUnchanged);
 
 // The migrate CLI and the fixed PostgreSQL plan probes do not run proxy routing
 // or runtime statistics writers. Do not exempt request storage generally:

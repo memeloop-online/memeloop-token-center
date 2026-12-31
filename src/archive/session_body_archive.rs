@@ -1632,12 +1632,12 @@ impl Context {
             nodes = nodes.len(), pages = nodes.len().div_ceil(PAGE_SIZE),
             elapsed_ms = prefix_start.elapsed().as_millis(), "conversation archive stage");
         for start in (0..atoms.len()).step_by(PAGE_SIZE) {
-            let mut instances = Vec::new();
+            let mut instances = Vec::with_capacity((atoms.len() - start).min(PAGE_SIZE));
             for ordinal in start..(start + PAGE_SIZE).min(atoms.len()) {
                 let atom = &atoms[ordinal];
                 let node = &nodes[ordinal];
                 let reference: ConversationBodyReference =
-                    serde_json::from_value(atom.content.clone()).map_err(|_| invalid())?;
+                    serde::Deserialize::deserialize(&atom.content).map_err(|_| invalid())?;
                 instances.push(super::SemanticTurnInstance {
                     role: Some(atom.role.clone()),
                     instance_id: format!("{request}:{ordinal}:{}", node.node_hash),

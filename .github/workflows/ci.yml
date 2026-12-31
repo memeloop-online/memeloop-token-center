@@ -356,6 +356,8 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
       - run: ${{ env.INSTALL_WEB }}
+      - if: needs.changes.outputs.web == 'false'
+        run: npm run typecheck:e2e
       - uses: ./.github/actions/prepare-chromium
         timeout-minutes: 15
       - name: Run browser-backed web contracts
