@@ -2842,7 +2842,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn sqlite_worker_never_infers_pending_from_missing_legacy_metadata() {
-    let (_directory, url) = sqlite_database();
+    let (_directory, url) = sqlite_database().await;
     let db = Database::connect(&url).await.unwrap();
     db.migrate().await.unwrap();
     // Imported rows lack a receipt. Do not run the gateway on an old schema.
