@@ -835,7 +835,8 @@ mod tests {
             }),
         ] {
             let request = std::sync::Arc::new(request);
-            let forwarded = forward_native_request(&route("openai-codex"), &request);
+            let mut forwarded = std::sync::Arc::clone(&request);
+            set_upstream_model(&route("openai-codex"), &mut forwarded);
 
             assert_eq!(forwarded["input"], request["input"]);
             assert_eq!(
