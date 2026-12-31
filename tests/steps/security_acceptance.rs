@@ -673,7 +673,7 @@ async fn every_service_scope_is_exact(world: &mut TokenCenterWorld) {
         .json(&json!({
             "tenant_external_id": "scope-route-tenant",
             "public_model": "scope-route-public",
-            "upstream_account_id": provider["id"],
+            "upstream_account_ids": [provider["id"]],
             "upstream_model": "scope-route-upstream",
             "protocol": "openai",
             "custom_model_confirmed": true
@@ -1056,7 +1056,7 @@ async fn self_service_idor_is_closed(world: &mut TokenCenterWorld) {
         .json(&json!({
             "tenant_external_id": "matrix-second",
             "public_model": "idor-comfy",
-            "upstream_account_id": upstream["id"],
+            "upstream_account_ids": [upstream["id"]],
             "upstream_model": "idor-workflow",
             "protocol": "generation",
             "custom_model_confirmed": true

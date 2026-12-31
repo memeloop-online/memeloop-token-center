@@ -102,7 +102,7 @@ export async function prepareImageRoute() {
   const http = client('http://127.0.0.1:18080', service);
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`;
   const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
-  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_ids: [upstream.id], upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
   return { http, nonce, tenant, model, route };
 }
 

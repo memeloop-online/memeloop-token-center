@@ -564,7 +564,7 @@ async function seedThroughHttp(databasePath: string): Promise<SeedState> {
     body: {
       tenant_external_id: tenant,
       public_model: model,
-      upstream_account_id: upstream.id,
+      upstream_account_ids: [upstream.id],
       upstream_model: 'mock-provider-model',
       protocol: 'openai',
       priority: 0,
@@ -575,7 +575,7 @@ async function seedThroughHttp(databasePath: string): Promise<SeedState> {
     body: {
       tenant_external_id: tenant,
       public_model: sessionModel,
-      upstream_account_id: otherUpstream.id,
+      upstream_account_ids: [otherUpstream.id],
       upstream_model: 'mock-provider-model',
       protocol: 'openai',
       priority: 0,

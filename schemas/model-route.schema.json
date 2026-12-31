@@ -7,7 +7,6 @@
   "additionalProperties": false,
   "required": ["public_model", "upstream_model", "protocol"],
   "anyOf": [
-    { "required": ["upstream_account_id"] },
     {
       "required": ["upstream_account_ids"],
       "properties": { "upstream_account_ids": { "minItems": 1 } }
@@ -32,12 +31,6 @@
       "maxLength": 200,
       "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
       "title": "Public model"
-    },
-    "upstream_account_id": {
-      "type": "string",
-      "format": "uuid",
-      "deprecated": true,
-      "description": "Legacy single-account input. New clients use upstream_account_ids."
     },
     "upstream_account_ids": {
       "type": "array",

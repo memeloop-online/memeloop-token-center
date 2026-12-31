@@ -16,7 +16,7 @@ type Row = Record<string, any>;
 type Reader = (path: string, params: Row) => Promise<any>;
 export const ACCOUNT_FIELDS = ['id', 'name', 'driver', 'status', 'route_count', 'created_at'];
 export const ROUTE_FIELDS = ['id', 'public_model', 'upstream_model', 'protocol', 'enabled',
-  'upstream_account_id', 'upstream_account_ids', 'candidate_upstream_account_ids'];
+  'upstream_account_ids', 'candidate_upstream_account_ids'];
 const pick = (row: Row, fields: readonly string[]) => {
   if (row === null || typeof row !== 'object' || Array.isArray(row)) throw new TypeError('metadata row must be an object');
   return Object.fromEntries(fields.map(key => [key, row[key] ?? null]));
@@ -149,7 +149,19 @@ export async function collectMetadata(read: Reader) {
 export function render(snapshot: Row, canonical: Row, evidence: Row) {
   const byIdentity = new Map<string, string[]>(), byChannelAlias = new Map<string, string[]>();
   const accountChannels = new Map<string, Set<string>>(), historical = new Map<string, Row[]>();
-  const append = <T>(map: Map<string, T[]>, key: string, value: T) => map.set(key, [...(map.get(key) ?? []), value]);
+  const append = <T>(map: Map<string, T[]>, key: string, value: T) => {
+    const values = map.get(key);
+    if (values) values.push(value);
+    else map.set(key, [value]);
+  };
+  const byAccount = new Map<string, { route: Row; direct: boolean; candidate: boolean }[]>();
+  for (const route of snapshot.routes) {
+    const direct = new Set<string>(route.upstream_account_ids ?? []);
+    const candidates = new Set<string>(route.candidate_upstream_account_ids ?? []);
+    for (const id of new Set([...direct, ...candidates])) {
+      append(byAccount, id, { route, direct: direct.has(id), candidate: candidates.has(id) });
+    }
+  }
   const channel = (account: string, value: string) => {
     if (!accountChannels.has(account)) accountChannels.set(account, new Set());
     accountChannels.get(account)!.add(value);
@@ -182,15 +194,12 @@ export function render(snapshot: Row, canonical: Row, evidence: Row) {
     };
     for (const model of optional(catalog, 'models', [])) getModel(model.id, model.protocol).catalog_present = true;
     for (const model of optional(catalog, 'disabled_models', [])) getModel(model.id, model.protocol).catalog_disabled = true;
-    for (const route of snapshot.routes) {
-      const configured = new Set([...(route.upstream_account_ids || []), route.upstream_account_id]);
-      const candidates = new Set(route.candidate_upstream_account_ids || []);
-      if (!configured.has(account.id) && !candidates.has(account.id)) continue;
+    for (const { route, direct, candidate } of byAccount.get(account.id) ?? []) {
       const model = getModel(route.upstream_model, route.protocol);
       (model.configured_routes ??= []).push(pick(route, ['id', 'public_model', 'enabled']));
       model.configured = true;
-      model.explicit_account_binding ||= configured.has(account.id);
-      model.candidate_membership ||= candidates.has(account.id);
+      model.explicit_account_binding ||= direct;
+      model.candidate_membership ||= candidate;
     }
     for (const model of Array.from(models.values()).sort((a, b) => compare(a.alias, b.alias) || compare(a.protocol, b.protocol))) {
       const { alias, protocol } = model;

@@ -138,7 +138,7 @@ async fn configure(world: &mut TokenCenterWorld, model: String, terminal: String
         world,
         "/internal/v1/model-routes",
         json!({"public_model": "tk-video-public",
-        "upstream_account_id": account["id"], "upstream_model": model,
+        "upstream_account_ids": [account["id"]], "upstream_model": model,
         "protocol": "generation", "custom_model_confirmed": true}),
         StatusCode::CREATED,
     )

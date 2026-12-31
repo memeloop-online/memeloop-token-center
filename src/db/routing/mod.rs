@@ -30,6 +30,7 @@ mod grant_revisions;
 mod grants;
 mod health;
 mod input;
+pub(crate) use input::bounded_unique_ids as bounded_route_ids;
 mod list;
 mod managed_models;
 mod resolver;

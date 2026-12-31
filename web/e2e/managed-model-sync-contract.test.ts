@@ -89,9 +89,7 @@ test('managed route lookup matches tenant account, model, and protocol together'
   assert.equal(findManagedRoute([route], 'account', 'model-a', 'anthropic'), undefined);
   assert.equal(findManagedRoute([route], 'other-account', 'model-a', 'openai'), undefined);
   assert.equal(findManagedRoute([route], 'account', 'model-b', 'openai'), undefined);
-  const legacy = { ...route, upstream_account_ids: undefined, upstream_account_id: 'account' } as ModelRouteView;
-  assert.equal(findManagedRoute([legacy], 'account', 'model-a', 'openai')?.id, 'route-1', 'legacy single-account routes still match');
-  const groupOnly = { ...route, upstream_account_ids: [], upstream_account_id: undefined, candidate_upstream_account_ids: ['account'] } as ModelRouteView;
+  const groupOnly = { ...route, upstream_account_ids: [], candidate_upstream_account_ids: ['account'] } as ModelRouteView;
   assert.equal(findManagedRoute([groupOnly], 'account', 'model-a', 'openai')?.id, 'route-1', 'effective provider-group candidates also cover the account');
 });
 
