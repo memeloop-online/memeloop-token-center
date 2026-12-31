@@ -24,8 +24,7 @@ pub(super) fn session_identity_values(count: usize, first: usize) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct LogicalSessionListFilter {
     pub limit: i64,
-    pub cursor: Option<(i64, String, String)>,
-    pub legacy_cursor: bool,
+    pub cursor: Option<crate::model::LogicalSessionListCursor>,
     pub key_id: Option<Uuid>,
     pub state: String,
     pub model: Option<String>,
@@ -682,17 +681,16 @@ impl Database {
         let limit = filter.limit + 1;
         let key_id = filter.key_id.map(|id| id.to_string()).unwrap_or_default();
         let has_cursor = filter.cursor.is_some();
-        let (before_last_activity_at, before_session_id, mut before_key_id) =
-            filter.cursor.unwrap_or((-1, String::new(), String::new()));
-        if filter.legacy_cursor {
-            if key_id.is_empty() {
-                return Err(AppError::BadRequest(
-                    "legacy session cursor requires key_id; refresh and use the returned three-field cursor"
-                        .into(),
-                ));
-            }
-            before_key_id.clone_from(&key_id);
-        }
+        let (before_last_activity_at, before_session_id, before_key_id) = filter
+            .cursor
+            .map(|c| {
+                (
+                    c.before_last_activity_at,
+                    c.before_session_id,
+                    c.before_key_id.to_string(),
+                )
+            })
+            .unwrap_or_else(|| (-1, String::new(), String::new()));
         let model = filter.model.unwrap_or_default();
         let query = search_prefix(filter.query.as_deref());
         let use_candidate_first_page = should_use_candidate_first_page(

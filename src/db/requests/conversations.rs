@@ -117,6 +117,10 @@ const RECENT_PENDING: &str = "FROM conversation_projection_outbox
     WHERE projected_at IS NULL AND attempts = 0
       AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807";
 const RECENT_ORDER: &str = "observed_at DESC, request_id DESC";
+pub(in crate::db) const BODY_REOPEN_HEAD: &str =
+    "SELECT observed_at,request_id FROM conversation_projection_outbox
+     WHERE projected_at IS NOT NULL AND COALESCE(statistics_outcome,'') <> 'session_body'
+     ORDER BY observed_at DESC,request_id DESC LIMIT 1";
 
 // A one-slot refill must not probe the same gated terminal on every turn.
 // Keep the original one-window budget, including when revisiting the head.
@@ -1144,15 +1148,19 @@ impl Database {
         if limit <= 0 {
             return Ok(0);
         }
-        let Some(upper) = sqlx::query("SELECT observed_at,request_id FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND COALESCE(statistics_outcome,'') <> 'session_body' ORDER BY observed_at DESC,request_id DESC LIMIT 1")
-            .fetch_optional(&self.pool).await? else { return Ok(0); };
+        let Some(upper) = sqlx::query(BODY_REOPEN_HEAD)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(0);
+        };
         let upper_time: i64 = upper.try_get("observed_at")?;
         let upper_id: String = upper.try_get("request_id")?;
         loop {
             // Page only durable non-partitioned obligations. Ineligible rows
             // advance this cursor without taking row locks or starving later work.
             let (after_time, after_id) = cursor.clone().unwrap_or((i64::MIN, String::new()));
-            let rows = sqlx::query("SELECT request_id, tenant_id, key_id, observed_at FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND COALESCE(statistics_outcome,'') <> 'session_body' AND (observed_at>$1 OR (observed_at=$1 AND request_id>$2)) AND (observed_at<$3 OR (observed_at=$3 AND request_id<=$4)) ORDER BY observed_at,request_id LIMIT 100")
+            let rows = sqlx::query("SELECT request_id, tenant_id, key_id, observed_at FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND COALESCE(statistics_outcome,'') <> 'session_body' AND (observed_at,request_id)>($1,$2) AND (observed_at,request_id)<=($3,$4) ORDER BY observed_at,request_id LIMIT 100")
                 .bind(after_time).bind(after_id).bind(upper_time).bind(&upper_id).fetch_all(&self.pool).await?;
             if rows.is_empty() {
                 break;

@@ -16,8 +16,12 @@ env:
   # Run these wall-clock fixtures on the hosted disk, in the existing lib build.
   # Reserving the entire nextest shard cannot isolate other jobs' volume I/O.
   HOSTED_PROXY_CASES: |-
+    api::proxy::tests::codex_http2_downstream_cancel::real_http2_downstream_reset_and_tcp_close_cancel_once_and_release_permits
     api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections
     api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once
+    api::proxy::tests::upstream_error_details::compatible_http_errors_classify_safe_reasons_and_preserve_financial_attribution
+    api::proxy::tests::upstream_error_details::codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_response
+    db::gateway_persistence::tests::saturated_memory_permits_queue_the_raw_request_without_blocking_admission
   CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
@@ -419,15 +423,14 @@ jobs:
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Verify HTTP/2 reuse and concurrent stream settlement on isolated storage
+      - name: Verify time-sensitive gateway cases on isolated storage
         run: |
           set -euo pipefail
           mapfile -t cases <<< "$HOSTED_PROXY_CASES"
-          test "${#cases[@]}" -eq 2
-          for name in "${cases[@]}"; do
-            cargo test --locked --all-features --lib -- --exact "$name" | tee "$RUNNER_TEMP/proxy-case.log"
-            grep -Fx "test $name ... ok" "$RUNNER_TEMP/proxy-case.log"
-          done
+          cargo test --locked --all-features --lib -- --exact --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/proxy-case.log"
+          # Native HTTP/2 diagnostics can split a test's name and its verdict.
+          # Exact filters plus the passed count catch missing or ignored cases.
+          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/proxy-case.log"
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         if: needs.changes.outputs.vectors == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
