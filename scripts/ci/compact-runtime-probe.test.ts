@@ -27,7 +27,7 @@ test("actual phase setup prices the upstream model and retains the legacy alias 
     assert.ok(routeCall && actualPriceCall && keyCall);
     const route = routeCall.body;
     assert.equal(route.public_model, phase.name);
-    assert.equal(route.upstream_account_id, "synthetic-account");
+    assert.deepEqual(route.upstream_account_ids, ["synthetic-account"]);
     assert.notEqual(route.upstream_model, route.public_model);
     assert.equal(actualPriceCall.path, `/internal/v1/prices/USD/${route.upstream_model}`);
     for (const call of calls.slice(2, 4)) {

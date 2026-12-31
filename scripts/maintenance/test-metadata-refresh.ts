@@ -17,6 +17,17 @@ function snapshot() {
         models: [{ id: 'Exact-Alias', protocol: 'any' }], disabled_models: [] } }] };
 }
 
+test('route membership counts overlapping direct and candidate bindings once', () => {
+  const route = { id: 'direct', upstream_model: 'Exact-Alias', protocol: 'any',
+    upstream_account_ids: ['synthetic-a'], candidate_upstream_account_ids: ['synthetic-a'] };
+  const other = { ...route, id: 'other', upstream_account_ids: ['b'], candidate_upstream_account_ids: [] };
+  const { models } = m.render({ ...snapshot(), routes: [route, other], route_count: 2 }, { records: [] }, {});
+  assert.equal(models.length, 1);
+  assert.equal(models[0]!.explicit_account_binding, true);
+  assert.equal(models[0]!.candidate_membership, true);
+  assert.deepEqual(models[0]!.configured_routes.map((row: { id: string }) => row.id), ['direct']);
+});
+
 test('all metadata pages retain only allowlisted fields', async () => {
   for (const [endpoint, fields] of [['upstreams', m.ACCOUNT_FIELDS], ['model-routes', m.ROUTE_FIELDS]] as const) {
     const calls: { path: string; params: Record<string, unknown> }[] = [];
