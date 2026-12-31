@@ -630,7 +630,15 @@ async fn contract(url: &str) {
             .await
             .unwrap();
         let mut prefix = database
-            .prepare_archived_body(owner, projected, archived, &nodes, &[], true)
+            .prepare_archived_body(
+                owner,
+                projected,
+                archived,
+                &nodes,
+                &[],
+                Some(first.tenant_id),
+                None,
+            )
             .await
             .unwrap()
             .unwrap();

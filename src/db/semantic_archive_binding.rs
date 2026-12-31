@@ -210,33 +210,6 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn retain_semantic_coverage_obligation(
-        &self,
-        owner: Uuid,
-        request: Uuid,
-        publication: &crate::archive::SemanticPublication,
-    ) -> Result<bool, AppError> {
-        let mut tx = self.begin_write_transaction().await?;
-        let row = sqlx::query("SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$2")
-            .bind(request.to_string()).bind(owner.to_string()).fetch_optional(&mut *tx).await?;
-        let Some(row) = row else {
-            return Ok(false);
-        };
-        let old: String = row.try_get("semantic_snapshot_json")?;
-        let mut value: serde_json::Value = serde_json::from_str(&old)
-            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
-        value["semantic_coverage_pending"] = serde_json::to_value(publication)
-            .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
-        let updated = sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$3 AND semantic_snapshot_json=$4")
-            .bind(value.to_string()).bind(request.to_string()).bind(owner.to_string()).bind(old).execute(&mut *tx).await?.rows_affected()==1;
-        if updated {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        Ok(updated)
-    }
-
     pub(crate) async fn recover_semantic_coverage(&self) -> Result<(), AppError> {
         self.recover_semantic_coverage_scoped(None).await
     }
