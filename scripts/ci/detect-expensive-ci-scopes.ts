@@ -90,11 +90,18 @@ const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.
 // Worker unit modules are private to #[cfg(test)].
 const rustTestsOnly = verifiedPr && paths.every(path =>
   /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
-// Both Rust module trees are under #[cfg(test)] in api/proxy.rs and db/mod.rs.
-// Keep signed fixtures and archive selection independent of web and migration.
-const requestUnitTest = /^src\/(?:api\/proxy\/tests|db\/tests\/terminal_stats_write)(?:\/\w+)*\.rs$/;
+// The two SQL files are consumed by PostgreSQL library tests and the
+// maintenance CLI, never by the gateway or the migration binary.
+const statsMaintenance = new Set([
+  'scripts/maintenance/prune-observability-before.sql',
+  'scripts/maintenance/reconcile-observability-day.sql',
+  'scripts/maintenance/reconcile-postgres-request-stats.ts',
+  'tests/ops/request-stats-reconcile-static.ts',
+]);
+const requestUnitTest = /^src\/(?:api\/proxy\/tests|db\/tests\/(?:settlement_feed|terminal_stats_write))(?:\/\w+)*\.rs$/;
+const unitInput = (path: string) => requestUnitTest.test(path) || statsMaintenance.has(path);
 const requestTestsOnly = verifiedPr && paths.every(path =>
-  requestUnitTest.test(path) || /^tests\/(?:cucumber|steps(?:\/\w+)+)\.rs$/.test(path));
+  unitInput(path) || /^tests\/(?:cucumber|steps(?:\/\w+)+)\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
@@ -143,7 +150,7 @@ const cacheOnlyPr = verifiedPr && paths.includes(cacheAction)
 // Only the quota HTTP case consumes the release gateway in this test tree.
 // Keep signed-host modules and shared setup on the full path, including
 // either side of a rename. Other request tests still run in the Rust suite.
-const requestUnits = requestTestsOnly && paths.every(path => path.startsWith('src/'));
+const requestUnits = requestTestsOnly && paths.every(unitInput);
 const fixtureOnly = requestUnits && !paths.some(path =>
   path === 'src/api/proxy/tests.rs' || /^src\/api\/proxy\/tests\/(?:soonest_reset|group_routing|claude_wire_recovery)[./]/.test(path));
 const rustUnitLane = rustTestsOnly || cacheOnlyPr || fixtureOnly;
@@ -177,8 +184,7 @@ const runtimeInputs = new Set([
   'src/db/allocation.rs',
   'src/db/allocation_history.rs',
   'src/db/stats_lock.rs',
-  'scripts/maintenance/reconcile-observability-day.sql',
-  'tests/ops/request-stats-reconcile-static.ts',
+  ...statsMaintenance,
 ]);
 // The standalone installer validates plugin packages, but never runs service
 // database migrations. Keep schema and plugin code on its image-build path.
@@ -225,7 +231,7 @@ const assemblyCoversInstaller = verifiedPr && memory && paths.every(path =>
   installerTestInputs.has(path) || requestUnitTest.test(path) || /^(?:web\/e2e|tests\/deployment)\//.test(path)
   || /^\.github\/actions\/(?:archive-contract|archive-rustfs|install-signed-host-fixture|local-debian-tools|prepare-signed-host|restore-gateway|rust-cache)\/action\.yml$/.test(path))
   && (!paths.includes('.github/workflows/ci.yml') || sameInstallerRecipe(merge.base));
-const installerUnchanged = rustTestsOnly || (verifiedPr && paths.every(serviceOnly)) || assemblyCoversInstaller;
+const installerUnchanged = rustUnitLane || (verifiedPr && paths.every(serviceOnly)) || assemblyCoversInstaller;
 const pluginInstaller = fullCoverage || (!installerUnchanged && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
 
 const forwardingInputs = new Set([
