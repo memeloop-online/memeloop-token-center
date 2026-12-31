@@ -319,10 +319,6 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   const archive = steps.find(step => step.run?.includes(command))!;
   assert.equal(archive.if, "matrix.name == 'cucumber'");
   assert.equal(archive['continue-on-error'], undefined);
-  const run = steps.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
-  assert.match(run, /cargo test --locked --all-features --test cucumber/);
-  assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
-  assert.match(run, /cargo nextest run --locked "\$target" --all-features .* -E "\$filter"/);
 });
 
 test('the Rust suite downloads only source artifacts and propagates PG and nextest failures directly', () => {
@@ -336,15 +332,28 @@ test('the Rust suite downloads only source artifacts and propagates PG and nexte
   const tests = steps.find(step => step.run?.includes('cargo nextest run'))!;
   assert.equal(tests.if, undefined);
   assert.equal(tests['continue-on-error'], undefined);
-  assert.match(tests.run!, /^set -euo pipefail\n/);
-  const commands = tests.run!.trim().replace(/\\\n[ \t]*/g, '').split('\n').map(line => line.trim());
-  assert.deepEqual(commands.slice(-5), [
-    'cargo test --locked --all-features --lib -- --ignored --test-threads=1 postgres_fair_terminal_claims postgres_event_partition_locks_',
-    'target=--all-targets',
-    'if [[ "${{ needs.changes.outputs.unit_only }}" == true ]]; then target=--lib; fi',
-    'cargo nextest run --locked "$target" --all-features --no-fail-fast --test-threads=4 -E "$filter"',
-    'fi',
-  ]);
+  const targets = ['cucumber', 'archive_s3', 'postgres', 'new_contract'].map(name => ({kind: ['test'], name}));
+  const runSuite = (unit: boolean, fail = '') => spawnSync('bash', ['-c', `
+    cargo() {
+      if [[ "$1" == "$FAIL" ]]; then return 23; fi
+      case "$1" in
+        metadata) echo "$METADATA";;
+        nextest) printf '%s\\n' "$@" ;;
+      esac
+    }
+    ${tests.run!.replaceAll('${{ matrix.name }}', 'suite').replaceAll('${{ needs.changes.outputs.unit_only }}', String(unit))}
+  `], {encoding:'utf8', env: {...process.env, RUNNER_TEMP:tmpdir(), HOSTED_PROXY_CASES:'proxy_case',
+    GITHUB_EVENT_NAME:'pull_request', FAIL:fail, METADATA:JSON.stringify({packages:[{targets}]})}});
+  for (const unit of [true, false]) {
+    const result = runSuite(unit);
+    assert.equal(result.status, 0, result.stderr);
+    const args = result.stdout.split('\n');
+    assert.ok(args.includes('--lib') && !args.includes('--all-targets') && !args.includes('--tests'));
+    assert.equal(args.includes('--bins'), !unit);
+    assert.deepEqual(args.flatMap((arg,i) => arg === '--test' ? [args[i+1]] : []), unit ? [] : ['postgres','new_contract']);
+    assert.match(args[args.indexOf('-E')+1], /not .*test\(=proxy_case\)/);
+  }
+  for (const phase of ['test', 'metadata', 'nextest']) assert.notEqual(runSuite(false, phase).status, 0);
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
