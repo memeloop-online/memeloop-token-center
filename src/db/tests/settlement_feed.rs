@@ -654,6 +654,7 @@ async fn correction_preview_only_returns_contract_ceiling_with_stable_cursor() {
     let first_request = Uuid::now_v7();
     let null_request = Uuid::now_v7();
     let second_request = Uuid::now_v7();
+    let from = unix_millis();
     let first_reservation = start(&fixture, first_request).await;
     let null_reservation = start(&fixture, null_request).await;
     let second_reservation = start(&fixture, second_request).await;
@@ -698,16 +699,10 @@ async fn correction_preview_only_returns_contract_ceiling_with_stable_cursor() {
     .await
     .unwrap();
 
-    let now = unix_millis();
+    let until = unix_millis() + 1;
     let first_page = fixture
         .database
-        .list_settlement_correction_previews(
-            fixture.account_id,
-            now.saturating_sub(10_000),
-            now.saturating_add(10_000),
-            1,
-            None,
-        )
+        .list_settlement_correction_previews(fixture.account_id, from, until, 1, None)
         .await
         .unwrap();
     assert_eq!(first_page.items.len(), 1);
@@ -736,8 +731,8 @@ async fn correction_preview_only_returns_contract_ceiling_with_stable_cursor() {
         .database
         .list_settlement_correction_previews(
             fixture.account_id,
-            now.saturating_sub(10_000),
-            now.saturating_add(10_000),
+            from,
+            until,
             1,
             Some((cursor.after_created_at, cursor.after_request_id)),
         )
@@ -752,8 +747,8 @@ async fn correction_preview_only_returns_contract_ceiling_with_stable_cursor() {
             .database
             .list_settlement_correction_previews(
                 fixture.account_id,
-                now.saturating_sub(10_000),
-                now.saturating_add(10_000),
+                from,
+                until,
                 1,
                 Some((cursor.after_created_at, null_request)),
             )
@@ -766,6 +761,7 @@ async fn correction_preview_only_returns_contract_ceiling_with_stable_cursor() {
 async fn correction_preview_distinguishes_metered_and_invariant_mismatch() {
     let metered = fixture(EnforcementMode::MeteredUnlimited).await;
     let metered_request = Uuid::now_v7();
+    let from = unix_millis();
     let metered_reservation = start(&metered, metered_request).await;
     finish_with_usage_basis(
         &metered,
@@ -777,16 +773,9 @@ async fn correction_preview_distinguishes_metered_and_invariant_mismatch() {
     )
     .await
     .unwrap();
-    let now = unix_millis();
     let metered_page = metered
         .database
-        .list_settlement_correction_previews(
-            metered.account_id,
-            now.saturating_sub(10_000),
-            now.saturating_add(10_000),
-            10,
-            None,
-        )
+        .list_settlement_correction_previews(metered.account_id, from, unix_millis() + 1, 10, None)
         .await
         .unwrap();
     assert_eq!(metered_page.items.len(), 1);
@@ -801,6 +790,7 @@ async fn correction_preview_distinguishes_metered_and_invariant_mismatch() {
 
     let prepaid = fixture(EnforcementMode::Prepaid).await;
     let prepaid_request = Uuid::now_v7();
+    let from = unix_millis();
     let prepaid_reservation = start(&prepaid, prepaid_request).await;
     finish_with_usage_basis(
         &prepaid,
@@ -819,13 +809,7 @@ async fn correction_preview_distinguishes_metered_and_invariant_mismatch() {
         .unwrap();
     let mismatch_page = prepaid
         .database
-        .list_settlement_correction_previews(
-            prepaid.account_id,
-            now.saturating_sub(10_000),
-            now.saturating_add(10_000),
-            10,
-            None,
-        )
+        .list_settlement_correction_previews(prepaid.account_id, from, unix_millis() + 1, 10, None)
         .await
         .unwrap();
     assert_eq!(mismatch_page.items.len(), 1);
@@ -843,6 +827,7 @@ async fn correction_preview_distinguishes_metered_and_invariant_mismatch() {
 #[tokio::test]
 async fn correction_preview_preserves_negative_tokens_but_never_marks_them_ready() {
     let fixture = fixture(EnforcementMode::Prepaid).await;
+    let from = unix_millis();
     let request_id = Uuid::now_v7();
     let reservation = start(&fixture, request_id).await;
     finish_with_usage_basis(
@@ -861,16 +846,9 @@ async fn correction_preview_preserves_negative_tokens_but_never_marks_them_ready
         .await
         .unwrap();
 
-    let now = unix_millis();
     let page = fixture
         .database
-        .list_settlement_correction_previews(
-            fixture.account_id,
-            now.saturating_sub(10_000),
-            now.saturating_add(10_000),
-            10,
-            None,
-        )
+        .list_settlement_correction_previews(fixture.account_id, from, unix_millis() + 1, 10, None)
         .await
         .unwrap();
     assert_eq!(page.items.len(), 1);
