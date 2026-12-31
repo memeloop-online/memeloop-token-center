@@ -55,59 +55,7 @@ impl PluginRuntime {
             .iter()
             .find_map(|plugin| plugin.manifest.contributions.image_wire.get(provider))
     }
-
-    /// Only the original package predates signed image assets. A newer
-    /// package must supply its own mapping; missing assets never downgrade.
-    pub(crate) fn legacy_image_wire(&self, provider: &str) -> Option<&'static ImageWire> {
-        if provider != crate::provider::antigravity::DRIVER
-            || !self.plugins.iter().any(|plugin| {
-                let manifest = &plugin.manifest;
-                manifest.id == provider
-                    && manifest.version == "0.1.0"
-                    && manifest.contributions.providers.iter().any(|candidate| {
-                        candidate.id == provider && asset_digest(candidate).is_none()
-                    })
-            })
-        {
-            return None;
-        }
-        Some(&LEGACY_IMAGE_WIRE)
-    }
 }
-
-// Preserve the original provider's wire format through the same bounded
-// request renderer and borrowed response parser as signed assets.
-static LEGACY_IMAGE_WIRE: LazyLock<ImageWire> = LazyLock::new(|| {
-    serde_json::from_value(serde_json::json!({
-        "path": "/v1internal:generateContent",
-        "request": {
-            "model": {"$image_input": "model"}, "project": {"$image_input": "account"},
-            "userAgent": "antigravity", "requestType": "image_gen",
-            "requestId": {"$image_input": "request_id"},
-            "request": {
-                "contents": [{"role": "user", "parts": [{"text": {"$image_input": "prompt"}}]}],
-                "generationConfig": {"responseModalities": ["TEXT", "IMAGE"], "imageConfig": null}
-            }
-        },
-        "accepted_options": {
-            "response_format": "b64_json", "quality": "auto", "background": "auto",
-            "moderation": "auto", "stream": false, "partial_images": 0
-        },
-        "model_name_contains": "image", "account_field": "project_id",
-        "request_id_prefix": "image_gen/", "request_id_suffix": "/12",
-        "size_pointer": "/request/generationConfig/imageConfig",
-        "sizes": {
-            "auto": null, "1024x1024": {"aspectRatio": "1:1"},
-            "1536x1024": {"aspectRatio": "3:2"}, "1024x1536": {"aspectRatio": "2:3"}
-        },
-        "response": {
-            "path": ["response", "candidates", "*", "content", "parts", "*"],
-            "image_fields": ["inlineData", "inline_data"], "mime_fields": ["mimeType", "mime_type"],
-            "data_field": "data", "mime_types": ["image/png", "image/jpeg", "image/webp"]
-        }
-    }))
-    .expect("valid legacy image mapping")
-});
 
 pub(super) const ASSET: &str = "image-wire.json";
 pub(super) const MAX_BYTES: u64 = 64 * 1024;
@@ -269,10 +217,10 @@ impl ImageWire {
         &self,
         model: &str,
         config: &Value,
-        request: &Value,
+        mut request: Value,
     ) -> Result<Value, AppError> {
         let object = request
-            .as_object()
+            .as_object_mut()
             .ok_or_else(|| AppError::BadRequest("image request must be an object".into()))?;
         let allowed = object.iter().all(|(key, value)| match key.as_str() {
             "model" => value.is_string(),
@@ -292,10 +240,10 @@ impl ImageWire {
                 "this image route generates one image per request".into(),
             ));
         }
-        let prompt = request
-            .get("prompt")
-            .and_then(Value::as_str)
-            .filter(|prompt| !prompt.trim().is_empty())
+        // The package validator permits exactly one prompt binding.
+        let mut prompt = object
+            .remove("prompt")
+            .filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty()))
             .ok_or_else(|| AppError::BadRequest("image prompt is required".into()))?;
         let account = config
             .get(&self.account_field)
@@ -330,7 +278,7 @@ impl ImageWire {
             self.request_id_suffix
         );
         let mut body = self.request.clone();
-        render(&mut body, model, prompt, account, &request_id)?;
+        render(&mut body, model, &mut prompt, account, &request_id)?;
         let (parent, field) = self
             .size_pointer
             .rsplit_once('/')
@@ -351,7 +299,7 @@ impl ImageWire {
 fn render(
     value: &mut Value,
     model: &str,
-    prompt: &str,
+    prompt: &mut Value,
     account: &str,
     id: &str,
 ) -> Result<(), AppError> {
@@ -360,7 +308,10 @@ fn render(
             if let Some(source) = fields.get("$image_input") {
                 let source = match source.as_str().filter(|_| fields.len() == 1) {
                     Some("model") => model,
-                    Some("prompt") => prompt,
+                    Some("prompt") if prompt.is_string() => {
+                        *value = prompt.take();
+                        return Ok(());
+                    }
                     Some("account") => account,
                     Some("request_id") => id,
                     _ => {
