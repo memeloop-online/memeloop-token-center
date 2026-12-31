@@ -33,7 +33,7 @@ async fn objects(db: &Database) -> Vec<(String, i64, bool)> {
          WHERE c.relnamespace=to_regnamespace(current_schema())
            AND i.indrelid IN ('terminal_projection_outbox'::regclass,
              'archive_staging_attempts'::regclass,'conversation_projection_outbox'::regclass,
-             'request_record_locators'::regclass)
+             'request_record_locators'::regclass,'pending_proxy_settlements'::regclass)
          ORDER BY c.relname",
     )
     .fetch_all(&db.pool)
