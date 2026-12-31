@@ -1111,18 +1111,26 @@ async fn worker_observes_staggered_handoffs_past_a_failed_cursor_without_rescann
     .unwrap();
     assert_eq!(tail.rows_affected(), 98);
     tx.commit().await.unwrap();
+    let journal = fixture.journal();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let generation = journal.receipt_namespaces.clone();
+    let next_page = Arc::new(tokio::sync::Notify::new());
+    let reached = next_page.clone();
     let reads = Arc::new(Mutex::new(Vec::new()));
     let trace = reads.clone();
     let on_read = Arc::new(move |batch: Option<usize>| {
         let mut trace = trace.lock().unwrap();
         trace.push(batch);
-        if trace.len() == 2 && batch.is_none() {
+        if trace.len() == 1 {
+            // A notification during page one must be served before page two,
+            // without depending on how quickly the fixture finishes its SQL.
+            generation.send_modify(|_| {});
+        } else if batch.is_none() {
+            reached.notify_one();
             return Err(crate::error::AppError::internal("test_cursor_read_failed"));
         }
         Ok(())
     });
-    let journal = fixture.journal();
-    assert!(journal.refresh_namespaces(&fixture.archive).await);
     let inventory = journal.complete_namespaces().unwrap();
     for id in ids {
         assert!(journal.receipt_discovery.lock().unwrap().claim(
@@ -1135,6 +1143,7 @@ async fn worker_observes_staggered_handoffs_past_a_failed_cursor_without_rescann
     let recovery =
         journal.run_settlement_recovery(&fixture.database, Duration::from_secs(300), shutdown);
     let discovery = async {
+        next_page.notified().await;
         wait(&journal, |d| {
             ids.iter()
                 .all(|id| d.probes.get(id) == Some(&Probe::DatabaseWaiting))
@@ -1168,7 +1177,7 @@ async fn worker_observes_staggered_handoffs_past_a_failed_cursor_without_rescann
     );
     assert_eq!(
         *reads.lock().unwrap(),
-        [None, None, Some(1), Some(1), Some(2)]
+        [None, Some(2), None, Some(1), Some(1), Some(2)]
     );
     let applied = [fixture.financial().await, second.financial().await];
     for row in &applied {
