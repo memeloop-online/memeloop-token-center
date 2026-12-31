@@ -229,8 +229,6 @@ async fn admit_authenticated_gateway_body(
         let upload = crate::gateway_body::admit_gateway_request_body_with_memory(
             request,
             state.gateway_body_read_permits.clone(),
-            state.responses_body_read_permits.clone(),
-            state.config.responses_body_max_bytes as usize,
             state.config.audio_body_max_bytes as usize,
             Some(&state.proxy_memory_budget),
             &state.responses_request_spool,

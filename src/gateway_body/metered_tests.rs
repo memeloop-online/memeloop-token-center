@@ -205,8 +205,6 @@ async fn admit(
     admit_gateway_request_body_with_memory(
         request,
         Arc::new(tokio::sync::Semaphore::new(0)),
-        Arc::new(tokio::sync::Semaphore::new(0)),
-        16 * 1024 * 1024,
         crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
         budget,
         spool,

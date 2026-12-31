@@ -171,15 +171,11 @@ pub(crate) enum GatewayBodyAdmissionError {
 pub(crate) async fn admit_gateway_request_body(
     request: Request,
     permits: Arc<tokio::sync::Semaphore>,
-    responses_permits: Arc<tokio::sync::Semaphore>,
-    responses_maximum: usize,
 ) -> Result<Request, GatewayBodyAdmissionError> {
     let request_spool = request_spool::RequestSpoolAdmission::new(std::env::temp_dir());
     admit_gateway_request_body_with_memory(
         request,
         permits,
-        responses_permits,
-        responses_maximum,
         crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
         None,
         &request_spool,
@@ -187,14 +183,9 @@ pub(crate) async fn admit_gateway_request_body(
     .await
 }
 
-// Keep the independent admission limits explicit at this middleware boundary;
-// grouping them would obscure which process-wide budget each argument controls.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn admit_gateway_request_body_with_memory(
     request: Request,
     permits: Arc<tokio::sync::Semaphore>,
-    _responses_permits: Arc<tokio::sync::Semaphore>,
-    _legacy_responses_maximum: usize,
     audio_maximum: usize,
     memory_budget: Option<&memory::ProxyMemoryBudget>,
     request_spool: &request_spool::RequestSpoolAdmission,
@@ -539,8 +530,6 @@ mod tests {
         let admitted = admit_gateway_request_body_with_memory(
             request,
             Arc::new(tokio::sync::Semaphore::new(0)),
-            Arc::new(tokio::sync::Semaphore::new(0)),
-            16 * 1024 * 1024,
             crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
             Some(&budget),
             &spool,
@@ -568,8 +557,6 @@ mod tests {
         let admitted = admit_gateway_request_body_with_memory(
             request,
             Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            16 * 1024 * 1024,
             crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
             Some(&budget),
             &spool,
@@ -606,14 +593,10 @@ mod tests {
                 Ok::<_, Infallible>(Bytes::from_static(b"{}"))
             });
             let request = Request::post(path).body(Body::from_stream(body)).unwrap();
-            let admitted = admit_gateway_request_body(
-                request,
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                16 * 1024 * 1024,
-            )
-            .await
-            .unwrap();
+            let admitted =
+                admit_gateway_request_body(request, Arc::new(tokio::sync::Semaphore::new(1)))
+                    .await
+                    .unwrap();
             assert!(started.elapsed() >= Duration::from_secs(120), "{path}");
             let captured = admitted
                 .extensions()
@@ -631,7 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inference_transport_is_independent_of_the_legacy_hot_body_limit() {
+    async fn inference_spools_bodies_larger_than_the_default_limit() {
         for path in [
             "/v1/chat/completions",
             "/v1/responses",
@@ -642,14 +625,10 @@ mod tests {
                 .header(header::CONTENT_LENGTH, bytes.len())
                 .body(Body::from(bytes.clone()))
                 .unwrap();
-            let admitted = admit_gateway_request_body(
-                request,
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                16,
-            )
-            .await
-            .unwrap();
+            let admitted =
+                admit_gateway_request_body(request, Arc::new(tokio::sync::Semaphore::new(1)))
+                    .await
+                    .unwrap();
             let source = admitted
                 .extensions()
                 .get::<Arc<request_spool::RequestSpool>>()
@@ -671,8 +650,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert!(matches!(admit_gateway_request_body(request,
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(1)), 16).await,
+            Arc::new(tokio::sync::Semaphore::new(1))).await,
             Err(GatewayBodyAdmissionError::Rejected(GatewayBodyRejection {
                 route_class: GatewayBodyRouteClass::Images,
                 declared_content_length: Some(length), limit_bytes,
@@ -681,9 +659,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn real_codex_25_8_mib_body_is_spooled_at_the_32_mib_boundary() {
+    async fn large_codex_request_is_spooled_intact() {
         const BODY_BYTES: usize = 25_788_305;
-        const MAXIMUM: usize = 32 * 1024 * 1024;
         let directory = tempfile::tempdir().unwrap();
         let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
         let prefix = br#"{"model":"gpt-5.6-sol","input":""#;
@@ -702,8 +679,6 @@ mod tests {
         let admitted = admit_gateway_request_body_with_memory(
             request,
             Arc::new(tokio::sync::Semaphore::new(1)),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            MAXIMUM,
             crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
             Some(&memory_budget),
             &spool,
@@ -727,7 +702,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let spool = request_spool::RequestSpoolAdmission::new(directory.path().to_owned());
         let body_permits = Arc::new(tokio::sync::Semaphore::new(1));
-        let responses_permits = Arc::new(tokio::sync::Semaphore::new(1));
         let (started, started_wait) = tokio::sync::oneshot::channel();
         let request = Request::post("/v1/responses")
             .body(Body::from_stream(stream::once(async move {
@@ -736,7 +710,6 @@ mod tests {
             })))
             .unwrap();
         let active_body_permits = body_permits.clone();
-        let active_responses_permits = responses_permits.clone();
         let active_spool = spool.clone();
         let memory_budget = Arc::new(memory::ProxyMemoryBudget::new(512 * 1024 * 1024));
         let active_memory_budget = memory_budget.clone();
@@ -744,8 +717,6 @@ mod tests {
             admit_gateway_request_body_with_memory(
                 request,
                 active_body_permits,
-                active_responses_permits,
-                32 * 1024 * 1024,
                 crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
                 Some(&active_memory_budget),
                 &active_spool,
@@ -755,7 +726,6 @@ mod tests {
         started_wait.await.unwrap();
         assert!(memory_budget.snapshot().0 > 0);
         assert_eq!(body_permits.available_permits(), 1);
-        assert_eq!(responses_permits.available_permits(), 1);
         assert_eq!(spool.snapshot().active_files, 1);
         tokio::time::advance(Duration::from_secs(61)).await;
         tokio::task::yield_now().await;
@@ -767,7 +737,6 @@ mod tests {
         assert!(capture.await.unwrap_err().is_cancelled());
         assert_eq!(memory_budget.snapshot().0, 0);
         assert_eq!(body_permits.available_permits(), 1);
-        assert_eq!(responses_permits.available_permits(), 1);
         assert_eq!(spool.snapshot().used_bytes, 0);
         assert_eq!(spool.snapshot().active_files, 0);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -870,15 +839,8 @@ mod tests {
             .body(blocking_body)
             .expect("blocking request");
         let active_permits = permits.clone();
-        let read = tokio::spawn(async move {
-            admit_gateway_request_body(
-                request,
-                active_permits,
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                16 * 1024 * 1024,
-            )
-            .await
-        });
+        let read =
+            tokio::spawn(async move { admit_gateway_request_body(request, active_permits).await });
 
         started_wait.await.expect("reader started");
         assert_eq!(permits.available_permits(), 0);
@@ -886,13 +848,7 @@ mod tests {
             .body(Body::empty())
             .expect("second request");
         assert!(matches!(
-            admit_gateway_request_body(
-                rejected,
-                permits.clone(),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                16 * 1024 * 1024,
-            )
-            .await,
+            admit_gateway_request_body(rejected, permits.clone(),).await,
             Err(GatewayBodyAdmissionError::CapacityExhausted)
         ));
 
@@ -906,26 +862,15 @@ mod tests {
             })))
             .expect("failed request");
         assert!(matches!(
-            admit_gateway_request_body(
-                failed,
-                permits.clone(),
-                Arc::new(tokio::sync::Semaphore::new(1)),
-                16 * 1024 * 1024,
-            )
-            .await,
+            admit_gateway_request_body(failed, permits.clone(),).await,
             Err(GatewayBodyAdmissionError::Rejected(_))
         ));
         assert_eq!(permits.available_permits(), 1);
     }
 
     #[tokio::test]
-    async fn responses_body_uses_shared_admission_despite_exhausted_legacy_permits() {
+    async fn unmetered_responses_use_shared_admission() {
         let standard = Arc::new(tokio::sync::Semaphore::new(1));
-        let responses = Arc::new(tokio::sync::Semaphore::new(1));
-        let held = responses
-            .clone()
-            .try_acquire_owned()
-            .expect("responses permit");
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = polls.clone();
         let admitted = Request::post("/v1/responses")
@@ -937,30 +882,18 @@ mod tests {
             })))
             .expect("responses request");
         assert!(
-            admit_gateway_request_body(
-                admitted,
-                standard.clone(),
-                responses.clone(),
-                16 * 1024 * 1024,
-            )
-            .await
-            .is_ok()
+            admit_gateway_request_body(admitted, standard.clone(),)
+                .await
+                .is_ok()
         );
         assert_eq!(standard.available_permits(), 1);
-        assert_eq!(responses.available_permits(), 0);
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let shared_held = standard.clone().try_acquire_owned().unwrap();
         for path in ["/v1/responses", "/v1/responses/compact"] {
             let rejected = Request::post(path).body(Body::empty()).unwrap();
             assert!(matches!(
-                admit_gateway_request_body(
-                    rejected,
-                    standard.clone(),
-                    responses.clone(),
-                    16 * 1024 * 1024,
-                )
-                .await,
+                admit_gateway_request_body(rejected, standard.clone(),).await,
                 Err(GatewayBodyAdmissionError::CapacityExhausted)
             ));
         }
@@ -970,16 +903,10 @@ mod tests {
             .body(Body::empty())
             .expect("ordinary request");
         assert!(
-            admit_gateway_request_body(
-                ordinary,
-                standard.clone(),
-                responses.clone(),
-                16 * 1024 * 1024,
-            )
-            .await
-            .is_ok()
+            admit_gateway_request_body(ordinary, standard.clone(),)
+                .await
+                .is_ok()
         );
-        drop(held);
     }
 
     #[test]
