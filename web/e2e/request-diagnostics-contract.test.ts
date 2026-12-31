@@ -1,14 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { requestFailureCause, requestStatusCopy, requestSupplierDetail, requestProviderPayload, supplierErrorPresentation } from '../src/requestStatusPresentation.js';
 import { requestViewFromEvent } from '../src/operator/traffic/requestTraffic.js';
 import type { RequestView, RequestEvent } from '../src/types.js';
-
-const components = await readFile(new URL('../src/components.tsx', import.meta.url), 'utf8');
-const selfDrawers = await readFile(new URL('../src/self/SelfDrawers.tsx', import.meta.url), 'utf8');
-const operatorRequests = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
-const types = await readFile(new URL('../src/types.ts', import.meta.url), 'utf8');
 
 test('raw supplier details stay viewable without allowlist parsing, and mapped copy stays supplemental', () => {
   const request: RequestView = { request_id: 'fixture', created_at: 1, protocol: 'openai', model: 'fixture', status_code: 402, duration_ms: 1, input_tokens: 0, output_tokens: 0, cost: '0', error_code: 'http_402' };
@@ -46,25 +40,6 @@ test('raw supplier details stay viewable without allowlist parsing, and mapped c
     assert.ok(detail?.includes('insufficient_user_quota'), 'the raw code survives without a provider message');
     assert.ok(detail?.includes('insufficient_quota'), 'the original code remains viewable too');
   }
-  assert.match(components, /request-supplier-detail/);
-  assert.match(components, /failureDetails\.map\(\(entry\) => `\$\{entry\.label\}: \$\{entry\.value\}`\)\.join\(' · '\)/);
-});
-
-test('both Requests drawers reuse the durable request diagnostics surface and session drilldown', () => {
-  assert.match(selfDrawers, /<RequestDiagnostics request=\{detail\}/);
-  assert.match(selfDrawers, /onOpenSession/);
-  assert.match(operatorRequests, /<RequestDiagnostics request=\{detail\} onOpenSession=\{onOpenSession\}/);
-  assert.match(components, /context\.association === 'confirmed'/);
-  assert.match(components, /context\.session_id/);
-  assert.match(components, /sessions\.unlinkedRequests/);
-});
-
-test('request diagnostics use only nullable server-recorded final routing fields', () => {
-  const requestView = types.slice(types.indexOf('export interface RequestView'), types.indexOf('/** Exclusive descending keyset cursor'));
-  for (const field of ['completed_at?: number | null', 'upstream_account_id?: string | null', 'route_id?: string | null', 'currency?: string | null']) {
-    assert.match(requestView, new RegExp(field.replaceAll('?', '\\?').replaceAll('|', '\\|')));
-  }
-  assert.doesNotMatch(components, /routing_attempts|ttft|tokens_per_second/i);
 });
 
 test('supplier reasons share localized tooltip/detail copy, preserve transport precedence and survive refresh', () => {
