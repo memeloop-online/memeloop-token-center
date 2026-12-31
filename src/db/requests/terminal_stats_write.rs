@@ -1363,7 +1363,7 @@ impl Database {
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(TERMINAL_CLAIM_TTL_MILLIS as u64);
         let mut retries = 0_u64;
-        loop {
+        'stats_transaction: loop {
         timings.enter(StatsWriteStage::TxBegin);
         let mut transaction = self.begin_write_transaction().await?;
         timings.enter(StatsWriteStage::StatsGate);
@@ -1600,7 +1600,7 @@ impl Database {
                 retries += 1;
                 tracing::warn!(%request_id, kind=?facts.kind, "retrying rolled-back terminal aggregates");
                 tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
-                continue;
+                continue 'stats_transaction;
             }
             aggregate?;
         }
