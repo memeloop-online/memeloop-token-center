@@ -507,12 +507,15 @@ test('self polling skips hidden and in-flight ticks without losing the resumed r
   await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
   const held = deferredRoute();
   const reads: string[] = [];
+  let summaries = 0;
   await page.route('**/self/v1/**', route => {
     const req = route.request();
     if (req.headers().authorization !== 'Bearer polling') return route.abort();
     switch (new URL(req.url()).pathname) {
       case '/self/v1/key': return route.fulfill({ json: key('Polling', 1) });
-      case '/self/v1/stats': return route.fulfill({ json: stats('key-polling') });
+      case '/self/v1/stats':
+        summaries++;
+        return route.fulfill({ json: stats('key-polling') });
       case '/self/v1/requests':
         reads.push(req.method());
         if (reads.length === 2) return held.resolve(route);
@@ -548,6 +551,12 @@ test('self polling skips hidden and in-flight ticks without losing the resumed r
   await polls.stop();
   assert.deepEqual(reads, ['GET', 'GET']);
   assert.equal(await model.textContent(), 'resumed');
+  assert.equal(summaries, 1, 'a short list poll does not repeat the monthly aggregation');
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/stats'),
+    page.getByRole('button', { name: 'Refresh', exact: true }).click(),
+  ]);
+  assert.equal(summaries, 2, 'manual refresh still updates the summary immediately');
 });
 
 test('Portal and Operator refresh preferences stay isolated in both directions', { timeout: 20_000 }, async (context) => {
