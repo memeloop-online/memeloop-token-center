@@ -21,8 +21,7 @@ pub(in crate::api) fn alpha_search_path() -> &'static str {
 #[derive(Default)]
 pub(in crate::api) struct CompactInput {
     pub trigger: bool,
-    pub checkpoint: bool,
-    pub thread_messages: bool,
+    pub restore_context: bool,
 }
 
 pub(in crate::api) fn compact_input(request: &Value) -> CompactInput {
@@ -36,10 +35,10 @@ pub(in crate::api) fn compact_input(request: &Value) -> CompactInput {
                         || item.get("summary").is_some()
                         || item.get("content").is_some() =>
                 {
-                    found.checkpoint = true
+                    found.restore_context = true
                 }
                 Some("function_call_output") if context_label(item).is_some() => {
-                    found.thread_messages = true
+                    found.restore_context = true
                 }
                 _ => {}
             }
@@ -62,23 +61,22 @@ fn context_label(item: &Value) -> Option<&'static str> {
     }
 }
 
-pub(in crate::api) fn restore_thread_messages(request: &mut std::sync::Arc<Value>) {
-    restore_owned_thread_messages(std::sync::Arc::make_mut(request));
+fn restore_thread_item(item: &mut Value) {
+    if item["type"] == "function_call_output"
+        && let Some(label) = context_label(item)
+    {
+        let output = item["output"].take();
+        *item = json!({"type":"message","role":"user","content":[
+            {"type":"input_text","text":label},
+            {"type":"input_text"}
+        ]});
+        item["content"][1]["text"] = output;
+    }
 }
 
 pub(in crate::api) fn restore_owned_thread_messages(request: &mut Value) {
     if let Some(items) = request.get_mut("input").and_then(Value::as_array_mut) {
-        for item in items {
-            if item["type"] == "function_call_output"
-                && let Some(label) = context_label(item)
-            {
-                let output = item["output"].take();
-                *item = json!({"type":"message","role":"user","content":[
-                    {"type":"input_text","text":label},
-                    {"type":"input_text","text":output}
-                ]});
-            }
-        }
+        items.iter_mut().for_each(restore_thread_item);
     }
 }
 
@@ -173,7 +171,7 @@ pub(in crate::api) fn checkpoint_message(item: &Value) -> Result<Option<Value>, 
 }
 
 /// Preserve opaque native state when no readable representation exists.
-pub(in crate::api) fn restore_checkpoints(
+pub(in crate::api) fn restore_client_context(
     request: &mut std::sync::Arc<Value>,
 ) -> Result<(), AppError> {
     let request = std::sync::Arc::make_mut(request);
@@ -186,6 +184,8 @@ pub(in crate::api) fn restore_checkpoints(
             {
                 *item = message;
                 detach |= i == 0 && matches_parent;
+            } else {
+                restore_thread_item(item);
             }
         }
     }
