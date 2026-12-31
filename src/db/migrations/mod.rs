@@ -20,8 +20,6 @@ mod online147;
 #[cfg(test)]
 mod online147_tests;
 mod online164;
-#[cfg(test)]
-mod online164_tests;
 mod online165;
 mod online173;
 #[cfg(test)]
@@ -959,7 +957,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
     UPSTREAM_QUOTA_HISTORY,
+    REQUEST_BOUND_RECEIPT,
 ];
+
+const REQUEST_BOUND_RECEIPT: Migration = Migration {
+    version: 179,
+    name: "request_bound_receipt",
+    sql: include_str!("../../../migrations/common/0179_request_bound_receipt.sql"),
+};
 
 const UPSTREAM_QUOTA_HISTORY: Migration = Migration {
     version: 178,
@@ -1886,6 +1891,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
     UPSTREAM_QUOTA_HISTORY,
+    REQUEST_BOUND_RECEIPT,
 ];
 
 pub(super) use online174::{
@@ -1973,16 +1979,6 @@ impl Database {
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
-        self.migrate_with_started_column_wait(false).await
-    }
-
-    /// Compatibility entry for the former bounded-column migration option.
-    /// PostgreSQL now installs the forward duty catalog without parent DDL;
-    /// the legacy flag never reintroduces the partition-index prerequisite.
-    pub async fn migrate_with_started_column_wait(
-        &self,
-        _wait_for_parent: bool,
-    ) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
         let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
@@ -2224,7 +2220,7 @@ impl Database {
                 index.ensure(&mut connection).await?;
             }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
-                generation: 178,
+                generation: REQUEST_BOUND_RECEIPT.version,
             })?;
         }
         Ok(())
@@ -2546,7 +2542,11 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 }
 
 #[cfg(test)]
-async fn remove_post172_fixture_schema(database: &Database) {
+pub(super) async fn remove_post172_fixture_schema(database: &Database) {
+    sqlx::raw_sql("ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt; DROP TABLE upstream_quota_history;")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE model_routes DROP COLUMN context_window")
         .execute(&database.pool)
         .await

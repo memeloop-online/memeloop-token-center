@@ -127,11 +127,6 @@ impl ClickHouse {
         identities: Option<&[(uuid::Uuid, String)]>,
         directory: Vec<SessionDirectory>,
     ) -> Result<Vec<LogicalSessionSummary>, HistoryError> {
-        if filter.legacy_cursor && filter.key_id.is_none() {
-            return Err(HistoryError::Invalid(
-                "legacy session cursor requires key_id",
-            ));
-        }
         if let Some(ids) = identities
             && (ids.is_empty() || matches!(scope, HistoryScope::EmptyTenant))
         {
@@ -323,22 +318,15 @@ impl ClickHouse {
             }) {
                 continue;
             }
-            if let Some((at, id, key)) = &filter.cursor {
-                let cursor_key = if filter.legacy_cursor {
-                    filter
-                        .key_id
-                        .ok_or(HistoryError::Invalid(
-                            "legacy session cursor requires key_id",
-                        ))?
-                        .to_string()
-                } else {
-                    key.clone()
-                };
-                if (last_activity, session_id.as_str(), key_id.to_string())
-                    >= (*at, id.as_str(), cursor_key)
-                {
-                    continue;
-                }
+            if let Some(c) = &filter.cursor
+                && (last_activity, &session_id, key_id)
+                    >= (
+                        c.before_last_activity_at,
+                        &c.before_session_id,
+                        c.before_key_id,
+                    )
+            {
+                continue;
             }
             result.push(LogicalSessionSummary {
                 cluster_id: if unlinked {

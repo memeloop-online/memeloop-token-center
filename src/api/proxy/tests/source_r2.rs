@@ -172,25 +172,23 @@ async fn postgres_source_archive_pool_locked_still_dispatches_and_reaches_eof() 
                 connection.return_to_pool().await;
             }
             responses_transport::wait_for_financial_events(&state, issued.key_id, 1).await;
+            // Settlement and source writes run concurrently. Use the same
+            // post-release budget for both before reading the final state.
+            state.drain_proxy_tasks().await;
         })
         .await
-        .unwrap_or_else(|error| panic!("{endpoint}: archive pool release and settlement: {error}"));
-        let requests = state.db.list_requests(issued.key_id, 10).await.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].status_code, Some(200));
-        // This protocol's fixture is closing; keep source uploads and terminal
-        // tasks alive until their owners finish, before closing its pools.
-        tokio::time::timeout(Duration::from_secs(5), state.drain_proxy_tasks())
-            .await
             .unwrap_or_else(|error| {
                 panic!(
-                    "{endpoint}: bounded source fixture shutdown: {error}; active lifecycles={}, pending archives={}, source shutdown requested={}, source write failures={}",
+                    "{endpoint}: archive release, settlement and shutdown: {error}; active lifecycles={}, pending archives={}, source shutdown requested={}, source write failures={}",
                     state.proxy_lifecycles.active(),
                     state.persistence.pending_archives_for_test(),
                     state.db.is_source_shutdown_requested(),
                     state.db.request_source_write_failures_for_test(),
                 )
             });
+        let requests = state.db.list_requests(issued.key_id, 10).await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].status_code, Some(200));
         let archived = state
             .db
             .request_archive_refs(issued.key_id, requests[0].request_id)

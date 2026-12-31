@@ -437,18 +437,17 @@ pub struct ProviderCatalog {
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_client_headers: Arc<std::collections::BTreeMap<String, crate::plugin::ClientHeaders>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
-    responses_v2_summary: Option<Arc<str>>,
     responses_policy: Option<Arc<ResponsesPolicy>>,
     signed_catalogs: Arc<std::collections::BTreeMap<String, SignedCatalog>>,
     catalog_refresh_drivers: Arc<std::collections::BTreeSet<String>>,
 }
 
 struct ResponsesPolicy {
-    developer_as_system_models: Vec<String>,
-    omit_unreferenced_tool_search_models: Vec<String>,
+    summary_instruction: String,
+    models: std::collections::HashMap<String, ResponsesAdaptations>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct ResponsesAdaptations {
     pub(crate) developer_as_system: bool,
     pub(crate) omit_unreferenced_tool_search: bool,
@@ -1061,7 +1060,6 @@ impl ProviderCatalog {
             signed_refresh: Arc::default(),
             signed_client_headers: Arc::default(),
             signed_forward: Arc::default(),
-            responses_v2_summary: None,
             responses_policy: None,
             signed_catalogs: Arc::default(),
             catalog_refresh_drivers: Arc::default(),
@@ -1316,15 +1314,24 @@ impl ProviderCatalog {
                 omit_unreferenced_tool_search_models,
             }) = manifest.contributions.client_compaction
             {
-                if self.responses_v2_summary.is_some() {
+                if self.responses_policy.is_some() {
                     return Err(AppError::Conflict(
                         "Multiple client plugins provide Responses v2 compaction".into(),
                     ));
                 }
-                self.responses_v2_summary = Some(summary_instruction.into());
+                let mut models = std::collections::HashMap::<_, ResponsesAdaptations>::new();
+                for name in developer_as_system_models {
+                    models.entry(name).or_default().developer_as_system = true;
+                }
+                for name in omit_unreferenced_tool_search_models {
+                    models
+                        .entry(name)
+                        .or_default()
+                        .omit_unreferenced_tool_search = true;
+                }
                 self.responses_policy = Some(Arc::new(ResponsesPolicy {
-                    developer_as_system_models,
-                    omit_unreferenced_tool_search_models,
+                    summary_instruction,
+                    models,
                 }));
             }
             if let Some(refresh) = manifest.contributions.model_catalog_refresh {
@@ -1495,18 +1502,17 @@ impl ProviderCatalog {
     }
 
     pub(crate) fn client_summary_instruction(&self) -> Option<&str> {
-        self.responses_v2_summary.as_deref()
+        self.responses_policy
+            .as_ref()
+            .map(|policy| policy.summary_instruction.as_str())
     }
 
     pub(crate) fn responses_adaptations(&self, upstream_model: &str) -> ResponsesAdaptations {
-        let Some(policy) = self.responses_policy.as_deref() else {
-            return ResponsesAdaptations::default();
-        };
-        let matches = |models: &[String]| models.iter().any(|name| name == upstream_model);
-        ResponsesAdaptations {
-            developer_as_system: matches(&policy.developer_as_system_models),
-            omit_unreferenced_tool_search: matches(&policy.omit_unreferenced_tool_search_models),
-        }
+        self.responses_policy
+            .as_ref()
+            .and_then(|policy| policy.models.get(upstream_model))
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(crate) fn bound_forward_plan(

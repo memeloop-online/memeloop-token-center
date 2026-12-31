@@ -16,8 +16,17 @@ env:
   # Run these wall-clock fixtures on the hosted disk, in the existing lib build.
   # Reserving the entire nextest shard cannot isolate other jobs' volume I/O.
   HOSTED_PROXY_CASES: |-
+    api::proxy::tests::buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies
+    api::proxy::tests::cancellation::cancelled_buffered_request_preserves_unknown_without_zero_settlement
+    api::proxy::tests::cancellation::cancelled_stream_request_preserves_unknown_without_zero_settlement
+    api::proxy::tests::codex_http2_downstream_cancel::real_http2_downstream_reset_and_tcp_close_cancel_once_and_release_permits
     api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections
     api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once
+    api::proxy::tests::upstream_error_details::compatible_http_errors_classify_safe_reasons_and_preserve_financial_attribution
+    api::proxy::tests::upstream_error_details::codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_response
+    db::gateway_persistence::tests::saturated_memory_permits_queue_the_raw_request_without_blocking_admission
+    db::gateway_persistence::tests::slow_optional_pool_does_not_wait_or_steal_the_only_safety_connection
+    db::gateway_persistence::tests::sqlite_busy_retry_keeps_the_original_queued_job_deadline_and_reports_failure
   CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
@@ -144,6 +153,7 @@ jobs:
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
+      migration_contracts: ${{ steps.scope.outputs.migration_contracts }}
       archive: ${{ steps.scope.outputs.archive }}
       memory: ${{ steps.scope.outputs.memory }}
       backup: ${{ steps.scope.outputs.backup }}
@@ -346,6 +356,8 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
       - run: ${{ env.INSTALL_WEB }}
+      - if: needs.changes.outputs.web == 'false'
+        run: npm run typecheck:e2e
       - uses: ./.github/actions/prepare-chromium
         timeout-minutes: 15
       - name: Run browser-backed web contracts
@@ -419,15 +431,14 @@ jobs:
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Verify HTTP/2 reuse and concurrent stream settlement on isolated storage
+      - name: Verify time-sensitive gateway cases on isolated storage
         run: |
           set -euo pipefail
           mapfile -t cases <<< "$HOSTED_PROXY_CASES"
-          test "${#cases[@]}" -eq 2
-          for name in "${cases[@]}"; do
-            cargo test --locked --all-features --lib -- --exact "$name" | tee "$RUNNER_TEMP/proxy-case.log"
-            grep -Fx "test $name ... ok" "$RUNNER_TEMP/proxy-case.log"
-          done
+          cargo test --locked --all-features --lib -- --exact --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/proxy-case.log"
+          # Native HTTP/2 diagnostics can split a test's name and its verdict.
+          # Exact filters plus the passed count catch missing or ignored cases.
+          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/proxy-case.log"
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         if: needs.changes.outputs.vectors == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
@@ -918,6 +929,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      - name: Verify migration and admission on the suite PostgreSQL instance
+        if: matrix.name == 'suite' && needs.changes.outputs.migration_contracts != 'false'
+        run: |
+          set -euo pipefail
+          cases=(
+            db::requests::started_duty::tests::postgres_started_duty_replaces_partial164_without_parent_or_leaf_ddl
+            db::requests::lifecycle::admission_lock_tests::postgres_thin_started_admission_commits_while_cursor_held_and_publishes_once
+            api::proxy::tests::postgres_transient_record_insert_failure_dispatches_responses_once
+            db::migrations::online174::tests::postgres174_prepares_partial_indexes_and_verifies_before_ledger_commit
+            db::migrations::online173_tests::postgres_terminal_claim_reuses_ordered_index_and_avoids_sort
+            db::migrations::online173_tests::postgres_edge_probe_reuses_source_index_and_rejects_partial_index
+          )
+          cargo test --locked --all-features --lib -- --exact --ignored --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/migration-contracts.log"
+          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/migration-contracts.log"
       - name: Run ${{ matrix.name }} of the locked test suite
         run: |
           set -euo pipefail
@@ -1080,6 +1105,12 @@ jobs:
                 <(printf '%s\n' "$expected_versions") \
                 <(printf '%s\n' "$covered_versions")
               test "$(sql 'SELECT name FROM schema_migrations WHERE version = 142')" = 'plaintext state instead of sealed envelopes'
+              test "$(sql 'SELECT name FROM schema_migrations WHERE version = 179')" = 'request_bound_receipt'
+              if [ "$backend" = postgres ]; then
+                test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='request_record_locators' AND column_name='request_bound_receipt' AND data_type='text' AND is_nullable='YES' AND column_default IS NULL")" = 1
+              else
+                test "$(sql "SELECT count(*) FROM pragma_table_info('request_record_locators') WHERE name='request_bound_receipt' AND upper(type)='TEXT' AND [notnull]=0 AND dflt_value IS NULL")" = 1
+              fi
             }
             if ! "$MTC_RELEASE_GATEWAY_BINARY" migrate; then
               if [ "$backend" = sqlite ]; then
@@ -1119,6 +1150,8 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $deferred174_guard_undo
+              ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt;
+              DROP TABLE upstream_quota_history;
               ALTER TABLE model_routes DROP COLUMN context_window;
               ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement;
               DROP INDEX request_record_locators_archive_event_pending_idx;

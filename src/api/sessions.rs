@@ -32,38 +32,24 @@ pub(super) struct RecentSessionsQuery {
     q: Option<String>,
 }
 
-type ParsedSessionCursor = (Option<(i64, String, String)>, bool);
-
 impl RecentSessionsQuery {
-    fn cursor(&self) -> Result<ParsedSessionCursor, AppError> {
+    fn cursor(&self) -> Result<Option<LogicalSessionListCursor>, AppError> {
         match (
             &self.before_last_activity_at,
             &self.before_session_id,
             &self.before_key_id,
         ) {
-            (None, None, None) => Ok((None, false)),
+            (None, None, None) => Ok(None),
             (Some(last_activity_at), Some(session_id), Some(key_id)) => {
                 validate_session_id(session_id)?;
-                Ok((
-                    Some((
-                        *last_activity_at,
-                        session_id.clone(),
-                        key_id.to_string(),
-                    )),
-                    false,
-                ))
-            }
-            (Some(last_activity_at), Some(session_id), None) => {
-                validate_session_id(session_id)?;
-                // The database can safely infer the missing tie-breaker only
-                // after this cursor is scoped to one stable key.
-                Ok((
-                    Some((*last_activity_at, session_id.clone(), String::new())),
-                    true,
-                ))
+                Ok(Some(LogicalSessionListCursor {
+                    before_last_activity_at: *last_activity_at,
+                    before_session_id: session_id.clone(),
+                    before_key_id: *key_id,
+                }))
             }
             _ => Err(AppError::BadRequest(
-                "before_last_activity_at and before_session_id must be supplied together; before_key_id is optional only for legacy cursors".into(),
+                "before_last_activity_at, before_session_id and before_key_id must be supplied together".into(),
             )),
         }
     }
@@ -89,11 +75,9 @@ impl RecentSessionsQuery {
                 )));
             }
         }
-        let (cursor, legacy_cursor) = self.cursor()?;
         Ok(LogicalSessionListFilter {
             limit: self.limit,
-            cursor,
-            legacy_cursor,
+            cursor: self.cursor()?,
             key_id: self.key_id,
             state: state.to_owned(),
             model: self.model.clone(),

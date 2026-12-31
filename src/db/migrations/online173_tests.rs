@@ -82,6 +82,7 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
             ('a','t','{}',1,'semantic-raw-retire-v1',0,1),
             ('c','t','{}',1,'semantic-raw-retire-v1',NULL,2),
             ('pending','t','{}',NULL,'semantic-raw-retire-v1',0,0);
+         ALTER TABLE conversation_projection_outbox ADD COLUMN statistics_outcome TEXT DEFAULT 'session_body';
          CREATE TABLE archive_staging_attempts (owner_id TEXT, state TEXT);
          INSERT INTO archive_staging_attempts
             SELECT i::text,CASE WHEN i%2=0 THEN 'writing' ELSE 'bound' END
@@ -93,6 +94,7 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
     .await
     .unwrap();
     for index in [
+        post_commit_indexes::BODY_REOPEN,
         post_commit_indexes::SEMANTIC_COVERAGE,
         post_commit_indexes::SEMANTIC_RETIREMENT,
         post_commit_indexes::STAGING_WRITER,
@@ -111,6 +113,10 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
         .unwrap();
     assert_eq!(coverage, ["cover-a", "cover-b", "cover-c", "cover-d"]);
     for (query, expected) in [
+        (
+            crate::db::requests::conversations::BODY_REOPEN_HEAD,
+            "conversation_body_reopen_idx",
+        ),
         (
             SEMANTIC_COVERAGE_PAGE,
             "conversation_semantic_coverage_order_idx",
@@ -456,7 +462,7 @@ async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
     database.migrate().await.unwrap();
     remove_post172_fixture_schema(&database).await;
     let mut connection = database.pool.acquire().await.unwrap();
-    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178)")
+    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178,179)")
         .execute(&mut *connection)
         .await
         .unwrap();
@@ -490,7 +496,7 @@ async fn sqlite173_normal_upgrade_and_replay_verify_owned_index() {
     assert_eq!(first, repeated);
     drop(connection);
     database.close().await;
-    // The old runtime was pinned to 178; validate173 through a new runtime.
+    // The old runtime was pinned to 179; validate173 through a new runtime.
     let database = Database::connect(&url).await.unwrap();
     assert!(database.verify_sqlite_runtime().await.unwrap());
     sqlx::query("DROP INDEX request_record_locators_created_tenant_id_idx")
@@ -511,7 +517,7 @@ async fn postgres173_full_172_ledger_upgrade_preserves_business_and_reentry() {
         .unwrap();
     db.migrate().await.unwrap();
     remove_post172_fixture_schema(&db).await;
-    sqlx::raw_sql("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178)")
+    sqlx::raw_sql("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178,179)")
         .execute(&db.pool)
         .await
         .unwrap();
@@ -647,7 +653,7 @@ async fn postgres173_concurrent_startup_wait_releases_snapshot_before_retry() {
         .unwrap();
     db.migrate().await.unwrap();
     remove_post172_fixture_schema(&db).await;
-    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178)")
+    sqlx::query("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178,179)")
         .execute(&db.pool)
         .await
         .unwrap();
@@ -719,7 +725,7 @@ async fn postgres173_concurrent_startup_wait_releases_snapshot_before_retry() {
     .fetch_all(&db.pool)
     .await
     .unwrap();
-    assert_eq!(versions, vec![173, 174, 175, 176, 177, 178]);
+    assert_eq!(versions, vec![173, 174, 175, 176, 177, 178, 179]);
     let preserved: Vec<(i64, String, i64)> = sqlx::query_as(
         "SELECT version,name,applied_at FROM schema_migrations WHERE version<173 ORDER BY version",
     )

@@ -99,6 +99,7 @@ pub(in crate::db) async fn inspect(
         176 => SchemaTrack::Linear176,
         177 => SchemaTrack::Linear177,
         178 => SchemaTrack::Linear178,
+        179 => SchemaTrack::Linear179,
         _ => return Err(drift("unsupported runtime schema track")),
     };
     let track = if started_duty {
@@ -201,6 +202,26 @@ pub(in crate::db) async fn inspect(
     }
     if last >= 175 {
         crate::db::migrations::validate_archive_event_capability(c).await?;
+    }
+    if last >= 179 {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid=to_regclass('request_record_locators') AND attname='request_bound_receipt'
+               AND atttypid='text'::regtype AND NOT attnotnull AND NOT atthasdef AND NOT attisdropped
+               AND ($1=0 OR has_column_privilege(attrelid,attnum,'UPDATE')))",
+        )
+        .bind(i32::from(matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)))
+        .fetch_one(&mut *c)
+        .await?;
+        if !valid {
+            return Err(drift(
+                "request bound receipt column or write permission differs",
+            ));
+        }
+        signatures.push(CatalogSignature {
+            object: "request_record_locators.request_bound_receipt".into(),
+            signature: "text:nullable=true".into(),
+        });
     }
     if last >= 176 {
         verify_postgres_historical_staging_column(c).await?;

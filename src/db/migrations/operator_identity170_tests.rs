@@ -91,7 +91,6 @@ async fn postgres_bridged169_adopts_same_table_and_preserves_old_writer_and_rebi
         .execute(&mut *connection)
         .await
         .unwrap();
-    online164::prepare(&mut connection).await.unwrap();
     let mut transaction = connection.begin().await.unwrap();
     operator_identity_convergence::preserve_legacy_receipt(
         &mut transaction,
@@ -350,7 +349,7 @@ async fn postgres_optional_forward114_requires_entities_before_migration_and_cap
             .unwrap()
             .unwrap()
             .track,
-        SchemaTrack::StartedDuty { generation: 178 }
+        SchemaTrack::StartedDuty { generation: 179 }
     );
     let before = ledger(database.clone()).await;
     let valid_bindings = bindings(&database).await;

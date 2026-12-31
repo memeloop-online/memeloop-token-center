@@ -175,7 +175,16 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
     let partial = objects(&setup).await;
     db.prepare_178_indexes().await.unwrap();
     let prepared = objects(&setup).await;
-    assert_eq!(prepared.len(), partial.len() + 5);
+    let expected = INDEXES.iter().filter(|index| index.added_in_178);
+    for index in expected {
+        assert!(
+            prepared
+                .iter()
+                .any(|(name, _, valid)| name == index.name && *valid),
+            "missing valid {}",
+            index.name
+        );
+    }
     assert!(partial.iter().all(|row| prepared.contains(row)));
     db.prepare_178_indexes().await.unwrap();
     assert_eq!(objects(&setup).await, prepared);
@@ -185,8 +194,15 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
     db.migrate().await.unwrap();
     let after = ledger(&setup).await;
     assert_eq!(&after[..original.len()], original.as_slice());
-    assert_eq!(after.len(), original.len() + 1);
-    assert_eq!(after.last().unwrap().0, 178);
+    assert!(
+        after[original.len()..]
+            .iter()
+            .map(|row| row.0)
+            .eq(POSTGRES_MIGRATIONS
+                .iter()
+                .map(|migration| migration.version)
+                .filter(|version| *version > 177))
+    );
     assert_eq!(objects(&setup).await, prepared);
     assert_eq!(business_snapshot(&setup).await, business);
     assert!(db.prepare_178_indexes().await.is_err());

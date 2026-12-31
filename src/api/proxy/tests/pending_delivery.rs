@@ -647,38 +647,48 @@ async fn install_terminal_fault(fixture: &CodexRouteFixture) {
 
 const OPERATIONAL_TIMEOUT: Duration = Duration::from_secs(3);
 
-async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::RequestView {
-    let mut reads = 0;
-    let mut last = None;
-    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
-        loop {
-            reads += 1;
-            let mut rows = fixture
-                .state
-                .db
-                .list_requests(fixture.key_id, 10)
-                .await
-                .unwrap();
-            if rows.len() == 1 && rows[0].operational_terminal.is_some() {
-                return rows.remove(0);
-            }
-            // Distinguish a blocked read from an absent row or a missing terminal.
-            last = Some((
-                reads,
-                rows.len(),
-                rows.first().is_some_and(|row| row.completed_at.is_some()),
-            ));
-            // Leave the writer a turn without continuously reloading the full view.
+async fn wait_for_retirement(fixture: &CodexRouteFixture, receipt_id: Uuid, timeout: Duration) {
+    let journal = &fixture.state.pending_terminals;
+    tokio::time::timeout(timeout, async {
+        while journal.contains_receipt_for_test(receipt_id) {
             tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "runtime completion must be visible independently of financial acknowledgement; \
-             started reads={reads}, last (read, rows, completed)={last:?}"
+    .expect("receipt must retire after financial and runtime acknowledgement");
+}
+
+async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::RequestView {
+    // Only probe the commit marker. Verify the user-visible view once, without
+    // polling away a missing join or competing with the writer for every read.
+    tokio::time::timeout(OPERATIONAL_TIMEOUT, async {
+        let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+        let key = fixture.key_id.to_string();
+        while sqlx::query(
+            "SELECT 1 FROM request_records q JOIN proxy_operational_terminals o \
+             ON o.request_id = q.id WHERE q.key_id = $1 LIMIT 1",
         )
+        .bind(&key)
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        .is_none()
+        {
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
+        }
+        pool.close().await;
+        let mut rows = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].operational_terminal.is_some());
+        rows.remove(0)
     })
+    .await
+    .expect("runtime completion must be visible independently of financial acknowledgement")
 }
 
 async fn assert_pending_usage(
@@ -774,17 +784,7 @@ async fn buffered_result_does_not_wait_for_journal_ack_or_terminal_sql() {
     let (receipt_id, receipt) = wait_for_receipt(&fixture).await;
     assert_pending_usage(&fixture, &receipt).await;
     release_fault_and_check_once(&fixture).await;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while fixture
-            .state
-            .pending_terminals
-            .contains_receipt_for_test(receipt_id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_retirement(&fixture, receipt_id, OPERATIONAL_TIMEOUT).await;
     upstream.verify().await;
 }
 
@@ -973,17 +973,7 @@ async fn durable_receipt_recovers_after_worker_replacement_with_original_usage()
     let (receipt_id, original) = wait_for_receipt(&fixture).await;
     let original_operational = assert_pending_usage(&fixture, &original).await;
     release_fault_and_check_once(&fixture).await;
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while fixture
-            .state
-            .pending_terminals
-            .contains_receipt_for_test(receipt_id)
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_retirement(&fixture, receipt_id, OPERATIONAL_TIMEOUT).await;
     let replayed_operational = wait_for_operational(&fixture)
         .await
         .operational_terminal
@@ -1016,9 +1006,9 @@ async fn cancellation_without_provider_usage_preserves_registered_unknown_hold()
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     drop(response);
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
             let row = sqlx::query(
                 "SELECT q.completed_at, r.status, p.state, p.unknown_reason, \
                  (SELECT COUNT(*) FROM ledger_entries l WHERE l.source = r.id) AS ledger_count \
@@ -1029,7 +1019,6 @@ async fn cancellation_without_provider_usage_preserves_registered_unknown_hold()
             .fetch_one(&pool)
             .await
             .unwrap();
-            pool.close().await;
             if row.get::<Option<String>, _>("unknown_reason").is_some() {
                 assert_eq!(row.get::<Option<i64>, _>("completed_at"), None);
                 assert_eq!(row.get::<String, _>("status"), "reserved");
@@ -1037,11 +1026,12 @@ async fn cancellation_without_provider_usage_preserves_registered_unknown_hold()
                 assert_eq!(row.get::<i64, _>("ledger_count"), 0);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
     .expect("cancellation must remain explicit unknown rather than zero usage");
+    pool.close().await;
     let receipt =
         cancellation::assert_single_unknown_receipt(&fixture, 499, Some("client_cancelled")).await;
     assert_eq!(
@@ -1052,11 +1042,6 @@ async fn cancellation_without_provider_usage_preserves_registered_unknown_hold()
     drop(release);
     upstream.abort();
     let _ = upstream.await;
-}
-
-#[tokio::test]
-async fn committed_receipt_replays_after_worker_loss_before_retirement_without_duplicate_charge() {
-    assert_committed_receipt_replay_preserves_owned_key(None).await;
 }
 
 #[tokio::test]
@@ -1180,18 +1165,7 @@ async fn provider_reported_authority_arbitration_keeps_durable_bytes_and_release
 }
 
 #[tokio::test]
-async fn changed_owned_key_receipt_conflicts_and_is_not_retired_after_commit() {
-    for field in ["alias", "currency", "credential_generation", "policy"] {
-        assert_committed_receipt_replay_preserves_owned_key(Some(field)).await;
-    }
-}
-
-#[tokio::test]
-async fn changed_operational_observation_is_not_retired_by_a_matching_financial_ack() {
-    assert_committed_receipt_replay_preserves_owned_key(Some("operational_terminal")).await;
-}
-
-async fn assert_committed_receipt_replay_preserves_owned_key(changed_field: Option<&str>) {
+async fn owned_key_receipt_retires_after_both_acknowledgements_without_double_billing() {
     let fixture = codex_route_fixture("pending-ack-recovery").await;
     let held = fixture
         .state
@@ -1232,7 +1206,7 @@ async fn assert_committed_receipt_replay_preserves_owned_key(changed_field: Opti
                 let receipt_id = Uuid::parse_str(receipt["receipt_id"].as_str().unwrap()).unwrap();
                 return (receipt_id, receipt);
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -1247,18 +1221,7 @@ async fn assert_committed_receipt_replay_preserves_owned_key(changed_field: Opti
         receipt["operational_terminal"]["completed_at"]
     );
     drop(held);
-    let _ = changed_field;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while fixture
-            .state
-            .pending_terminals
-            .contains_receipt_for_test(receipt_id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("an in-memory receipt retires after financial and runtime acknowledgement");
+    wait_for_retirement(&fixture, receipt_id, Duration::from_secs(5)).await;
     let rows = fixture
         .state
         .db
@@ -1557,7 +1520,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
             {
                 break compact;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -1603,17 +1566,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
         crate::model::RequestFinancialState::Applied
     );
     assert_eq!(record.status_code, Some(200));
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while fixture
-            .state
-            .pending_terminals
-            .contains_receipt_for_test(receipt_id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_retirement(&fixture, receipt_id, OPERATIONAL_TIMEOUT).await;
     assert!(!directory.join(format!("{receipt_id}.json")).exists());
     assert_exactly_once_side_effects(&fixture, request_id, Some("resp-codex")).await;
     pool.close().await;
