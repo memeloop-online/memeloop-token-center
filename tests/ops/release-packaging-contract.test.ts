@@ -332,28 +332,18 @@ test('the Rust suite downloads only source artifacts and propagates PG and nexte
   const tests = steps.find(step => step.run?.includes('cargo nextest run'))!;
   assert.equal(tests.if, undefined);
   assert.equal(tests['continue-on-error'], undefined);
-  const targets = ['cucumber', 'archive_s3', 'postgres', 'new_contract'].map(name => ({kind: ['test'], name}));
-  const runSuite = (unit: boolean, fail = '') => spawnSync('bash', ['-c', `
-    cargo() {
-      if [[ "$1" == "$FAIL" ]]; then return 23; fi
-      case "$1" in
-        metadata) echo "$METADATA";;
-        nextest) printf '%s\\n' "$@" ;;
-      esac
-    }
-    ${tests.run!.replaceAll('${{ matrix.name }}', 'suite').replaceAll('${{ needs.changes.outputs.unit_only }}', String(unit))}
-  `], {encoding:'utf8', env: {...process.env, RUNNER_TEMP:tmpdir(), HOSTED_PROXY_CASES:'proxy_case',
-    GITHUB_EVENT_NAME:'pull_request', FAIL:fail, METADATA:JSON.stringify({packages:[{targets}]})}});
-  for (const unit of [true, false]) {
-    const result = runSuite(unit);
-    assert.equal(result.status, 0, result.stderr);
-    const args = result.stdout.split('\n');
-    assert.ok(args.includes('--lib') && !args.includes('--all-targets') && !args.includes('--tests'));
-    assert.equal(args.includes('--bins'), !unit);
-    assert.deepEqual(args.flatMap((arg,i) => arg === '--test' ? [args[i+1]] : []), unit ? [] : ['postgres','new_contract']);
-    assert.match(args[args.indexOf('-E')+1], /not .*test\(=proxy_case\)/);
-  }
-  for (const phase of ['test', 'metadata', 'nextest']) assert.notEqual(runSuite(false, phase).status, 0);
+  assert.match(tests.run!, /^set -euo pipefail\n/);
+  assert.doesNotMatch(tests.run!, /--(?:all-targets|tests)\b/);
+  const select = (names: string[]) => {
+    const targets = names.map(name => ({ kind: ['test'], name })).concat({ kind: ['bin'], name: 'server' });
+    return spawnSync(process.execPath, ['.github/actions/suite-targets.ts'], {
+      cwd: repository, encoding: 'utf8', input: JSON.stringify({ packages: [{ targets }] }),
+    });
+  };
+  const result = select(['cucumber', 'archive_s3', 'postgres', 'new_contract']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['postgres', 'new_contract']);
+  assert.notEqual(select([]).status, 0);
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {

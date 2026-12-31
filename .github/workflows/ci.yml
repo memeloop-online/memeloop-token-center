@@ -976,8 +976,7 @@ jobs:
               # A nextest filter runs after Cargo builds the binaries. Only the
               # storage job needs to link the two standalone storage harnesses.
               targets+=(--bins --benches --examples)
-              names=$(cargo metadata --locked --no-deps --format-version 1 |
-                jq -er '.packages[].targets[] | select(.kind[0]=="test" and .name!="cucumber" and .name!="archive_s3") | .name')
+              names=$(cargo metadata --locked --no-deps --format-version 1 | node .github/actions/suite-targets.ts)
               while IFS= read -r name; do targets+=(--test "$name"); done <<< "$names"
             fi
             cargo nextest run --locked "${targets[@]}" --all-features --no-fail-fast --test-threads=4 -E "$filter"
