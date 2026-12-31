@@ -32,13 +32,8 @@ impl Fixture {
     }
 
     async fn sqlite() -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("operational.db").display()
-        ))
-        .await
-        .unwrap();
+        let (directory, url) = crate::db::test_support::sqlite_database().await;
+        let database = Database::connect(&url).await.unwrap();
         let mut fixture = Self::create(database, None, "operational-test").await;
         fixture.directory = Some(directory);
         fixture
