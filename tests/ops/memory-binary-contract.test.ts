@@ -74,6 +74,7 @@ test('Docker-native service release inputs bind binary, runtime libraries, featu
     writeFileSync(join(artifact, 'THIRD_PARTY_NOTICES.md'), 'Third-party notices');
     mkdirSync(join(artifact, 'web'));
     writeFileSync(join(artifact, 'web/index.html'), '<!doctype html>');
+    writeFileSync(join(artifact, 'web/operator.html'), '<!doctype html>');
     mkdirSync(join(artifact, 'third-party-licenses'));
     writeFileSync(join(artifact, 'third-party-licenses/cosign-LICENSE'), 'Apache License 2.0');
     writeFileSync(join(artifact, 'third-party-licenses/rust_decimal-LICENSE'), 'MIT License');

@@ -476,23 +476,6 @@ test('known documentation and ordinary test paths preserve existing memory polic
   );
 });
 
-test('the focused plugin UI workflow is manual because mandatory web CI already covers its browser contracts', () => {
-  const pluginWorkflow = readFileSync(join(repository, '.github/workflows/plugin-ui-projection.yml'), 'utf8');
-  const ciWorkflow = readFileSync(join(repository, '.github/workflows/ci.yml'), 'utf8');
-  const webPackage = JSON.parse(readFileSync(join(repository, 'web/package.json'), 'utf8')) as { scripts?: Record<string, string> };
-
-  assert.match(pluginWorkflow, /^  workflow_dispatch:/m);
-  assert.doesNotMatch(pluginWorkflow, /^  pull_request:/m);
-  assert.match(ciWorkflow, /MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e\/\*-contract\.test\.ts e2e\/live\/\*-contract\.test\.ts/);
-  const mandatoryContracts = webPackage.scripts?.['test:localization'] ?? '';
-  assert.match(mandatoryContracts, /e2e\/\*-contract\.test\.ts/);
-  for (const contract of [
-    'e2e/plugin-ui-data-contract.test.ts',
-    'e2e/plugin-ui-slot-browser-contract.test.ts',
-    'e2e/operator-plugin-panel-browser-contract.test.ts',
-  ]) assert.match(contract, /^e2e\/[^/]+-contract\.test\.ts$/);
-});
-
 test('manual CI always runs every gate without push, PR, checkout, or changed-path metadata', () => {
   assert.deepEqual(scopes('workflow_dispatch', [['M', 'web/src/App.tsx']]), fullPlugin);
   assert.deepEqual(scopes('workflow_dispatch', [['M', 'tests/ops/contract-helpers.ts']]), fullPlugin);

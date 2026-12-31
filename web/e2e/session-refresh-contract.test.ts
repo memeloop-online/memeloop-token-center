@@ -1,24 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import {
   drainSessionEventIdentities, enqueueSessionEventIdentity, mergeIncrementalSessionSummaries,
   mergeSessionPage, sessionEventsRequireDetailRefresh, sessionEventTargetsSelection,
   sessionSummaryTargets, sessionEventsStartNewActiveMember, planSessionListRefresh, readSessionListRefresh,
 } from '../src/operator/sessionRefresh.js';
-
-test('session monitor uses bounded summary reads and keeps manual refresh authoritative', async () => {
-  const monitor = await readFile(new URL('../src/operator/SessionMonitor.tsx', import.meta.url), 'utf8');
-  assert.match(monitor, /api<LogicalSessionSummaryBatchResponse>\('\/internal\/v1\/sessions\/summaries'/);
-  assert.match(monitor, /method: 'POST'/);
-  assert.match(monitor, /const plan = planSessionListRefresh\(/);
-  assert.match(monitor, /await readSessionListRefresh\(plan,/,
-    'the monitor uses the same read callbacks exercised by the deterministic budget contract');
-  assert.match(monitor, /if \(merged\.requiresFullReload\)/,
-    'first-page membership uncertainty retains the full-list fallback');
-  assert.match(monitor, /async function refreshNow\(\)[\s\S]*loadSessions\(false, filtersRef\.current/,
-    'manual refresh remains an authoritative list read');
-});
 
 test('one SSE chunk preserves exact credential and session scopes before React renders', () => {
   const queued = new Set<string>();

@@ -803,7 +803,7 @@ mod tests {
             );
             let assets = tempfile::tempdir().unwrap();
             std::fs::write(
-                assets.path().join("index.html"),
+                assets.path().join("operator.html"),
                 "<!doctype html><title>operator fixture</title>",
             )
             .unwrap();

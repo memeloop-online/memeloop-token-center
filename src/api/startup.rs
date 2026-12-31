@@ -190,11 +190,9 @@ mod tests {
     #[tokio::test]
     async fn database_failure_keeps_existing_shell_assets_and_truthful_health() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("index.html"),
-            "<html>existing shell</html>",
-        )
-        .unwrap();
+        for name in ["index.html", "operator.html"] {
+            std::fs::write(root.path().join(name), "<html>existing shell</html>").unwrap();
+        }
         std::fs::write(root.path().join("app.js"), "/* existing bundle */").unwrap();
         for (role, path) in [
             (RuntimeRole::Control, "/operator"),
