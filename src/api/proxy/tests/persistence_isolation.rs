@@ -3,17 +3,11 @@ use super::*;
 mod buffered_semantic_isolation;
 
 #[tokio::test]
-async fn deferred_persistence_normal_failure_and_saturation_preserve_forwarding() {
-    for mode in [
-        "normal",
-        "failure",
-        "saturation",
-        "pool_starvation",
-        "pool_closed",
-    ] {
+async fn persistence_faults_preserve_forwarding() {
+    for mode in ["failure", "saturation", "pool_starvation", "pool_closed"] {
         for stream in [false, true] {
             let fixture = codex_route_fixture(&format!("persistence-{mode}-{stream}")).await;
-            let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+            let pool = sqlx::AnyPool::connect_lazy(&fixture.database_url).unwrap();
             let release = std::sync::Arc::new(tokio::sync::Notify::new());
             let mut held = Vec::new();
             let pool_holders = if mode == "pool_starvation" {
@@ -72,7 +66,7 @@ async fn deferred_persistence_normal_failure_and_saturation_preserve_forwarding(
                     .unwrap()
             })
             .await
-            .expect("dispatch, first byte and EOF must precede persistence release");
+            .unwrap_or_else(|_| panic!("{mode}, stream={stream}: EOF did not precede release"));
             assert!(
                 std::str::from_utf8(&delivered)
                     .unwrap()

@@ -166,7 +166,7 @@ async fn fragmented_crlf_comment_frames_fail_without_starting_billable_delivery(
         ].concat(),
     );
     upstream.await.unwrap();
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert_eq!(receipt["queued_billable"], false);
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -205,7 +205,7 @@ async fn no_op_chat_preamble_and_terminal_disconnect_do_not_start_contract_billi
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("\"role\":\"assistant\""));
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert_eq!(receipt["queued_billable"], false);
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();

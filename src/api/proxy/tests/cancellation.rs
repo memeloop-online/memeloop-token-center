@@ -79,7 +79,7 @@ pub(super) async fn assert_unknown_request_state(
 ) {
     let mut phase = "owner";
     tokio::time::timeout(
-        CANCELLATION_TIMEOUT,
+        observation_timeout(state, active_owners).await,
         check_unknown_state(
             state,
             database_url,
@@ -99,6 +99,17 @@ pub(super) async fn assert_unknown_request_state(
     });
 }
 
+async fn observation_timeout(state: &AppState, active_owners: usize) -> Duration {
+    // With other streams still active the count is part of the cancellation check.
+    if active_owners != 0 {
+        return CANCELLATION_TIMEOUT;
+    }
+    tokio::time::timeout(CANCELLATION_TIMEOUT, state.proxy_lifecycles.wait_for_idle())
+        .await
+        .expect("cancellation must release the forwarding owner");
+    TERMINAL_OBSERVATION_TIMEOUT
+}
+
 async fn check_unknown_state(
     state: &AppState,
     database_url: &str,
@@ -107,11 +118,6 @@ async fn check_unknown_state(
     active_owners: usize,
     phase: &mut &'static str,
 ) -> Uuid {
-    // Even the initial list lookup competes with the SQLite terminal
-    // writer. For single-request fixtures defer it until owner release.
-    if active_owners == 0 {
-        state.proxy_lifecycles.wait_for_idle().await;
-    }
     let request_id = match request_id {
         Some(id) => id,
         None => {
@@ -266,26 +272,14 @@ pub(super) async fn assert_unknown_receipt(
     error_code: &str,
     active_owners: usize,
 ) -> Value {
-    let receipt = read_unknown_receipt(
-        fixture,
-        Some(request_id),
-        active_owners,
-        CANCELLATION_TIMEOUT,
-    )
-    .await;
+    let receipt = read_unknown_receipt(fixture, Some(request_id), active_owners).await;
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], error_code);
     receipt
 }
 
 pub(super) async fn single_unknown_receipt(fixture: &CodexRouteFixture) -> Value {
-    read_unknown_receipt(fixture, None, 0, CANCELLATION_TIMEOUT).await
-}
-
-// Opt in only after consuming the entire response. A dropped body can also
-// belong to a single-request fixture and must keep the cancellation deadline.
-pub(super) async fn unknown_receipt_after_eof(fixture: &CodexRouteFixture) -> Value {
-    read_unknown_receipt(fixture, None, 0, TERMINAL_OBSERVATION_TIMEOUT).await
+    read_unknown_receipt(fixture, None, 0).await
 }
 
 pub(super) async fn assert_single_unknown_receipt(
@@ -300,18 +294,6 @@ pub(super) async fn assert_single_unknown_receipt(
     )
 }
 
-pub(super) async fn assert_unknown_receipt_after_eof(
-    fixture: &CodexRouteFixture,
-    status_code: i64,
-    error_code: &str,
-) -> Value {
-    assert_receipt_status(
-        unknown_receipt_after_eof(fixture).await,
-        status_code,
-        Some(error_code),
-    )
-}
-
 fn assert_receipt_status(receipt: Value, status_code: i64, error_code: Option<&str>) -> Value {
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], json!(error_code));
@@ -322,10 +304,10 @@ async fn read_unknown_receipt(
     fixture: &CodexRouteFixture,
     request_id: Option<Uuid>,
     active_owners: usize,
-    timeout: Duration,
 ) -> Value {
     let mut phase = "owner";
-    let (receipt, detail) = tokio::time::timeout(timeout, async {
+    let limit = observation_timeout(&fixture.state, active_owners).await;
+    let (receipt, detail) = tokio::time::timeout(limit, async {
         let request_id = check_unknown_state(
             &fixture.state,
             &fixture.database_url,

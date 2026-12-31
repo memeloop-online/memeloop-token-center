@@ -1100,48 +1100,66 @@ impl Database {
         before_id: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<UpstreamAccountView>, AppError> {
+        self.upstream_page_rows(
+            tenant_external_id,
+            before_created_at,
+            before_id,
+            limit,
+            false,
+        )
+        .await?
+        .into_iter()
+        .map(upstream_account_view)
+        .collect()
+    }
+
+    async fn upstream_page_rows(
+        &self,
+        tenant_external_id: Option<&str>,
+        before_created_at: Option<i64>,
+        before_id: Option<Uuid>,
+        limit: i64,
+        include_credential: bool,
+    ) -> Result<Vec<sqlx::any::AnyRow>, AppError> {
         let before_created_at = before_created_at.unwrap_or(i64::MAX);
         let before_id = before_id
             .map(|value| value.to_string())
             .unwrap_or_else(|| "ffffffff-ffff-ffff-ffff-ffffffffffff".to_owned());
-        // Select the keyset page before attaching credential state and route
-        // counts. Both are high-cardinality relations in a production control
-        // plane; allowing either to drive the global list can turn a 100-row
-        // public page into an unbounded join under concurrent reads. Route
-        // references are deliberately restricted to the selected page.
-        // Reuse the resolver's eligibility view for group inclusion/exclusion
-        // and model-catalog evidence, deduplicating multiple paths to a route.
-        //
-        // The scoped tenant scalar keeps the tenant-created cursor index usable,
-        // and the final tenant join preserves the visible-tenant semantics of
-        // the previous query.
-        let rows = sqlx::query(
-            crate::db::routing::route_sql!(r#"
+        // Keep the tenant key indexable even under a generic PostgreSQL plan.
+        // Only None is global. Restrict eligibility and credential joins to the page.
+        let (scope, page_limit) = if tenant_external_id.is_some() {
+            (
+                "a.tenant_id = (SELECT id FROM tenants WHERE external_id = $3)",
+                "$4",
+            )
+        } else {
+            (
+                "EXISTS (SELECT 1 FROM tenants t WHERE t.id = a.tenant_id)",
+                "$3",
+            )
+        };
+        let credential = if include_credential {
+            "c.credential_ciphertext,"
+        } else {
+            ""
+        };
+        let sql = format!(
+            crate::db::routing::route_sql!(
+                r#"
             WITH page AS MATERIALIZED (
                 SELECT a.id, a.tenant_id, a.name, a.notes, a.driver, a.auth_kind,
                        a.config_json, a.status, a.credential_generation,
                        a.oauth_session_id, a.oauth_driver, a.oauth_refresh_url,
                        a.created_at, a.updated_at
                 FROM upstream_accounts a
-                WHERE EXISTS (
-                    SELECT 1
-                    FROM tenants visible_tenant
-                    WHERE visible_tenant.id = a.tenant_id
-                )
-                  AND (
-                    $1 = '' OR a.tenant_id = (
-                        SELECT scoped_tenant.id
-                        FROM tenants scoped_tenant
-                        WHERE scoped_tenant.external_id = $1
-                    )
-                  )
-                  AND (a.created_at < $2 OR (a.created_at = $2 AND a.id < $3))
+                WHERE (a.created_at, a.id) < ($1, $2) AND {scope}
                 ORDER BY a.created_at DESC, a.id DESC
-                LIMIT $4
+                LIMIT {page_limit}
             ), page_route_references AS MATERIALIZED (
                 SELECT DISTINCT association.tenant_id, association.model_route_id,
                        association.upstream_account_id
-                FROM "#, r#" association
+                FROM "#,
+                r#" association
                 JOIN model_routes counted_route
                   ON counted_route.tenant_id = association.tenant_id
                  AND counted_route.id = association.model_route_id
@@ -1158,6 +1176,7 @@ impl Database {
                    a.name, a.notes, a.driver, a.auth_kind, a.config_json, a.status,
                    a.credential_generation, a.oauth_session_id, a.oauth_driver,
                    a.oauth_refresh_url, a.created_at, a.updated_at, c.expires_at,
+                   {credential}
                    COALESCE(receipt.source_identity_hash, source_binding.source_identity_hash) AS import_source_identity_hash,
                    COALESCE(receipt.source_document_sha256, source_binding.source_document_sha256) AS import_source_document_sha256,
                    COALESCE(route_counts.route_count, 0) AS route_count
@@ -1177,15 +1196,22 @@ impl Database {
               ON source_binding.tenant_id = a.tenant_id
              AND source_binding.upstream_account_id = a.id
             ORDER BY a.created_at DESC, a.id DESC
-            "#),
-        )
-        .bind(tenant_external_id.unwrap_or_default())
-        .bind(before_created_at)
-        .bind(before_id)
-        .bind(control_page_limit(limit))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter().map(upstream_account_view).collect()
+            "#
+            ),
+            scope = scope,
+            page_limit = page_limit,
+            credential = credential,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(before_created_at)
+            .bind(before_id);
+        if let Some(tenant) = tenant_external_id {
+            query = query.bind(tenant);
+        }
+        Ok(query
+            .bind(control_page_limit(limit))
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     /// Control-plane list view with proxy metadata derived from the encrypted
@@ -1225,68 +1251,15 @@ impl Database {
             Option<&str>,
         ),
     ) -> Result<Vec<UpstreamAccountView>, AppError> {
-        let before_created_at = before_created_at.unwrap_or(i64::MAX);
-        let before_id = before_id
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "ffffffff-ffff-ffff-ffff-ffffffffffff".to_owned());
-        let rows = sqlx::query(
-            crate::db::routing::route_sql!(r#"
-            WITH page AS MATERIALIZED (
-                SELECT a.id, a.tenant_id, a.name, a.notes, a.driver, a.auth_kind,
-                       a.config_json, a.status, a.credential_generation,
-                       a.oauth_session_id, a.oauth_driver, a.oauth_refresh_url,
-                       a.created_at, a.updated_at
-                FROM upstream_accounts a
-                WHERE EXISTS (SELECT 1 FROM tenants visible_tenant WHERE visible_tenant.id = a.tenant_id)
-                  AND ($1 = '' OR a.tenant_id = (SELECT scoped_tenant.id FROM tenants scoped_tenant WHERE scoped_tenant.external_id = $1))
-                  AND (a.created_at < $2 OR (a.created_at = $2 AND a.id < $3))
-                ORDER BY a.created_at DESC, a.id DESC
-                LIMIT $4
-            ), page_route_references AS MATERIALIZED (
-                SELECT DISTINCT association.tenant_id, association.model_route_id, association.upstream_account_id
-                FROM "#, r#" association
-                JOIN model_routes counted_route
-                  ON counted_route.tenant_id = association.tenant_id
-                 AND counted_route.id = association.model_route_id
-                 AND counted_route.archived_at IS NULL
-                JOIN page account ON account.tenant_id = association.tenant_id AND account.id = association.upstream_account_id
-            ), page_route_counts AS MATERIALIZED (
-                SELECT tenant_id, upstream_account_id, COUNT(*) AS route_count
-                FROM page_route_references
-                GROUP BY tenant_id, upstream_account_id
+        let rows = self
+            .upstream_page_rows(
+                tenant_external_id,
+                before_created_at,
+                before_id,
+                limit,
+                true,
             )
-            SELECT a.id, a.tenant_id, t.external_id AS tenant_external_id,
-                   a.name, a.notes, a.driver, a.auth_kind, a.config_json, a.status,
-                   a.credential_generation, a.oauth_session_id, a.oauth_driver,
-                   a.oauth_refresh_url, a.created_at, a.updated_at, c.expires_at,
-                   c.credential_ciphertext,
-                   COALESCE(receipt.source_identity_hash, source_binding.source_identity_hash) AS import_source_identity_hash,
-                   COALESCE(receipt.source_document_sha256, source_binding.source_document_sha256) AS import_source_document_sha256,
-                   COALESCE(route_counts.route_count, 0) AS route_count
-            FROM page a
-            JOIN tenants t ON t.id = a.tenant_id
-            LEFT JOIN upstream_credentials c
-              ON c.upstream_account_id = a.id
-             AND c.generation = a.credential_generation
-             AND c.revoked_at IS NULL
-            LEFT JOIN native_oauth_import_receipts receipt
-              ON receipt.tenant_id = a.tenant_id
-             AND receipt.upstream_account_id = a.id
-            LEFT JOIN page_route_counts route_counts
-              ON route_counts.tenant_id = a.tenant_id
-             AND route_counts.upstream_account_id = a.id
-            LEFT JOIN native_oauth_source_bindings source_binding
-              ON source_binding.tenant_id = a.tenant_id
-             AND source_binding.upstream_account_id = a.id
-            ORDER BY a.created_at DESC, a.id DESC
-            "#),
-        )
-        .bind(tenant_external_id.unwrap_or_default())
-        .bind(before_created_at)
-        .bind(before_id)
-        .bind(control_page_limit(limit))
-        .fetch_all(&self.pool)
-        .await?;
+            .await?;
         rows.into_iter()
             .map(|row| {
                 let flow: Option<String> = row.try_get("oauth_driver")?;
