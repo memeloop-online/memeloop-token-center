@@ -2,6 +2,8 @@
 :root[data-theme] .request-page-surface.panel { padding: 0; border: 0; box-shadow: none; background: transparent; }
 .request-page-surface .traffic-heading { margin-bottom: 6px; }
 .request-page-surface .request-refresh-row { gap: 6px 12px; }
+.request-id-lookup { display: flex; flex: 0 1 22rem; min-width: 0; gap: 6px; }
+.request-id-lookup .fui-Input { flex: 1; min-width: 0; }
 .request-page-surface :is(.request-refresh-control, .request-refresh-pause, .typed-filter-builder) { margin: 0; min-width: 0; }
 .request-page-surface .request-traffic-metrics { margin: 8px 0 4px; gap: 8px; }
 .request-page-surface .usage-cost-lines { display: flex; flex-wrap: wrap; gap: 2px 10px; }

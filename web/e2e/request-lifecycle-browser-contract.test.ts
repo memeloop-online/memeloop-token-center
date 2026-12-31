@@ -149,6 +149,12 @@ test('operational reconciliation respects pause, history, filtering and scope ca
     await page.getByRole('button', { name: 'Refresh filtered results', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.requestLifecycleFixture.detailCalls), 0);
     assert.equal(await page.evaluate(() => window.requestLifecycleFixture.queryCalls), filteredQueries);
+    const lookup = page.getByRole('searchbox', { name: 'Request ID', exact: true });
+    await lookup.fill(' 01900000-0000-7000-8000-000000000ABC ');
+    await lookup.press('Enter');
+    await page.getByRole('dialog').getByText('archived-model', { exact: true }).first().waitFor();
+    assert.equal(await page.evaluate(() => window.requestLifecycleFixture.detailCalls), 1);
+    assert.equal(await page.evaluate(() => window.requestLifecycleFixture.queryCalls), filteredQueries);
   } finally { await browser.close(); await server.close(); }
 });
 
