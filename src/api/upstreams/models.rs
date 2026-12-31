@@ -1085,28 +1085,8 @@ async fn discover_anthropic_models(
     credential
         .validate(unix_millis())
         .map_err(|_| "credential_invalid")?;
-    if crate::oauth::authorization_code::supports_managed_transport(credential) {
-        crate::oauth::authorization_code::validate_installed_contribution(credential, adapter)
-            .map_err(|_| "credential_invalid")?;
-    } else {
-        let (flow, url) = state
-            .db
-            .upstream_oauth_lifecycle(account.id)
-            .await
-            .map_err(|_| "credential_invalid")?;
-        let legacy = state
-            .providers
-            .legacy_adapter(&account.driver, &flow)
-            .ok_or("credential_invalid")?;
-        crate::oauth::authorization_code::adopt_legacy(
-            credential,
-            legacy,
-            &account.driver,
-            &flow,
-            &url,
-        )
+    crate::oauth::authorization_code::validate_installed_contribution(credential, adapter)
         .map_err(|_| "credential_invalid")?;
-    }
     super::accounts::validate_provider_config_schema(state, &account.driver, &account.config)
         .map_err(|_| "destination_invalid")?;
     let base_url = validate_config(&account.config).map_err(|_| "destination_invalid")?;

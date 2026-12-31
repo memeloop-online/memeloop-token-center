@@ -24,14 +24,13 @@ pub(super) fn transport(endpoint: &str, loopback: bool) -> (String, bool) {
 }
 
 const DRIVER: &str = "anthropic-claude";
-const LEGACY: &str = "anthropic_claude_manual_pkce";
 const TENANT: &str = "contract-tenant";
 const KEY: &[u8] = b"fixture-secret-material-for-contract";
 const CLIENT: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 
 pub(crate) async fn exercise(db: &Database, catalog: &crate::provider::ProviderCatalog) {
     let server = MockServer::start().await;
-    let adapter = catalog.legacy_adapter(DRIVER, LEGACY).unwrap();
+    let adapter = catalog.get(DRIVER).unwrap().oauth_adapter.as_ref().unwrap();
     let contract = Contract {
         server: &server,
         db,
@@ -43,38 +42,22 @@ pub(crate) async fn exercise(db: &Database, catalog: &crate::provider::ProviderC
             .unwrap(),
     };
     MOCK_ORIGIN.scope(server.uri(), async {
-        let (new, owner) = contract.login("first", Uuid::now_v7(), None).await;
-        let fresh = db.create_upstream_account(CreateUpstreamAccountInput {
-            tenant_external_id: new.tenant_external_id, name: new.account_name, driver: new.provider_driver,
-            config: new.provider_config.clone(), credential: new.credential, oauth_session_id: Some(new.session_id),
-            oauth_driver: Some(FLOW.into()), oauth_refresh_url: Some(new.refresh_url),
-        }, KEY).await.unwrap();
-        db.finish_oauth_login_session(new.session_id, owner, fresh.id, crate::db::unix_millis()).await.unwrap();
+        let fresh = contract.connect("first", Uuid::now_v7()).await;
         contract.disconnect(&fresh, "first-refresh", 503).await;
 
         let identity = Uuid::now_v7();
-        let old = UpstreamCredential::OAuth {
-            access_token:"old".into(), refresh_token:Some("old-refresh".into()), expires_at:Some(i64::MAX),
-            header:"authorization".into(), prefix:"Bearer ".into(), proxy_url:None, proxy_network_scope:None,
-            adapter_state:Some(json!({"schema":"anthropic-claude-oauth-v1","account_id":identity})),
-        };
-        let account = db.create_upstream_account(CreateUpstreamAccountInput {
-            tenant_external_id:TENANT.into(), name:"existing".into(), driver:DRIVER.into(),
-            config:new.provider_config, credential:old.clone(), oauth_session_id:Some(Uuid::now_v7()),
-            oauth_driver:Some(LEGACY.into()), oauth_refresh_url:Some(adapter.refresh_url.clone()),
-        }, KEY).await.unwrap();
-        let (lifecycle, url) = db.upstream_oauth_lifecycle(account.id).await.unwrap();
-        let adopted = adopt_legacy(&old,adapter,DRIVER,&lifecycle,&url).unwrap();
+        let account = contract.connect("existing", identity).await;
+        let (_, current) = db.upstream_account_with_credential(account.id, KEY).await.unwrap();
         Mock::given(method("POST")).and(path("/v1/oauth/token"))
-            .and(body_json(json!({"grant_type":"refresh_token","refresh_token":"old-refresh","client_id":CLIENT})))
+            .and(body_json(json!({"grant_type":"refresh_token","refresh_token":"existing-refresh","client_id":CLIENT})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "access_token":"renewed", "refresh_token":"rotated", "expires_in":3600
             }))).expect(1).mount(&server).await;
-        let operation = "old-refresh-operation";
+        let operation = "refresh-operation";
         assert!(db.begin_upstream_oauth_refresh(account.id, operation, KEY).await.unwrap().is_none());
         let guard = crate::oauth::DurableOAuthRefreshRequestGuard::new(db, account.id, operation, account.credential_generation);
-        let renewed = refresh(&contract.http,&adopted,adapter,crate::db::unix_millis(),false,&guard).await.unwrap();
-        assert_eq!(renewed.adapter_state(),adopted.adapter_state());
+        let renewed = refresh(&contract.http,&current,adapter,crate::db::unix_millis(),false,&guard).await.unwrap();
+        assert_eq!(renewed.adapter_state(),current.adapter_state());
         let committed = db.finish_upstream_oauth_refresh(account.id,renewed,operation,KEY).await.unwrap();
         assert_eq!(committed.credential_generation,account.credential_generation+1);
         assert_eq!(db.begin_upstream_oauth_refresh(account.id,operation,KEY).await.unwrap().unwrap().credential_generation,committed.credential_generation);
@@ -114,6 +97,32 @@ struct Contract<'a> {
 }
 
 impl Contract<'_> {
+    async fn connect(&self, code: &str, identity: Uuid) -> crate::provider::UpstreamAccountView {
+        let (new, owner) = self.login(code, identity, None).await;
+        let account = self
+            .db
+            .create_upstream_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: new.tenant_external_id,
+                    name: new.account_name,
+                    driver: new.provider_driver,
+                    config: new.provider_config,
+                    credential: new.credential,
+                    oauth_session_id: Some(new.session_id),
+                    oauth_driver: Some(FLOW.into()),
+                    oauth_refresh_url: Some(new.refresh_url),
+                },
+                KEY,
+            )
+            .await
+            .unwrap();
+        self.db
+            .finish_oauth_login_session(new.session_id, owner, account.id, crate::db::unix_millis())
+            .await
+            .unwrap();
+        account
+    }
+
     async fn login(
         &self,
         code: &str,
@@ -130,7 +139,7 @@ impl Contract<'_> {
             }),
             application_plugin_revision: Some(7),
             tenant_external_id: TENANT.into(),
-            account_name: target.map_or("new", |account| account.name.as_str()).into(),
+            account_name: target.map_or(code, |account| account.name.as_str()).into(),
             provider_driver: DRIVER.into(),
             provider_config: json!({"base_url":"https://api.anthropic.com","network_scope":"public"}),
             operator_service_id: None,

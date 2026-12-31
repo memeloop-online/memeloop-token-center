@@ -737,11 +737,8 @@ impl Database {
         let current_driver: String = row.try_get("driver")?;
         let current_auth_kind: String = row.try_get("auth_kind")?;
         let current_oauth_driver = row.try_get::<Option<String>, _>("oauth_driver")?;
-        let adopting = current_oauth_driver.as_deref() != Some(input.oauth_driver.as_str());
         if current_driver != input.driver
-            || (adopting
-                && (input.oauth_driver != crate::oauth::authorization_code::FLOW
-                    || current_oauth_driver.is_none()))
+            || current_oauth_driver.as_deref() != Some(input.oauth_driver.as_str())
             || !upstream_can_reauthorize(
                 &current_driver,
                 &current_auth_kind,
@@ -769,18 +766,6 @@ impl Database {
             &row.try_get::<String, _>("credential_ciphertext")?,
             key_material,
         )?;
-        let current_credential = if adopting {
-            let (lifecycle, url) = oauth_refresh_lifecycle_from_row(&row)?;
-            crate::oauth::authorization_code::adopt_for_reauthorization(
-                &current_credential,
-                &input.credential,
-                &current_driver,
-                &lifecycle,
-                &url,
-            )?
-        } else {
-            current_credential
-        };
         // Generic reauthorization changes credentials, not the operator's
         // enable/disable decision. Existing native disconnect recovery is kept.
         let installed_status = if input.oauth_driver != crate::oauth::authorization_code::FLOW
@@ -2389,6 +2374,7 @@ mod tests {
             header: "authorization".into(),
             prefix: "Bearer ".into(),
             adapter_state: Some(json!({"authorization_code":{
+                "adapter":{"api_version":"oauth-adapter-v1","flow_kind":"authorization_code_pkce","login_url":"https://auth.example.com/authorize","poll_url":"https://auth.example.com/token","refresh_url":"https://auth.example.com/token"},
                 "client_id":"fixture-client","client_secret":null,"refresh_url":"https://auth.example.com/token","network_scope":"public",
                 "login_client":{"client_id":"fixture-client","client_secret":null,"redirect_uri":"http://127.0.0.1:51121/oauth-callback","scopes":["profile"]},
                 "identity":{"issuer":"https://accounts.google.com","subject":"fixture-google-account"}
