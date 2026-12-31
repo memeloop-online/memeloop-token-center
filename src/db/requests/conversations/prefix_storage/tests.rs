@@ -3,7 +3,8 @@ use serde_json::json;
 use std::io::Write as _;
 
 const PREFIX: usize = 4096;
-const OBSERVATIONS: usize = 96;
+// One full candidate page, alternating continuations and sibling branches.
+const OBSERVATIONS: usize = 50;
 const PEPPER: &[u8] = b"conversation prefix storage contract pepper";
 
 #[test]
@@ -346,8 +347,9 @@ async fn contract(url: &str) {
     assert!(reference_bytes * 100 < repeated_array_bytes as i64);
     // Fifty observations share one actual prefix path, not fifty SQL lookups
     // or fifty copies of the common ancestors in the recursive result.
-    let candidates = sqlx::query("SELECT atom_hashes_json, leaf_node_hash FROM conversation_observations WHERE key_id = $1 AND request_id <> $2 ORDER BY created_at DESC LIMIT 50")
-        .bind(first.key_id.to_string()).bind(base_id.to_string()).fetch_all(&database.pool).await.unwrap();
+    let candidates = sqlx::query("SELECT atom_hashes_json, leaf_node_hash FROM conversation_observations WHERE key_id = $1 AND request_id <> $2 ORDER BY created_at DESC LIMIT $3")
+        .bind(first.key_id.to_string()).bind(base_id.to_string()).bind(OBSERVATIONS as i64).fetch_all(&database.pool).await.unwrap();
+    assert_eq!(candidates.len(), OBSERVATIONS);
     let mut transaction = database.begin_write_transaction().await.unwrap();
     let shared = load_candidate_paths(
         &mut transaction,
