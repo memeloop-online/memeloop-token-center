@@ -17,43 +17,7 @@ mod metered_cursor;
 mod optional_limits;
 mod request_event_stream;
 
-pub(super) async fn proxy_sqlite_url(path: std::path::PathBuf) -> String {
-    use crate::db::Database;
-
-    let url = Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", path.display()));
-    let (Some(temp), Ok(run_id)) = (
-        std::env::var_os("RUNNER_TEMP"),
-        std::env::var("NEXTEST_RUN_ID"),
-    ) else {
-        return url;
-    };
-    // Nextest shares a run ID across processes. Actions cleans up the job directory.
-    let root = std::path::PathBuf::from(temp).join(format!("proxy-schema-{run_id}"));
-    std::fs::create_dir_all(&root).unwrap();
-    let template = root.join("schema.db");
-    if !template.exists() {
-        // Cold nextest processes can race. Publish only a closed, checkpointed
-        // database, before any AppState or test-specific data exists.
-        let scratch = tempfile::tempdir_in(&root).unwrap();
-        let seed = scratch.path().join("schema.db");
-        let seed_url =
-            Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", seed.display()));
-        let db = Database::connect_for_migration(&seed_url, 1).await.unwrap();
-        Box::pin(db.migrate()).await.unwrap();
-        db.close().await;
-        if scratch.path().join("schema.db-wal").exists() {
-            return url;
-        }
-        match std::fs::hard_link(&seed, &template) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => panic!("cannot publish proxy test schema: {e}"),
-        }
-    }
-    // Each test still runs normal startup and migration checks on its own copy.
-    std::fs::copy(template, path).unwrap();
-    url
-}
+pub(super) use crate::db::test_support::fixture_sqlite_url as proxy_sqlite_url;
 
 pub(super) async fn test_state() -> (AppState, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();

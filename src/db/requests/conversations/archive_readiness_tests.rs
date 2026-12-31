@@ -3,35 +3,14 @@ use crate::{
     AppState,
     config::Config,
     db::object_bodies::RawBinding,
-    db::test_support::PostgresTestDatabase,
+    db::test_support::{PostgresTestDatabase, sqlite_database},
     response_archive_spool::{self, BufferedArchive, BufferedArchivePurpose},
 };
 use bytes::Bytes;
 use std::future::Future;
 
-fn sqlite_database() -> (tempfile::TempDir, String) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("test.db");
-    // proxy_sqlite_url publishes a closed, migrated, data-free DB atomically.
-    // Never open that file for writing or share a fixture's WAL. A filtered
-    // archive-only run can still start from scratch without a proxy producer.
-    if let (Some(temp), Ok(run_id)) = (
-        std::env::var_os("RUNNER_TEMP"),
-        std::env::var("NEXTEST_RUN_ID"),
-    ) {
-        let template = std::path::PathBuf::from(temp)
-            .join(format!("proxy-schema-{run_id}"))
-            .join("schema.db");
-        if template.try_exists().unwrap() {
-            std::fs::copy(template, &path).unwrap();
-        }
-    }
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    (directory, url)
-}
-
 async fn run_sqlite<F: Future<Output = ()>>(contract: impl FnOnce(String) -> F) {
-    let (_directory, url) = sqlite_database();
+    let (_directory, url) = sqlite_database().await;
     contract(url).await;
 }
 
@@ -2172,7 +2151,7 @@ async fn readiness_contract(database_url: String) {
 
 #[tokio::test]
 async fn sqlite_busy_archive_yields_only_its_own_unfinished_claim() {
-    let (_directory, url) = sqlite_database();
+    let (_directory, url) = sqlite_database().await;
     let fixture = Fixture::new_with_source_order(
         url.clone(),
         false,
@@ -2516,7 +2495,7 @@ async fn sqlite_session_body_waits_for_capture_and_both_uploads() {
 
 #[tokio::test]
 async fn sqlite_final_archive_gap_keeps_request_turn() {
-    let (_directory, url) = sqlite_database();
+    let (_directory, url) = sqlite_database().await;
     let fixture = Fixture::new(url, true).await;
     fixture.capture().await;
     // This fixture knows the original request. Persist those exact bytes;
@@ -2556,7 +2535,7 @@ async fn sqlite_final_archive_gap_keeps_request_turn() {
 
 #[tokio::test]
 async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
-    let (_directory, url) = sqlite_database();
+    let (_directory, url) = sqlite_database().await;
     let fixture = Fixture::new(url, true).await;
     fixture.assert_deferred().await;
     sqlx::query("UPDATE request_records SET completed_at = $1 WHERE id = $2")
@@ -2869,7 +2848,7 @@ impl Fixture {
 
 #[tokio::test]
 async fn sqlite_worker_never_infers_pending_from_missing_legacy_metadata() {
-    let (_directory, url) = sqlite_database();
+    let (_directory, url) = sqlite_database().await;
     let db = Database::connect(&url).await.unwrap();
     db.migrate().await.unwrap();
     // Imported rows lack a receipt. Do not run the gateway on an old schema.

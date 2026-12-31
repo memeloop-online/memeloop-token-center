@@ -780,12 +780,8 @@ async fn contract(url: &str) {
 
 #[tokio::test]
 async fn sqlite_long_prefix_storage_and_lossless_replay() {
-    let directory = tempfile::tempdir().unwrap();
-    contract(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("prefix.db").display()
-    ))
-    .await;
+    let (_directory, url) = crate::db::test_support::sqlite_database().await;
+    contract(&url).await;
 }
 
 #[tokio::test]
@@ -881,12 +877,8 @@ async fn prepared_paths_contract(url: &str) {
 
 #[tokio::test]
 async fn sqlite_prepared_prefix_reuses_only_verified_tenant_roots() {
-    let directory = tempfile::tempdir().unwrap();
-    prepared_paths_contract(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("prepared.db").display()
-    ))
-    .await;
+    let (_directory, url) = crate::db::test_support::sqlite_database().await;
+    prepared_paths_contract(&url).await;
 }
 
 #[tokio::test]
