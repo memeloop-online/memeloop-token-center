@@ -239,6 +239,16 @@ const KEY_WINDOW: Index = Index {
     predicate: None,
 };
 
+// A generic plan can probe once per request in the window. Exclude settled
+// rows here so those misses never read the historical settlement payloads.
+const PENDING_BY_KEY: Index = Index {
+    prepare_on_177: true,
+    name: "pending_proxy_settlements_key_request_idx",
+    table: "pending_proxy_settlements",
+    keys: "key_id, request_id",
+    predicate: Some("(state = 'pending'::text)"),
+};
+
 pub(super) const INDEXES: &[Index] = &[
     TERMINAL_ORDER,
     TERMINAL_FACT_ORDER,
@@ -255,6 +265,7 @@ pub(super) const INDEXES: &[Index] = &[
     SEMANTIC_RETIREMENT,
     STAGING_WRITER,
     KEY_WINDOW,
+    PENDING_BY_KEY,
 ];
 
 impl Index {
