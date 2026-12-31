@@ -366,22 +366,26 @@ impl Fixture {
         }
     }
 
+    fn input<'a>(&'a self, request_id: Uuid, locator: &'a str) -> StartProxyRequest<'a> {
+        StartProxyRequest {
+            request_id,
+            key: &self.key,
+            price: &self.price,
+            input_token_ceiling: 7,
+            output_token_ceiling: 11,
+            protocol: "openai",
+            model: "isolation",
+            request_object: locator,
+            upstream_account_id: None,
+            model_route_id: None,
+        }
+    }
+
     async fn admit(&self, request_id: Uuid) -> Result<StartedProxyRequest, AppError> {
         let locator = format!("gap://{request_id}/request");
         self.database
             .start_proxy_request_with_deferred_archive(
-                StartProxyRequest {
-                    request_id,
-                    key: &self.key,
-                    price: &self.price,
-                    input_token_ceiling: 7,
-                    output_token_ceiling: 11,
-                    protocol: "openai",
-                    model: "isolation",
-                    request_object: &locator,
-                    upstream_account_id: None,
-                    model_route_id: None,
-                },
+                self.input(request_id, &locator),
                 &Bytes::from_static(b"{\"input\":\"acceptance\"}"),
                 PEPPER,
                 false,
@@ -1011,47 +1015,54 @@ async fn expired_queued_jobs_release_all_capacity_without_database_work() {
 #[tokio::test]
 async fn archive_can_capture_after_terminal_only_with_matching_gap_and_owner() {
     let fixture = Fixture::new().await;
-    let held = fixture
-        .database
-        .gateway_persistence
-        .writer
-        .acquire()
-        .await
-        .unwrap();
-    let request_id = Uuid::new_v4();
-    let admitted = fixture.admit(request_id).await.unwrap();
-    sqlx::query("UPDATE request_records SET completed_at = 1 WHERE id = $1")
-        .bind(request_id.to_string())
-        .execute(&fixture.database.pool)
-        .await
-        .unwrap();
-    drop(held);
-    fixture.database.drain_gateway_persistence_for_test().await;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND reservation_id = $2 AND state = 'pending'")
-        .bind(request_id.to_string()).bind(admitted.reservation.id.to_string())
-        .fetch_one(&fixture.database.pool).await.unwrap();
-    assert_eq!(count, 1);
-
-    let held = fixture
-        .database
-        .gateway_persistence
-        .writer
-        .acquire()
-        .await
-        .unwrap();
-    let fenced_id = Uuid::new_v4();
-    fixture.admit(fenced_id).await.unwrap();
-    sqlx::query("UPDATE request_records SET completed_at = 1, request_object = 'already-bound' WHERE id = $1")
-        .bind(fenced_id.to_string()).execute(&fixture.database.pool).await.unwrap();
-    drop(held);
-    fixture.database.drain_gateway_persistence_for_test().await;
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1")
-            .bind(fenced_id.to_string())
-            .fetch_one(&fixture.database.pool)
+    let db = &fixture.database;
+    for gap in [true, false] {
+        let request_id = Uuid::new_v4();
+        let locator = format!("gap://{request_id}/request");
+        let reservation = db
+            .start_proxy_forwarding_request_with_output_limit(
+                fixture.input(request_id, &locator),
+                None,
+                Some(11),
+            )
             .await
             .unwrap();
-    assert_eq!(count, 0);
+        sqlx::query("UPDATE request_records SET completed_at=1,request_object=$2 WHERE id=$1")
+            .bind(request_id.to_string())
+            .bind(if gap {
+                locator.as_str()
+            } else {
+                "already-bound"
+            })
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let identity = ArchiveSpoolIdentity {
+            request_id,
+            tenant_id: fixture.key.tenant_id,
+            reservation_id: reservation.id,
+        };
+        let captured = db
+            .capture_deferred_request_archive(
+                identity,
+                &Bytes::from_static(br#"{"input":"acceptance"}"#),
+                PEPPER,
+                false,
+            )
+            .await;
+        assert_eq!(captured.is_ok(), gap, "{captured:?}");
+        let saved: Option<(String, String)> = sqlx::query_as(
+            "SELECT reservation_id,state FROM request_archive_spools WHERE request_id=$1",
+        )
+        .bind(request_id.to_string())
+        .fetch_optional(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            gap.then(|| (reservation.id.to_string(), "pending".to_owned()))
+        );
+    }
 }
 
 #[tokio::test]

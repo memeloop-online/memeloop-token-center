@@ -257,21 +257,13 @@ async fn qualified_request_source_binding(url: String) {
             1
         );
         assert_eq!(
-            db.session_body_locators(request)
-                .await
-                .unwrap()
-                .unwrap()
-                .request,
+            db.session_body_locators(request).await.unwrap().request,
             old
         );
         replace(&restore).await;
         fixture.assert_completed_by(owner, true).await;
         assert_eq!(
-            db.session_body_locators(request)
-                .await
-                .unwrap()
-                .unwrap()
-                .request,
+            db.session_body_locators(request).await.unwrap().request,
             root.object_locator
         );
         let marker: String = sqlx::query_scalar(

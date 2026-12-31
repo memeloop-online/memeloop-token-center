@@ -36,7 +36,7 @@ async fn active_primary_contract(database_url: String) {
         db.claim_conversation_archive_tasks(owner, 1).await.unwrap()[0].request_id,
         request
     );
-    let locators = db.session_body_locators(request).await.unwrap().unwrap();
+    let locators = db.session_body_locators(request).await.unwrap();
     let prepared = fixture
         .state
         .archive

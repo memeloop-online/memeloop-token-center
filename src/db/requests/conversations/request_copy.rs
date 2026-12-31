@@ -279,16 +279,16 @@ impl Database {
             }
         };
         let archive = self.body_archive()?;
-        let (tenant, hints, successful) = self.conversation_object_context(copy.request_id).await?;
-        if tenant != copy.tenant_id || !successful {
+        let context = self.session_body_locators(copy.request_id).await?;
+        if context.tenant_id != copy.tenant_id || !context.response_complete {
             return Ok(false);
         }
         let Some(body) = archive
             .prepare_session_body_with_exact_sources(
                 Some(self.clone()),
-                tenant,
+                copy.tenant_id,
                 copy.request_id,
-                hints,
+                context.hints,
                 copy.request.object_locator.clone(),
                 None,
                 false,
