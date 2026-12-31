@@ -168,7 +168,6 @@ impl Database {
         actor: Option<Uuid>,
         key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         let mut tx = self.begin_write_transaction().await?;
         lock(&mut tx).await?;
         self.apply_network_proxy_selection(&mut tx, account, &body, None, actor, key)
