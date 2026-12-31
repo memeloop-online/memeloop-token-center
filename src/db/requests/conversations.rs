@@ -1630,8 +1630,13 @@ impl Database {
         connection: &mut sqlx::AnyConnection,
         request_id: Uuid,
     ) -> Result<SessionBodyLocators, AppError> {
+        // The scalar timestamp becomes an InitPlan. A plain join can put the
+        // partitioned table first and probe every day's request-id index.
         let row = sqlx::query(
-            "SELECT o.hints_json, r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
+            "WITH body_locator AS MATERIALIZED (
+               SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1
+             )
+             SELECT o.hints_json, r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
              CAST(CASE WHEN r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299
                 AND r.error_code IS NULL THEN 1 ELSE 0 END AS BIGINT) AS response_complete,
              CAST(CASE WHEN s.state IN ('capturing', 'pending', 'uploading')
@@ -1644,9 +1649,8 @@ impl Database {
                 OR (s.request_id IS NULL AND r.response_object = 'gap://' || r.id || '/response')
                 THEN 1 ELSE 0 END AS BIGINT) AS archives_pending
              FROM conversation_projection_outbox o
-             JOIN request_record_locators l ON l.id = o.request_id
-               AND l.tenant_id = o.tenant_id AND l.key_id = o.key_id
-             JOIN request_records r ON r.id = l.id AND r.created_at = l.created_at
+             JOIN body_locator l ON l.tenant_id = o.tenant_id AND l.key_id = o.key_id
+             JOIN request_records r ON r.id = o.request_id AND r.created_at = (SELECT created_at FROM body_locator)
                AND r.tenant_id = l.tenant_id AND r.key_id = l.key_id
              LEFT JOIN request_archive_spools q ON q.request_id = r.id AND q.tenant_id = r.tenant_id AND q.reservation_id = r.reservation_id
              LEFT JOIN response_archive_spools s ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id
