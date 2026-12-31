@@ -34,6 +34,37 @@ impl CasArchiveObject {
 }
 
 impl ArchiveStore {
+    pub(crate) async fn verify_or_restore_atom(
+        &self,
+        tenant: Uuid,
+        object: &CasArchiveObject,
+        source: &mut String,
+    ) -> Result<(), AppError> {
+        let error = match self.verify_tenant_content(tenant, object).await {
+            Err(error @ AppError::Storage { facts, .. }) if facts.kind == Some("not_found") => {
+                error
+            }
+            result => return result,
+        };
+        let current = self.new_cas_locator(path::tenant_cas_location(
+            tenant,
+            &object.blake3_digest,
+            false,
+        )?)?;
+        if current != object.object_locator
+            || source.len() as u64 != object.size_bytes
+            || blake3::hash(source.as_bytes()).to_hex().as_str() != object.blake3_digest
+        {
+            return Err(error);
+        }
+        self.create_cas_payload(
+            &current,
+            PutPayload::from_bytes(Bytes::from(std::mem::take(source))),
+        )
+        .await?;
+        self.verify_tenant_content(tenant, object).await
+    }
+
     pub async fn put_tenant_content(
         &self,
         tenant_id: Uuid,

@@ -398,7 +398,7 @@ pub(crate) async fn load_paths(
     Ok(paths)
 }
 
-fn placeholders(count: usize) -> String {
+pub(super) fn placeholders(count: usize) -> String {
     (2..count + 2)
         .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
