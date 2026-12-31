@@ -123,10 +123,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, schemas, unit_only, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, schemas, unit_only, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
     assert.equal(verified.archive, 'false');
@@ -139,6 +139,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     for (const [checkout, head] of [[merge, actualBase], [merge, 'not-a-sha'], [prHead, prHead]]) {
       const fallback = resolve(checkout!, head!);
       assert.equal(fallback.unit_only, 'false');
+      assert.equal(fallback.skip_host, 'false');
+      assert.equal(fallback.loader, 'true');
+      assert.equal(fallback.vectors, 'true');
       assert.equal(fallback.archive, 'true');
       assert.equal(fallback.backup, 'true');
       assert.equal(fallback.schemas, 'true');
@@ -155,6 +158,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const verifiedMerge = commit('merge candidate', actualBase, candidate);
       git('update-ref', 'HEAD', verifiedMerge);
       const resolved = resolve(verifiedMerge, candidate);
+      assert.equal(resolved.skip_host, 'false');
       assert.deepEqual(resolved.scopes, (path.startsWith('src/') ? rustWithoutBrowser : full), path);
       assert.equal(resolved.backup, 'false', path);
     }
@@ -273,6 +277,15 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      if (paths.length === 1 && paths[0] === conversation) {
+        assert.equal(result.skip_host, 'true');
+        assert.equal(result.loader, 'false');
+        assert.equal(result.vectors, 'false');
+      }
+      if (paths.includes('src/plugin/provider_forward.rs')) assert.equal(result.loader, 'true');
+      if (paths.includes('src/api/proxy/tests/soonest_reset.rs') || paths.includes('src/plugin/provider_forward.rs')) {
+        assert.equal(result.skip_host, 'false');
+      }
       if (paths.includes(deployment)) {
         assert.equal(result.backup, 'true');
         assert.equal(result.schemas, 'true');

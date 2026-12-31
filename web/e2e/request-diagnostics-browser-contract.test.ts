@@ -135,12 +135,14 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     await metadata.waitFor({ state: 'visible' });
     assert.match(await metadata.innerText(), new RegExp(upstreamId));
     await metadata.getByRole('button', { name: 'Copy Final upstream ID', exact: true }).click();
+    await metadata.getByRole('button', { name: 'Copied', exact: true }).waitFor({ timeout: stepTimeout });
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), upstreamId, 'supplemental upstream ID remains copyable');
     await page.keyboard.press('Escape');
     await recordedDiagnostics.getByRole('button', { name: 'Session details · Details', exact: true }).click();
     await metadata.getByText(sessionId, { exact: true }).waitFor();
     await metadata.getByText('shared-client-fixture', { exact: true }).waitFor();
     await metadata.getByRole('button', { name: 'Copy Client thread ID', exact: true }).click();
+    await metadata.getByRole('button', { name: 'Copied', exact: true }).waitFor({ timeout: stepTimeout });
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'codex-thread-fixture');
     await page.keyboard.press('Escape');
     const modelMetadata = recordedDiagnostics.getByRole('button', { name: /fixture-long-model-name.*Details/ });

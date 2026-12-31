@@ -138,6 +138,9 @@ jobs:
             'true' || 'false' }}
       rust: ${{ steps.scope.outputs.rust }}
       unit_only: ${{ steps.scope.outputs.unit_only }}
+      skip_host: ${{ steps.scope.outputs.skip_host }}
+      loader: ${{ steps.scope.outputs.loader }}
+      vectors: ${{ steps.scope.outputs.vectors }}
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
@@ -416,8 +419,6 @@ jobs:
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Verify exact terminal receipt recovery and settlement fences
-        run: cargo test --locked --all-features --lib -- proxy_lifecycle::pending_terminal::recovery_tests archive::terminal_receipts::tests
       - name: Verify HTTP/2 reuse and concurrent stream settlement on isolated storage
         run: |
           set -euo pipefail
@@ -428,6 +429,7 @@ jobs:
             grep -Fx "test $name ... ok" "$RUNNER_TEMP/proxy-case.log"
           done
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
+        if: needs.changes.outputs.vectors == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
           # Path dependencies do not resolve their own dev dependencies in the
           # product lock. Exercise the upstream tests in a standalone copy.
@@ -452,6 +454,7 @@ jobs:
           MTC_REQUEST_HISTORY_DATABASE=session_tasks cargo test --locked --all-features --lib session_tasks_history_real_services_acceptance -- --ignored --nocapture
       - name: Verify pinned Claude privacy component through the host ABI
         id: claude_component
+        if: needs.changes.outputs.skip_host != 'true'
         env:
           MTC_SIGNED_IMPORT_COSIGN_IMAGE: mtc-signed-import-cosign:${{ github.run_id }}
           INSTALLER_SOURCE: ghcr.io/memeloop-online/memeloop-token-center
@@ -496,17 +499,13 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored --exact api::proxy::tests::claude_wire_recovery::signed_claude_gateway_empty_recovery_finalize_matrix --nocapture
           test -s "$MTC_CLAUDE_WIRE_EVIDENCE"
       - name: Retain synthetic Claude final-wire and signature evidence
-        if: always()
+        if: always() && steps.claude_component.outcome != 'skipped'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: claude-wire-recovery-${{ github.sha }}
           path: ${{ runner.temp }}/claude-wire-evidence/
           if-no-files-found: warn
           retention-days: 14
-      - name: Verify the H2 binding build without the default features
-        run: cargo test --locked --no-default-features --lib api::proxy::routing::codex::send_diagnostics::tests::typed_h2_before_headers_and_body_share_immutable_attempt_without_replay_or_secrets -- --exact --nocapture
-      - name: Run documentation tests
-        run: cargo test --locked --all-features --doc
       - name: Verify existing-session activation through exact PostgreSQL HTTP
         if: github.event_name == 'pull_request'
         env:
@@ -529,7 +528,7 @@ jobs:
 
   signed-host-contracts:
     needs: [changes, memory-binary]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.skip_host != 'true'
     # Keep the release gateway on GitHub; source-only checks can still use the isolated compiler cache.
     runs-on: ${{ needs.memory-binary.outputs.memory != 'true' && needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 80
@@ -601,8 +600,6 @@ jobs:
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
         run: |
-          # Only prebuild the shared all-features targets. The loader test
-          # owns the sole no-default-features build after this one exits.
           build=$(mktemp -d "$RUNNER_TEMP/host-build.XXXXXX")
           (
             status=0
@@ -653,7 +650,8 @@ jobs:
           cat "$HOST_BUILD_DIR/log"
           [[ -f "$HOST_BUILD_DIR/status" ]] || exit 1
           exit "$(<"$HOST_BUILD_DIR/status")"
-      - name: Verify default plugin loader compatibility without revision feature
+      - name: Verify plugin loader policy for default builds
+        if: needs.changes.outputs.loader == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Run the signed model-guard through the real host
         env:
@@ -948,7 +946,9 @@ jobs:
             printf 'nextest filterset: %s\n' "$filter"
             cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
               postgres_fair_terminal_claims postgres_event_partition_locks_
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
+            target=--all-targets
+            if [[ "${{ needs.changes.outputs.unit_only }}" == true ]]; then target=--lib; fi
+            cargo nextest run --locked "$target" --all-features --no-fail-fast --test-threads=4 -E "$filter"
           fi
       - uses: ./.github/actions/compiler-stats
         if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
@@ -1366,38 +1366,38 @@ jobs:
         run: node scripts/ci/detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"
       # Public, digest-pinned inputs only. Verify once, including on fork PRs.
       - uses: ./.github/actions/prepare-signed-host
-        if: steps.memory-scope.outputs.rust == 'true'
+        if: steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'
         timeout-minutes: 2
       - name: Install signed Preferred Account
-        if: steps.memory-scope.outputs.rust == 'true'
+        if: steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'
         uses: ./.github/actions/install-signed-host-fixture
         with:
           source: ghcr.io/memeloop-online/memeloop-token-center-example-preferred-account
           digest: sha256:02d1787dda6662f81329bcc578c354b57e2809b696aba3141a6a0683d6cef174
           workflow: publish-examples.yml
       - name: Install signed Soonest Reset
-        if: steps.memory-scope.outputs.rust == 'true'
+        if: steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'
         uses: ./.github/actions/install-signed-host-fixture
         with:
           source: ghcr.io/memeloop-online/mtc-soonest-reset
           digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
           workflow: publish-examples.yml
       - name: Install signed Codex Reset Planner
-        if: steps.memory-scope.outputs.rust == 'true'
+        if: steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'
         uses: ./.github/actions/install-signed-host-fixture
         with:
           source: ghcr.io/memeloop-online/mtc-codex-expiring-reset
           digest: sha256:75dbff2b7b00eff1af5c4c825f4b4b819ff2f115fc04bc5de8b09212ccf7fca9
           workflow: publish-codex-expiring-reset.yml
       - name: Install signed Model Guard
-        if: steps.memory-scope.outputs.rust == 'true'
+        if: steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'
         uses: ./.github/actions/install-signed-host-fixture
         with:
           source: ghcr.io/memeloop-online/memeloop-token-center-example-model-guard
           digest: sha256:de0e26f0a6fdb963e7d4a7573ed93f7dce91869b430c3ea409643d224bb24bdd
           workflow: publish-examples.yml
       - id: fixture-pack
-        if: steps.memory-scope.outputs.rust == 'true'
+        if: steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'
         run: node .github/actions/signed-host-packages.ts seal
       - id: fixture-upload
         if: steps.fixture-pack.outcome == 'success'

@@ -268,6 +268,17 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
   // Mixed changes that touch Cucumber steps still need the integration job.
   const unitOnly = rustUnitLane || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
   appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
+  // Exercise signed packages once on master unless the PR touches their
+  // host, integration cases or build inputs. Unknown roots stay in scope.
+  const skipHost = verifiedPr && paths.every(path =>
+    /^(?:src\/(?:archive|gateway_body|proxy_lifecycle|db\/(?:requests|archive_staging|request_history))(?:\/\w+)*\.rs$|docs\/|web\/)/.test(path));
+  appendFileSync(outputValue, `skip_host=${skipHost}\n`, 'utf8');
+  const buildInput = !verifiedPr || paths.some(path =>
+    /^(?:\.cargo\/|Cargo\.(?:toml|lock)$|build\.rs$|\.github\/workflows\/ci\.yml$|scripts\/ci\/detect-expensive-ci-scopes\.ts$)/.test(path));
+  const loader = buildInput || paths.some(path =>
+    /^(?:src\/plugin(?:\.rs$|\/)|tests\/plugin_product(?:\.rs$|\/)|wit\/)/.test(path));
+  const vectors = buildInput || paths.some(path => /^vendor\/(?:object_store|duration-compat)\//.test(path));
+  appendFileSync(outputValue, `loader=${loader}\nvectors=${vectors}\n`, 'utf8');
   const archiveFiles = new Set([
     'src/worker.rs', 'src/gateway_body.rs', 'src/api/audio.rs', 'src/api/auth.rs',
     'src/api/traffic.rs', 'src/api/sse/unique_json.rs', 'src/api/session_reading.rs',

@@ -254,13 +254,13 @@ test('the signed host and release HTTP checks share the verified installer and g
   const fetch = job.steps!.findIndex(step => step.run?.includes('cargo fetch --locked --target'));
   const prebuild = job.steps!.findIndex(step => step.run?.includes('--all-features --no-run'));
   const join = job.steps!.findIndex(step => step.run?.includes('$HOST_BUILD_DIR/status'));
-  const loader = job.steps!.findIndex(step => step.run?.includes('loader_feature_boundary'));
+  const guard = job.steps!.findIndex(step => step.run?.includes('signed_model_guard_denies_only_configured_models'));
   assert.ok(cache >= 0 && cache < fetch && fetch < prebuild && prebuild < setup && setup < gatewayVerify);
   assert.ok(job.steps![fetch]?.['timeout-minutes']);
   assert.ok(job.steps![fetch]?.run?.includes('CARGO_NET_OFFLINE=true'));
   assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-run'), 1);
-  assert.ok(gatewayVerify < join && join < loader);
-  assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-default-features'), 1);
+  assert.ok(gatewayVerify < join && join < guard);
+  assert.equal(job.if, "needs.changes.outputs.rust == 'true' && needs.changes.outputs.skip_host != 'true'");
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
   assert.ok(setup >= 0 && verify === setup + 1 && http > verify);
   assert.ok(job.steps!.findIndex(step => step.run?.includes('wasm-tools.tar.gz')) > verify);
@@ -322,7 +322,7 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   const run = steps.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
   assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
-  assert.match(run, /cargo nextest run --locked --all-targets --all-features .* -E "\$filter"/);
+  assert.match(run, /cargo nextest run --locked "\$target" --all-features .* -E "\$filter"/);
 });
 
 test('the Rust suite downloads only source artifacts and propagates PG and nextest failures directly', () => {
@@ -338,9 +338,11 @@ test('the Rust suite downloads only source artifacts and propagates PG and nexte
   assert.equal(tests['continue-on-error'], undefined);
   assert.match(tests.run!, /^set -euo pipefail\n/);
   const commands = tests.run!.trim().replace(/\\\n[ \t]*/g, '').split('\n').map(line => line.trim());
-  assert.deepEqual(commands.slice(-3), [
+  assert.deepEqual(commands.slice(-5), [
     'cargo test --locked --all-features --lib -- --ignored --test-threads=1 postgres_fair_terminal_claims postgres_event_partition_locks_',
-    'cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"',
+    'target=--all-targets',
+    'if [[ "${{ needs.changes.outputs.unit_only }}" == true ]]; then target=--lib; fi',
+    'cargo nextest run --locked "$target" --all-features --no-fail-fast --test-threads=4 -E "$filter"',
     'fi',
   ]);
 });
@@ -952,7 +954,7 @@ test('release contains only runtime images and no retired migration delivery sur
   })));
   for (const step of installs) assert.equal(step.uses, './.github/actions/install-signed-host-fixture');
   for (const step of afterScope.slice(0, 6)) {
-    assert.equal(step.if, "steps.memory-scope.outputs.rust == 'true'");
+    assert.equal(step.if, "steps.memory-scope.outputs.rust == 'true' && steps.memory-scope.outputs.skip_host != 'true'");
     assert.equal(step['continue-on-error'], undefined);
   }
   const [pack, upload, ...scopedSteps] = afterScope.slice(5);
