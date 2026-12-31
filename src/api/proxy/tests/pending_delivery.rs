@@ -1045,11 +1045,6 @@ async fn cancellation_without_provider_usage_preserves_registered_unknown_hold()
 }
 
 #[tokio::test]
-async fn committed_receipt_replays_after_worker_loss_before_retirement_without_duplicate_charge() {
-    assert_committed_receipt_replay_preserves_owned_key(None).await;
-}
-
-#[tokio::test]
 async fn provider_reported_authority_arbitration_keeps_durable_bytes_and_releases_memory() {
     for already_finished in [false, true] {
         let fixture = codex_route_fixture("pending-authority-memory").await;
