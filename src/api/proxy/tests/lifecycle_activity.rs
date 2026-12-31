@@ -89,11 +89,20 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
         crate::PROXY_ARCHIVE_STREAM_CONCURRENCY,
         "silent response headers must not occupy body writers"
     );
-    assert_eq!(
-        fixture.state.persistence.pending_archives_for_test(),
-        65,
-        "every accepted response must remain owned before its first body chunk"
-    );
+    // The counter also owns transient request-side uploads. Keep all response
+    // bodies parked until those finish, without draining the responses.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let pending = fixture.state.persistence.archive_activity_count();
+            assert!(pending >= streams.len(), "lost a silent response owner");
+            if pending == streams.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("additional archive work did not finish while streams were parked");
     let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
     assert!(used < limit);
     let metrics = router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
