@@ -217,6 +217,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [['src/api/proxy/tests/group_routing.rs'], requestTestsOnly],
       [[proxyTests], requestTestsOnly],
       [[statsTests], requestFixtures],
+      [[statsTests, 'src/db/tests/settlement_feed.rs', 'scripts/maintenance/reconcile-postgres-request-stats.ts',
+        'scripts/maintenance/prune-observability-before.sql', 'tests/ops/request-stats-reconcile-static.ts'], requestFixtures],
       [[statsTest], requestFixtures],
       [[archiveTest], requestFixtures],
       [[proxyTests, 'src/api/proxy/tests/cancellation.rs', 'src/api/proxy/tests/chat_sse_usage/settlement.rs',
@@ -317,7 +319,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       }
       if (paths.includes(cache)) assert.equal(result.backup, expected.web);
       assert.equal(result.unit_only, String(expected.rust === 'true' && expected.web === 'false'
-        && (paths.includes(cache) || paths.every(path => path.startsWith('src/')))), paths.join(', '));
+        && (paths.includes(cache) || expected === requestFixtures || paths.every(path => path.startsWith('src/')))), paths.join(', '));
       if (paths.some(path => path.startsWith('src/db/') || path === 'src/api/proxy.rs')) {
         assert.equal(result.archive, 'true', paths.join(', '));
       }
