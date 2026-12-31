@@ -94,7 +94,7 @@ async fn active_primary_contract(database_url: String) {
         .execute(&db.pool)
         .await
         .unwrap();
-    assert!(db.renew_session_body_archive(owner, request).await.unwrap());
+    assert!(db.ensure_session_body_claim(owner, request).await.unwrap());
     assert!(
         db.archive_claimed_conversation_task(owner, request)
             .await
@@ -110,6 +110,7 @@ async fn active_primary_contract(database_url: String) {
             .bind(if payload { before.5.as_deref() } else { None })
             .execute(&db.pool).await.unwrap();
         let protected = lease_state(db, request).await;
+        assert!(db.ensure_session_body_claim(a, request).await.unwrap());
         assert!(
             competitor
                 .claim_conversation_archive_tasks(Uuid::now_v7(), 1)
@@ -118,6 +119,17 @@ async fn active_primary_contract(database_url: String) {
                 .is_empty()
         );
         assert_eq!(lease_state(db, request).await, protected);
+        let near_expiry = unix_millis() + 45_000;
+        sqlx::query(
+            "UPDATE conversation_projection_outbox SET lease_expires_at=$1 WHERE request_id=$2",
+        )
+        .bind(near_expiry)
+        .bind(request.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(db.ensure_session_body_claim(a, request).await.unwrap());
+        assert!(lease_state(db, request).await.1.unwrap() > near_expiry);
         // Controlled fixture expiry, never production time/lease mutation.
         sqlx::query(
             "UPDATE conversation_projection_outbox SET lease_expires_at=0 WHERE request_id=$1",
@@ -126,6 +138,7 @@ async fn active_primary_contract(database_url: String) {
         .execute(&db.pool)
         .await
         .unwrap();
+        assert!(!db.ensure_session_body_claim(a, request).await.unwrap());
         let b = Uuid::now_v7();
         assert_eq!(
             competitor
@@ -135,10 +148,10 @@ async fn active_primary_contract(database_url: String) {
                 .request_id,
             request
         );
-        assert!(!db.renew_session_body_archive(a, request).await.unwrap());
+        assert!(!db.ensure_session_body_claim(a, request).await.unwrap());
         assert!(
             competitor
-                .renew_session_body_archive(b, request)
+                .ensure_session_body_claim(b, request)
                 .await
                 .unwrap()
         );
@@ -155,6 +168,11 @@ async fn active_primary_contract(database_url: String) {
             request
         );
         let claimed = lease_state(db, request).await;
+        assert!(
+            db.ensure_session_body_claim(terminal_owner, request)
+                .await
+                .unwrap()
+        );
         assert_eq!(claimed.0.as_deref(), Some("terminal-v118"));
         assert_eq!(
             claimed.2.as_deref(),

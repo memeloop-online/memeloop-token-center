@@ -1975,7 +1975,7 @@ async fn archive_session_body_with_lease(
     exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
     if !db
-        .renew_session_body_archive(lease_owner, request_id)
+        .ensure_session_body_claim(lease_owner, request_id)
         .await?
     {
         return Ok(false);
@@ -2065,7 +2065,7 @@ async fn archive_session_body_with_result(
             return Err(AppError::storage("exact_session_body_source_changed"));
         }
         if !db
-            .renew_session_body_archive(lease_owner, request_id)
+            .ensure_session_body_claim(lease_owner, request_id)
             .await?
         {
             return Ok(false);
@@ -2096,7 +2096,7 @@ async fn archive_session_body_with_result(
             return Err(AppError::storage("exact_session_body_source_changed"));
         }
         if !db
-            .renew_session_body_archive(lease_owner, request_id)
+            .ensure_session_body_claim(lease_owner, request_id)
             .await?
         {
             return Ok(false);

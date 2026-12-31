@@ -1743,13 +1743,24 @@ impl Database {
         Ok(())
     }
 
-    /// Long object streams retain their claim while an independent worker
-    /// continues to own the unfinished relational archive write.
-    pub(crate) async fn renew_session_body_archive(
+    /// A freshly claimed body can cross multiple raw-source boundaries before
+    /// the first heartbeat. Check ownership there without rewriting the outbox.
+    /// Each actual binding and the final commit still fence the owner.
+    pub(crate) async fn ensure_session_body_claim(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
+        let Some(until) = self.owned_archive_expiry(lease_owner, request_id).await? else {
+            return Ok(false);
+        };
+        let remaining = until.saturating_sub(unix_millis());
+        if remaining <= 0 {
+            return Ok(false);
+        }
+        if remaining > 2 * Self::ARCHIVE_HEARTBEAT_INTERVAL.as_millis() as i64 {
+            return Ok(true);
+        }
         Ok(self.extend_archive_lease(lease_owner, request_id).await?)
     }
 
@@ -1771,21 +1782,29 @@ impl Database {
         }
         // A nonlocking snapshot is not a renewal. Continue only if the same
         // committed owner already has enough time for the next heartbeat.
-        let expiry: Option<i64> = sqlx::query_scalar(
-            "SELECT CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END
-             FROM conversation_projection_outbox WHERE request_id=$1
-             AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner)=$2
-             AND CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END IS NOT NULL",
-        )
-        .bind(request_id.to_string())
-        .bind(lease_owner.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
+        let expiry = self.owned_archive_expiry(lease_owner, request_id).await?;
         let next =
             unix_millis().saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
         let valid = expiry.is_some_and(|until| until > next);
         tracing::warn!(%request_id, valid, stage="archive_heartbeat_contended", "archive heartbeat could not extend the lease");
         Ok(valid)
+    }
+
+    async fn owned_archive_expiry(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END
+             FROM conversation_projection_outbox WHERE request_id=$1
+             AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner)=$2",
+        )
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map(Option::flatten)
     }
 
     async fn extend_archive_lease(
@@ -1795,7 +1814,11 @@ impl Database {
     ) -> Result<bool, sqlx::Error> {
         let now = unix_millis();
         let updated = sqlx::query(
-            "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END, lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $4",
+            "UPDATE conversation_projection_outbox
+             SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END,
+                 lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END
+             WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3
+               AND CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END > $4",
         )
         .bind(now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS))
         .bind(request_id.to_string())
