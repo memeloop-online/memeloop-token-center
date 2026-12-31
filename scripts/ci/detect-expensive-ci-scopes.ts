@@ -141,11 +141,11 @@ const cacheOnlyPr = verifiedPr && paths.includes(cacheAction)
     path === cacheAction || path === 'tests/ops/release-packaging-contract.test.ts'))
   && regularInputs(paths);
 // Only the quota HTTP case consumes the release gateway in this test tree.
-// Keep both signed-host modules and shared setup on the full path, including either side
-// of a rename. Other request tests still run in the normal Rust suite.
+// Keep signed-host modules and shared setup on the full path, including
+// either side of a rename. Other request tests still run in the Rust suite.
 const requestUnits = requestTestsOnly && paths.every(path => path.startsWith('src/'));
 const fixtureOnly = requestUnits && !paths.some(path =>
-  path === 'src/api/proxy/tests.rs' || /^src\/api\/proxy\/tests\/(?:soonest_reset|group_routing)[./]/.test(path));
+  path === 'src/api/proxy/tests.rs' || /^src\/api\/proxy\/tests\/(?:soonest_reset|group_routing|claude_wire_recovery)[./]/.test(path));
 const rustUnitLane = rustTestsOnly || cacheOnlyPr || fixtureOnly;
 // Docs has its own site build and Chromium preview. Keep release builds on push.
 const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));

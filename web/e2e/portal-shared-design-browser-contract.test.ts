@@ -154,6 +154,16 @@ test('Portal shares Fluent controls, surfaces and metric styling across themes',
       await page.locator('.self-sign-in button[type="submit"]').click();
       await page.locator('.self-overview .self-account-summary').waitFor();
       await page.locator('.self-overview .self-limit-snapshot').waitFor();
+      assert.equal(await page.locator('.self-overview-caption').innerText(), 'Last 24 hours');
+      await page.locator('.self-overview-recent .panel-title').getByText(/All time/).waitFor();
+      assert.equal(await page.locator('.self-account-summary h2').innerText(), key.alias);
+      assert.match(await page.locator('.self-limit-snapshot').innerText(), /Unlimited/);
+      const balance = await page.locator('.self-account-summary .metric-value').evaluate(value => {
+        const range = document.createRange();
+        range.selectNodeContents(value.querySelector('span') ?? value);
+        return { width: value.getBoundingClientRect().width, lines: range.getClientRects().length };
+      });
+      assert.ok(balance.width > 200 && balance.lines > 0 && balance.lines <= 2, `${theme} ${width}: ${JSON.stringify(balance)}`);
       assert.equal(await page.locator('.self-overview > .mtc-data-surface').count(), 3);
       assert.equal(await page.locator('.self-overview > .panel').count(), 0, 'surface is reused, not nested in a second panel');
       assert.equal(await page.locator('.self-overview-metrics .metric').count(), 5);

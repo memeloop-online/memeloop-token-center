@@ -211,6 +211,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[cache, 'src/runtime.rs'], fullPlugin],
       [[cache, 'web/App.tsx'], full, full],
       [['src/api/proxy/tests/soonest_reset.rs'], requestTestsOnly],
+      [['src/api/proxy/tests/claude_wire_recovery.rs', archiveTest], requestTestsOnly],
+      [['src/api/proxy/tests/group_routing.rs'], requestTestsOnly],
       [[proxyTests], requestTestsOnly],
       [[statsTests], requestFixtures],
       [[statsTest], requestFixtures],
@@ -288,7 +290,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       }
       if (paths.includes('src/plugin/provider_forward.rs')) assert.equal(result.loader, 'true');
       if (expected === requestFixtures) assert.equal(result.skip_host, 'true');
-      if (paths.includes('src/api/proxy/tests/soonest_reset.rs') || paths.includes('src/plugin/provider_forward.rs')) {
+      if (expected === requestTestsOnly || paths.includes('src/plugin/provider_forward.rs')) {
         assert.equal(result.skip_host, 'false');
       }
       if (paths.includes(deployment)) {
