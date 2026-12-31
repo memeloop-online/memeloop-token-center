@@ -44,8 +44,6 @@ pub enum OAuthTokenEncoding {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationCodeContribution {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub legacy_credentials: Vec<LegacyOAuthCredential>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation_url: Option<String>,
     #[serde(default)]
@@ -54,17 +52,6 @@ pub struct AuthorizationCodeContribution {
     pub include_state: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_default: Option<OAuthPublicClient>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct LegacyOAuthCredential {
-    pub schema: String,
-    pub oauth_driver: String,
-    pub provider_driver: String,
-    pub identity_pointer: String,
-    pub original_client: OAuthPublicClient,
-    pub original_refresh_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -448,7 +435,6 @@ pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
-    signed_adoptions: Arc<std::collections::BTreeSet<String>>,
     signed_client_headers: Arc<std::collections::BTreeMap<String, crate::plugin::ClientHeaders>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
     responses_policy: Option<Arc<ResponsesPolicy>>,
@@ -1072,7 +1058,6 @@ impl ProviderCatalog {
         Self {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
-            signed_adoptions: Arc::default(),
             signed_client_headers: Arc::default(),
             signed_forward: Arc::default(),
             responses_policy: None,
@@ -1199,24 +1184,6 @@ impl ProviderCatalog {
         crate::plugin::ClientHeaders::single(headers, name)
     }
 
-    pub(crate) fn legacy_adapter(
-        &self,
-        driver: &str,
-        lifecycle: &str,
-    ) -> Option<&OAuthAdapterContribution> {
-        if !self.signed_adoptions.contains(driver) {
-            return None;
-        }
-        let adapter = self.get(driver)?.oauth_adapter.as_ref()?;
-        adapter
-            .authorization_code
-            .as_ref()?
-            .legacy_credentials
-            .iter()
-            .any(|old| old.provider_driver == driver && old.oauth_driver == lifecycle)
-            .then_some(adapter)
-    }
-
     pub fn get(&self, driver: &str) -> Option<&ProviderType> {
         let driver = canonicalize_provider_driver(driver);
         self.types.iter().find(|provider| provider.id == driver)
@@ -1321,21 +1288,8 @@ impl ProviderCatalog {
                     .as_ref()
                     .map(|headers| (&shim.drivers[0], headers))
             });
-            let adoptions = manifest
-                .contributions
-                .providers
-                .iter()
-                .filter(|provider| {
-                    provider
-                        .oauth_adapter
-                        .as_ref()
-                        .and_then(|adapter| adapter.authorization_code.as_ref())
-                        .is_some_and(|code| !code.legacy_credentials.is_empty())
-                })
-                .collect::<Vec<_>>();
             if manifest.contributions.managed_oauth_refresh.is_empty()
                 && client.is_none()
-                && adoptions.is_empty()
                 && manifest.contributions.provider_forward.is_none()
                 && manifest.contributions.client_compaction.is_none()
                 && manifest.contributions.upstream_read.is_none()
@@ -1347,9 +1301,6 @@ impl ProviderCatalog {
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
-            for provider in adoptions {
-                Arc::make_mut(&mut self.signed_adoptions).insert(provider.id.clone());
-            }
             if let Some((driver, headers)) = client
                 && Arc::make_mut(&mut self.signed_client_headers)
                     .insert(driver.clone(), headers.clone())

@@ -100,10 +100,7 @@ pub(super) async fn installer_network_groups(
     require_service_tenant(&service, &query.tenant_external_id)?;
     let mut groups = state
         .db
-        .list_transport_groups(
-            &query.tenant_external_id,
-            state.config.key_pepper.as_bytes(),
-        )
+        .list_transport_groups(&query.tenant_external_id)
         .await?;
     // Installer selection exposes labels and connection metadata, while full
     // authenticated URLs belong to the existing providers:write editor.

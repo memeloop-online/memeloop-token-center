@@ -101,10 +101,6 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ printf "%d" (int64 .Values.config.proxyMemoryBudgetBytes) | quote }}
 - name: MTC_GATEWAY_BODY_READ_CONCURRENCY
   value: {{ .Values.config.gatewayBodyReadConcurrency | quote }}
-- name: MTC_RESPONSES_BODY_MAX_BYTES
-  value: {{ printf "%d" (int64 .Values.config.responsesBodyMaxBytes) | quote }}
-- name: MTC_RESPONSES_BODY_READ_CONCURRENCY
-  value: {{ .Values.config.responsesBodyReadConcurrency | quote }}
 - name: MTC_AUDIO_BODY_MAX_BYTES
   value: {{ printf "%d" (int64 .Values.config.audioBodyMaxBytes) | quote }}
 {{- end }}

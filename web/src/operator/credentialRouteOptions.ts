@@ -28,7 +28,7 @@ export function credentialRouteOptions(routes: ModelRouteView[], accounts: Upstr
   // Only stable route IDs identify grants; equal model or account names do not.
   const options = [...new Map(routes.map(route => [route.id, route])).values()].map(route => {
     const candidates = route.candidate_upstream_account_ids;
-    const ids = [...new Set(candidates ?? route.upstream_account_ids ?? (route.upstream_account_id && route.upstream_account_id !== '00000000-0000-0000-0000-000000000000' ? [route.upstream_account_id] : []))];
+    const ids = [...new Set(candidates ?? route.upstream_account_ids ?? [])];
     const candidateSuffixes = identitySuffixes(ids);
     const candidateAccounts = ids.map(id => {
       const account = accountById.get(id);

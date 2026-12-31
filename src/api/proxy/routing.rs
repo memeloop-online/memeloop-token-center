@@ -88,15 +88,13 @@ fn route_temporary_memory(
     })
 }
 
-fn forward_native_request(route: &ResolvedUpstream, request: &Arc<Value>) -> Arc<Value> {
-    let mut forwarded = Arc::clone(request);
-    if request
+fn set_upstream_model(route: &ResolvedUpstream, forwarded: &mut Arc<Value>) {
+    if forwarded
         .get("model")
         .is_some_and(|model| model.as_str() != Some(route.upstream_model.as_str()))
     {
-        Arc::make_mut(&mut forwarded)["model"] = Value::String(route.upstream_model.clone());
+        Arc::make_mut(forwarded)["model"] = Value::String(route.upstream_model.clone());
     }
-    forwarded
 }
 
 pub(super) fn plan_proxy_route(
@@ -201,8 +199,11 @@ pub(super) fn plan_proxy_route(
             kimi::prepare_with_rules(&route, protocol, request_json, false, None, rules)?;
         (Arc::new(forwarded), None, None)
     } else {
-        (forward_native_request(&route, request_json), None, None)
+        (Arc::clone(request_json), None, None)
     };
+    // A compact request already carries the upstream model. Rewriting an
+    // alias first would copy the entire history only to discard it.
+    let native = Arc::ptr_eq(&forwarded_json, request_json);
     let compact = prepare_compact_bridge(
         &route,
         protocol,
@@ -211,6 +212,9 @@ pub(super) fn plan_proxy_route(
         state.providers.client_summary_instruction(),
         &mut forwarded_json,
     )?;
+    if native {
+        set_upstream_model(&route, &mut forwarded_json);
+    }
     if http_json && responses_protocol && responses_chat.is_none() && !responses_via_anthropic {
         let adaptations = state.providers.responses_adaptations(&route.upstream_model);
         if adaptations.developer_as_system {
@@ -997,7 +1001,7 @@ mod compact_bridge_tests {
             ("new-api", json!({}), summary, CompactBridge::Dedicated),
         ] {
             let route = route(driver, config);
-            let mut forwarded = forward_native_request(&route, &request);
+            let mut forwarded = Arc::clone(&request);
             let bridge = prepare_compact_bridge(
                 &route,
                 Protocol::OpenAiResponses,
@@ -1007,6 +1011,8 @@ mod compact_bridge_tests {
                 &mut forwarded,
             )
             .unwrap();
+            set_upstream_model(&route, &mut forwarded);
+            assert_eq!(forwarded["model"], "upstream-model");
             assert_eq!(bridge, expected, "{driver}");
             assert_eq!(
                 upstream_path_for(Protocol::OpenAiResponses, bridge, false),
@@ -1181,7 +1187,7 @@ mod compact_bridge_tests {
         for model in ["GLM-5.3", "kimi-k3.1-pro"] {
             let mut route = route("http-json", json!({}));
             route.upstream_model = model.into();
-            let mut forwarded = forward_native_request(&route, &request);
+            let mut forwarded = Arc::clone(&request);
             prepare_compact_bridge(
                 &route,
                 Protocol::OpenAiResponses,
@@ -1191,6 +1197,7 @@ mod compact_bridge_tests {
                 &mut forwarded,
             )
             .unwrap();
+            set_upstream_model(&route, &mut forwarded);
             assert_eq!(forwarded["model"], model);
             assert_eq!(forwarded["previous_response_id"], "resp_source");
             let items = &forwarded["input"];

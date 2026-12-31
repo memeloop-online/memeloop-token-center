@@ -25,7 +25,7 @@ async function stopDelivery() {
 }
 
 const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
-const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_ids: [upstream.id], upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
 await control.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
 const policy = { ...keyPolicy, max_concurrency: 4, tokens_per_minute: 1000000, enforcement_mode: 'prepaid' };
 const issued = await control.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'synthetic projector', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy });

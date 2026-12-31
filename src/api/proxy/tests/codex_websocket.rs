@@ -1051,6 +1051,9 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     assert_eq!(event["type"], "response.completed", "{event}");
     assert_eq!(event["response"]["id"], "resp-native-0");
 
+    // A completed frame precedes the asynchronous settlement. Don't race
+    // that writer with the fixture's out-of-band grant change.
+    wait_for_request_settlement(&fixture, 1).await;
     switch_route(fixture.route_id, standby_route_id).await;
 
     client
@@ -1081,6 +1084,7 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     let event = next_terminal(&mut client).await;
     assert_eq!(event["type"], "response.completed", "{event}");
 
+    wait_for_request_settlement(&fixture, 2).await;
     switch_route(standby_route_id, fixture.route_id).await;
     pool.close().await;
 
@@ -1098,6 +1102,7 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     assert_eq!(event["type"], "response.completed", "{event}");
     assert_eq!(event["response"]["id"], "resp-native-1");
 
+    wait_for_request_settlement(&fixture, 3).await;
     peer.await.unwrap();
     standby.verify().await;
     gateway.abort();

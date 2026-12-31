@@ -153,8 +153,7 @@ export function inferManagedRouteProtocol(catalogProtocol: string): ManagedRoute
 export function findManagedRoute(routes: ModelRouteView[], accountId: string, upstreamModel: string, protocol: string): ModelRouteView | undefined {
   return routes.find((route) => {
     const accountIds = route.candidate_upstream_account_ids
-      ?? route.upstream_account_ids
-      ?? (route.upstream_account_id ? [route.upstream_account_id] : []);
+      ?? route.upstream_account_ids ?? [];
     return accountIds.includes(accountId) && route.upstream_model === upstreamModel && route.protocol === protocol;
   });
 }

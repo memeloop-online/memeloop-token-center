@@ -1,20 +1,8 @@
 use super::*;
 
 impl Database {
-    pub(crate) async fn list_transport_groups(
-        &self,
-        external: &str,
-        key: &[u8],
-    ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
-        let rows = sqlx::query("SELECT g.*, (SELECT COUNT(*) FROM transport_proxy_bindings b WHERE b.group_id = g.id) AS bound_account_count FROM transport_proxy_groups g JOIN tenants t ON t.id = g.tenant_id WHERE t.external_id = $1 ORDER BY g.name, g.id")
-            .bind(external).fetch_all(&self.pool).await?;
-        let mut items = Vec::new();
-        for row in rows {
-            let members =
-                load_group_members(&self.pool, &row.try_get::<String, _>("id")?, key).await?;
-            items.push(view(&row, external, members)?);
-        }
+    pub(crate) async fn list_transport_groups(&self, external: &str) -> Result<Value, AppError> {
+        let items = self.transport_group_views(external, None).await?;
         Ok(serde_json::json!({"items":items}))
     }
 
@@ -22,16 +10,65 @@ impl Database {
         &self,
         id: Uuid,
         external: &str,
-        key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
-        let row = sqlx::query("SELECT g.*, (SELECT COUNT(*) FROM transport_proxy_bindings b WHERE b.group_id = g.id) AS bound_account_count FROM transport_proxy_groups g JOIN tenants t ON t.id = g.tenant_id WHERE g.id = $1 AND t.external_id = $2")
-            .bind(id.to_string()).bind(external).fetch_optional(&self.pool).await?.ok_or(AppError::NotFound)?;
-        view(
-            &row,
-            external,
-            load_group_members(&self.pool, &id.to_string(), key).await?,
+        self.transport_group_views(external, Some(id))
+            .await?
+            .pop()
+            .ok_or(AppError::NotFound)
+    }
+
+    async fn transport_group_views(
+        &self,
+        external: &str,
+        id: Option<Uuid>,
+    ) -> Result<Vec<Value>, AppError> {
+        let rows = sqlx::query(
+            "WITH groups_in_scope AS (
+                SELECT g.id, g.tenant_id, g.name, g.version, g.probe_url, g.probe_attempts,
+                       g.last_probe_status, g.last_probe_checked_at, g.created_at, g.updated_at,
+                       g.members_normalized, COUNT(b.account_id) AS bound_account_count
+                FROM transport_proxy_groups g JOIN tenants t ON t.id = g.tenant_id
+                LEFT JOIN transport_proxy_bindings b ON b.group_id = g.id
+                WHERE t.external_id = $1 AND g.id = COALESCE($2, g.id)
+                GROUP BY g.id
+            )
+            SELECT g.*, m.proxy_id, p.name AS member_label, p.version AS member_version, p.proxy_url
+            FROM groups_in_scope g
+            LEFT JOIN network_proxy_group_members m ON m.group_id = g.id
+            LEFT JOIN network_proxies p ON p.id = m.proxy_id AND p.tenant_id = g.tenant_id
+            ORDER BY g.name, g.id, m.position",
         )
+        .bind(external)
+        .bind(id.map(|value| value.to_string()))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut items = Vec::new();
+        let mut rows = rows.iter().peekable();
+        while let Some(group) = rows.peek().copied() {
+            let group_id: String = group.try_get("id")?;
+            if group.try_get::<i64, _>("members_normalized")? != 1 {
+                return Err(AppError::ProxyGroupConflict(
+                    "proxy_group_migration_required",
+                ));
+            }
+            let mut members = Vec::new();
+            while let Some(row) = rows.peek().copied() {
+                if row.try_get::<String, _>("id")? != group_id {
+                    break;
+                }
+                rows.next();
+                if let Some(id) = row.try_get::<Option<String>, _>("proxy_id")? {
+                    members.push(Member {
+                        id: parse_uuid(id)?,
+                        label: row.try_get("member_label")?,
+                        version: row.try_get("member_version")?,
+                        proxy_url: row.try_get("proxy_url")?,
+                    });
+                }
+            }
+            items.push(view(group, external, members)?);
+        }
+        Ok(items)
     }
 
     pub(crate) async fn create_transport_group(
@@ -41,14 +78,12 @@ impl Database {
         key: &[u8],
     ) -> Result<Value, AppError> {
         validate_name(&body.name)?;
-        normalize_legacy_members(&self.pool, key).await?;
         for member in &body.members {
             if let Some(proxy) = &member.proxy_url {
                 crate::network::validate_managed_codex_proxy(proxy).await?;
             }
         }
         let (probe_url, probe_attempts) = probe_settings(body.probe_url, body.probe_attempts)?;
-        let ciphertext = "";
         let mut tx = self.begin_write_transaction().await?;
         lock(&mut tx).await?;
         let tenant_id = tenant(&mut tx, &body.tenant_external_id).await?;
@@ -58,8 +93,8 @@ impl Database {
         let id = Uuid::now_v7();
         available_name(&mut tx, &tenant_id, &body.name, id).await?;
         let now = unix_millis();
-        sqlx::query("INSERT INTO transport_proxy_groups (id, tenant_id, name, version, members_ciphertext, probe_url, probe_attempts, created_at, updated_at) VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $7)")
-            .bind(id.to_string()).bind(&tenant_id).bind(&body.name).bind(ciphertext).bind(&probe_url).bind(probe_attempts).bind(now).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO transport_proxy_groups (id, tenant_id, name, version, members_ciphertext, members_normalized, probe_url, probe_attempts, created_at, updated_at) VALUES ($1, $2, $3, 1, '', 1, $4, $5, $6, $6)")
+            .bind(id.to_string()).bind(&tenant_id).bind(&body.name).bind(&probe_url).bind(probe_attempts).bind(now).execute(&mut *tx).await?;
         store_group_members(
             self,
             &mut tx,
@@ -93,7 +128,6 @@ impl Database {
         key: &[u8],
     ) -> Result<Value, AppError> {
         validate_name(&body.name)?;
-        normalize_legacy_members(&self.pool, key).await?;
         for member in &body.members {
             if let Some(proxy) = &member.proxy_url {
                 crate::network::validate_managed_codex_proxy(proxy).await?;
@@ -136,12 +170,11 @@ impl Database {
         let version = version
             .checked_add(1)
             .ok_or(AppError::internal("groups_update_transport_group_1"))?;
-        let ciphertext = "";
         let (probe_url, probe_attempts) = probe_settings(body.probe_url, body.probe_attempts)?;
         let update_probe = probe_url != row.try_get::<Option<String>, _>("probe_url")?
             || probe_attempts != row.try_get::<i64, _>("probe_attempts")?;
-        sqlx::query("UPDATE transport_proxy_groups SET name = $1, version = $2, members_ciphertext = $3, probe_url = $4, probe_attempts = $5, updated_at = $6 WHERE id = $7")
-            .bind(&body.name).bind(version).bind(ciphertext).bind(&probe_url).bind(probe_attempts).bind(unix_millis()).bind(id.to_string()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE transport_proxy_groups SET name = $1, version = $2, probe_url = $3, probe_attempts = $4, updated_at = $5 WHERE id = $6")
+            .bind(&body.name).bind(version).bind(&probe_url).bind(probe_attempts).bind(unix_millis()).bind(id.to_string()).execute(&mut *tx).await?;
         store_group_members(
             self,
             &mut tx,

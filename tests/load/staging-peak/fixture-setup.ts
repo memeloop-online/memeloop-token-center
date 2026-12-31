@@ -22,7 +22,7 @@ export async function reuseFixture(control: URL | string, token: string, tenant:
     const found=routes.filter(row=>row.public_model===model);
     if(found.length!==1)throw new Error("fixture route incomplete or ambiguous");
     const r=found[0];
-    if(r.tenant_external_id!==tenant||!r.enabled||r.protocol!=="openai"||r.upstream_model!==model||r.upstream_account_id!==u.id||r.priority!==0||(r.upstream_account_ids??[u.id]).some((id:string)=>id!==u.id)||(r.included_provider_group_ids??[]).length||(r.route_group_ids??[]).length)throw new Error("fixture route differs from isolated mock");
+    if(r.tenant_external_id!==tenant||!r.enabled||r.protocol!=="openai"||r.upstream_model!==model||r.upstream_account_ids?.length!==1||r.upstream_account_ids[0]!==u.id||r.priority!==0||(r.included_provider_group_ids??[]).length||(r.route_group_ids??[]).length)throw new Error("fixture route differs from isolated mock");
     const price=prices.filter(row=>row.model===model&&row.currency==="USD");
     if(price.length!==1||Number(price[0].input_per_million)!==0.01||Number(price[0].output_per_million)!==0.02||(price[0].tiers??[]).some((tier:any)=>tier.service_tier==="default"&&(Number(tier.input_per_million)!==0.01||Number(tier.output_per_million)!==0.02)))throw new Error("fixture price differs from workload");
     selected[scenario]=String(r.id);

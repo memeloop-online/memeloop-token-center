@@ -77,16 +77,12 @@ export function usageAstIssue(ast: TypedFilterAst): 'duplicate' | 'unsupported' 
   return undefined;
 }
 
-export function usageSelectionFromAst(current: UsageSelection, ast: TypedFilterAst, readPeriod = true): UsageSelection | undefined {
-  if (usageAstIssue(ast) || (!readPeriod && ast.conditions.some((condition) => condition.field === 'created_at' || condition.field === 'key_alias'))) return undefined;
-  // A full draft (readPeriod) is authoritative: deleting the key_alias row
-  // clears the alias instead of resurrecting the previously applied one.  The
-  // legacy readPeriod=false path never carries key_alias rows, so it keeps the
-  // current alias for compatibility.
-  const filters = { ...emptyUsageFilters, keyAlias: readPeriod ? '' : current.filters.keyAlias, upstreamId: current.filters.upstreamId === 'unassigned' ? 'unassigned' : '' };
+export function usageSelectionFromAst(current: UsageSelection, ast: TypedFilterAst): UsageSelection | undefined {
+  if (usageAstIssue(ast)) return undefined;
+  const filters = { ...emptyUsageFilters, upstreamId: current.filters.upstreamId === 'unassigned' ? 'unassigned' : '' };
   let period = { preset: current.preset, customFrom: current.customFrom, customTo: current.customTo };
   for (const condition of ast.conditions) {
-    if (readPeriod && condition.field === 'created_at' && condition.operator === 'between' && condition.value.type === 'timestamp' && condition.upper?.type === 'timestamp') {
+    if (condition.field === 'created_at' && condition.operator === 'between' && condition.value.type === 'timestamp' && condition.upper?.type === 'timestamp') {
       period = { preset: 'custom', customFrom: localDateTimeInput(condition.value.value), customTo: localDateTimeInput(condition.upper.value) };
     } else if (condition.operator === 'equals' && condition.field === 'model' && condition.value.type === 'model') filters.model = condition.value.value;
     else if (condition.operator === 'equals' && condition.field === 'key_id' && condition.value.type === 'uuid') filters.keyId = condition.value.value;

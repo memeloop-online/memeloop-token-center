@@ -307,6 +307,7 @@ pub use routing::{
 };
 pub(crate) use routing::{
     GrantedModelCapabilitySource, UpstreamFailureKind, UpstreamTransportDiagnostic,
+    bounded_route_ids,
 };
 pub use upstream_account_availability::{
     UpstreamAccountAvailability, UpstreamAccountAvailabilityFilter,

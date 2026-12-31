@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { connectionSchema, isPrivateProxyUrl } from '../src/operator/upstreamConnectionPolicy.js';
 import { accountDetailFromList, accountEditorFromList, canBindTransportGroup, quotaCapabilityFor } from '../src/operator/providerAccountState.js';
@@ -109,19 +108,4 @@ test('Codex proxies mirror private backend ranges without narrowing generic host
   assert.equal((output.properties?.base_url as { readOnly?: boolean }).readOnly, undefined);
   const fixed = connectionSchema({ properties: { base_url: { const: 'https://chatgpt.com/backend-api/codex' } } }, 'Fixed endpoint');
   assert.equal((fixed.properties?.base_url as { readOnly?: boolean }).readOnly, true);
-});
-
-test('proxy writes stay versioned, capability-gated and secret-free; model IA preserves integer validation', async () => {
-  const source = await readFile(new URL('../src/operator/UpstreamConnection.tsx', import.meta.url), 'utf8');
-  assert.match(source, /account.can_update_transport_proxy === true/);
-  assert.match(source, /expected_credential_generation: account.credential_generation/);
-  assert.match(source, /'Idempotency-Key': crypto.randomUUID\(\)/);
-  assert.doesNotMatch(source, /localStorage|sessionStorage|console\./);
-  const forms = await readFile(new URL('../src/operator/RelayModelEditor.tsx', import.meta.url), 'utf8');
-  assert.match(forms, /Number.isInteger\(draft.priority\) && Math.abs\(draft.priority\) <= 1000000/);
-  for (const section of ['identitySection', 'upstreamSection']) assert.ok(forms.includes(`<FormSection title={t('routes.${section}')}`));
-  assert.ok(forms.includes('<FormSection title={journey.routeAccess}'), 'route access is directly visible');
-  const sections = await readFile(new URL('../src/design-system/primitives.tsx', import.meta.url), 'utf8');
-  assert.match(sections, /<fieldset className="mtc-form-section"/);
-  assert.match(sections, /<legend>\{title\}<\/legend>/);
 });

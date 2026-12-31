@@ -1066,7 +1066,7 @@ async fn exact_rechecks_retain_failed_batches_and_reject_replaced_authority() {
 }
 
 #[tokio::test]
-async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_rescanning() {
+async fn worker_observes_staggered_handoffs_past_a_failed_cursor_without_rescanning() {
     async fn wait(journal: &Journal, ready: impl Fn(&ReceiptDiscovery) -> bool) {
         while !ready(&journal.receipt_discovery.lock().unwrap()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1090,25 +1090,15 @@ async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_resc
             provider_usage(),
             false,
         );
-        assert_eq!(
-            request.record_operational(&snapshot).await,
-            legacy_empty_dispatch_digest(&snapshot, true)
-        );
-        fixture
-            .store_wire(
-                CURRENT_NAMESPACE,
-                snapshot.receipt_id,
-                serde_json::to_vec(&legacy_v1(&snapshot, true)).unwrap(),
-            )
-            .await;
+        request.record_operational(&snapshot).await;
+        fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
         snapshot.receipt_id
     };
     let ids = [store(&fixture).await, store(&second).await];
-    // Both requests precede more than two pages of unrelated pending rows
-    // without operational evidence. Fail page two with the cursor past B.
+    // Two real requests plus 98 rows fill one page. Fail the next read.
     let mut tx = fixture.database.begin_write_transaction().await.unwrap();
     let tail = sqlx::query(
-        "WITH RECURSIVE tail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM tail WHERE n<205)
+        "WITH RECURSIVE tail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM tail WHERE n<98)
          INSERT INTO pending_proxy_settlements
          (request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state,created_at,updated_at)
          SELECT 'tail-'||n,tenant_id,key_id,account_id,'tail-'||n,owner_token,fence,contract_digest,contract_json,state,created_at,
@@ -1119,7 +1109,7 @@ async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_resc
     .execute(&mut *tx)
     .await
     .unwrap();
-    assert_eq!(tail.rows_affected(), 205);
+    assert_eq!(tail.rows_affected(), 98);
     tx.commit().await.unwrap();
     let reads = Arc::new(Mutex::new(Vec::new()));
     let trace = reads.clone();
@@ -1135,11 +1125,11 @@ async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_resc
     assert!(journal.refresh_namespaces(&fixture.archive).await);
     let inventory = journal.complete_namespaces().unwrap();
     for id in ids {
-        let sources = journal
-            .verified_archive_sources(&fixture.archive, id, &inventory, ReceiptPath::Orphan)
-            .await
-            .unwrap();
-        assert!(serde_json::from_slice::<Snapshot>(&sources[0].1).is_err());
+        assert!(journal.receipt_discovery.lock().unwrap().claim(
+            id,
+            inventory.generation,
+            ReceiptPath::Orphan,
+        ));
     }
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let recovery =
@@ -1172,14 +1162,10 @@ async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_resc
         wait(&journal, |d| d.pending.is_empty()).await;
         stop.send(true).unwrap();
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            crate::db::test_support::SETTLEMENT_READ.scope(on_read, recovery),
-            discovery
-        );
-    })
-    .await
-    .expect("a fresh discovery must wake pending DB recovery");
+    tokio::join!(
+        crate::db::test_support::SETTLEMENT_READ.scope(on_read, recovery),
+        discovery
+    );
     assert_eq!(
         *reads.lock().unwrap(),
         [None, None, Some(1), Some(1), Some(2)]

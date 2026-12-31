@@ -114,13 +114,7 @@ pub(super) async fn index_at(root: PathBuf) -> Response {
 }
 
 pub(super) async fn operator_index_at(root: PathBuf) -> Response {
-    let document = match tokio::fs::read(root.join("operator.html")).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            tokio::fs::read(root.join("index.html")).await
-        }
-        result => result,
-    };
-    document_response(document)
+    document_response(tokio::fs::read(root.join("operator.html")).await)
 }
 
 fn document_response(document: std::io::Result<Vec<u8>>) -> Response {
@@ -565,9 +559,10 @@ mod operator_document_tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
-    async fn operator_document_falls_back_for_legacy_assets_and_preserves_missing_asset_headers() {
+    async fn operator_document_never_serves_the_portal_instead() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::write(root.path().join("index.html"), "legacy shell").unwrap();
+        std::fs::write(root.path().join("index.html"), "portal").unwrap();
+        std::fs::write(root.path().join("operator.html"), "operator").unwrap();
         let response = operator_index_at(root.path().to_owned()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -578,9 +573,9 @@ mod operator_document_tests {
         );
         assert_eq!(
             to_bytes(response.into_body(), 4096).await.unwrap(),
-            "legacy shell"
+            "operator"
         );
-        std::fs::remove_file(root.path().join("index.html")).unwrap();
+        std::fs::remove_file(root.path().join("operator.html")).unwrap();
         let response = operator_index_at(root.path().to_owned()).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");

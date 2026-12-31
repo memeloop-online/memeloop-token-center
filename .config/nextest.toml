@@ -1,3 +1,13 @@
+# Bound completion of the entire fixture, including SQLite setup and retries.
+# Neither a persistence retry nor an individual discovery tick is a request SLA.
+[[profile.default.overrides]]
+filter = '''
+test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
+or test(=proxy_lifecycle::pending_terminal::recovery_tests::worker_observes_staggered_handoffs_past_a_failed_cursor_without_rescanning)
+'''
+threads-required = 4
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 # These fixtures run concurrent database clients and assert real 25ms budgets.
 # Reserve the four CI suite slots while their own contention scenarios execute.
 [[profile.default.overrides]]
@@ -54,7 +64,6 @@ or (binary(=plugin_provider_gateway) and test(=component_provider_forwards_and_a
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
 or test(=api::proxy::tests::codex_quota::codex_single_route_delayed_capacity_respects_live_delivery_owner)
 or test(/^api::operator_inference::tests::control_/)
-or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
 or test(=api::proxy::tests::supplier_quota::stream::two_candidates_deliver_first_event_before_release_and_keep_the_selected_stream)

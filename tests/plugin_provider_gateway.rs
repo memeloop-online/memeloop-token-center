@@ -101,7 +101,7 @@ async fn plugin_provider_onboards_through_the_real_management_api() {
                     serde_json::to_vec(&json!({
                         "tenant_external_id": "plugin-onboarding",
                         "public_model": "plugin-public-model",
-                        "upstream_account_id": account["id"],
+                        "upstream_account_ids": [account["id"]],
                         "upstream_model": "plugin-private-model",
                         "protocol": "openai",
                         "priority": 0,

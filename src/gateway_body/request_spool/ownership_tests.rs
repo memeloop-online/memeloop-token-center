@@ -43,8 +43,6 @@ async fn admit(
     admit_gateway_request_body_with_memory(
         request.body(body).unwrap(),
         Arc::new(tokio::sync::Semaphore::new(0)),
-        Arc::new(tokio::sync::Semaphore::new(0)),
-        BUDGET_BYTES as usize,
         crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
         Some(budget),
         spool,
@@ -323,8 +321,6 @@ async fn slow_uploads_and_retained_spools_above_former_aggregate_limit_remain_in
                 admit_gateway_request_body_with_memory(
                     request.body(body).unwrap(),
                     Arc::new(tokio::sync::Semaphore::new(0)),
-                    Arc::new(tokio::sync::Semaphore::new(0)),
-                    16 * 1024 * 1024,
                     crate::config::DEFAULT_AUDIO_BODY_MAX_BYTES as usize,
                     Some(&active_budget),
                     &active_spool,

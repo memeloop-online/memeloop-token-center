@@ -17,14 +17,8 @@ async fn failed_uploads_keep_typed_status_without_dispatch_billing_or_resource_l
     let initial_permits = fixture.state.gateway_body_read_permits.available_permits();
     let mut request_count = 0;
     for (path, maximum) in [
-        (
-            "/v1/responses",
-            fixture.state.config.responses_body_max_bytes as usize,
-        ),
-        (
-            "/v1/responses/compact",
-            fixture.state.config.responses_body_max_bytes as usize,
-        ),
+        ("/v1/responses", 4 * 1024 * 1024),
+        ("/v1/responses/compact", 4 * 1024 * 1024),
         ("/v1/chat/completions", 4 * 1024 * 1024),
         ("/v1/audio/transcriptions", 4 * 1024 * 1024),
     ] {

@@ -119,6 +119,9 @@ impl Drop for RetainedResponse<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::api) struct SupplierRejection(pub(in crate::api) uuid::Uuid);
+
 /// The gateway owns the request identity. The selected supplier owns
 /// the HTTP status, representation and, for replayable operations, retry hints.
 pub(in crate::api) fn relay_http_error(
@@ -128,6 +131,7 @@ pub(in crate::api) fn relay_http_error(
 ) -> Response {
     let mut response = Response::builder()
         .status(upstream.status())
+        .extension(SupplierRejection(request_id))
         .header(super::REQUEST_ID_HEADER, request_id.to_string());
     for (name, value) in upstream.headers() {
         let name_text = name.as_str();
@@ -445,6 +449,31 @@ mod tests {
 
     async fn read_rejection(response: UpstreamResponse) -> Rejection {
         read_response_diagnostic_preserving(response, None).await.0
+    }
+
+    #[tokio::test]
+    async fn websocket_rejection_uses_gateway_id_without_consuming_supplier_body() {
+        use crate::api::responses_ws::supplier_event;
+        let id = uuid::Uuid::now_v7();
+        let body = Bytes::from_static(b"private-provider-detail");
+        let upstream = response(
+            StatusCode::BAD_REQUEST,
+            "text/plain",
+            None,
+            Box::pin(stream::once(async move { Ok(body) })),
+        );
+        let reply = relay_http_error(upstream, id, true);
+        let event = supplier_event(&reply).unwrap();
+        assert!(!event.contains("private-provider-detail"));
+        let json: serde_json::Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(json["status"], 400);
+        assert_eq!(json["request_id"], id.to_string());
+        assert_eq!(json["error"]["code"], "upstream_http_status");
+        assert_eq!(
+            axum::body::to_bytes(reply.into_body(), 64).await.unwrap(),
+            "private-provider-detail"
+        );
+        assert!(supplier_event(&Response::default()).is_none());
     }
 
     #[tokio::test]

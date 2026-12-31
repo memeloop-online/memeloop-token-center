@@ -26245,11 +26245,6 @@
         "anyOf": [
           {
             "required": [
-              "upstream_account_id"
-            ]
-          },
-          {
-            "required": [
               "upstream_account_ids"
             ],
             "properties": {
@@ -26280,12 +26275,6 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 200
-          },
-          "upstream_account_id": {
-            "type": "string",
-            "format": "uuid",
-            "deprecated": true,
-            "description": "Legacy single-account input; new callers use `upstream_account_ids`."
           },
           "upstream_account_ids": {
             "type": "array",
@@ -26414,11 +26403,6 @@
         "anyOf": [
           {
             "required": [
-              "upstream_account_id"
-            ]
-          },
-          {
-            "required": [
               "upstream_account_ids"
             ],
             "properties": {
@@ -26448,12 +26432,6 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 200
-          },
-          "upstream_account_id": {
-            "type": "string",
-            "format": "uuid",
-            "deprecated": true,
-            "description": "Legacy single-account input; new callers use `upstream_account_ids`."
           },
           "upstream_account_ids": {
             "type": "array",

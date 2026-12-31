@@ -23,61 +23,6 @@ where
         .collect()
 }
 
-pub(crate) async fn normalize_legacy_members(pool: &AnyPool, _key: &[u8]) -> Result<(), AppError> {
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM transport_proxy_groups WHERE members_normalized = 0",
-    )
-    .fetch_one(pool)
-    .await?;
-    if pending == 0 {
-        return Ok(());
-    }
-    let mut tx = pool.begin().await?;
-    proxy_lock(&mut tx).await?;
-    let rows = sqlx::query(
-        "SELECT * FROM transport_proxy_groups WHERE members_normalized = 0 ORDER BY id",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for row in rows {
-        let group: String = row.try_get("id")?;
-        let tenant: String = row.try_get("tenant_id")?;
-        let members: Vec<Member> =
-            crate::plain_json::decode_json(&row.try_get::<String, _>("members_ciphertext")?)?;
-        for (position, member) in members.into_iter().enumerate() {
-            let existing =
-                sqlx::query("SELECT tenant_id, proxy_url FROM network_proxies WHERE id = $1")
-                    .bind(member.id.to_string())
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if let Some(existing) = existing {
-                let proxy: String = existing.try_get::<String, _>("proxy_url")?;
-                if existing.try_get::<String, _>("tenant_id")? != tenant
-                    || proxy != member.proxy_url
-                {
-                    return Err(AppError::ProxyGroupConflict(
-                        "legacy_proxy_identity_conflict",
-                    ));
-                }
-            } else {
-                sqlx::query("INSERT INTO network_proxies (id, tenant_id, name, version, proxy_url, probe_enabled, probe_target, probe_attempts, created_at, updated_at) VALUES ($1,$2,$3,1,$4,$5,$6,$7,$8,$9)")
-                    .bind(member.id.to_string()).bind(&tenant).bind(member.label)
-                    .bind(member.proxy_url.clone())
-                    .bind(i64::from(row.try_get::<Option<String>, _>("probe_url")?.is_some()))
-                    .bind(row.try_get::<Option<String>, _>("probe_url")?.unwrap_or_else(|| "https://openai.com/".into()))
-                    .bind(row.try_get::<i64, _>("probe_attempts")?).bind(row.try_get::<i64, _>("created_at")?)
-                    .bind(row.try_get::<i64, _>("updated_at")?).execute(&mut *tx).await?;
-            }
-            sqlx::query("INSERT INTO network_proxy_group_members (group_id, proxy_id, position) VALUES ($1,$2,$3)")
-                .bind(&group).bind(member.id.to_string()).bind(position as i64).execute(&mut *tx).await?;
-        }
-        sqlx::query("UPDATE transport_proxy_groups SET members_ciphertext = '', members_normalized = 1 WHERE id = $1")
-            .bind(group).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn store_group_members(
     database: &Database,
@@ -149,7 +94,5 @@ pub(crate) async fn store_group_members(
         sqlx::query("INSERT INTO network_proxy_group_members (group_id, proxy_id, position) VALUES ($1,$2,$3)")
             .bind(group).bind(member.id.to_string()).bind(position as i64).execute(&mut **tx).await?;
     }
-    sqlx::query("UPDATE transport_proxy_groups SET members_ciphertext = '', members_normalized = 1 WHERE id = $1")
-        .bind(group).execute(&mut **tx).await?;
     Ok(())
 }

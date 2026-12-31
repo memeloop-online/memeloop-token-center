@@ -274,6 +274,17 @@ async fn dropping_operator_responses_body_uses_normal_cancelled_lifecycle() {
 }
 
 async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
+    let url =
+        std::env::var("MTC_TEST_POSTGRES_URL").expect("operator inference requires PostgreSQL");
+    let database = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let state = AppState::initialize(crate::config::Config::for_test(database.url().to_owned()))
+        .await
+        .unwrap();
+    exercise_inference(state, protocol, stream, cancel).await;
+    database.cleanup().await;
+}
+
+async fn exercise_inference(state: AppState, protocol: Protocol, stream: bool, cancel: bool) {
     use crate::{
         db::{CreateModelRouteInput, CreateUpstreamAccountInput},
         provider::UpstreamCredential,
@@ -367,7 +378,6 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
         .expect(if cancel { 0 } else { 1 })
         .mount(&upstream)
         .await;
-    let (state, _directory) = crate::api::tests::test_state().await;
     let account = state
         .db
         .create_upstream_account(
@@ -631,11 +641,11 @@ async fn assert_inference_archive(
     let pool = sqlx::AnyPool::connect(&state.config.database_url)
         .await
         .unwrap();
-    // One isolated request, no background worker. After the producer fences,
-    // drive each dependency once under the same deadline as the final readback.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // This fixture runs the gateway and worker sequentially. Don't charge
+    // the worker for time spent uploading and verifying the original bytes.
+    let budget = std::time::Duration::from_secs(5);
     let mut phase = "response upload";
-    let result = tokio::time::timeout_at(deadline, async {
+    tokio::time::timeout(budget, async {
         crate::response_archive_spool::upload_next_for_test(state, owner)
             .await
             .expect("upload response and hand off archive reference");
@@ -681,7 +691,11 @@ async fn assert_inference_archive(
             detail.response_body
         };
         assert_eq!(&archived_response, response);
-
+    })
+    .await
+    .unwrap_or_else(|_| panic!("operator inference originals exceeded 5s: {phase}"));
+    let deadline = tokio::time::Instant::now() + budget;
+    let result = tokio::time::timeout_at(deadline, async {
         phase = "event publication";
         state
             .db
