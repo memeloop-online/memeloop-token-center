@@ -171,7 +171,8 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-contracts-${{ github.sha }}');
   const browserContracts = browser.steps!.find(step => step.name === 'Run browser-backed web contracts');
   assert.ok(browserContracts);
-  assert.equal(browserContracts.run, 'MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts');
+  assert.equal(browserContracts.env?.MTC_REQUIRE_BROWSER, '1');
+  assert.equal(browserContracts.env?.BROWSER_FILES, '${{ needs.changes.outputs.browser_files }}');
   assert.equal(browserContracts['continue-on-error'], undefined);
   const uploads = browser.steps!.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(uploads.length, 1);

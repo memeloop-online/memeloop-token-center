@@ -123,10 +123,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, browser_files, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, browser_files, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
     assert.equal(verified.migration_contracts, 'false');
@@ -287,6 +287,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      assert.equal(result.browser_files, paths.includes('web/e2e/live/session-contract.test.ts')
+        ? 'e2e/live/session-contract.test.ts e2e/overview-contract.test.ts' : undefined);
       if (paths.some(path => path.startsWith('src/db/migrations/'))) {
         assert.equal(result.migration_contracts, 'true');
       }
