@@ -50,6 +50,15 @@ async fn verify_counts(url: &str) {
     let a = account(&db, &tenant, "group-account-a").await;
     let b = account(&db, &tenant, "group-account-b").await;
     let outsider = account(&db, &foreign, "group-account-a").await;
+    assert!(db.list_upstream_accounts("").await.unwrap().is_empty());
+    // A scoped cursor must break ties by id and never pick up the foreign account.
+    sqlx::query("UPDATE upstream_accounts SET created_at=1 WHERE id IN ($1,$2,$3)")
+        .bind(a.to_string())
+        .bind(b.to_string())
+        .bind(outsider.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let tenant_id: String =
         sqlx::query_scalar("SELECT tenant_id FROM upstream_accounts WHERE id = $1")
             .bind(a.to_string())
@@ -106,6 +115,32 @@ async fn verify_counts(url: &str) {
     sqlx::query("INSERT INTO model_route_excluded_provider_groups (tenant_id,model_route_id,provider_group_id,created_at) VALUES ($1,$2,$3,1)")
         .bind(&tenant_id).bind(routes[0].to_string()).bind(only_a.to_string()).execute(&db.pool).await.unwrap();
     assert_counts(&db, &tenant, &[(a, 1), (b, 2)]).await;
+    let first = db
+        .list_upstream_accounts_page(Some(&tenant), None, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    let second = db
+        .list_upstream_accounts_page_with_transport(
+            Some(&tenant),
+            Some(first[0].created_at),
+            Some(first[0].id),
+            1,
+            PEPPER,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    let mut expected = [(a, 1), (b, 2)];
+    expected.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+    assert_eq!(
+        first
+            .iter()
+            .chain(&second)
+            .map(|row| (row.id, row.route_count))
+            .collect::<Vec<_>>(),
+        expected
+    );
     assert_counts(&db, &foreign, &[(outsider, 0)]).await;
     assert!(
         db.upstream_account_for_reauthorization(a, &foreign)
@@ -162,27 +197,6 @@ async fn assert_counts(db: &Database, tenant: &str, expected: &[(Uuid, i64)]) {
                 .unwrap()
                 .route_count,
             *count
-        );
-    }
-    let first = db
-        .list_upstream_accounts_page(Some(tenant), None, None, 1)
-        .await
-        .unwrap();
-    assert_eq!(first.len(), 1);
-    let second = db
-        .list_upstream_accounts_page(
-            Some(tenant),
-            Some(first[0].created_at),
-            Some(first[0].id),
-            1,
-        )
-        .await
-        .unwrap();
-    assert_eq!(second.len(), expected.len() - 1);
-    for row in first.iter().chain(&second) {
-        assert_eq!(
-            row.route_count,
-            expected.iter().find(|(id, _)| *id == row.id).unwrap().1
         );
     }
 }
