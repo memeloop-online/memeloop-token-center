@@ -898,6 +898,7 @@ async fn generic_oauth_group_contract(database: &Database) {
             header: "authorization".into(),
             prefix: "Bearer ".into(),
             adapter_state: Some(serde_json::json!({"authorization_code": {
+                "adapter":{"api_version":"oauth-adapter-v1","flow_kind":"authorization_code_pkce","login_url":"https://api.example.com/authorize","poll_url":"https://api.example.com/token","refresh_url":"https://api.example.com/token"},
                 "client_id":"fixture-client", "client_secret":null,
                 "refresh_url":"https://api.example.com/token", "network_scope":"public"
             }})),

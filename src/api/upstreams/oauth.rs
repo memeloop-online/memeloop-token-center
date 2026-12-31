@@ -856,6 +856,9 @@ pub(in crate::api) async fn disconnect_upstream_oauth(
     account.can_update_transport_proxy = false;
     super::restrict_transport_proxy_capability(&service, &mut account);
     let provider_revocation = async {
+        if oauth_driver != authorization_code::FLOW {
+            return None;
+        }
         let adapter = state
             .providers
             .get(&account.driver)?
@@ -866,27 +869,9 @@ pub(in crate::api) async fn disconnect_upstream_oauth(
             .as_ref()?
             .revocation_url
             .as_ref()?;
-        let adopted;
-        let current = if oauth_driver == authorization_code::FLOW {
-            &credential
-        } else {
-            let legacy = state
-                .providers
-                .legacy_adapter(&account.driver, &oauth_driver)?;
-            let (lifecycle, url) = state.db.upstream_oauth_lifecycle(account_id).await.ok()?;
-            adopted = authorization_code::adopt_legacy(
-                &credential,
-                legacy,
-                &account.driver,
-                &lifecycle,
-                &url,
-            )
-            .ok()?;
-            &adopted
-        };
         authorization_code::revoke(
             &state.http,
-            current,
+            &credential,
             adapter,
             state.config.allow_oauth_loopback,
         )
@@ -989,19 +974,6 @@ async fn refresh_managed_upstream_oauth_impl(
         if !state.providers.allows_oauth_refresh(&account.driver) {
             return Err(AppError::Conflict("OAuth provider is unavailable".into()));
         }
-        let (driver, credential) =
-            if let Some(adapter) = state.providers.legacy_adapter(&account.driver, &driver) {
-                let adopted = authorization_code::adopt_legacy(
-                    &credential,
-                    adapter,
-                    &account.driver,
-                    &driver,
-                    &refresh_url,
-                )?;
-                (authorization_code::FLOW.to_owned(), adopted)
-            } else {
-                (driver, credential)
-            };
         if credential.proxy().is_some() && !supports_oauth_refresh_proxy(&driver) {
             return Err(AppError::BadRequest(
                 "this OAuth lifecycle does not support a private proxy".into(),
