@@ -5,7 +5,7 @@ use super::super::*;
 pub(crate) const MAX_STATS_RANGE_MILLIS: i64 = 93 * 86_400_000;
 const DAY_MILLIS: i64 = 86_400_000;
 
-const OPERATIONAL_ACTIVITY_DELTA: &str = r#"
+const OPERATIONAL_SELECT: &str = r#"
 SELECT r.created_at,
        r.model,
        r.protocol,
@@ -24,8 +24,15 @@ SELECT r.created_at,
        CASE WHEN r.completed_at IS NULL THEN CAST(NULL AS BIGINT) ELSE r.cost_micros END AS cost_micros,
        CAST(CASE WHEN bridge.request_id IS NOT NULL AND $13 < 0 AND $14 < 0 THEN 0 ELSE 1 END AS BIGINT) AS requests
 FROM operational_candidates op
-JOIN request_records r ON r.id = op.request_id AND r.created_at = op.request_created_at
-     AND r.tenant_id = op.tenant_id AND r.key_id = op.key_id AND r.reservation_id = op.reservation_id
+"#;
+const OPERATIONAL_JOIN: &str =
+    "JOIN request_records r ON r.id = op.request_id AND r.created_at = op.request_created_at";
+const OPEN_RECORD_JOIN: &str = r#"
+JOIN LATERAL (
+    SELECT * FROM request_records WHERE id = op.request_id AND created_at = op.request_created_at OFFSET 0
+) r ON TRUE"#;
+const OPERATIONAL_FILTER: &str = r#"
+ AND r.tenant_id = op.tenant_id AND r.key_id = op.key_id AND r.reservation_id = op.reservation_id
 LEFT JOIN request_stats_facts bridge ON bridge.request_id = r.id AND bridge.tenant_id = r.tenant_id AND bridge.key_id = r.key_id
 LEFT JOIN key_records k ON k.id = op.key_id AND k.tenant_id = op.tenant_id
 LEFT JOIN principals p ON p.id = k.principal_id AND p.tenant_id = k.tenant_id
@@ -791,16 +798,12 @@ impl Database {
         };
         // Bound the open-work overlay to the same request window as the facts.
         let key_rollup = filter.key_rollup(self.backend);
-        let (ctes, state_check, unsettled_from, fact_check) = if key_rollup {
-            (
-                key_rollup_ctes(),
-                "",
-                MISSING_RECORDS,
-                "",
-            )
+        let (ctes, record_join, state_check, unsettled_from, fact_check) = if key_rollup {
+            (key_rollup_ctes(), OPEN_RECORD_JOIN, "", MISSING_RECORDS, "")
         } else {
             (
                 format!("operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES})"),
+                OPERATIONAL_JOIN,
                 OPERATIONAL_STATE_CHECK,
                 "FROM request_records r",
                 "AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact WHERE fact.request_id = r.id)",
@@ -810,7 +813,7 @@ impl Database {
             base_activity_source.to_owned()
         } else {
             format!(
-                "{base_activity_source}\nUNION ALL\n{OPERATIONAL_ACTIVITY_DELTA}{state_check}\nUNION ALL\n{UNSETTLED_SELECT}{unsettled_from}{UNSETTLED_FILTER}{fact_check}"
+                "{base_activity_source}\nUNION ALL\n{OPERATIONAL_SELECT}{record_join}{OPERATIONAL_FILTER}{state_check}\nUNION ALL\n{UNSETTLED_SELECT}{unsettled_from}{UNSETTLED_FILTER}{fact_check}"
             )
         };
         macro_rules! bind_activity_filter {
@@ -1403,7 +1406,7 @@ mod operational_plan_tests {
                     };
                 }
                 let statement = format!(
-                    "WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}) {OPERATIONAL_ACTIVITY_DELTA}{OPERATIONAL_STATE_CHECK}"
+                    "WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}) {OPERATIONAL_SELECT}{OPERATIONAL_JOIN}{OPERATIONAL_FILTER}{OPERATIONAL_STATE_CHECK}"
                 );
                 let rows = bind_window!(sqlx::query(sqlx::AssertSqlSafe(statement.clone())))
                     .fetch_all(&database.pool)

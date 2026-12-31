@@ -557,6 +557,13 @@ test('self polling skips hidden and in-flight ticks without losing the resumed r
     page.getByRole('button', { name: 'Refresh', exact: true }).click(),
   ]);
   assert.equal(summaries, 2, 'manual refresh still updates the summary immediately');
+  await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).press('ArrowRight');
+  await page.locator('[role="status"][data-refresh-state="polling"]').waitFor();
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/stats'),
+    page.clock.fastForward(30_000),
+  ]);
+  assert.equal(summaries, 3, 'automatic summaries resume at the next eligible poll');
 });
 
 test('Portal and Operator refresh preferences stay isolated in both directions', { timeout: 20_000 }, async (context) => {
