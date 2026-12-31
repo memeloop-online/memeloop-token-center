@@ -184,9 +184,23 @@ async fn initialize_postgres_connection(
         ConnectionProfile::ConversationProjector => (None, "1000", "15000"),
         ConnectionProfile::Migration => (Some("900000"), "60000", "300000"),
     };
-    sqlx::query("SELECT set_config('application_name', CASE WHEN current_setting('application_name') = '' THEN $1 ELSE current_setting('application_name') END, false), set_config('statement_timeout', COALESCE($2, current_setting('statement_timeout')), false), set_config('lock_timeout', $3, false), set_config('idle_in_transaction_session_timeout', $4, false), set_config('client_connection_check_interval', '1000', false)")
-        .bind(application_name).bind(statement).bind(lock).bind(idle)
-        .execute(connection).await?;
+    // Interactive aggregates over many partitions can spend more time compiling
+    // expressions than reading rows. Leave all other pools at their server default.
+    sqlx::query(
+        "SELECT set_config('application_name', CASE WHEN current_setting('application_name') = '' THEN $1 ELSE current_setting('application_name') END, false),
+                set_config('statement_timeout', COALESCE($2, current_setting('statement_timeout')), false),
+                set_config('lock_timeout', $3, false),
+                set_config('idle_in_transaction_session_timeout', $4, false),
+                set_config('client_connection_check_interval', '1000', false),
+                CASE WHEN $5 THEN set_config('jit', 'off', false) END",
+    )
+    .bind(application_name)
+    .bind(statement)
+    .bind(lock)
+    .bind(idle)
+    .bind(matches!(profile, ConnectionProfile::Observation))
+    .execute(connection)
+    .await?;
     Ok(())
 }
 

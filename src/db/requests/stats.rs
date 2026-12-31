@@ -80,9 +80,8 @@ const OPERATIONAL_STATE_CHECK: &str = r#"
 fn key_rollup_ctes() -> String {
     format!(
         r#"key_window AS MATERIALIZED (
-    SELECT id, created_at FROM request_records
+    SELECT id, created_at FROM request_record_locators
     WHERE key_id = $2 AND created_at >= $3 AND created_at <= $4
-    ORDER BY created_at DESC, id DESC
 ),
 operational_candidates AS MATERIALIZED (
 SELECT terminal.*
@@ -1287,13 +1286,15 @@ mod operational_plan_tests {
         let (request_id, key_id, created_at) = seed_overlay_history(database).await;
         if postgres.is_some() {
             let reader = database.observation_reader();
-            let inherited: bool = sqlx::query_scalar(
-                "SELECT setting = reset_val FROM pg_settings WHERE name = 'statement_timeout'",
+            let (inherited, jit): (bool, String) = sqlx::query_as(
+                "SELECT setting = reset_val, current_setting('jit')
+                 FROM pg_settings WHERE name = 'statement_timeout'",
             )
             .fetch_one(&reader.pool)
             .await
             .unwrap();
             assert!(inherited, "analytics must inherit the database timeout");
+            assert_eq!(jit, "off");
             let key = Uuid::parse_str(&key_id).unwrap();
             let mut held = Vec::new();
             for _ in 0..database.pool.options().get_max_connections() {

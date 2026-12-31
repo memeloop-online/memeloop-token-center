@@ -21,7 +21,7 @@ async fn source_177(db: &Database) {
         .unwrap();
     tx.commit().await.unwrap();
     let mut connection = db.pool.acquire().await.unwrap();
-    for index in INDEXES.iter().filter(|index| !index.added_in_178) {
+    for index in INDEXES.iter().filter(|index| !index.prepare_on_177) {
         index.ensure(&mut connection).await.unwrap();
     }
 }
@@ -32,7 +32,8 @@ async fn objects(db: &Database) -> Vec<(String, i64, bool)> {
          FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
          WHERE c.relnamespace=to_regnamespace(current_schema())
            AND i.indrelid IN ('terminal_projection_outbox'::regclass,
-             'archive_staging_attempts'::regclass,'conversation_projection_outbox'::regclass)
+             'archive_staging_attempts'::regclass,'conversation_projection_outbox'::regclass,
+             'request_record_locators'::regclass)
          ORDER BY c.relname",
     )
     .fetch_all(&db.pool)
@@ -175,7 +176,7 @@ async fn postgres_prepare_178_resumes_only_valid_indexes_without_advancing_177()
     let partial = objects(&setup).await;
     db.prepare_178_indexes().await.unwrap();
     let prepared = objects(&setup).await;
-    let expected = INDEXES.iter().filter(|index| index.added_in_178);
+    let expected = INDEXES.iter().filter(|index| index.prepare_on_177);
     for index in expected {
         assert!(
             prepared
