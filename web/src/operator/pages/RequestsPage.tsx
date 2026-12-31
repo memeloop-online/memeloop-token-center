@@ -439,6 +439,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   }, [streamRevision, snapshotRevision, streamPaused, filters, loading, token, tenant, writeTenant]);
 
   async function openRequestDetail(requestId: string) {
+    if (pendingRequestReturn.current?.requestId !== requestId) pendingRequestReturn.current = undefined;
     if (selectedRequestId.current !== requestId) setDetail(undefined);
     selectedRequestId.current = requestId;
     setSelectedRequest(requestId);
@@ -458,6 +459,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
       }
     } catch (reason) {
       if (requestSequence === detailSequence.current && !controller.signal.aborted) {
+        pendingRequestReturn.current = undefined;
         errorSource.current = 'detail';
         setError(apiDiagnosticMessage(reason, t('traffic.detailFailed'), diagnosticLabels));
       }
@@ -485,21 +487,6 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   }, [streamRevision, streamPaused]);
 
   useEffect(() => {
-    if (!requestFocus) return;
-    if (requestFocus.restore) {
-      if (!requestFocus.restore.openDetail) closeRequestDetail();
-      pendingRequestReturn.current = {
-        route: 'requests', requestId: requestFocus.requestId,
-        scrollY: requestFocus.restore.scrollY, openDetail: requestFocus.restore.openDetail,
-      };
-    } else {
-      pendingRequestReturn.current = undefined;
-      void openRequestDetail(requestFocus.requestId);
-    }
-    onRequestFocusHandled?.(requestFocus.revision);
-  }, [requestFocus?.revision, tenant, token]);
-
-  useEffect(() => {
     if (!requestDrilldown) return;
     if (appliedFilters) { onRequestDrilldownHandled?.(requestDrilldown.revision); return; }
     cancelOverflowRefresh();
@@ -510,14 +497,20 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   }, [requestDrilldown?.revision, tenant, token]);
 
   useEffect(() => {
+    if (!requestFocus) return;
+    const { requestId, restore, revision } = requestFocus;
+    if (restore && !restore.openDetail) closeRequestDetail();
+    pendingRequestReturn.current = restore && { route: 'requests', requestId, ...restore };
+    if (!restore || restore.openDetail) void openRequestDetail(requestId);
+    onRequestFocusHandled?.(revision);
+  }, [requestFocus?.revision, tenant, token]);
+
+  useEffect(() => {
     const origin = pendingRequestReturn.current;
     const requestId = origin?.requestId;
     if (!origin || !requestId) return;
-    if (origin.openDetail && detail?.request_id !== origin.requestId) {
-      if (selectedRequestId.current !== requestId) void openRequestDetail(requestId);
-      return;
-    }
-    if (!origin.openDetail && !requests.some(request => request.request_id === requestId)) return;
+    if (origin.openDetail ? detail?.request_id !== requestId
+      : !requests.some(request => request.request_id === requestId)) return;
     pendingRequestReturn.current = undefined;
     restoreRequestSessionOrigin(origin);
   }, [requests, detail?.request_id]);
