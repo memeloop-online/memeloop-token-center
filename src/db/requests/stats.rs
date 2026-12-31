@@ -5,7 +5,7 @@ use super::super::*;
 pub(crate) const MAX_STATS_RANGE_MILLIS: i64 = 93 * 86_400_000;
 const DAY_MILLIS: i64 = 86_400_000;
 
-const OPERATIONAL_ACTIVITY_DELTA: &str = r#"
+const OPERATIONAL_SELECT: &str = r#"
 SELECT r.created_at,
        r.model,
        r.protocol,
@@ -24,8 +24,15 @@ SELECT r.created_at,
        CASE WHEN r.completed_at IS NULL THEN CAST(NULL AS BIGINT) ELSE r.cost_micros END AS cost_micros,
        CAST(CASE WHEN bridge.request_id IS NOT NULL AND $13 < 0 AND $14 < 0 THEN 0 ELSE 1 END AS BIGINT) AS requests
 FROM operational_candidates op
-JOIN request_records r ON r.id = op.request_id AND r.created_at = op.request_created_at
-     AND r.tenant_id = op.tenant_id AND r.key_id = op.key_id AND r.reservation_id = op.reservation_id
+"#;
+const OPERATIONAL_JOIN: &str =
+    "JOIN request_records r ON r.id = op.request_id AND r.created_at = op.request_created_at";
+const OPEN_RECORD_JOIN: &str = r#"
+JOIN LATERAL (
+    SELECT * FROM request_records WHERE id = op.request_id AND created_at = op.request_created_at OFFSET 0
+) r ON TRUE"#;
+const OPERATIONAL_FILTER: &str = r#"
+ AND r.tenant_id = op.tenant_id AND r.key_id = op.key_id AND r.reservation_id = op.reservation_id
 LEFT JOIN request_stats_facts bridge ON bridge.request_id = r.id AND bridge.tenant_id = r.tenant_id AND bridge.key_id = r.key_id
 LEFT JOIN key_records k ON k.id = op.key_id AND k.tenant_id = op.tenant_id
 LEFT JOIN principals p ON p.id = k.principal_id AND p.tenant_id = k.tenant_id
@@ -67,25 +74,33 @@ const OPERATIONAL_STATE_CHECK: &str = r#"
   ))
 "#;
 
-// Share the narrow key/time index scan with missing_facts. Neither obligation
-// table has a key-leading index, and their own timestamps do not date a request.
+// Bound both open queues by the original request window, not the time of the
+// retry. Only those identities need a terminal lookup. UNION de-duplicates a
+// request present in both queues without combining different owners.
 fn key_rollup_ctes() -> String {
-    // A PK lookup checks both obligations once. De-duplicate only open
-    // terminals before joining back to the original records for attribution.
     format!(
         r#"key_window AS MATERIALIZED (
     SELECT id, created_at FROM request_records
     WHERE key_id = $2 AND created_at >= $3 AND created_at <= $4
+    ORDER BY created_at DESC, id DESC
 ),
 operational_candidates AS MATERIALIZED (
-SELECT DISTINCT ON (terminal.request_id) terminal.*
-FROM key_window w
+SELECT terminal.*
+FROM (
+    SELECT w.id, w.created_at, p.tenant_id, p.reservation_id
+    FROM key_window w JOIN pending_proxy_settlements p ON p.request_id = w.id
+    WHERE p.state = 'pending' AND p.key_id = $2
+    UNION
+    SELECT w.id, w.created_at, o.tenant_id, o.reservation_id
+    FROM key_window w JOIN terminal_projection_outbox o ON o.request_id = w.id
+    WHERE o.projected_at IS NULL AND o.key_id = $2
+) work
 CROSS JOIN LATERAL (
     SELECT op.request_id, op.request_created_at, op.tenant_id, op.key_id, op.reservation_id,
            op.status_code, op.error_code, op.upstream_account_id, op.model_route_id, op.duration_ms
     FROM proxy_operational_terminals op
-    WHERE op.request_id = w.id AND op.request_created_at = w.created_at AND op.key_id = $2
-    {OPERATIONAL_STATE_CHECK}
+    WHERE op.request_id = work.id AND op.request_created_at = work.created_at
+      AND op.key_id = $2 AND op.tenant_id = work.tenant_id AND op.reservation_id = work.reservation_id
     OFFSET 0
 ) terminal
 ),
@@ -389,7 +404,15 @@ SELECT r.created_at,
        r.currency,
        CASE WHEN r.completed_at IS NULL THEN CAST(NULL AS BIGINT) ELSE r.cost_micros END AS cost_micros,
        CAST(1 AS BIGINT) AS requests
-FROM request_records r
+"#;
+
+// A complete window has no missing rows. Drive the partition lookup from
+// that sparse set rather than scanning each wide partition a second time.
+const MISSING_RECORDS: &str = r#"
+FROM missing_facts m
+CROSS JOIN LATERAL (
+    SELECT * FROM request_records WHERE id = m.id AND created_at = m.created_at OFFSET 0
+) r
 "#;
 
 const UNSETTLED_FILTER: &str = r#"
@@ -774,18 +797,15 @@ impl Database {
             FILTERED_ACTIVITY_SOURCE_ROLLUPS
         };
         // Bound the open-work overlay to the same request window as the facts.
-        let (ctes, state_check, missing_join, fact_check) = if filter.key_rollup(self.backend) {
-            (
-                key_rollup_ctes(),
-                "",
-                "JOIN missing_facts m ON m.id = r.id AND m.created_at = r.created_at",
-                "",
-            )
+        let key_rollup = filter.key_rollup(self.backend);
+        let (ctes, record_join, state_check, unsettled_from, fact_check) = if key_rollup {
+            (key_rollup_ctes(), OPEN_RECORD_JOIN, "", MISSING_RECORDS, "")
         } else {
             (
                 format!("operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES})"),
+                OPERATIONAL_JOIN,
                 OPERATIONAL_STATE_CHECK,
-                "",
+                "FROM request_records r",
                 "AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact WHERE fact.request_id = r.id)",
             )
         };
@@ -793,7 +813,7 @@ impl Database {
             base_activity_source.to_owned()
         } else {
             format!(
-                "{base_activity_source}\nUNION ALL\n{OPERATIONAL_ACTIVITY_DELTA}{state_check}\nUNION ALL\n{UNSETTLED_SELECT}{missing_join}{UNSETTLED_FILTER}{fact_check}"
+                "{base_activity_source}\nUNION ALL\n{OPERATIONAL_SELECT}{record_join}{OPERATIONAL_FILTER}{state_check}\nUNION ALL\n{UNSETTLED_SELECT}{unsettled_from}{UNSETTLED_FILTER}{fact_check}"
             )
         };
         macro_rules! bind_activity_filter {
@@ -976,6 +996,9 @@ SELECT bucket_kind, name, day_bucket, requests, successful_requests,
         // exclusively from the module constants above. All request filters remain binds;
         // no caller-provided text is interpolated into this generated statement.
         let rows = bind_activity_filter!(sqlx::query(sqlx::AssertSqlSafe(stats_sql)))
+            // A generic plan estimates a narrow range even for a busy key's
+            // entire month, turning the missing-fact join into per-row probes.
+            .persistent(!key_rollup)
             .fetch_all(executor)
             .await?;
         let mut buckets: BTreeMap<(String, String, i64), StatsAccumulator> = BTreeMap::new();
@@ -1383,7 +1406,7 @@ mod operational_plan_tests {
                     };
                 }
                 let statement = format!(
-                    "WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}) {OPERATIONAL_ACTIVITY_DELTA}{OPERATIONAL_STATE_CHECK}"
+                    "WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}) {OPERATIONAL_SELECT}{OPERATIONAL_JOIN}{OPERATIONAL_FILTER}{OPERATIONAL_STATE_CHECK}"
                 );
                 let rows = bind_window!(sqlx::query(sqlx::AssertSqlSafe(statement.clone())))
                     .fetch_all(&database.pool)

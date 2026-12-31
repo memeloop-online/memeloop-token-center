@@ -67,6 +67,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const [stats, setStats] = useState<SelfStats>();
   const [statsError, setStatsError] = useState('');
   const statsRead = useRef<{ path: string; controller: AbortController } | undefined>(undefined);
+  const nextStatsPoll = useRef(0);
   const [pageReady, setPageReady] = useState(false);
   const [hasOlder, setHasOlder] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -104,6 +105,8 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     statsRead.current?.controller.abort();
     const controller = new AbortController();
     statsRead.current = { path, controller };
+    // Polling the latest rows must not re-aggregate a month every five seconds.
+    nextStatsPoll.current = performance.now() + 30_000;
     try {
       const result = await api<SelfStats>(path, credential, { signal: controller.signal });
       if (controller.signal.aborted) return;
@@ -116,7 +119,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     }
   }
 
-  async function fetchPage(nextFilters: RequestFilters, mode: FetchMode = 'replace') {
+  async function fetchPage(nextFilters: RequestFilters, mode: FetchMode = 'replace', automatic = false) {
     const from = nextFilters.from ? new Date(nextFilters.from).getTime() : Number.NaN;
     const to = nextFilters.to ? new Date(nextFilters.to).getTime() : Number.NaN;
     if (Number.isFinite(from) && Number.isFinite(to) && from > to) {
@@ -149,7 +152,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
         setStats(undefined);
         setStatsError('');
       }
-      void refreshStats(nextFilters);
+      if (!automatic || performance.now() >= nextStatsPoll.current) void refreshStats(nextFilters);
       if (mode === 'refresh') {
         if (historyLoaded.current) {
           // A loaded history window must never gain, lose or reorder rows from a
@@ -217,7 +220,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const { intervalMs, paused, setIntervalMs } = useSelfRequestRefresh(() => {
     // Automatic ticks never interrupt an explicit apply / load-older in flight.
     if (inFlight.current || document.hidden) return;
-    void fetchPage(appliedFilters.current, 'refresh');
+    void fetchPage(appliedFilters.current, 'refresh', true);
   }, pageReady);
 
   function applyFilters(event: FormEvent) {
