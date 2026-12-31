@@ -87,8 +87,7 @@ if (eventName === 'pull_request' && !forceFull && changes.length === 0) {
 const memorySafe = /^(?:docs\/|web\/|charts\/|openapi\/|tests\/(?!load(?:\/|$))|README\.md$|LICENSE$|\.gitignore$|compose\.yaml$)/;
 const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
 const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0;
-// Worker unit modules are private to #[cfg(test)]. Proxy tests include
-// ignored cases run only against the release binary, so keep them in scope.
+// Worker unit modules are private to #[cfg(test)].
 const rustTestsOnly = verifiedPr && paths.every(path =>
   /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
 // Both Rust module trees are under #[cfg(test)] in api/proxy.rs and db/mod.rs.
@@ -141,7 +140,13 @@ const cacheOnlyPr = verifiedPr && paths.includes(cacheAction)
   && changes.every(({ status, paths }) => status === 'M' && paths.every(path =>
     path === cacheAction || path === 'tests/ops/release-packaging-contract.test.ts'))
   && regularInputs(paths);
-const rustUnitLane = rustTestsOnly || cacheOnlyPr;
+// Only the quota HTTP case consumes the release gateway in this test tree.
+// Keep both signed-host modules and shared setup on the full path, including either side
+// of a rename. Other request tests still run in the normal Rust suite.
+const requestUnits = requestTestsOnly && paths.every(path => path.startsWith('src/'));
+const fixtureOnly = requestUnits && !paths.some(path =>
+  path === 'src/api/proxy/tests.rs' || /^src\/api\/proxy\/tests\/(?:soonest_reset|group_routing)[./]/.test(path));
+const rustUnitLane = rustTestsOnly || cacheOnlyPr || fixtureOnly;
 // Docs has its own site build and Chromium preview. Keep release builds on push.
 const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
 const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
@@ -270,12 +275,12 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
   appendFileSync(outputValue, `schemas=${schemas}\n`, 'utf8');
   // Integration binaries cannot import #[cfg(test)] modules of the library.
   // Mixed changes that touch Cucumber steps still need the integration job.
-  const unitOnly = rustUnitLane || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
+  const unitOnly = rustUnitLane || requestUnits;
   appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
   // Exercise signed packages once on master unless the PR touches their
   // host, integration cases or build inputs. Unknown roots stay in scope.
-  const skipHost = verifiedPr && paths.every(path =>
-    /^(?:src\/(?:archive|gateway_body|proxy_lifecycle|db\/(?:requests|archive_staging|request_history))(?:\/\w+)*\.rs$|docs\/|web\/)/.test(path));
+  const skipHost = fixtureOnly || (verifiedPr && paths.every(path =>
+    /^(?:src\/(?:archive|gateway_body|proxy_lifecycle|db\/(?:requests|archive_staging|request_history))(?:\/\w+)*\.rs$|docs\/|web\/)/.test(path)));
   appendFileSync(outputValue, `skip_host=${skipHost}\n`, 'utf8');
   const buildInput = !verifiedPr || paths.some(path =>
     /^(?:\.cargo\/|Cargo\.(?:toml|lock)$|build\.rs$|\.github\/workflows\/ci\.yml$|scripts\/ci\/detect-expensive-ci-scopes\.ts$)/.test(path));
