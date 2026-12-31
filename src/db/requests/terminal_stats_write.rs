@@ -110,7 +110,16 @@ pub(super) enum ExactEventStep {
     Clear,
     Published,
     Blocked,
-    CursorBusy,
+    LockBusy,
+}
+
+impl ExactEventStep {
+    // Only an exact repair consumes this result. Never hide a committed predecessor.
+    fn rolled_back_busy(&mut self) {
+        if matches!(self, Self::Blocked) {
+            *self = Self::LockBusy;
+        }
+    }
 }
 
 // Bind positions are selected by the two in-process callers, never input SQL.
@@ -574,8 +583,6 @@ impl Database {
             .await
     }
 
-    // Only an exact request can return CursorBusy, after a confirmed rollback
-    // and before any event from this call has committed.
     async fn publish_request_event_rows(
         &self,
         rows: Vec<AnyRow>,
@@ -649,6 +656,7 @@ impl Database {
                     .await?
                 {
                     transaction.rollback().await?;
+                    step.rolled_back_busy();
                     continue;
                 }
                 let lock = match self.backend {
@@ -728,6 +736,7 @@ impl Database {
                         FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
                     else {
                         transaction.rollback().await?;
+                        step.rolled_back_busy();
                         continue;
                     };
                     Some(mode)
@@ -829,9 +838,7 @@ impl Database {
                         let last_archive = rest.is_none();
                         if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
-                            if exact.is_some() && matches!(step, ExactEventStep::Blocked) {
-                                return Ok(ExactEventStep::CursorBusy);
-                            }
+                            step.rolled_back_busy();
                             continue;
                         }
                         let ack = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND archive_event_envelope_json=$3")
@@ -872,6 +879,7 @@ impl Database {
                     };
                     let Some(mode) = mode else {
                         transaction.rollback().await?;
+                        step.rolled_back_busy();
                         continue;
                     };
                     let delivery = FrozenOperationalEvents::prepare_delivery(
@@ -879,9 +887,7 @@ impl Database {
                     )?;
                     if !delivery.try_publish(&mut transaction).await? {
                         transaction.rollback().await?;
-                        if exact.is_some() && matches!(step, ExactEventStep::Blocked) {
-                            return Ok(ExactEventStep::CursorBusy);
-                        }
+                        step.rolled_back_busy();
                         continue;
                     }
                     let ack_sql = match authority {
