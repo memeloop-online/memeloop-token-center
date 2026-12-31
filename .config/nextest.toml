@@ -63,7 +63,6 @@ or test(=worker::oauth_role_tests::oauth_rejection_delivery_crosses_gateway_cont
 or (binary(=plugin_provider_gateway) and test(=component_provider_forwards_and_archives_the_supplier_http_error))
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
 or test(=api::proxy::tests::codex_quota::codex_single_route_delayed_capacity_respects_live_delivery_owner)
-or test(/^api::operator_inference::tests::control_/)
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
 or test(=api::proxy::tests::supplier_quota::stream::two_candidates_deliver_first_event_before_release_and_keep_the_selected_stream)
