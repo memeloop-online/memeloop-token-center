@@ -485,6 +485,44 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn supplier_aliases_classify_without_treating_private_messages_as_reasons() {
+        use SafeReason::*;
+        let check = |code: &str, message: &str, expected| {
+            let envelope = json!({"error":{"code":code,"message":message}});
+            assert_eq!(reason_from_value(&envelope), expected, "{code}");
+        };
+        check(
+            "insufficient_quota",
+            "Quota exhausted for this account",
+            Some(InsufficientQuota),
+        );
+        check(
+            "insufficient_user_quota",
+            "用户额度不足, 剩余额度: ＄-0.000160 (request id: quota-fixture)",
+            Some(InsufficientQuota),
+        );
+        check(
+            "insufficient_user_quota",
+            "用户额度不足",
+            Some(InsufficientQuota),
+        );
+        check(
+            "api_key_expired",
+            "private credential fragment%2Fcanary",
+            Some(AuthenticationExpired),
+        );
+        for code in ["rate_limit_exceeded", "ModelAccountTpmRateLimitExceeded"] {
+            check(code, "private header-canary", Some(RateLimited));
+        }
+        for message in ["private model-canary", "Unsupported model"] {
+            check("unsupported_model", message, Some(ModelUnavailable));
+        }
+        check("model_not_found", "Model not found", Some(ModelUnavailable));
+        check("processing_error", "private model-canary", None);
+        check("api_key_expired", "Unsupported model", None);
+    }
+
+    #[test]
     fn unknown_code_is_preserved_unless_it_echoes_an_explicit_credential() {
         let ordinary = json!({"error": {"code": "future_code", "message": "ordinary detail"}});
         let projected = upstream_error_value(&ordinary);

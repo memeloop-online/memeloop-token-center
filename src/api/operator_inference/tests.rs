@@ -631,11 +631,11 @@ async fn assert_inference_archive(
     let pool = sqlx::AnyPool::connect(&state.config.database_url)
         .await
         .unwrap();
-    // One isolated request, no background worker. After the producer fences,
-    // drive each dependency once under the same deadline as the final readback.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    // This fixture runs the gateway and worker sequentially. Don't charge
+    // the worker for time spent uploading and verifying the original bytes.
+    let budget = std::time::Duration::from_secs(5);
     let mut phase = "response upload";
-    let result = tokio::time::timeout_at(deadline, async {
+    tokio::time::timeout(budget, async {
         crate::response_archive_spool::upload_next_for_test(state, owner)
             .await
             .expect("upload response and hand off archive reference");
@@ -681,7 +681,11 @@ async fn assert_inference_archive(
             detail.response_body
         };
         assert_eq!(&archived_response, response);
-
+    })
+    .await
+    .unwrap_or_else(|_| panic!("operator inference originals exceeded 5s: {phase}"));
+    let deadline = tokio::time::Instant::now() + budget;
+    let result = tokio::time::timeout_at(deadline, async {
         phase = "event publication";
         state
             .db

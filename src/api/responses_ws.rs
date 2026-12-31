@@ -48,6 +48,19 @@ pub(super) fn error_event(status: u16, code: &str) -> String {
     .to_string()
 }
 
+// A provider's response body and headers are not safe WebSocket diagnostics.
+pub(super) fn supplier_event(response: &axum::response::Response) -> Option<String> {
+    let &proxy::upstream_error::SupplierRejection(request_id) = response.extensions().get()?;
+    let status = response.status().as_u16();
+    tracing::warn!(status, %request_id, code = "upstream_http_status", "gateway responses websocket error");
+    Some(
+        json!({"type":"error","status":status,"request_id":request_id,
+        "error":{"type":"upstream_error","code":"upstream_http_status",
+            "message":format!("Upstream returned HTTP {status} (MTC request {request_id})")}})
+        .to_string(),
+    )
+}
+
 async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
     tracing::warn!(status, code, "gateway responses websocket error");
     writer
@@ -384,6 +397,12 @@ async fn dispatch(
     if !response.status().is_success() {
         if let Some((status, code)) = turn.failure() {
             return error(writer, status, code).await;
+        }
+        if let Some(event) = supplier_event(&response) {
+            return writer
+                .send(Message::Text(event.into()))
+                .await
+                .map_err(|_| ());
         }
         let code = response
             .extensions()
