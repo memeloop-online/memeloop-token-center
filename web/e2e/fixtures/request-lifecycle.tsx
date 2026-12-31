@@ -80,6 +80,9 @@ window.fetch = async (input) => {
   }
   if (url.pathname.startsWith('/internal/v1/requests/')) {
     window.requestLifecycleFixture.detailCalls += 1;
+    if (url.pathname.endsWith('/01900000-0000-7000-8000-000000000abc') && url.searchParams.get('tenant_external_id') === 'tenant-a') {
+      return json({ ...base, request_id: url.pathname.split('/').pop(), model: 'archived-model' });
+    }
     const value = url.pathname.endsWith('/request-a') ? first : second;
     if (hold) {
       hold = false; window.requestLifecycleFixture.held = true;

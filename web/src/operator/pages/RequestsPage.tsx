@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Button, ToggleButton } from '@fluentui/react-components';
+import { Button, Input, ToggleButton } from '@fluentui/react-components';
 import { Notice, DetailTooltip, LoadingProgress, LoadingState, PageLoadingRegion } from '../../design-system';
 import { ApiError, api, apiDiagnosticMessage } from '../../api';
 import { DrawerFrame, RequestDiagnostics, RequestTable } from '../../components';
@@ -439,6 +439,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   }, [streamRevision, snapshotRevision, streamPaused, filters, loading, token, tenant, writeTenant]);
 
   async function openRequestDetail(requestId: string) {
+    if (pendingRequestReturn.current?.requestId !== requestId) pendingRequestReturn.current = undefined;
     if (selectedRequestId.current !== requestId) setDetail(undefined);
     selectedRequestId.current = requestId;
     setSelectedRequest(requestId);
@@ -447,7 +448,8 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
     try {
       errorSource.current = undefined;
       setError('');
-      const next = await api<RequestDetail>(`/internal/v1/requests/${requestId}${queryForTenant(tenant)}`, token, { signal: controller.signal });
+      const next = await api<RequestDetail>(`/internal/v1/requests/${encodeURIComponent(requestId)}${queryForTenant(tenant)}`, token, { signal: controller.signal });
+      if (next.request_id !== requestId) throw new Error(t('traffic.detailFailed'));
       if (requestSequence === detailSequence.current && selectedRequestId.current === requestId && !controller.signal.aborted) {
         const row = requestsRef.current.find(request => request.request_id === requestId);
         const previous = detailResult?.token === token && detailResult.tenant === tenant
@@ -457,15 +459,11 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
       }
     } catch (reason) {
       if (requestSequence === detailSequence.current && !controller.signal.aborted) {
+        pendingRequestReturn.current = undefined;
         errorSource.current = 'detail';
         setError(apiDiagnosticMessage(reason, t('traffic.detailFailed'), diagnosticLabels));
       }
     } finally { if (detailAbort.current === controller) detailAbort.current = null; }
-  }
-
-  async function selectRequest(request: RequestView) {
-    setDetail(undefined);
-    await openRequestDetail(request.request_id);
   }
 
   function closeRequestDetail() {
@@ -489,21 +487,6 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   }, [streamRevision, streamPaused]);
 
   useEffect(() => {
-    if (!requestFocus) return;
-    if (requestFocus.restore) {
-      if (!requestFocus.restore.openDetail) closeRequestDetail();
-      pendingRequestReturn.current = {
-        route: 'requests', requestId: requestFocus.requestId,
-        scrollY: requestFocus.restore.scrollY, openDetail: requestFocus.restore.openDetail,
-      };
-    } else {
-      pendingRequestReturn.current = undefined;
-      void openRequestDetail(requestFocus.requestId);
-    }
-    onRequestFocusHandled?.(requestFocus.revision);
-  }, [requestFocus?.revision, tenant, token]);
-
-  useEffect(() => {
     if (!requestDrilldown) return;
     if (appliedFilters) { onRequestDrilldownHandled?.(requestDrilldown.revision); return; }
     cancelOverflowRefresh();
@@ -514,13 +497,20 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
   }, [requestDrilldown?.revision, tenant, token]);
 
   useEffect(() => {
+    if (!requestFocus) return;
+    const { requestId, restore, revision } = requestFocus;
+    if (restore && !restore.openDetail) closeRequestDetail();
+    pendingRequestReturn.current = restore && { route: 'requests', requestId, ...restore };
+    if (!restore || restore.openDetail) void openRequestDetail(requestId);
+    onRequestFocusHandled?.(revision);
+  }, [requestFocus?.revision, tenant, token]);
+
+  useEffect(() => {
     const origin = pendingRequestReturn.current;
     const requestId = origin?.requestId;
-    if (!origin || !requestId || !requests.some(request => request.request_id === requestId)) return;
-    if (origin.openDetail && detail?.request_id !== origin.requestId) {
-      if (selectedRequestId.current !== requestId) void openRequestDetail(requestId);
-      return;
-    }
+    if (!origin || !requestId) return;
+    if (origin.openDetail ? detail?.request_id !== requestId
+      : !requests.some(request => request.request_id === requestId)) return;
     pendingRequestReturn.current = undefined;
     restoreRequestSessionOrigin(origin);
   }, [requests, detail?.request_id]);
@@ -541,7 +531,7 @@ export function RequestsPage({ token, tenant, writeTenant = tenant, liveEvents, 
       lastSuccessfulRead={successfulRead?.token === token && successfulRead.tenant === tenant && successfulRead.filters === filters ? successfulRead.at : undefined}
       onApply={(next) => { if (onApplyFilters) { onApplyFilters(next); return; } setFilters(next); scope.current = { token, tenant, filters: next }; void load(next); }}
       onClear={() => { if (onApplyFilters) { onApplyFilters(emptyTypedFilterAst); return; } setFilters(emptyTypedFilterAst); scope.current = { token, tenant, filters: emptyTypedFilterAst }; void load(emptyTypedFilterAst); }}
-      onLoadOlder={() => void load(filters, true)} onRefreshFilteredResults={() => void load(filters, false, true)} onReturnToLatest={() => void load(filters)} onSelect={selectRequest} onOpenSessions={onOpenSessions} onOpenSession={openSession} onOpenGenerations={onOpenGenerations} />
+      onLoadOlder={() => void load(filters, true)} onRefreshFilteredResults={() => void load(filters, false, true)} onReturnToLatest={() => void load(filters)} onSelect={openRequestDetail} onOpenSessions={onOpenSessions} onOpenSession={openSession} onOpenGenerations={onOpenGenerations} />
     {detail && <RequestDrawer token={token} tenant={tenant} detail={detail} upstreamName={upstreams.find((account) => account.id === detail.upstream_account_id)?.name} accountNames={new Map(upstreams.map(account => [account.id, account.name]))} onOpenSession={openSession} onRefresh={() => void load(filters, false, true)} refreshing={loading} refreshError={errorSource.current === 'load' || errorSource.current === 'refresh' ? error : undefined} onClose={closeRequestDetail} />}
   </PageLoadingRegion>;
 }
@@ -563,7 +553,7 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
   onLoadOlder: () => void;
   onRefreshFilteredResults: () => void;
   onReturnToLatest: () => void;
-  onSelect: (request: RequestView) => Promise<void>;
+  onSelect: (requestId: string) => Promise<void>;
   onOpenSessions: () => void;
   onOpenSession: (sessionId: string, keyId?: string, requestId?: string) => void;
   onOpenGenerations?: () => void;
@@ -584,6 +574,17 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
       {lastSuccessfulRead === undefined ? '—' : <time dateTime={new Date(lastSuccessfulRead).toISOString()}>{new Date(lastSuccessfulRead).toLocaleString(locale, { timeZone: displayTimeZone() })}</time>}
     </p>
     <div className="request-refresh-row">
+      <form key={tenant} className="request-id-lookup" onSubmit={event => {
+        event.preventDefault();
+        const id = String(new FormData(event.currentTarget).get('request_id')).trim().toLowerCase();
+        void onSelect(id);
+      }}>
+        <Input type="search" name="request_id" aria-label={t('request.correlationId')}
+          placeholder={t('request.correlationId')} autoComplete="off" required
+          pattern="\s*[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\s*"
+          disabled={!token || !tenant} />
+        <Button type="submit" disabled={!token || !tenant}>{locale === 'zh-CN' ? '查看请求' : 'View request'}</Button>
+      </form>
       {requestRefresh && <RequestRefreshControl intervalMs={requestRefresh.intervalMs} onIntervalChange={requestRefresh.onIntervalChange}
         paused={requestRefresh.paused || refreshPaused}
         pausedHint={refreshPaused && !requestRefresh.paused
@@ -603,7 +604,7 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
     </section>}
     {requests.length > 0 && <p className="request-metrics-scope">{locale === 'zh-CN' ? '统计范围是当前已加载的请求。背景图按接收时间展示这些记录。' : 'These figures cover the requests loaded on this page. Background charts group them by reception time.'}</p>}
     <LoadingProgress active={loading && requests.length > 0} label={t('common.loading')} />
-    {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} sessionAccess={{ token, tenant }} upstreamNames={new Map(upstreams.map((account) => [account.id, account.name]))} onSelect={(request) => void onSelect(request)} onOpenSession={onOpenSession} />}
+    {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} sessionAccess={{ token, tenant }} upstreamNames={new Map(upstreams.map((account) => [account.id, account.name]))} onSelect={(request) => void onSelect(request.request_id)} onOpenSession={onOpenSession} />}
     {hasOlder && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('traffic.loadOlder')}</Button></div>}
   </article>;
 }
