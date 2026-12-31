@@ -82,6 +82,7 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
             ('a','t','{}',1,'semantic-raw-retire-v1',0,1),
             ('c','t','{}',1,'semantic-raw-retire-v1',NULL,2),
             ('pending','t','{}',NULL,'semantic-raw-retire-v1',0,0);
+         ALTER TABLE conversation_projection_outbox ADD COLUMN statistics_outcome TEXT DEFAULT 'session_body';
          CREATE TABLE archive_staging_attempts (owner_id TEXT, state TEXT);
          INSERT INTO archive_staging_attempts
             SELECT i::text,CASE WHEN i%2=0 THEN 'writing' ELSE 'bound' END
@@ -93,6 +94,7 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
     .await
     .unwrap();
     for index in [
+        post_commit_indexes::BODY_REOPEN,
         post_commit_indexes::SEMANTIC_COVERAGE,
         post_commit_indexes::SEMANTIC_RETIREMENT,
         post_commit_indexes::STAGING_WRITER,
@@ -111,6 +113,10 @@ async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
         .unwrap();
     assert_eq!(coverage, ["cover-a", "cover-b", "cover-c", "cover-d"]);
     for (query, expected) in [
+        (
+            crate::db::requests::conversations::BODY_REOPEN_HEAD,
+            "conversation_body_reopen_idx",
+        ),
         (
             SEMANTIC_COVERAGE_PAGE,
             "conversation_semantic_coverage_order_idx",

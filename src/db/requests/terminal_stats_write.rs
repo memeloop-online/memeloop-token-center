@@ -1359,8 +1359,7 @@ impl Database {
         {
             return Ok(false);
         }
-        // The account receipt committed independently. Only a confirmed
-        // cursor rollback may retry the statistics transaction, never finance.
+        // Retry only after confirmed rollback, never replay the account receipt.
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(TERMINAL_CLAIM_TTL_MILLIS as u64);
         let mut retries = 0_u64;
@@ -1582,16 +1581,28 @@ impl Database {
         // Replacements already acquired both daily tables before session writes.
         if !notification_only && !pruned {
             timings.enter(StatsWriteStage::FactWrite);
-            if !daily_replaced {
-                super::metered_usage_write::daily::apply(&mut transaction, &request_id).await?;
+            let aggregate = async {
+                if !daily_replaced {
+                    super::metered_usage_write::daily::apply(&mut transaction, &request_id).await?;
+                }
+                super::metered_usage_write::write_metered_request_fact_in_transaction(
+                    &mut transaction, &request_id, true, 1,
+                ).await
+            }.await;
+            // Concurrent requests share daily and session rows. Don't strand
+            // a worker's first lock timeout for the entire crash-recovery lease.
+            if retries == 0 && matches!(mode, TerminalWriteMode::Worker | TerminalWriteMode::HistoricalStats(None))
+                && let Err(AppError::Internal { code: "database_operation_failed", facts }) = &aggregate
+                && matches!(facts.kind, Some("lock_unavailable" | "deadlock"))
+                && tokio::time::Instant::now() < deadline
+            {
+                transaction.rollback().await?;
+                retries += 1;
+                tracing::warn!(%request_id, kind=?facts.kind, "retrying rolled-back terminal aggregates");
+                tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
+                continue;
             }
-            super::metered_usage_write::write_metered_request_fact_in_transaction(
-                &mut transaction,
-                &request_id,
-                true,
-                1,
-            )
-            .await?;
+            aggregate?;
         }
         if defer_notification {
             // Keep projected_at NULL: the normal skip-locked queue now owns
