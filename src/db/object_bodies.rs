@@ -1659,8 +1659,15 @@ mod tests {
         };
         sqlx::query("INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, input_tokens, output_tokens, cost_micros, request_object, response_object, reservation_id) VALUES ($1, $2, $3, 1, 'openai', 'test', 0, 0, 0, 'gap://' || $1 || '/request', 'gap://' || $1 || '/response', $4)")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(Uuid::now_v7().to_string()).bind(identity.reservation_id.to_string()).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO conversation_projection_outbox (request_id, tenant_id, key_id, principal_id, observed_at, request_json, hints_json, lease_expires_at) VALUES ($1, $2, $3, $4, 1, '{}', $5, 9223372036854775807)")
-            .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(serde_json::to_string(&crate::conversation::ConversationHints::default()).unwrap()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO request_record_locators (id,created_at,tenant_id,key_id)
+            SELECT id,created_at,tenant_id,key_id FROM request_records WHERE id=$1 ON CONFLICT(id) DO NOTHING")
+            .bind(identity.request_id.to_string()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO conversation_projection_outbox (request_id, tenant_id, key_id, principal_id, observed_at, request_json, hints_json, lease_expires_at)
+            SELECT id,tenant_id,key_id,$2,created_at,'{}',$3,9223372036854775807 FROM request_record_locators WHERE id=$1")
+            .bind(identity.request_id.to_string())
+            .bind(Uuid::now_v7().to_string())
+            .bind(serde_json::to_string(&crate::conversation::ConversationHints::default()).unwrap())
+            .execute(pool).await.unwrap();
         let object = state
             .archive
             .put_tenant_content(
