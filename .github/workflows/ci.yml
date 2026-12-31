@@ -428,9 +428,9 @@ jobs:
           set -euo pipefail
           mapfile -t cases <<< "$HOSTED_PROXY_CASES"
           cargo test --locked --all-features --lib -- --exact --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/proxy-case.log"
-          for name in "${cases[@]}"; do
-            grep -Fx "test $name ... ok" "$RUNNER_TEMP/proxy-case.log"
-          done
+          # Native HTTP/2 diagnostics can split a test's name and its verdict.
+          # Exact filters plus the passed count catch missing or ignored cases.
+          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/proxy-case.log"
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         if: needs.changes.outputs.vectors == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
