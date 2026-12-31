@@ -239,16 +239,16 @@ async fn thread_usage_contract(db: &Database) {
     assert_eq!(unlinked["thread_usage"], json!([]));
 }
 
+async fn session_database() -> (tempfile::TempDir, Database) {
+    let (directory, url) = crate::db::test_support::sqlite_database().await;
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    (directory, db)
+}
+
 #[tokio::test]
 async fn exact_identity_name_cas_and_manual_priority() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("identity.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let key = key(&db, "identity").await;
     let thread = Uuid::now_v7();
     let identity = session(&db, &key, thread).await;
@@ -365,14 +365,7 @@ async fn exact_identity_name_cas_and_manual_priority() {
 
 #[tokio::test]
 async fn subtree_union_days_and_related_changes_do_not_copy_facts() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("union.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let key = key(&db, "union").await;
     let parent = session(&db, &key, Uuid::now_v7()).await;
     let child = session(&db, &key, Uuid::now_v7()).await;
@@ -484,14 +477,7 @@ async fn subtree_union_days_and_related_changes_do_not_copy_facts() {
 
 #[tokio::test]
 async fn metadata_batches_exceed_one_hundred_and_retain_unresolved_parents() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("batches.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let owner = key(&db, "batches").await;
     let parent_thread = Uuid::now_v7();
     let child_thread = Uuid::now_v7();
@@ -596,14 +582,7 @@ async fn metadata_batches_exceed_one_hundred_and_retain_unresolved_parents() {
 
 #[tokio::test]
 async fn fixed_offset_days_and_idempotent_names_preserve_exact_identity() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("offset.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let owner = key(&db, "offset").await;
     let thread = Uuid::now_v7();
     let identity = session(&db, &owner, thread).await;
@@ -765,14 +744,7 @@ async fn postgres_task_days_honor_iana_dst_and_unknown_costs() {
 
 #[tokio::test]
 async fn archive_identity_union_deduplicates_native_facts_and_keeps_unknown_cost() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("archive-union.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let owner = key(&db, "archive-union").await;
     let native = session(&db, &owner, Uuid::now_v7()).await;
     let archive = session(&db, &owner, Uuid::now_v7()).await;
@@ -806,14 +778,7 @@ async fn archive_identity_union_deduplicates_native_facts_and_keeps_unknown_cost
 
 #[tokio::test]
 async fn parent_import_validates_existing_identity_graph_atomically() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("parent-conflicts.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     for cycle in [true, false] {
         let owner = key(&db, &format!("parent-conflict-{cycle}")).await;
         let first_thread = Uuid::now_v7();
@@ -913,14 +878,7 @@ async fn parent_import_validates_existing_identity_graph_atomically() {
 
 #[tokio::test]
 async fn late_parent_reconciliation_preserves_related_union_and_subtree_usage() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("task-reconciliation.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let owner = key(&db, "task-reconciliation").await;
     let target_thread = Uuid::now_v7();
     let target = session(&db, &owner, target_thread).await;
@@ -1027,17 +985,7 @@ async fn late_parent_reconciliation_preserves_related_union_and_subtree_usage() 
 
 #[tokio::test]
 async fn late_parent_reconciliation_rejects_cycles_and_parent_conflicts_atomically() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("task-reconciliation-conflicts.db")
-            .display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     for cycle in [true, false] {
         let owner = key(&db, &format!("reconciliation-conflict-{cycle}")).await;
         let target_thread = Uuid::now_v7();
@@ -1180,14 +1128,7 @@ async fn late_parent_reconciliation_rejects_cycles_and_parent_conflicts_atomical
 
 #[tokio::test]
 async fn late_parent_reconciliation_retains_multiple_identities_of_one_parent_thread() {
-    let directory = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("mapped-reconciliation.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (_directory, db) = session_database().await;
     let owner = key(&db, "mapped-reconciliation").await;
     let other = key(&db, "mapped-reconciliation").await;
     let parent_thread = Uuid::now_v7();
