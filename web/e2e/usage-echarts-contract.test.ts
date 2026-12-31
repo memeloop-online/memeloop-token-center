@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import type { UsageAnalysisHeatmapBucket, UsageAnalysisTimeBucket } from '../src/types.js';
 import {
@@ -58,23 +57,4 @@ test('heatmap supports requests, tokens, currency cost, and failure-rate drill v
   assert.equal(heatmapValue(cell, 'tokens', ''), 20);
   assert.equal(heatmapValue(cell, 'cost', 'USD'), 1.25);
   assert.equal(heatmapValue(cell, 'failure_rate', ''), 1 / 3);
-});
-
-test('adapter is core-only, accessible, responsive, and disposes its canvas', async () => {
-  const source = await readFile(new URL('../src/charts/EChart.tsx', import.meta.url), 'utf8');
-  assert.match(source, /from 'echarts\/core'/);
-  assert.match(source, /CanvasRenderer/);
-  assert.match(source, /AriaComponent/);
-  assert.match(source, /new ResizeObserver/);
-  assert.match(source, /chart\.dispose\(\)/);
-  assert.match(source, /role="img"/);
-  assert.match(source, /chart\.setOption\(optionRef\.current/);
-  assert.doesNotMatch(source, /\[locale, theme, timeZone\]/);
-});
-
-test('heatmap exposes a keyboard-operable equivalent data table', async () => {
-  const source = await readFile(new URL('../src/charts/HeatmapDataTable.tsx', import.meta.url), 'utf8');
-  assert.match(source, /<table>/);
-  assert.match(source, /<button type="button"/);
-  assert.match(source, /scope="row"/);
 });

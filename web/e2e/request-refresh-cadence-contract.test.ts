@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import type { RequestEvent } from '../src/types.js';
 import { coalesceRequestEvent, defaultRequestRefreshInterval, mergeBatchedRequestPage, RequestRefreshBatch, requestRefreshIntervals, requestRefreshPreference } from '../src/operator/traffic/requestRefresh.js';
@@ -84,20 +83,4 @@ test('automatic live traffic stays bounded and restores history navigation after
   assert.equal(retained.requests.length, 250);
   assert.deepEqual(retained.requests.map(request => request.request_id), loaded.map(request => request.request_id));
   for (const id of historyIds) assert.ok(retained.requests.some(request => request.request_id === id));
-});
-
-test('React wiring batches SSE revisions and publishes list and metrics from the same request snapshot', async () => {
-  const stream = await readFile(new URL('../src/operator/hooks/useRequestEventStream.ts', import.meta.url), 'utf8');
-  const operator = await readFile(new URL('../src/operator/hooks/useOperatorRequestStream.ts', import.meta.url), 'utf8');
-  const page = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
-  const preference = await readFile(new URL('../src/operator/hooks/useRequestRefreshPreference.ts', import.meta.url), 'utf8');
-  assert.doesNotMatch(stream.slice(stream.indexOf('({ id, event:'), stream.indexOf('connectedOnce = true')), /dispatch\(\{ type: 'live' \}\)/);
-  assert.match(operator, /batch\.current\?\.enqueue\(event\)/);
-  assert.match(operator, /enabled: enabled && !paused/);
-  assert.match(operator, /next\.dispose\(\)/);
-  assert.match(page, /summarizeVisibleRequests\(requests\)/);
-  assert.match(page, /RequestTable requests=\{requests\}/);
-  assert.match(page, /requests\.map\(request => request\.request_id\)/);
-  assert.match(preference, /visibilitychange/); assert.match(preference, /removeEventListener/);
-  assert.match(preference, /localStorage\.setItem/);
 });

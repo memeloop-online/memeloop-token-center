@@ -1134,7 +1134,7 @@ const RouteFlow = lazy(() => import('../RouteFlow'));
 
 function singleAccountDraft({ accountId, upstreamModel, protocol }: Pick<SharedRouteAccount, 'accountId' | 'upstreamModel' | 'protocol'>, publicModel: string, groupId?: string): RouteDraft {
   return {
-    ...emptyRouteDraft, upstream_account_id: accountId, upstream_account_ids: [accountId],
+    ...emptyRouteDraft, upstream_account_ids: [accountId],
     upstream_model: upstreamModel, public_model: publicModel, protocol, route_group_ids: groupId ? [groupId] : [],
   };
 }
@@ -1322,7 +1322,6 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setEditForm({
       public_model: route.public_model,
       upstream_models_by_account: explicitModels(accountIds, route.upstream_models_by_account),
-      upstream_account_id: route.upstream_account_id ?? route.upstream_account_ids?.[0] ?? '',
       upstream_account_ids: accountIds,
       upstream_model: route.upstream_model,
       protocol: route.protocol,

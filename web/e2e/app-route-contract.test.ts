@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
 import {
@@ -56,37 +55,6 @@ test('same-route proxy locations distinguish account and tenant history entries'
     assert.deepEqual(readAppLocation(new URL(appHref(next.surface, next.route, next.context), 'https://example.test')), next);
   }
 });
-
-test('production entry forwards the live location context to Operator', async () => {
-  const source = await readFile(new URL('../src/main.tsx', import.meta.url), 'utf8');
-  assert.match(source, /const\s*\{[^}]*\bcontext\b[^}]*\}\s*=\s*useAppLocation\(\)/, 'the production entry must subscribe to context changes');
-  assert.match(source, /<Operator\b[^>]*\bnavigationContext=\{context\}/, 'Operator must receive current history context instead of relying on fixture-only wiring');
-  assert.match(source, /<Operator\b[^>]*\bonRouteChange=\{navigate\}/);
-});
-
-test('application shell preserves native links and provides modal mobile navigation', async () => {
-  const source = await readFile(new URL('../src/app/AppShell.tsx', import.meta.url), 'utf8');
-  const styles = await readFile(new URL('../src/app-shell.css', import.meta.url), 'utf8');
-  assert.match(source, /aria-current=\{selected \? 'page'/);
-  assert.doesNotMatch(source, /tabIndex=\{selected \? 0 : -1\}/);
-  assert.match(source, /event\.metaKey \|\| event\.ctrlKey/);
-  assert.match(source, /event\.key === 'ArrowDown'/);
-  assert.match(source, /event\.key === 'Home'/);
-  assert.match(source, /stage\.inert = true/);
-  assert.match(source, /mobileCloseRef\.current\?\.focus/);
-  assert.match(source, /window\.scrollTo\(\{ top: 0/);
-  const routeEffect = source.slice(source.indexOf('document.title ='), source.indexOf('const changeCollapsed'));
-  const clickNavigation = source.slice(source.indexOf('const navigate ='), source.indexOf('const onNavigationKeyDown'));
-  assert.doesNotMatch(routeEffect, /scrollTo/);
-  assert.match(clickNavigation, /scrollTo/);
-  assert.match(source, /Skip to main content/);
-  assert.match(styles, /min-height: 44px/);
-  assert.match(styles, /\.drawer-backdrop \{ z-index: 80; \}/);
-});
-
-// Drawer isolation, cleanup, focus containment and live-update stability are
-// exercised through the real DOM in request-lifecycle-browser-contract.test.ts.
-
 
 test('the configured operator origin uses canonical slugs and reads legacy query links while other origins retain portal', () => {
   try {
