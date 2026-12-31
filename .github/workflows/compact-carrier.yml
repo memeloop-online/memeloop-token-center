@@ -1,14 +1,9 @@
 name: compact-carrier
 
+# PRs already exercise these cases in rust-suite. Keep a default-feature
+# diagnostic for investigating a specific carrier failure without a full run.
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - src/json_source.rs
-      - src/json_source/**
-      - src/api/proxy/routing/compact_file.rs
-      - src/api/proxy/routing/http.rs
-      - .github/workflows/compact-carrier.yml
 
 permissions:
   contents: read
@@ -22,9 +17,7 @@ jobs:
     runs-on: >-
       ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
           github.triggering_actor == github.actor &&
-          ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') ||
-           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
+          github.ref == 'refs/heads/master' &&
           'k3s-staging-runner' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:

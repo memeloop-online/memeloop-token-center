@@ -28,3 +28,10 @@ node scripts/ci/resolve-rollback-images.ts "$assets" "$tag" "$revision"
 2. 检查数据库迁移、归档任务和插件兼容性。按 `scripts/deploy/archive-budget-rollout.ts` 的检查结果决定是否保留当前 worker。应用回退不自动回退数据库。
 3. 使用对应提交的 Chart 和经审查的环境配置。将服务摘要写入 `image.digest`，逐一检查 `roles.<role>.image` 覆盖项；启用安装器时同步核对 `plugins.ociInstaller.image.digest`。镜像经过镜像仓库同步时，核验目标索引与平台摘要。先检查渲染结果，再按授权部署。
 4. 对照每个角色实际运行的平台摘要，确认就绪探针、请求交付、结算与归档恢复。任何一项证据缺失时，保留待核验状态。
+
+### 请求归档凭据：178 → 179
+
+1. 先备好支持 179 的所有角色和回退镜像。新二进制可识别完整的 178 目录，但常规就绪检查要求迁移齐全，不能以识别成功代替就绪。旧二进制重启时无法校验 179 账本。迁移前先确认可用容量与重启安排。
+2. 由独立迁移进程执行 `migrate`。179 仅在 `request_record_locators` 增加可空的 `request_bound_receipt`，无默认值、无回填。确认 Gateway、Worker 和独立投影进程有该列的更新权限。已启动的进程固定原版本，迁移后须以新进程重新校验。
+3. 先切换所有 Worker、独立投影及恢复消费者，确认旧进程退出，再放行新版 Gateway。合并角色部署需隔离旧消费者后再接流量。旧 Gateway 的新增记录仍为 `NULL`，不推断历史是否已发布。旧 Worker 可能抢先换成 CAS 指针却不接管 `pending`，使新版 Gateway 无法再发布请求侧事件；不可保留这类旧 Worker。
+4. `accepted` 表示已直接发布或已持久化延期信封，不等于下游已收到。回退也须保留能识别 179 并处理新义务的消费者；不要删列、改账本或按 `NULL` 批量补发。

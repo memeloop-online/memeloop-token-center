@@ -1097,7 +1097,7 @@ impl Database {
         {
             let owner = ProxyRequestOwner::new(&started_request);
             let lease_started = tokio::time::Instant::now();
-            let legacy = precommit!(
+            precommit!(
                 self.insert_owned_proxy_record(
                     &mut transaction,
                     &started_request,
@@ -1107,14 +1107,15 @@ impl Database {
                 )
                 .await
             );
-            Some((owner, lease_started, legacy))
+            Some((owner, lease_started))
         } else {
             precommit!(
-                insert_request_started_record_with_model_in_transaction(
+                insert_started_record_with_receipt(
                     &mut transaction,
                     &started_request,
                     now,
                     upstream_model,
+                    Self::tracks_request_source(&started_request),
                 )
                 .await
             );
@@ -1202,7 +1203,7 @@ impl Database {
             );
         }
         let mut duty = None;
-        let initial_owner = if let Some((owner, lease_started, legacy)) = inserted_owner {
+        let initial_owner = if let Some((owner, lease_started)) = inserted_owner {
             duty = precommit!(
                 super::started_duty::enqueue_proxy(
                     &mut transaction,
@@ -1210,7 +1211,6 @@ impl Database {
                     now,
                     upstream_model,
                     input.key,
-                    legacy,
                 )
                 .await
                 .map_err(|error| admission_failure(
@@ -2881,15 +2881,29 @@ pub(crate) async fn claim_request_record_locator(
     tenant_id: &str,
     key_id: &str,
 ) -> Result<bool, AppError> {
-    let claimed = sqlx::query(
-        "INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(created_at)
-    .bind(tenant_id)
-    .bind(key_id)
-    .execute(&mut **transaction)
-    .await?;
+    claim_locator_with_receipt(transaction, id, created_at, tenant_id, key_id, false).await
+}
+
+async fn claim_locator_with_receipt(
+    transaction: &mut Transaction<'_, Any>,
+    id: &str,
+    created_at: i64,
+    tenant_id: &str,
+    key_id: &str,
+    track_source: bool,
+) -> Result<bool, AppError> {
+    let sql = if track_source {
+        "INSERT INTO request_record_locators (id, created_at, tenant_id, key_id, request_bound_receipt) VALUES ($1, $2, $3, $4, 'pending') ON CONFLICT(id) DO NOTHING"
+    } else {
+        "INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1, $2, $3, $4) ON CONFLICT(id) DO NOTHING"
+    };
+    let claimed = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(created_at)
+        .bind(tenant_id)
+        .bind(key_id)
+        .execute(&mut **transaction)
+        .await?;
     if claimed.rows_affected() == 1 {
         return Ok(true);
     }
@@ -3140,9 +3154,18 @@ pub(crate) async fn insert_request_started_record_in_transaction(
 }
 
 const CLAIM_LOCATOR: &str = "WITH claimed AS (INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1, $4, $2, $3) ON CONFLICT(id) DO NOTHING RETURNING id)";
+const CLAIM_SOURCE_LOCATOR: &str = "WITH claimed AS (INSERT INTO request_record_locators (id, created_at, tenant_id, key_id, request_bound_receipt) VALUES ($1, $4, $2, $3, 'pending') ON CONFLICT(id) DO NOTHING RETURNING id)";
 const RECORD_COLUMNS: &str = "id, tenant_id, key_id, created_at, protocol, model, request_object, reservation_id, upstream_account_id, model_route_id, upstream_model, currency, input_tokens, output_tokens, cost_micros";
 
 impl Database {
+    fn tracks_request_source(request: &NewRequest) -> bool {
+        super::super::object_bodies::is_bare_legacy_request(
+            request.request_id,
+            "request",
+            &request.request_object,
+        )
+    }
+
     // The locator gates the insert, so a duplicate cannot acquire an owner.
     // The reservation UUID is fresh: the financial row is only inserted at
     // the transaction tail. Read the key currency directly on this path.
@@ -3153,17 +3176,21 @@ impl Database {
         now: i64,
         upstream_model: Option<&str>,
         owner: &ProxyRequestOwner,
-    ) -> Result<bool, AppError> {
+    ) -> Result<(), AppError> {
+        let claim = if Self::tracks_request_source(request) {
+            CLAIM_SOURCE_LOCATOR
+        } else {
+            CLAIM_LOCATOR
+        };
         let sql = format!(
-            "{CLAIM_LOCATOR}
+            "{claim}
              INSERT INTO request_records ({RECORD_COLUMNS}, proxy_owner_token, proxy_owner_expires_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
                     COALESCE((SELECT currency FROM key_records WHERE id=$3), ''),0,0,0,$12,{} + $13
-             FROM claimed RETURNING ({})",
+             FROM claimed",
             self.request_owner_clock_sql(),
-            super::started_duty::LEGACY_WRITERS_SQL,
         );
-        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(request.request_id.to_string())
             .bind(request.tenant_id.to_string())
             .bind(request.key_id.to_string())
@@ -3177,7 +3204,7 @@ impl Database {
             .bind(upstream_model)
             .bind(owner.token.to_string())
             .bind(REQUEST_OWNER_LEASE_MILLIS)
-            .fetch_optional(&mut **tx)
+            .execute(&mut **tx)
             .await
             .map_err(|error| {
                 admission_failure(
@@ -3185,10 +3212,13 @@ impl Database {
                     "owner_insert_with_route_snapshot",
                     error.into(),
                 )
-            })?
-            .ok_or_else(|| {
-                AppError::BadRequest("request id is already owned by an existing request".into())
-            })
+            })?;
+        if inserted.rows_affected() != 1 {
+            return Err(AppError::BadRequest(
+                "request id is already owned by an existing request".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -3198,6 +3228,16 @@ async fn insert_request_started_record_with_model_in_transaction(
     now: i64,
     upstream_model: Option<&str>,
 ) -> Result<(), AppError> {
+    insert_started_record_with_receipt(transaction, request, now, upstream_model, false).await
+}
+
+async fn insert_started_record_with_receipt(
+    transaction: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+    now: i64,
+    upstream_model: Option<&str>,
+    track_source: bool,
+) -> Result<(), AppError> {
     let request_id = request.request_id.to_string();
     let tenant_id = request.tenant_id.to_string();
     let key_id = request.key_id.to_string();
@@ -3206,16 +3246,25 @@ async fn insert_request_started_record_with_model_in_transaction(
     let model_route_id = request.model_route_id.map(|id| id.to_string());
     let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
     if !postgres
-        && !claim_request_record_locator(transaction, &request_id, now, &tenant_id, &key_id)
-            .await
-            .map_err(|error| admission_failure(request.request_id, "locator", error))?
+        && !claim_locator_with_receipt(
+            transaction,
+            &request_id,
+            now,
+            &tenant_id,
+            &key_id,
+            track_source,
+        )
+        .await
+        .map_err(|error| admission_failure(request.request_id, "locator", error))?
     {
         return Err(AppError::BadRequest(
             "request id is already owned by an existing request".into(),
         ));
     }
     // A duplicate locator yields no row, so it can never start a second request.
-    let (prefix, source) = if postgres {
+    let (prefix, source) = if postgres && track_source {
+        (CLAIM_SOURCE_LOCATOR, " FROM claimed")
+    } else if postgres {
         (CLAIM_LOCATOR, " FROM claimed")
     } else {
         ("", "")

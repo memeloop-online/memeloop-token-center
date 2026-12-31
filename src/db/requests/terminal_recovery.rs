@@ -448,7 +448,7 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
         events_only: bool,
-        mut cursor_backoff_ms: &[u64],
+        mut lock_backoff_ms: &[u64],
     ) -> Result<TerminalRecoveryReport, AppError> {
         let inspect = || self.inspect_terminal_with_owner(identity, events_only, None);
         let (mut before, _) = inspect()
@@ -471,17 +471,17 @@ impl Database {
                         recovery_failure("verify_publication", e.diagnostic_category())
                     })?;
                 }
-                ExactEventStep::CursorBusy => {
-                    let Some((&delay, rest)) = cursor_backoff_ms.split_first() else {
-                        recovery_failure("publish", "cursor_busy");
+                ExactEventStep::LockBusy => {
+                    let Some((&delay, rest)) = lock_backoff_ms.split_first() else {
+                        recovery_failure("publish", "lock_busy");
                         return self.unclaimed_terminal_report(identity, events_only).await;
                     };
                     // The publisher has rolled back and returned its connection.
                     // Recheck this identity, never select a replacement.
-                    cursor_backoff_ms = rest;
+                    lock_backoff_ms = rest;
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     (before, _) = inspect().await.inspect_err(|e| {
-                        recovery_failure("recheck_cursor", e.diagnostic_category())
+                        recovery_failure("recheck_lock", e.diagnostic_category())
                     })?;
                 }
                 ExactEventStep::Blocked => {
@@ -601,7 +601,7 @@ impl Database {
             }
         }
         for id in pending {
-            // Only the pinned repair gets a bounded delay for a busy cursor.
+            // Only the pinned repair gets a bounded delay for a busy lock.
             // Sharing this budget across predecessors prevents a retry loop.
             let result = self
                 .recover_exact_terminal(id, true, true, &[100, 300, 900])

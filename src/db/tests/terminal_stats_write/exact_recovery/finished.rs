@@ -401,17 +401,18 @@ async fn reviewed_events(db: &Database) {
         .fetch_one(&mut *gate)
         .await
         .unwrap();
-        // Let go of the cursor while the first identity is retried. The
+        // Release the history mode lock while the first identity is retried. The
         // second identity stays locked and must still fail independently.
-        let mut cursor = db.pool.begin().await.unwrap();
-        crate::db::requests::lock_request_event_cursor(&mut cursor)
+        let mut mode = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *mode)
             .await
             .unwrap();
         let (result, ()) = tokio::join!(
             db.recover_reviewed_terminal_events(batch, &reviewed),
             async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                cursor.rollback().await.unwrap();
+                mode.rollback().await.unwrap();
             },
         );
         assert!(matches!(result, Err(AppError::Conflict(_))));

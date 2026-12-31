@@ -294,11 +294,27 @@ impl Database {
                 ));
             }
         }
+        if last.is_some_and(|version| version >= 179) {
+            let columns: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('request_record_locators')
+                 WHERE name='request_bound_receipt' AND upper(type)='TEXT'
+                   AND [notnull]=0 AND dflt_value IS NULL AND pk=0",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if columns != 1 {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite request bound receipt column signature differs".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(178) {
+            if last == Some(179) {
+                super::SchemaTrack::Linear179
+            } else if last == Some(178) {
                 super::SchemaTrack::Linear178
             } else if last == Some(177) {
                 super::SchemaTrack::Linear177
@@ -362,6 +378,59 @@ async fn verify_forward_114(tx: &mut sqlx::Transaction<'_, sqlx::Any>) -> Result
 #[cfg(test)]
 mod tests {
     use crate::db::Database;
+
+    #[tokio::test]
+    async fn sqlite_178_upgrade_keeps_legacy_locator_receipts_unknown() {
+        use crate::db::capability::SchemaTrack;
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("v178.db").display()
+        );
+        let db = Database::connect_with_max(&url, 1).await.unwrap();
+        db.migrate().await.unwrap();
+        sqlx::raw_sql(
+            "ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt;
+                       DELETE FROM schema_migrations WHERE version=179;",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.close().await;
+
+        let old = Database::connect_with_max(&url, 1).await.unwrap();
+        assert!(old.verify_sqlite_runtime().await.unwrap());
+        assert_eq!(old.schema_track.get(), Some(&SchemaTrack::Linear178));
+        assert!(old.require_current_schema().is_err());
+        let legacy_insert = "INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES($1,1,'tenant','key')";
+        sqlx::query(sqlx::AssertSqlSafe(legacy_insert))
+            .bind("before")
+            .execute(&old.pool)
+            .await
+            .unwrap();
+        old.close().await;
+        let migrator = Database::connect_for_migration(&url, 1).await.unwrap();
+        migrator.migrate().await.unwrap();
+        migrator.close().await;
+        let db = Database::connect_with_max(&url, 1).await.unwrap();
+        assert_eq!(db.schema_track.get(), Some(&SchemaTrack::Linear179));
+        db.require_current_schema().unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(legacy_insert))
+            .bind("after")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let unknown: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_record_locators WHERE id IN ('before','after') AND request_bound_receipt IS NULL",
+        ).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(unknown, 2);
+        sqlx::query("ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.verify_sqlite_runtime().await.is_err());
+    }
+
     #[tokio::test]
     async fn sqlite_176_verifies_retirement_and_keeps_archive_events_enabled() {
         let db = Database::connect_with_max("sqlite::memory:", 1)
@@ -370,7 +439,7 @@ mod tests {
         db.migrate().await.unwrap();
         assert_eq!(
             db.schema_track.get(),
-            Some(&crate::db::capability::SchemaTrack::Linear178)
+            Some(&crate::db::capability::SchemaTrack::Linear179)
         );
         let db = db
             .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)

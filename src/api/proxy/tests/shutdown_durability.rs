@@ -533,15 +533,9 @@ async fn buffered_http_200_sigterm_waits_for_durable_capture_before_exit() {
     );
 
     assert!(fixture.state.persistence.pending_archives_for_test() > 0);
-    let mut archive_draining = Box::pin(fixture.state.persistence.drain());
-    assert!(futures_util::poll!(&mut archive_draining).is_pending());
-
-    // Retire every other shutdown owner first. Only buffered capture is left;
-    // a missing persistence drain cannot hide behind another blocked task.
+    // With lifecycles idle, the server's first shutdown poll must stop at
+    // buffered capture, before it can take the archive stream permits.
     fixture.state.proxy_lifecycles.wait_for_idle().await;
-    fixture.state.pending_terminals.drain().await;
-    fixture.state.responses_request_spool.drain_uploads().await;
-    fixture.state.db.drain_gateway_persistence().await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
@@ -563,6 +557,13 @@ async fn buffered_http_200_sigterm_waits_for_durable_capture_before_exit() {
             .success()
     );
     drained.await.unwrap();
+    assert_eq!(
+        fixture
+            .state
+            .proxy_archive_stream_permits
+            .available_permits(),
+        crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
+    );
     assert!(
         !process.is_finished(),
         "SIGTERM must retain the buffered writer"
@@ -573,7 +574,6 @@ async fn buffered_http_200_sigterm_waits_for_durable_capture_before_exit() {
         .expect("durable capture must release shutdown")
         .unwrap();
 
-    archive_draining.await;
     assert_eq!(fixture.state.persistence.pending_archives_for_test(), 0);
     assert_eq!(
         fixture

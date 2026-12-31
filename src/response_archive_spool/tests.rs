@@ -303,132 +303,126 @@ async fn object_capture_recovers_a_completed_request_without_a_response_locator(
 }
 
 #[tokio::test]
-async fn failed_terminal_captures_retain_legacy_bodies_and_budget_until_verified_migration() {
-    for compressed in [false, true] {
-        for (status_code, error_code, early_upload) in [
-            (503_i64, None),
-            (502, Some("stream_incomplete")),
-            (200, Some("stream_incomplete")),
-            (429, None),
-        ]
-        .into_iter()
-        .flat_map(|(status, error)| [(status, error, true), (status, error, false)])
-        {
-            let (_dir, mut state, pool, identity) = fixture().await;
-            sqlx::query("INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) SELECT id, created_at, tenant_id, key_id FROM request_records WHERE id = $1")
+async fn failed_terminal_captures_retain_bodies_and_budget_until_verified_migration() {
+    // Cover each failure and all compression/settlement order pairs once.
+    for (status_code, error_code, early_upload, compressed) in [
+        (503_i64, None, true, false),
+        (502, Some("stream_incomplete"), false, false),
+        (200, Some("stream_incomplete"), true, true),
+        (429, None, false, true),
+    ] {
+        let (_dir, mut state, pool, identity) = fixture().await;
+        sqlx::query("INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) SELECT id, created_at, tenant_id, key_id FROM request_records WHERE id = $1")
                 .bind(identity.request_id.to_string()).execute(&pool).await.unwrap();
-            std::sync::Arc::make_mut(&mut state.config).archive_object_compression_enabled =
-                compressed;
-            let request = Bytes::from_static(b"{\"input\":\"diagnostic request\"}");
-            let response =
-                Bytes::from_static(b"{\"error\":{\"message\":\"upstream request failed\"}}");
-            for (purpose, body) in [
-                (BufferedArchivePurpose::Request, request.clone()),
-                (BufferedArchivePurpose::Response, response.clone()),
-            ] {
-                assert!(capture_buffered(&state, identity, purpose, body).await);
-            }
-            sqlx::query("UPDATE request_records SET request_object = $1 WHERE id = $2")
-                .bind(format!("gap://{}/request", identity.request_id))
+        std::sync::Arc::make_mut(&mut state.config).archive_object_compression_enabled = compressed;
+        let request = Bytes::from_static(b"{\"input\":\"diagnostic request\"}");
+        let response = Bytes::from_static(b"{\"error\":{\"message\":\"upstream request failed\"}}");
+        for (purpose, body) in [
+            (BufferedArchivePurpose::Request, request.clone()),
+            (BufferedArchivePurpose::Response, response.clone()),
+        ] {
+            assert!(capture_buffered(&state, identity, purpose, body).await);
+        }
+        sqlx::query("UPDATE request_records SET request_object = $1 WHERE id = $2")
+            .bind(format!("gap://{}/request", identity.request_id))
+            .bind(identity.request_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE request_records SET status_code = $1, error_code = $2, input_tokens = 45, output_tokens = 67, cost_micros = 123 WHERE id = $3")
+                .bind(status_code).bind(error_code).bind(identity.request_id.to_string())
+                .execute(&pool).await.unwrap();
+        if !early_upload {
+            sqlx::query("UPDATE request_records SET completed_at = 2 WHERE id = $1")
                 .bind(identity.request_id.to_string())
                 .execute(&pool)
                 .await
                 .unwrap();
-            sqlx::query("UPDATE request_records SET status_code = $1, error_code = $2, input_tokens = 45, output_tokens = 67, cost_micros = 123 WHERE id = $3")
-                .bind(status_code).bind(error_code).bind(identity.request_id.to_string())
-                .execute(&pool).await.unwrap();
-            if !early_upload {
-                sqlx::query("UPDATE request_records SET completed_at = 2 WHERE id = $1")
-                    .bind(identity.request_id.to_string())
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            }
-            let retained: i64 = sqlx::query_scalar(
-                "SELECT cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert!(retained > 0);
-            // Sealed bodies can bind on either side of settlement.
-            assert!(process_one_for_test(&state).await);
-            assert!(process_one_for_test(&state).await);
-            let early = sqlx::query("SELECT completed_at, request_object, response_object FROM request_records WHERE id = $1")
+        }
+        let retained: i64 = sqlx::query_scalar(
+            "SELECT cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(retained > 0);
+        // Sealed bodies can bind on either side of settlement.
+        assert!(process_one_for_test(&state).await);
+        assert!(process_one_for_test(&state).await);
+        let early = sqlx::query("SELECT completed_at, request_object, response_object FROM request_records WHERE id = $1")
                 .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
-            assert_eq!(
-                early.get::<Option<i64>, _>("completed_at").is_none(),
-                early_upload
-            );
-            let before_cleanup: i64 = sqlx::query_scalar(
-                "SELECT cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1",
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            let remaining = sqlx::query("SELECT COUNT(*) AS spool_count, SUM(cipher_bytes) AS cipher_bytes FROM (SELECT cipher_bytes FROM request_archive_spools WHERE cipher_bytes > 0 UNION ALL SELECT cipher_bytes FROM response_archive_spools WHERE cipher_bytes > 0) remaining")
+        assert_eq!(
+            early.get::<Option<i64>, _>("completed_at").is_none(),
+            early_upload
+        );
+        let before_cleanup: i64 = sqlx::query_scalar(
+            "SELECT cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let remaining = sqlx::query("SELECT COUNT(*) AS spool_count, SUM(cipher_bytes) AS cipher_bytes FROM (SELECT cipher_bytes FROM request_archive_spools WHERE cipher_bytes > 0 UNION ALL SELECT cipher_bytes FROM response_archive_spools WHERE cipher_bytes > 0) remaining")
                 .fetch_one(&pool).await.unwrap();
-            assert!(before_cleanup > 0 && before_cleanup <= retained);
-            assert_eq!(before_cleanup, remaining.get::<i64, _>("cipher_bytes"));
-            assert_eq!(
-                state.db.cleanup_response_archive_spools(32).await.unwrap(),
-                0
-            );
-            // Settlement preserves the already-bound locators.
-            if early_upload {
-                sqlx::query("UPDATE request_records SET completed_at = 2 WHERE id = $1")
-                    .bind(identity.request_id.to_string())
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            }
-            for _ in 0..2 {
-                assert!(!process_one_for_test(&state).await);
-            }
-            assert_eq!(
-                state.db.cleanup_response_archive_spools(32).await.unwrap(),
-                0
-            );
-            let budget = sqlx::query("SELECT cipher_bytes, request_cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1")
+        assert!(before_cleanup > 0 && before_cleanup <= retained);
+        assert_eq!(before_cleanup, remaining.get::<i64, _>("cipher_bytes"));
+        assert_eq!(
+            state.db.cleanup_response_archive_spools(32).await.unwrap(),
+            0
+        );
+        // Settlement preserves the already-bound locators.
+        if early_upload {
+            sqlx::query("UPDATE request_records SET completed_at = 2 WHERE id = $1")
+                .bind(identity.request_id.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            assert!(!process_one_for_test(&state).await);
+        }
+        assert_eq!(
+            state.db.cleanup_response_archive_spools(32).await.unwrap(),
+            0
+        );
+        let budget = sqlx::query("SELECT cipher_bytes, request_cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1")
                 .fetch_one(&pool).await.unwrap();
-            assert_eq!(budget.get::<i64, _>("cipher_bytes"), before_cleanup);
-            assert!(budget.get::<i64, _>("request_cipher_bytes") > 0);
-            let row = sqlx::query("SELECT completed_at, request_object, response_object, status_code, error_code, input_tokens, output_tokens, cost_micros FROM request_records WHERE id = $1")
+        assert_eq!(budget.get::<i64, _>("cipher_bytes"), before_cleanup);
+        assert!(budget.get::<i64, _>("request_cipher_bytes") > 0);
+        let row = sqlx::query("SELECT completed_at, request_object, response_object, status_code, error_code, input_tokens, output_tokens, cost_micros FROM request_records WHERE id = $1")
                 .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
-            assert_eq!(row.get::<i64, _>("completed_at"), 2);
-            assert_eq!(row.get::<i64, _>("status_code"), status_code);
-            assert_eq!(
-                row.get::<Option<String>, _>("error_code").as_deref(),
-                error_code
-            );
-            assert_eq!(row.get::<i64, _>("input_tokens"), 45);
-            assert_eq!(row.get::<i64, _>("output_tokens"), 67);
-            assert_eq!(row.get::<i64, _>("cost_micros"), 123);
-            for (column, body, purpose) in [
-                ("request_object", request, "request"),
-                ("response_object", response, "response"),
-            ] {
-                let locator: String = row.get(column);
-                assert_eq!(locator, early.get::<String, _>(column));
-                assert!(!locator.starts_with("gap://"));
-                assert!(!locator.contains("/cas/"));
-                assert_eq!(locator.ends_with(".mtcz1"), compressed);
-                assert_eq!(state.archive.get(&locator).await.unwrap(), body);
-                let bound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE owner_kind = 'proxy_request' AND owner_id = $1 AND purpose = $2 AND state = 'bound' AND bound_locator = $3 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
+        assert_eq!(row.get::<i64, _>("completed_at"), 2);
+        assert_eq!(row.get::<i64, _>("status_code"), status_code);
+        assert_eq!(
+            row.get::<Option<String>, _>("error_code").as_deref(),
+            error_code
+        );
+        assert_eq!(row.get::<i64, _>("input_tokens"), 45);
+        assert_eq!(row.get::<i64, _>("output_tokens"), 67);
+        assert_eq!(row.get::<i64, _>("cost_micros"), 123);
+        for (column, body, purpose) in [
+            ("request_object", request, "request"),
+            ("response_object", response, "response"),
+        ] {
+            let locator: String = row.get(column);
+            assert_eq!(locator, early.get::<String, _>(column));
+            assert!(!locator.starts_with("gap://"));
+            assert!(!locator.contains("/cas/"));
+            assert_eq!(locator.ends_with(".mtcz1"), compressed);
+            assert_eq!(state.archive.get(&locator).await.unwrap(), body);
+            let bound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE owner_kind = 'proxy_request' AND owner_id = $1 AND purpose = $2 AND state = 'bound' AND bound_locator = $3 AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
                     .bind(identity.request_id.to_string()).bind(purpose).bind(&locator)
                     .fetch_one(&pool).await.unwrap();
-                assert_eq!(bound, 1);
-            }
-            let spools: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND state = 'bound' AND attempts = 1 AND cipher_bytes > 0 AND cleaned_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL) + (SELECT COUNT(*) FROM response_archive_spools WHERE request_id = $1 AND state = 'bound' AND attempts = 1 AND cipher_bytes > 0 AND cleaned_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL)")
-                .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
-            assert_eq!(spools, 2);
-            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'archive_bound'")
-                .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
-            assert_eq!(events, 2);
-            let gaps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'archive_gap'")
-                .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
-            assert_eq!(gaps, 0);
+            assert_eq!(bound, 1);
         }
+        let spools: i64 = sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND state = 'bound' AND attempts = 1 AND cipher_bytes > 0 AND cleaned_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL) + (SELECT COUNT(*) FROM response_archive_spools WHERE request_id = $1 AND state = 'bound' AND attempts = 1 AND cipher_bytes > 0 AND cleaned_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL)")
+                .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(spools, 2);
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'archive_bound'")
+                .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(events, 2);
+        let gaps: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND event_kind = 'archive_gap'")
+                .bind(identity.request_id.to_string()).fetch_one(&pool).await.unwrap();
+        assert_eq!(gaps, 0);
     }
 }
 

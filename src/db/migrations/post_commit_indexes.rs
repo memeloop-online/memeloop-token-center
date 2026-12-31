@@ -145,6 +145,18 @@ pub(super) const SESSION_REBUILD: Index = Index {
     ..SESSION_DUE
 };
 
+// The rebuild poll needs the newest eligible row and then walks forward.
+// Completed session bodies must not participate in either read.
+pub(super) const BODY_REOPEN: Index = Index {
+    added_in_178: true,
+    name: "conversation_body_reopen_idx",
+    table: "conversation_projection_outbox",
+    keys: "observed_at, request_id",
+    predicate: Some(
+        "((projected_at IS NOT NULL) AND (COALESCE(statistics_outcome, ''::text) <> 'session_body'::text))",
+    ),
+};
+
 // Coverage recovery polls even when empty. Only index pending confirmations,
 // never the snapshot payload or unrelated, already projected conversations.
 pub(super) const SEMANTIC_COVERAGE: Index = Index {
@@ -228,6 +240,7 @@ pub(super) const INDEXES: &[Index] = &[
     SESSION_RECENT,
     SESSION_RETRY,
     SESSION_REBUILD,
+    BODY_REOPEN,
     SEMANTIC_COVERAGE,
     SEMANTIC_RETIREMENT,
     STAGING_WRITER,

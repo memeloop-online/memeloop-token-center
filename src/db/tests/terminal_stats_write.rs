@@ -1361,9 +1361,12 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
     let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     for metered in [false, true] {
-        for lock in [
-            "SELECT pg_advisory_xact_lock(hashtextextended('memeloop-token-center:request-stats', 734627102948314))",
-            "SELECT pg_advisory_xact_lock(1297367877, 1)",
+        for (lock, contend) in [
+            (
+                "SELECT pg_advisory_xact_lock(hashtextextended('memeloop-token-center:request-stats', 734627102948314))",
+                false,
+            ),
+            ("SELECT pg_advisory_xact_lock(1297367877, 1)", metered),
         ] {
             let (key, reservation, request_id) = admitted(&database, metered).await;
             let mut gate = database.begin_write_transaction().await.unwrap();
@@ -1387,6 +1390,25 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
                 .into_iter()
                 .find(|c| c.request_id == request_id)
                 .unwrap();
+            // A sequence survives rollback. Fail only the first aggregate
+            // write on a metered request and verify the same claim recovers.
+            if contend {
+                sqlx::raw_sql(
+                    "CREATE SEQUENCE daily_attempt;
+                     CREATE FUNCTION contend_daily() RETURNS trigger LANGUAGE plpgsql AS $$
+                     BEGIN
+                       IF nextval('daily_attempt') = 1 THEN
+                         RAISE EXCEPTION 'daily row busy' USING ERRCODE = '55P03';
+                       END IF;
+                       RETURN NEW;
+                     END $$;
+                     CREATE TRIGGER contend_daily BEFORE INSERT ON usage_daily_aggregates
+                     FOR EACH ROW EXECUTE FUNCTION contend_daily()",
+                )
+                .execute(&database.pool)
+                .await
+                .unwrap();
+            }
             let queries = &crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST;
             queries
                 .scope(std::cell::Cell::new(0), async {
@@ -1397,7 +1419,13 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
                             .0
                             .unwrap()
                     );
-                    queries.with(|count| assert_eq!(count.get(), 1, "one gate per stats write"));
+                    queries.with(|count| {
+                        assert_eq!(
+                            count.get(),
+                            if contend { 2 } else { 1 },
+                            "one gate per transaction"
+                        )
+                    });
                 })
                 .await;
             assert_counts(&database, request_id, reservation.id, 1).await;

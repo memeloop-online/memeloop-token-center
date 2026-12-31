@@ -69,15 +69,8 @@ enum Command {
     },
     Migrate {
         /// Prebuild only the additive PostgreSQL indexes on a verified 177 database.
-        #[arg(long = "prepare-178-indexes", conflicts_with_all = ["wait_for_started_column", "retire_legacy_started_publishers"])]
+        #[arg(long = "prepare-178-indexes")]
         prepare_178_indexes: bool,
-        /// Compatibility flag; forward started duties require no parent-column DDL.
-        #[arg(long, default_value_t = false)]
-        wait_for_started_column: bool,
-        /// Confirm every legacy started-event producer and publisher has stopped;
-        /// request the bounded final marker sweep, then remain thin-table-only.
-        #[arg(long, default_value_t = false)]
-        retire_legacy_started_publishers: bool,
     },
     /// Recover one reviewed pending session body through the normal projector.
     RecoverSessionBody {
@@ -790,8 +783,6 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         }
         Command::Migrate {
             prepare_178_indexes,
-            wait_for_started_column,
-            retire_legacy_started_publishers,
         } => {
             if prepare_178_indexes
                 && !config.database_url.starts_with("postgres://")
@@ -808,9 +799,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             let result = if prepare_178_indexes {
                 database.prepare_178_indexes().await
             } else {
-                database
-                    .migrate_with_started_column_wait(wait_for_started_column)
-                    .await
+                database.migrate().await
             };
             if let Err(error) = result {
                 let database_error = match &error {
@@ -869,12 +858,6 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             if prepare_178_indexes {
                 info!("PostgreSQL indexes verified; schema remains at 177");
                 return Ok(());
-            }
-            if retire_legacy_started_publishers {
-                database
-                    .retire_legacy_started_publishers()
-                    .await
-                    .map_err(|_| "started_duty_handoff_failed")?;
             }
             if let Err(error) = database
                 .convert_sealed_state(config.key_pepper.as_bytes())
@@ -1127,13 +1110,6 @@ mod lifecycle_tests {
                 ..
             }
         ));
-        for flag in [
-            "--wait-for-started-column",
-            "--retire-legacy-started-publishers",
-        ] {
-            assert!(Cli::try_parse_from(args.into_iter().chain([flag])).is_err());
-            assert!(Cli::try_parse_from(["mtc", "migrate", flag]).is_ok());
-        }
     }
 
     #[tokio::test]

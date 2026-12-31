@@ -110,7 +110,16 @@ pub(super) enum ExactEventStep {
     Clear,
     Published,
     Blocked,
-    CursorBusy,
+    LockBusy,
+}
+
+impl ExactEventStep {
+    // Only an exact repair consumes this result. Never hide a committed predecessor.
+    fn rolled_back_busy(&mut self) {
+        if matches!(self, Self::Blocked) {
+            *self = Self::LockBusy;
+        }
+    }
 }
 
 // Bind positions are selected by the two in-process callers, never input SQL.
@@ -293,17 +302,40 @@ impl Database {
         prepared: Option<crate::db::history_immutable_outbox::PreparedEventCapture>,
         now: i64,
     ) -> Result<u64, AppError> {
-        use crate::db::history_immutable_outbox::PreparedEventCapture;
         let Some(prepared) = prepared else {
             return Ok(0);
         };
+        self.accept_archive_event(
+            tx,
+            (purpose, transition),
+            previous_state,
+            prepared,
+            now,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::db) async fn accept_archive_event(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        (purpose, transition): (
+            crate::response_archive_spool::BufferedArchivePurpose,
+            crate::db::history_immutable_outbox::ArchiveEventTransition,
+        ),
+        previous_state: &str,
+        prepared: crate::db::history_immutable_outbox::PreparedEventCapture,
+        now: i64,
+        pending_source_created_at: Option<i64>,
+    ) -> Result<u64, AppError> {
+        use crate::db::history_immutable_outbox::PreparedEventCapture;
         let mut deferred = self.should_defer_archive_events();
         if !deferred && self.can_drain_archive_events() {
             let (_, _, request) = prepared.request_identity();
             deferred = self.has_pending_request_events(tx, request).await?;
         }
         if !deferred {
-            let (_, _, request) = prepared.request_identity();
+            let (tenant, key, request) = prepared.request_identity();
             // A 174 consumer may drain historical terminal receipts, but has no
             // archive carrier to preserve their order. Never overtake them.
             if self.can_drain_deferred_terminal_events()
@@ -317,12 +349,27 @@ impl Database {
             } else {
                 None
             };
+            // Claim before allocating a cursor. Rollback also releases the receipt.
+            if let Some(created_at) = pending_source_created_at {
+                let claimed = sqlx::query("UPDATE request_record_locators SET request_bound_receipt='accepted' WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND request_bound_receipt='pending'")
+                    .bind(request).bind(created_at).bind(tenant).bind(key).execute(&mut **tx).await?;
+                if claimed.rows_affected() != 1 {
+                    return Err(AppError::storage("request_bound_receipt_changed"));
+                }
+            }
             let (_, inserted) =
                 PreparedEventCapture::publish_pair(tx, started, Some(prepared), now, now).await?;
             return Ok(inserted);
         }
-        self.defer_archive_event_in_transaction(tx, purpose, previous_state, transition, prepared)
-            .await?;
+        self.defer_archive_event_in_transaction(
+            tx,
+            purpose,
+            previous_state,
+            transition,
+            prepared,
+            pending_source_created_at,
+        )
+        .await?;
         Ok(1)
     }
 
@@ -333,6 +380,7 @@ impl Database {
         previous_state: &str,
         transition: crate::db::history_immutable_outbox::ArchiveEventTransition,
         prepared: crate::db::history_immutable_outbox::PreparedEventCapture,
+        pending_source_created_at: Option<i64>,
     ) -> Result<(), AppError> {
         use crate::db::history_immutable_outbox::{ArchiveEventAcceptance, FrozenArchiveEvents};
         let (tenant, key, request) = prepared.request_identity();
@@ -373,8 +421,22 @@ impl Database {
             prepared,
         )
         .await?;
-        let written = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5")
-            .bind(envelope).bind(&request).bind(created_at).bind(&tenant).bind(&key).execute(&mut **tx).await?;
+        let update = if let Some(expected) = pending_source_created_at {
+            if expected != created_at {
+                return Err(AppError::storage("request_bound_receipt_changed"));
+            }
+            "UPDATE request_record_locators SET archive_event_envelope_json=$1, request_bound_receipt='accepted' WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5 AND request_bound_receipt='pending'"
+        } else {
+            "UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5"
+        };
+        let written = sqlx::query(sqlx::AssertSqlSafe(update))
+            .bind(envelope)
+            .bind(&request)
+            .bind(created_at)
+            .bind(&tenant)
+            .bind(&key)
+            .execute(&mut **tx)
+            .await?;
         if written.rows_affected() != 1 {
             return Err(AppError::storage("history_archive_event_enqueue"));
         }
@@ -479,11 +541,10 @@ impl Database {
             .await?;
         self.publish_request_event_rows(rows, archives, None)
             .await?;
-        self.recover_legacy_started_duty_page().await?;
         Ok(())
     }
 
-    // Select only this request, never a backlog page or legacy start sweep.
+    // Select only this request, never a backlog page.
     // The publisher takes the projection lock inside each publication transaction.
     pub(super) async fn publish_exact_request_event(
         &self,
@@ -521,8 +582,6 @@ impl Database {
             .await
     }
 
-    // Only an exact request can return CursorBusy, after a confirmed rollback
-    // and before any event from this call has committed.
     async fn publish_request_event_rows(
         &self,
         rows: Vec<AnyRow>,
@@ -596,6 +655,7 @@ impl Database {
                     .await?
                 {
                     transaction.rollback().await?;
+                    step.rolled_back_busy();
                     continue;
                 }
                 let lock = match self.backend {
@@ -675,6 +735,7 @@ impl Database {
                         FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
                     else {
                         transaction.rollback().await?;
+                        step.rolled_back_busy();
                         continue;
                     };
                     Some(mode)
@@ -776,9 +837,7 @@ impl Database {
                         let last_archive = rest.is_none();
                         if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
-                            if exact.is_some() && matches!(step, ExactEventStep::Blocked) {
-                                return Ok(ExactEventStep::CursorBusy);
-                            }
+                            step.rolled_back_busy();
                             continue;
                         }
                         let ack = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND archive_event_envelope_json=$3")
@@ -819,6 +878,7 @@ impl Database {
                     };
                     let Some(mode) = mode else {
                         transaction.rollback().await?;
+                        step.rolled_back_busy();
                         continue;
                     };
                     let delivery = FrozenOperationalEvents::prepare_delivery(
@@ -826,9 +886,7 @@ impl Database {
                     )?;
                     if !delivery.try_publish(&mut transaction).await? {
                         transaction.rollback().await?;
-                        if exact.is_some() && matches!(step, ExactEventStep::Blocked) {
-                            return Ok(ExactEventStep::CursorBusy);
-                        }
+                        step.rolled_back_busy();
                         continue;
                     }
                     let ack_sql = match authority {
@@ -1359,12 +1417,11 @@ impl Database {
         {
             return Ok(false);
         }
-        // The account receipt committed independently. Only a confirmed
-        // cursor rollback may retry the statistics transaction, never finance.
+        // Retry only after confirmed rollback, never replay the account receipt.
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(TERMINAL_CLAIM_TTL_MILLIS as u64);
         let mut retries = 0_u64;
-        loop {
+        'stats_transaction: loop {
         timings.enter(StatsWriteStage::TxBegin);
         let mut transaction = self.begin_write_transaction().await?;
         timings.enter(StatsWriteStage::StatsGate);
@@ -1582,16 +1639,28 @@ impl Database {
         // Replacements already acquired both daily tables before session writes.
         if !notification_only && !pruned {
             timings.enter(StatsWriteStage::FactWrite);
-            if !daily_replaced {
-                super::metered_usage_write::daily::apply(&mut transaction, &request_id).await?;
+            let aggregate = async {
+                if !daily_replaced {
+                    super::metered_usage_write::daily::apply(&mut transaction, &request_id).await?;
+                }
+                super::metered_usage_write::write_metered_request_fact_in_transaction(
+                    &mut transaction, &request_id, true, 1,
+                ).await
+            }.await;
+            // Concurrent requests share daily and session rows. Don't strand
+            // a worker's first lock timeout for the entire crash-recovery lease.
+            if retries == 0 && matches!(mode, TerminalWriteMode::Worker | TerminalWriteMode::HistoricalStats(None))
+                && let Err(AppError::Internal { code: "database_operation_failed", facts }) = &aggregate
+                && matches!(facts.kind, Some("lock_unavailable" | "deadlock"))
+                && tokio::time::Instant::now() < deadline
+            {
+                transaction.rollback().await?;
+                retries += 1;
+                tracing::warn!(%request_id, kind=?facts.kind, "retrying rolled-back terminal aggregates");
+                tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
+                continue 'stats_transaction;
             }
-            super::metered_usage_write::write_metered_request_fact_in_transaction(
-                &mut transaction,
-                &request_id,
-                true,
-                1,
-            )
-            .await?;
+            aggregate?;
         }
         if defer_notification {
             // Keep projected_at NULL: the normal skip-locked queue now owns

@@ -42,14 +42,22 @@ pub(in crate::db) async fn install(c: &mut AnyConnection) -> Result<(), sqlx::Er
     if verified(c).await? {
         return Ok(());
     }
-    // Never ALTER or enumerate the partition tree here. Existing marker columns
-    // are compatibility inputs, not prerequisites for new obligations.
+    // An interrupted migration can leave an empty marker column. Never
+    // acknowledge a handoff with unpublished obligations.
     let legacy_column: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('request_records') AND attname='started_event_pending' AND NOT attisdropped)")
         .fetch_one(&mut *c).await?;
     if legacy_column {
         let exact:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=to_regclass('request_records') AND a.attname='started_event_pending' AND NOT a.attisdropped AND a.atttypid='bigint'::regtype AND a.attnotnull AND a.attidentity='' AND a.attgenerated='' AND pg_get_expr(d.adbin,d.adrelid) IN ('0','0::bigint'))")
             .fetch_one(&mut *c).await?;
         if !exact {
+            return Err(rejected());
+        }
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM request_records WHERE started_event_pending<>0)",
+        )
+        .fetch_one(&mut *c)
+        .await?
+        {
             return Err(rejected());
         }
     }
@@ -59,7 +67,7 @@ pub(in crate::db) async fn install(c: &mut AnyConnection) -> Result<(), sqlx::Er
     sqlx::query("INSERT INTO request_started_duty_scan VALUES(1,0,'',0)")
         .execute(&mut *c)
         .await?;
-    sqlx::query("INSERT INTO request_started_duty_receipt(singleton,contract,source_digest,legacy_column,legacy_writers_active,legacy_sweep_complete) VALUES(1,$1,$2,$3,$3,NOT $3)")
+    sqlx::query("INSERT INTO request_started_duty_receipt(singleton,contract,source_digest,legacy_column,legacy_writers_active,legacy_sweep_complete) VALUES(1,$1,$2,$3,false,true)")
         .bind(CONTRACT).bind(source_digest())
         .bind(legacy_column).execute(&mut *c).await?;
     if !verified(c).await? {
@@ -237,11 +245,8 @@ async fn check_receipt(c: &mut AnyConnection, archive: bool) -> Result<(), sqlx:
         || rows[0].try_get::<i64, _>("singleton")? != 1
         || rows[0].try_get::<String, _>("contract")? != CONTRACT
         || rows[0].try_get::<String, _>("source_digest")? != source_digest()
-        || (rows[0].try_get::<bool, _>("legacy_writers_active")?
-            && (!rows[0].try_get::<bool, _>("legacy_column")?
-                || rows[0].try_get::<bool, _>("legacy_sweep_complete")?))
-        || (!rows[0].try_get::<bool, _>("legacy_column")?
-            && !rows[0].try_get::<bool, _>("legacy_sweep_complete")?)
+        || rows[0].try_get::<bool, _>("legacy_writers_active")?
+        || !rows[0].try_get::<bool, _>("legacy_sweep_complete")?
     {
         return Err(rejected());
     }
@@ -274,6 +279,7 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
         "ALTER TABLE request_started_event_duties ALTER COLUMN model DROP NOT NULL",
         "ALTER TABLE request_started_duty_scan DROP CONSTRAINT request_started_duty_scan_pkey",
         "UPDATE request_started_duty_receipt SET source_digest='invalid'",
+        "UPDATE request_started_duty_receipt SET legacy_sweep_complete=false",
         "DELETE FROM request_started_duty_scan",
         "ALTER TABLE archive_staging_attempts RENAME COLUMN backend_identity TO renamed",
     ] {
@@ -303,29 +309,4 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
     tx.rollback().await.unwrap();
     db.close().await;
     isolated.cleanup().await;
-}
-
-impl crate::db::Database {
-    /// Explicit rolling-upgrade handoff. The operator must already have stopped
-    /// every old producer AND publisher. Producers writing a legacy marker hold
-    /// this receipt FOR SHARE until commit, so markers precede the final sweep.
-    /// Retrying never restarts an in-progress/completed sweep.
-    pub async fn retire_legacy_started_publishers(&self) -> Result<(), sqlx::Error> {
-        if !matches!(self.backend, crate::db::DatabaseBackend::PostgreSql) {
-            return Ok(());
-        }
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(734627102948311)")
-            .execute(&mut *tx)
-            .await?;
-        if !verified(&mut tx).await? {
-            return Err(rejected());
-        }
-        let changed=sqlx::query("UPDATE request_started_duty_receipt SET legacy_writers_active=false,legacy_sweep_complete=false WHERE singleton=1 AND legacy_writers_active")
-            .execute(&mut *tx).await?;
-        if changed.rows_affected() == 1 {
-            sqlx::query("UPDATE request_started_duty_scan SET leaf_oid=0,after_id='',after_at=0 WHERE singleton=1").execute(&mut *tx).await?;
-        }
-        tx.commit().await
-    }
 }

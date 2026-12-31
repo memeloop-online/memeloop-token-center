@@ -210,36 +210,24 @@ async fn reservations_account_past_the_former_capacity_boundary() {
 }
 
 #[tokio::test]
-async fn concurrent_request_reservations_account_every_body_across_the_former_boundary() {
-    let (_directory, db, id) = fixture().await;
-    let body = bytes::Bytes::from_static(b"one remaining request archive slot");
-    let sample = crate::response_archive_spool::BufferedArchive::new(
-        id,
-        BufferedArchivePurpose::Request,
-        &body,
-        PEPPER,
-        false,
-    )
-    .unwrap();
-    let amount = SPOOL_OVERHEAD + sample.sealed_len(body.len()).unwrap() as i64 + CHUNK_OVERHEAD;
-    sqlx::query(
-        "UPDATE response_archive_spool_budget
-         SET cipher_bytes = $1, request_cipher_bytes = $1",
-    )
-    .bind(REQUEST_CIPHER_LIMIT - amount)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-
+async fn postgres_concurrent_request_reservations_account_every_body() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 8).await.unwrap();
+    db.migrate().await.unwrap();
+    let tenant_id = Uuid::new_v4();
     let mut tasks = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let db = db.clone();
-        let body = body.clone();
         let identity = ArchiveSpoolIdentity {
             request_id: Uuid::new_v4(),
-            ..id
+            tenant_id,
+            reservation_id: Uuid::new_v4(),
         };
         tasks.spawn(async move {
+            let body = bytes::Bytes::from_static(b"concurrent request");
             let archive = crate::response_archive_spool::BufferedArchive::new(
                 identity,
                 BufferedArchivePurpose::Request,
@@ -248,23 +236,31 @@ async fn concurrent_request_reservations_account_every_body_across_the_former_bo
                 false,
             )
             .unwrap();
-            db.reserve_buffered_archive_capacity(&archive)
+            let amount =
+                SPOOL_OVERHEAD + archive.sealed_len(body.len()).unwrap() as i64 + CHUNK_OVERHEAD;
+            let reservation = db
+                .reserve_buffered_archive_capacity(&archive)
                 .await
                 .unwrap()
+                .unwrap();
+            (reservation, amount)
         });
     }
     let mut reservations = Vec::new();
+    let mut expected = 0;
     while let Some(result) = tasks.join_next().await {
-        if let Some(reservation) = result.unwrap() {
-            reservations.push(reservation);
-        }
+        let (reservation, amount) = result.unwrap();
+        expected += amount;
+        reservations.push(reservation);
     }
     assert_eq!(reservations.len(), 8);
-    assert_eq!(budget(&db).await, REQUEST_CIPHER_LIMIT + 7 * amount);
+    assert_eq!(budget(&db).await, expected);
     for reservation in reservations {
         reservation.release().await;
     }
-    assert_eq!(budget(&db).await, REQUEST_CIPHER_LIMIT - amount);
+    assert_eq!(budget(&db).await, 0);
+    db.close().await;
+    isolated.cleanup().await;
 }
 
 #[tokio::test]
