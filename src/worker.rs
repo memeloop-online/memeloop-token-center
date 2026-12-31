@@ -2001,19 +2001,11 @@ async fn archive_session_body_with_result(
     exact: Option<&crate::db::ExactSecondaryBodyClaim>,
 ) -> Result<bool, AppError> {
     tracing::debug!(%request_id, %lease_owner, stage = "context_start", "conversation archive stage");
-    let (tenant_id, hints, response_complete) = db.conversation_object_context(request_id).await?;
-    let Some(mut locators) = db.session_body_locators(request_id).await? else {
-        if exact.is_some() {
-            return Err(AppError::storage("exact_session_body_source_changed"));
-        }
-        return skip_session_body(
-            db,
-            lease_owner,
-            request_id,
-            "session_body_skipped_missing_request_locator",
-        )
-        .await;
-    };
+    // Missing ownership evidence is not proof that the raw body is absent.
+    // Keep the claim recoverable instead of acknowledging a skipped archive.
+    let mut locators = db.session_body_locators(request_id).await?;
+    let tenant_id = locators.tenant_id;
+    let response_complete = locators.response_complete;
     if let Some(exact) = exact
         && (tenant_id != exact.tenant_id
             || !response_complete
@@ -2145,7 +2137,7 @@ async fn archive_session_body_with_result(
             Some(db.clone()),
             tenant_id,
             request_id,
-            hints,
+            locators.hints,
             locators.request.clone(),
             locators
                 .response

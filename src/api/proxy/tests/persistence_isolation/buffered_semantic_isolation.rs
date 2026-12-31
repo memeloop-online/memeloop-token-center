@@ -250,12 +250,7 @@ async fn postgres_buffered_delivery_does_not_wait_for_semantic_content_locks() {
     // once its response locator is ready.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let locators = state
-                .db
-                .session_body_locators(request_id)
-                .await
-                .unwrap()
-                .unwrap();
+            let locators = state.db.session_body_locators(request_id).await.unwrap();
             if !locators.pending {
                 break;
             }

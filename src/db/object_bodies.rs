@@ -1492,26 +1492,6 @@ impl Database {
         Ok(updated.rows_affected() == 1)
     }
 
-    pub(crate) async fn conversation_object_context(
-        &self,
-        request_id: Uuid,
-    ) -> Result<(Uuid, crate::conversation::ConversationHints, bool), AppError> {
-        let row = sqlx::query(
-            "SELECT o.tenant_id, o.hints_json, (SELECT CAST(CASE WHEN r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL THEN 1 ELSE 0 END AS BIGINT) FROM request_records r WHERE r.id = o.request_id LIMIT 1) AS complete FROM conversation_projection_outbox o WHERE o.request_id = $1",
-        )
-        .bind(request_id.to_string())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(AppError::NotFound)?;
-        let hints: String = row.try_get("hints_json")?;
-        Ok((
-            parse_uuid(row.try_get("tenant_id")?)?,
-            serde_json::from_str(&hints)
-                .map_err(|_| AppError::storage("conversation_hints_invalid"))?,
-            row.try_get::<Option<i64>, _>("complete")? == Some(1),
-        ))
-    }
-
     pub fn with_archive(mut self, archive: ArchiveStore) -> Self {
         self.archive = Some(archive.into());
         self

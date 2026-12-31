@@ -298,6 +298,9 @@ pub struct ConversationArchiveTask {
 }
 
 pub(crate) struct SessionBodyLocators {
+    pub(crate) tenant_id: Uuid,
+    pub(crate) hints: ConversationHints,
+    pub(crate) response_complete: bool,
     pub(crate) request: String,
     pub(crate) response: Option<String>,
     pub(crate) pending: bool,
@@ -1604,12 +1607,12 @@ impl Database {
         Ok((tasks, advanced))
     }
 
-    /// 读取这条请求上的原始请求 JSON locator 和原始返回 JSON locator。
-    /// 没有记录时两个都空，调用方应跳过会话正文归档，而不是让客户端失败。
+    /// Read the claim context and both sources in one snapshot. The global
+    /// locator pins the partition and must agree with the queue's owner.
     pub(crate) async fn session_body_locators(
         &self,
         request_id: Uuid,
-    ) -> Result<Option<SessionBodyLocators>, AppError> {
+    ) -> Result<SessionBodyLocators, AppError> {
         #[cfg(test)]
         if let Ok(gate) = BEFORE_LOCATOR_CHECKOUT.try_with(Clone::clone) {
             gate.wait().await;
@@ -1626,9 +1629,11 @@ impl Database {
     async fn session_body_locators_on(
         connection: &mut sqlx::AnyConnection,
         request_id: Uuid,
-    ) -> Result<Option<SessionBodyLocators>, AppError> {
+    ) -> Result<SessionBodyLocators, AppError> {
         let row = sqlx::query(
-            "SELECT r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
+            "SELECT o.hints_json, r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
+             CAST(CASE WHEN r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299
+                AND r.error_code IS NULL THEN 1 ELSE 0 END AS BIGINT) AS response_complete,
              CAST(CASE WHEN s.state IN ('capturing', 'pending', 'uploading')
                 OR (s.request_id IS NULL AND r.response_object = 'gap://' || r.id || '/response')
                 THEN 1 ELSE 0 END AS BIGINT) AS response_pending,
@@ -1638,17 +1643,20 @@ impl Database {
                 OR (q.request_id IS NULL AND r.request_object = 'gap://' || r.id || '/request')
                 OR (s.request_id IS NULL AND r.response_object = 'gap://' || r.id || '/response')
                 THEN 1 ELSE 0 END AS BIGINT) AS archives_pending
-             FROM request_records r
+             FROM conversation_projection_outbox o
+             JOIN request_record_locators l ON l.id = o.request_id
+               AND l.tenant_id = o.tenant_id AND l.key_id = o.key_id
+             JOIN request_records r ON r.id = l.id AND r.created_at = l.created_at
+               AND r.tenant_id = l.tenant_id AND r.key_id = l.key_id
              LEFT JOIN request_archive_spools q ON q.request_id = r.id AND q.tenant_id = r.tenant_id AND q.reservation_id = r.reservation_id
              LEFT JOIN response_archive_spools s ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id
-             WHERE r.id = $1 LIMIT 1",
+             WHERE o.request_id = $1",
         )
         .bind(request_id.to_string())
         .fetch_optional(connection)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
+        .await?
+        .ok_or(AppError::NotFound)?;
+        let tenant_id = parse_uuid(row.try_get("tenant_id")?)?;
         let request: String = row.try_get("request_object")?;
         let source_state: Option<String> = row.try_get("source_state")?;
         let source_identity = (crate::gateway_body::request_spool::source_request_id(&request)
@@ -1656,12 +1664,16 @@ impl Database {
         .then(|| -> Result<_, AppError> {
             Ok(ArchiveSpoolIdentity {
                 request_id,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                tenant_id,
                 reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
             })
         })
         .transpose()?;
-        Ok(Some(SessionBodyLocators {
+        Ok(SessionBodyLocators {
+            tenant_id,
+            hints: serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
+                .map_err(|_| AppError::storage("conversation_hints_invalid"))?,
+            response_complete: row.try_get::<i64, _>("response_complete")? == 1,
             request,
             response: row.try_get("response_object")?,
             pending: row.try_get::<i64, _>("response_pending")? != 0
@@ -1669,7 +1681,7 @@ impl Database {
             source_identity,
             source_failed: source_state.as_deref() == Some("gap"),
             source_recorded: source_state.as_deref() == Some("bound"),
-        }))
+        })
     }
 
     pub(crate) async fn defer_pending_session_body_archive(
@@ -1687,9 +1699,9 @@ impl Database {
         .execute(&mut *transaction)
         .await?;
         if updated.rows_affected() == 1
-            && Self::session_body_locators_on(&mut transaction, request_id)
+            && !Self::session_body_locators_on(&mut transaction, request_id)
                 .await?
-                .is_some_and(|locators| !locators.pending)
+                .pending
         {
             wake_session_body_archive_in_transaction(&mut transaction, request_id).await?;
         }

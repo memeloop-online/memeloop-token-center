@@ -2003,7 +2003,6 @@ async fn pending_archive_wake_contract(database_url: String) {
             .db
             .session_body_locators(fixture.request_id)
             .await
-            .unwrap()
             .unwrap();
         assert!(pending.pending);
         fixture.capture().await;
@@ -2063,7 +2062,6 @@ async fn pending_archive_wake_contract(database_url: String) {
                 .db
                 .session_body_locators(fixture.request_id)
                 .await
-                .unwrap()
                 .unwrap()
                 .pending
         );
@@ -3996,7 +3994,6 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             .db
             .session_body_locators(fixture.request_id)
             .await
-            .unwrap()
             .unwrap();
         assert!(
             !locators.pending,
@@ -4982,6 +4979,10 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    assert!(matches!(
+        db.session_body_locators(fixture.request_id).await,
+        Err(AppError::NotFound)
+    ));
     assert!(
         !db.claim_exact_session_body_rebuild(
             fixture.key.tenant_id,
@@ -5000,6 +5001,22 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
     sqlx::query("INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1,$2,$3,$4)")
         .bind(fixture.request_id.to_string()).bind(created_at).bind(fixture.key.tenant_id.to_string())
         .bind(fixture.key.key_id.to_string()).execute(&db.pool).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE request_record_locators SET key_id=$1 WHERE id=$2")
+        .bind(Uuid::now_v7().to_string())
+        .bind(fixture.request_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Database::session_body_locators_on(&mut tx, fixture.request_id).await,
+        Err(AppError::NotFound)
+    ));
+    tx.rollback().await.unwrap();
+    let source = db.session_body_locators(fixture.request_id).await.unwrap();
+    assert_eq!(source.tenant_id, fixture.key.tenant_id);
+    assert_eq!(source.request, request_locator);
+    assert!(source.response_complete);
     let maintenance =
         AppState::initialize_for_maintenance(Config::for_test(isolated.url().to_owned()))
             .await
@@ -5391,7 +5408,6 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
     let pending = db
         .session_body_locators(fixture.request_id)
         .await
-        .unwrap()
         .unwrap()
         .pending;
     let rebuilt =
@@ -5885,11 +5901,7 @@ async fn independent_body_with_references(with_parent: bool) {
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     // Streamed archives hash the canonical body, not the raw message JSON.
     // Seed the previous observation with the actual first node of that path.
-    let source = db
-        .session_body_locators(fixture.request_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let source = db.session_body_locators(fixture.request_id).await.unwrap();
     let body = fixture
         .state
         .archive
@@ -7546,11 +7558,7 @@ async fn exact_secondary_claim_contract(url: String) {
             .is_err(),
         "missing typed content must reject the reviewed operation"
     );
-    let untouched = db
-        .session_body_locators(exact.request_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let untouched = db.session_body_locators(exact.request_id).await.unwrap();
     assert_eq!(untouched.request, exact.request.object_locator);
     assert_eq!(
         untouched.response.as_deref(),
@@ -7639,11 +7647,7 @@ async fn exact_secondary_claim_contract(url: String) {
         "an already published manifest must not acquire the archive lease again",
     );
     assert_eq!(projected_count().await, before_events + 1);
-    let bound = db
-        .session_body_locators(exact.request_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let bound = db.session_body_locators(exact.request_id).await.unwrap();
     assert_eq!(bound.request, raw_objects[0].object_locator);
     assert_eq!(
         bound.response.as_deref(),
@@ -7940,7 +7944,7 @@ async fn exact_request_archive_case(
         sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at=1 WHERE request_id=$1")
             .bind(&id).execute(&db.pool).await.unwrap();
         if !services {
-            let (_, hints, _) = db.conversation_object_context(rid).await.unwrap();
+            let hints = db.session_body_locators(rid).await.unwrap().hints;
             let body = archive
                 .prepare_session_body_with_exact_sources(
                     Some(db.clone()),
@@ -8609,11 +8613,8 @@ async fn prepare_exact_request_body(
     exact: &crate::db::ExactRequestArchiveCopy,
 ) -> crate::archive::PreparedSessionBody {
     let db = &fixture.state.db;
-    let (_, hints, successful) = db
-        .conversation_object_context(exact.request_id)
-        .await
-        .unwrap();
-    assert!(successful);
+    let context = db.session_body_locators(exact.request_id).await.unwrap();
+    assert!(context.response_complete);
     fixture
         .state
         .archive
@@ -8621,7 +8622,7 @@ async fn prepare_exact_request_body(
             Some(db.clone()),
             exact.tenant_id,
             exact.request_id,
-            hints,
+            context.hints,
             exact.request.object_locator.clone(),
             None,
             false,
