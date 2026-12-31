@@ -26,6 +26,7 @@ pub(crate) struct DispatchCandidates {
     tenant_id: Uuid,
     key_id: Uuid,
     rows: std::sync::Arc<Vec<AnyRow>>,
+    has_eligible_rows: bool,
     pub(crate) price: Option<std::sync::Arc<(String, crate::model::ModelPrice)>>,
 }
 
@@ -414,7 +415,8 @@ impl Database {
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                      a.credential_generation, allowance.observation_json AS account_quota,
-                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
+                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank,
+                     quota.reset_at, quota.failure_kind, legacy.cooldown_until, legacy.last_failure_kind
              FROM model_routes r
              {candidates}
              JOIN upstream_accounts a ON a.id = candidates.upstream_account_id AND a.tenant_id = r.tenant_id
@@ -539,7 +541,10 @@ impl Database {
                 batch
             }
         };
-        let rows = if rows.is_empty() && empty != EmptySnapshot::ReturnEmpty {
+        // Only the primary view enforces catalog eligibility and excluded groups.
+        // Neither legacy fallback can authorize disclosing supplier restrictions.
+        let has_eligible_rows = !rows.is_empty();
+        let rows = if !has_eligible_rows && empty != EmptySnapshot::ReturnEmpty {
             if matches!(empty, EmptySnapshot::CheckGrantBeforeFallback(_))
                 && !Box::pin(self.credential_has_authorized_route(
                     key_id,
@@ -580,23 +585,27 @@ impl Database {
             tenant_id,
             key_id,
             rows,
+            has_eligible_rows,
             price,
         })
     }
 }
 
 impl DispatchCandidates {
+    pub(crate) fn cooldown_hint(&self) -> Option<(&'static str, i64)> {
+        if !self.has_eligible_rows {
+            return None;
+        }
+        super::availability::all_candidates_cooling(&self.rows, unix_millis())
+    }
+
     pub(crate) fn select(
-        self,
+        &self,
         selection: RouteSelectionOptions,
         recovery_probe: bool,
     ) -> Result<Vec<AuthorizedUpstreamCandidate>, AppError> {
-        let Self {
-            tenant_id,
-            key_id,
-            rows,
-            ..
-        } = self;
+        let key_id = self.key_id;
+        let tenant_id = self.tenant_id;
         let RouteSelectionOptions {
             upstream_account_hint,
             avoid_route_account,
@@ -606,7 +615,7 @@ impl DispatchCandidates {
         let mut candidates = BTreeMap::<(Uuid, Uuid), RoutingCandidate>::new();
         let mut account_quota = BTreeMap::new();
         let snapshot_now = unix_millis();
-        for row in rows.iter() {
+        for row in self.rows.iter() {
             let candidate = RoutingCandidate::from_row(row, &mut account_quota, snapshot_now)?;
             if !recovery_probe && candidate.probe_rank == 2 {
                 continue;

@@ -1,7 +1,9 @@
 use sqlx::Row;
 use uuid::Uuid;
 
-use super::{AppError, Database, TenantManagementView, unix_millis};
+use super::{
+    AppError, Database, TenantManagementView, TenantSelection, control_page_limit, unix_millis,
+};
 
 const DEFAULT_TENANT: &str = "default";
 
@@ -84,12 +86,49 @@ const TENANT_HAS_DEPENDENCIES: &str = r#"
 "#;
 
 impl Database {
+    pub(super) async fn tenant_rows(
+        &self,
+        selection: TenantSelection<'_>,
+        limit: i64,
+        active_only: bool,
+        columns: &'static str,
+    ) -> Result<Vec<sqlx::any::AnyRow>, AppError> {
+        // Separate point and range predicates keep both plans indexable even
+        // when the requested tenant is far beyond the first directory page.
+        let (op, value) = match selection {
+            TenantSelection::After(cursor) => (">", cursor),
+            TenantSelection::Exact(id) => ("=", id),
+        };
+        let active = if active_only {
+            "AND status = 'active'"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT {columns} FROM tenants WHERE external_id {op} $1 {active} ORDER BY external_id ASC LIMIT $2"
+        );
+        Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(value)
+            .bind(control_page_limit(limit))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     pub async fn list_tenant_management(&self) -> Result<Vec<TenantManagementView>, AppError> {
-        let rows = sqlx::query(
-            "SELECT external_id, status, created_at, CASE WHEN updated_at = 0 THEN created_at ELSE updated_at END AS updated_at FROM tenants ORDER BY external_id ASC LIMIT 100",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        self.managed_tenants(TenantSelection::After(""), 100, false)
+            .await
+    }
+
+    pub(crate) async fn managed_tenants(
+        &self,
+        selection: TenantSelection<'_>,
+        limit: i64,
+        active_only: bool,
+    ) -> Result<Vec<TenantManagementView>, AppError> {
+        let rows = self.tenant_rows(
+            selection, limit, active_only,
+            "external_id, status, created_at, CASE WHEN updated_at = 0 THEN created_at ELSE updated_at END AS updated_at",
+        ).await?;
         rows.into_iter().map(tenant_management_view).collect()
     }
 
@@ -287,12 +326,21 @@ impl Database {
 
 fn normalize_tenant_external_id(value: &str) -> Result<String, AppError> {
     let value = value.trim();
-    if value.is_empty() || value.len() > 200 || value.chars().any(char::is_control) {
+    validate_tenant_external_id(value)?;
+    Ok(value.to_owned())
+}
+
+pub(crate) fn validate_tenant_external_id(value: &str) -> Result<(), AppError> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > 200
+        || value.chars().any(char::is_control)
+    {
         return Err(AppError::BadRequest(
             "tenant identifier must contain 1 to 200 non-control characters".into(),
         ));
     }
-    Ok(value.to_owned())
+    Ok(())
 }
 
 fn reject_default_tenant_change(external_id: &str) -> Result<(), AppError> {

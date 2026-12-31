@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
-import test, { before } from 'node:test';
+import test from 'node:test';
 
-import type { Browser, Page } from 'playwright';
+import type { Page } from 'playwright';
+import { cancelSoleAccountReplacement, createFromSharedCandidate, inspectMemberQuota } from './group-single-account.cases.js';
 import { useBrowserFixture } from './support/fixture-origin.js';
 
-let fixtureUrl: string;
-let browser: Browser | undefined;
 const fixture = useBrowserFixture('route-loading');
-before(() => {
-  const ready = fixture();
-  browser = ready.browser;
-  fixtureUrl = `${ready.origin}/e2e/fixtures/route-loading.html`;
-});
+
+// Read the result inside the test, never from a sibling startup hook.
+function routeFixture(entry: 'route-loading' | 'group-single-account' = 'route-loading') {
+  const { browser, origin } = fixture();
+  if (process.env.MTC_REQUIRE_BROWSER === '1') assert.ok(browser, 'Chromium is required for route loading');
+  return { browser, fixtureUrl: `${origin}/e2e/fixtures/${entry}.html` };
+}
 
 declare global {
   interface Window {
@@ -25,6 +26,7 @@ declare global {
 }
 
 test('route credentials stay off the list critical path and load inside an opened form', { timeout: 30_000 }, async (context) => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   context.diagnostic('route credentials: opening isolated page');
   const page = await browser.newPage();
@@ -91,6 +93,7 @@ test('route credentials stay off the list critical path and load inside an opene
 
 
 test('route account choices retain the scoped account beyond the first server page', { timeout: 30_000 }, async context => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -109,6 +112,7 @@ test('route account choices retain the scoped account beyond the first server pa
 
 
 test('route first page and route groups render independently while edits preserve existing grants', { timeout: 45_000 }, async context => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -176,6 +180,7 @@ test('route first page and route groups render independently while edits preserv
 
 
 test('route group auto-selection waits for the complete route catalog while manual selection remains available', { timeout: 45_000 }, async context => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const url = `${fixtureUrl}?paged-routes&hold-route-tail&auto-select-strategy`;
   const page = await browser.newPage();
@@ -216,6 +221,7 @@ test('route group auto-selection waits for the complete route catalog while manu
 
 
 test('route pagination failure stays visible through editing and retries to the complete catalog', { timeout: 45_000 }, async context => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -241,6 +247,7 @@ test('route pagination failure stays visible through editing and retries to the 
 
 
 test('route focus waits for its later page and tenant switches abort pending route and group reads', { timeout: 45_000 }, async context => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const focused = await browser.newPage();
   let switched: Page | undefined;
@@ -280,6 +287,7 @@ test('route focus waits for its later page and tenant switches abort pending rou
 
 
 test('route first catalog failure clears the section loading state and retries', { timeout: 45_000 }, async context => {
+  const { browser, fixtureUrl } = routeFixture();
   if (!browser) return context.skip('Chromium runtime required');
   const page = await browser.newPage();
   try {
@@ -296,3 +304,13 @@ test('route first catalog failure clears the section loading state and retries',
     assert.equal(await page.locator('.mtc-loading-progress[data-loading-active]').count(), 0, 'a successful catalog retry returns to a settled loading state');
   } finally { await page.close(); }
 });
+
+// Share the RoutesPage cold start, not route-loading's in-page fetch mock.
+test('a shared candidate opens a fresh route for exactly one account and the selected group', { timeout: 30_000 },
+  context => createFromSharedCandidate(context, routeFixture('group-single-account')));
+
+test('a sole active source needs no picker and cancelling replacement keeps the closed draft', { timeout: 30_000 },
+  context => cancelSoleAccountReplacement(context, routeFixture('group-single-account')));
+
+test('draft single-account quota is opt-in, scoped and never gates saving', { timeout: 30_000 },
+  context => inspectMemberQuota(context, routeFixture('group-single-account')));

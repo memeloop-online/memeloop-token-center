@@ -1599,6 +1599,7 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
 }
 
 enum ArchiveRefill {
+    Tick,
     Available,
     Committed(i64),
 }
@@ -1606,7 +1607,7 @@ enum ArchiveRefill {
 impl ArchiveRefill {
     fn limit(&self, available: i64) -> i64 {
         match self {
-            Self::Available => available,
+            Self::Tick | Self::Available => available,
             Self::Committed(count) => available.min(*count),
         }
     }
@@ -1625,14 +1626,14 @@ async fn next_archive_refill(
                 _ = wait_for_shutdown(shutdown) => return None,
                 Some(result) = running.join_next(), if !running.is_empty() => result,
                 _ = ready.notified() => return Some(ArchiveRefill::Available),
-                _ = ticks.tick() => return Some(ArchiveRefill::Available),
+                _ = ticks.tick() => return Some(ArchiveRefill::Tick),
             }
         } else {
             // A stream of successes must not starve slots waiting for backoff.
             tokio::select! {
                 biased;
                 _ = wait_for_shutdown(shutdown) => return None,
-                _ = ticks.tick() => return Some(ArchiveRefill::Available),
+                _ = ticks.tick() => return Some(ArchiveRefill::Tick),
                 Some(result) = running.join_next(), if !running.is_empty() => result,
             }
         };
@@ -1659,6 +1660,53 @@ async fn next_archive_refill(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ArchiveClaimSchedule {
+    pub(crate) turn: usize,
+    warm: bool,
+}
+
+impl ArchiveClaimSchedule {
+    // Includes pool checkout and commit. A cold second turn must also
+    // suppress acceleration on the next tick. Never cancel a transaction.
+    const WARM_BUDGET: Duration = Duration::from_millis(20);
+
+    fn extension<'a>(
+        &self,
+        idle_tick: Option<&'a watch::Receiver<bool>>,
+        start: tokio::time::Instant,
+    ) -> Option<impl FnOnce() -> bool + 'a> {
+        let stop = idle_tick.filter(|_| self.warm)?;
+        // Evaluate at the commit boundary, not when the tick is received.
+        Some(move || {
+            start.elapsed() < Self::WARM_BUDGET
+                && matches!(stop.has_changed(), Ok(false))
+                && !*stop.borrow()
+        })
+    }
+
+    // At most two ordinary turns per idle tick. Keep their original lane
+    // budgets and advance the turn only after each separate commit.
+    pub(crate) async fn claim(
+        &mut self,
+        db: &crate::db::Database,
+        owner: Uuid,
+        limit: i64,
+        idle_tick: Option<&watch::Receiver<bool>>,
+    ) -> Result<Vec<crate::db::ConversationArchiveTask>, AppError> {
+        let start = tokio::time::Instant::now();
+        let mut turn = self.turn;
+        let extend = self.extension(idle_tick, start);
+        let result = db
+            .claim_conversation_archive_segment(owner, limit, &mut turn, extend)
+            .await;
+        // A failed continuation must not rewind the committed first turn.
+        self.turn = turn;
+        self.warm = result.is_ok() && start.elapsed() < Self::WARM_BUDGET;
+        result
+    }
+}
+
 async fn run_conversation_archive_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
@@ -1666,7 +1714,7 @@ async fn run_conversation_archive_with_limits(
 ) {
     let dedicated = archive_ready.is_none();
     let mut running = JoinSet::new();
-    let mut claim_turn = 0usize;
+    let mut claims = ArchiveClaimSchedule::default();
     let mut ticks = tokio::time::interval(WRITE_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while let Some(refill) =
@@ -1678,13 +1726,10 @@ async fn run_conversation_archive_with_limits(
             continue;
         }
         let owner = Uuid::now_v7();
-        match state
-            .db
-            .claim_conversation_archive_tasks_from_turn(owner, limit, claim_turn)
-            .await
-        {
+        let idle_tick =
+            (running.is_empty() && matches!(refill, ArchiveRefill::Tick)).then_some(&shutdown);
+        match claims.claim(&state.db, owner, limit, idle_tick).await {
             Ok(tasks) => {
-                claim_turn = claim_turn.wrapping_add(limit as usize);
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
@@ -1795,6 +1840,20 @@ pub async fn deliver_exact_request_archive_copy(
     db: &crate::db::Database,
     exact: &crate::db::ExactRequestArchiveCopy,
 ) -> Result<bool, AppError> {
+    deliver_exact_request_archive_copy_at_revision(db, exact, None).await
+}
+
+/// Pinning an export also requires the reviewed target and archive binding.
+pub async fn deliver_exact_request_archive_copy_at_revision(
+    db: &crate::db::Database,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    expected_revision: Option<i64>,
+) -> Result<bool, AppError> {
+    if expected_revision.is_some_and(|revision| {
+        revision <= 0 || !exact.has_expected_history_target() || !exact.has_valid_archive_identity()
+    }) {
+        return Err(AppError::storage("exact_request_archive_review_invalid"));
+    }
     if !db.exact_request_archive_copy_is_bound(exact).await?
         || !db.exact_request_archive_root_is_readable(exact).await?
     {
@@ -1813,6 +1872,7 @@ pub async fn deliver_exact_request_archive_copy(
         &exact.request.object_locator,
         exact.response_gap.as_deref(),
         exact.expected_history_target.as_ref(),
+        expected_revision,
     )
     .await?;
     db.exact_request_archive_copy_is_bound(exact).await
@@ -1859,6 +1919,7 @@ pub async fn deliver_exact_secondary_session_history(
         &sources[0].object_locator,
         Some(&sources[1].object_locator),
         exact.expected_history_target.as_ref(),
+        None,
     )
     .await?;
     Ok(db.reviewed_history_binding(exact).await?.as_ref() == Some(&binding))
@@ -1870,6 +1931,7 @@ async fn deliver_reviewed_archive_history(
     request: &str,
     response: Option<&str>,
     expected: Option<&crate::request_history::HistoryTargetIdentity>,
+    expected_revision: Option<i64>,
 ) -> Result<(), AppError> {
     let http = db
         .http_clients
@@ -1878,9 +1940,17 @@ async fn deliver_reviewed_archive_history(
         .ok_or_else(|| AppError::storage("exact_session_body_history_target_unavailable"))?;
     let reader = crate::request_history::ClickHouse::reader_from_env(http)?
         .ok_or_else(|| AppError::storage("exact_session_body_history_reader_unavailable"))?;
-    let history =
-        crate::request_history::exact_native::deliver(db, &writer, &reader, identity, expected)
-            .await?;
+    let pin = expected_revision.map(
+        |revision| crate::request_history::exact_native::ArchivePin {
+            revision,
+            request,
+            response,
+        },
+    );
+    let history = crate::request_history::exact_native::deliver(
+        db, &writer, &reader, identity, expected, pin,
+    )
+    .await?;
     if !reviewed_archive_matches(&history.read_model["archive"], request, response) {
         return Err(AppError::storage("exact_session_body_history_changed"));
     }
@@ -2308,6 +2378,28 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn only_a_warm_idle_archive_tick_can_extend_before_shutdown() {
+        let (stop, shutdown) = watch::channel(false);
+        let mut claims = ArchiveClaimSchedule::default();
+        let start = tokio::time::Instant::now();
+        assert!(claims.extension(Some(&shutdown), start).is_none());
+        claims.warm = true;
+        assert!(claims.extension(None, start).is_none());
+        assert!(claims.extension(Some(&shutdown), start).unwrap()());
+        let after_commit = claims.extension(Some(&shutdown), start).unwrap();
+        stop.send(true).unwrap();
+        assert!(!after_commit());
+        let (stop, shutdown) = watch::channel(false);
+        let after_commit = claims.extension(Some(&shutdown), start).unwrap();
+        drop(stop);
+        assert!(!after_commit());
+        let (_stop, shutdown) = watch::channel(false);
+        let after_commit = claims.extension(Some(&shutdown), start).unwrap();
+        tokio::time::advance(ArchiveClaimSchedule::WARM_BUDGET).await;
+        assert!(!after_commit());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn dedicated_archive_replaces_only_the_committed_slot_without_waiting_for_a_tick() {
         let (stop, mut shutdown) = watch::channel(false);
         let mut running = JoinSet::new();
@@ -2315,6 +2407,7 @@ mod tests {
         let first = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
             .await
             .unwrap();
+        assert!(matches!(first, ArchiveRefill::Tick));
         assert_eq!(first.limit(2), 2);
         let start = tokio::time::Instant::now();
         // A slow sibling must not prevent more than one batch of fast bodies.
@@ -2325,6 +2418,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(running.len(), 1);
+            assert!(matches!(refill, ArchiveRefill::Committed(1)));
             assert_eq!(
                 refill.limit(2),
                 1,
@@ -2412,13 +2506,19 @@ mod tests {
         let refill = next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown)
             .await
             .unwrap();
+        assert!(matches!(refill, ArchiveRefill::Available));
         assert_eq!(refill.limit(3), 3);
         ready.notify_one();
         let notified = next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown)
             .await
             .unwrap();
+        assert!(matches!(notified, ArchiveRefill::Available));
         assert_eq!(notified.limit(3), 3);
         assert_eq!(now.elapsed(), Duration::ZERO);
+        assert!(matches!(
+            next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown).await,
+            Some(ArchiveRefill::Tick)
+        ));
     }
 
     #[tokio::test]

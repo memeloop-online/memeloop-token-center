@@ -379,27 +379,19 @@ impl Database {
         }
     }
 
-    pub(crate) fn legacy163_mode(&self) -> Result<bool, sqlx::Error> {
-        self.schema_track
+    pub(crate) fn require_current_schema(&self) -> Result<(), sqlx::Error> {
+        let current = POSTGRES_MIGRATIONS
+            .last()
+            .expect("migration catalog")
+            .version;
+        let track = self
+            .schema_track
             .get()
-            .map(|track| track.linear_generation() == 163)
-            .ok_or_else(|| drift("runtime schema capability has not been verified"))
-    }
-
-    /// Explicit compatibility startup. This never substitutes for `migrate`:
-    /// operators requesting a linear upgrade retain the original resume path.
-    pub async fn validate_legacy163_startup(
-        &self,
-        role: CapabilityRole,
-    ) -> Result<CapabilityReport, sqlx::Error> {
-        let report = self
-            .verify_capabilities(role)
-            .await?
-            .ok_or_else(|| drift("legacy startup requires an existing verified database"))?;
-        if report.track.linear_generation() != 163 {
-            return Err(drift("legacy startup requires exact163"));
+            .ok_or_else(|| drift("runtime schema capability has not been verified"))?;
+        if track.linear_generation() != current {
+            return Err(drift("migrate to the current schema before startup"));
         }
-        Ok(report)
+        Ok(())
     }
 
     pub async fn verify_startup_capabilities(
@@ -407,39 +399,14 @@ impl Database {
         role: CapabilityRole,
     ) -> Result<Option<CapabilityReport>, sqlx::Error> {
         let report = self.verify_capabilities(role).await?;
-        if matches!(self.backend, DatabaseBackend::PostgreSql) && report.is_none() {
-            return Err(drift(
-                "PostgreSQL startup requires a proven supported schema",
-            ));
-        }
+        self.require_current_schema()?;
         if matches!(self.backend, DatabaseBackend::PostgreSql)
-            && matches!(role, CapabilityRole::Gateway | CapabilityRole::Worker)
-            && report.as_ref().is_some_and(|r| {
-                r.track.linear_generation() >= 164
-                    && !matches!(r.track, SchemaTrack::StartedDuty { .. })
-            })
+            && !matches!(
+                report.as_ref().map(|r| r.track),
+                Some(SchemaTrack::StartedDuty { .. })
+            )
         {
             return Err(drift("PostgreSQL started duty forward migration required"));
-        }
-        if role == CapabilityRole::Control
-            && self
-                .schema_track
-                .get()
-                .is_none_or(|track| track.linear_generation() < 172)
-        {
-            return Err(drift(
-                "Control requires verified operator human grants schema 172",
-            ));
-        }
-        if matches!(role, CapabilityRole::Gateway | CapabilityRole::Control)
-            && self
-                .schema_track
-                .get()
-                .is_none_or(|track| track.linear_generation() < 177)
-        {
-            return Err(drift(
-                "Gateway and Control require verified model route context window schema 177",
-            ));
         }
         self.verify_generation_receipt_capture().await?;
         Ok(report)

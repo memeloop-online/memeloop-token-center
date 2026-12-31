@@ -13,10 +13,11 @@ export function RequestEgressSummaryPanel({ token, tenant }: { token: string; te
   const { locale } = useI18n();
   const copy = requestEgressCopy(locale);
   const [hours, setHours] = useState(24);
-  const [end, setEnd] = useState(Date.now);
+  const [end, setEnd] = useState(0);
   const [group, setGroup] = useState('');
   const start = end - hours * 60 * 60 * 1000;
-  const resource = useOperatorResource(Boolean(token && tenant), `${token}\0${tenant}\0${start}\0${end}`, async signal => {
+  const requested = Boolean(token && tenant && end);
+  const resource = useOperatorResource(requested, `${token}\0${tenant}\0${start}\0${end}`, async signal => {
     try {
       const result = await transportProxyRequest<RequestEgressSummaryResponse>(egressSummaryPath(tenant, start, end), token, { signal });
       if (result.coverage !== 'recorded_codex_attempts_only' || result.measurement_basis !== 'application_payload_estimate' || !Array.isArray(result.groups)) throw new Error();
@@ -28,7 +29,7 @@ export function RequestEgressSummaryPanel({ token, tenant }: { token: string; te
   const state = resource.state;
   const failure = state.kind === 'failed' ? state.message : state.kind === 'ready' ? state.refreshError : undefined;
   const data = state.kind === 'ready' && !failure ? state.value : undefined;
-  const busy = state.kind === 'idle' || state.kind === 'loading' || state.kind === 'ready' && state.refreshing === true;
+  const busy = requested && (state.kind === 'idle' || state.kind === 'loading' || state.kind === 'ready' && state.refreshing === true);
   const choices = new Map<string, string>();
   for (const row of data?.groups ?? []) {
     const key = egressGroupKey(row.selected);
@@ -40,13 +41,13 @@ export function RequestEgressSummaryPanel({ token, tenant }: { token: string; te
   return <section className="request-egress" aria-label={copy.title}>
     <FormSection title={copy.title} description={copy.scope}>
       <div className="egress-controls">
-        <Field label={copy.period}><Select value={String(hours)} onChange={event => { setHours(Number(event.target.value)); setEnd(Date.now()); setGroup(''); }}>
+        <Field label={copy.period}><Select value={String(hours)} onChange={event => { setHours(Number(event.target.value)); if (requested) setEnd(Date.now()); setGroup(''); }}>
           <option value="1">{copy.hour}</option><option value="24">{copy.day}</option><option value="168">{copy.week}</option>
         </Select></Field>
         <Field label={copy.groupFilter}><Select value={activeGroup} disabled={!data} onChange={event => setGroup(event.target.value)}>
           <option value="">{copy.allGroups}</option>{[...choices].map(([key, name]) => <option key={key} value={key}>{name}</option>)}
         </Select></Field>
-        <div className="egress-refresh-control"><Button appearance="secondary" type="button" disabled={busy} onClick={() => setEnd(Date.now())}>{copy.refresh}</Button></div>
+        <div className="egress-refresh-control"><Button appearance="secondary" type="button" disabled={!token || !tenant || busy} onClick={() => setEnd(Date.now())}>{requested ? copy.refresh : copy.view}</Button></div>
       </div>
       <LoadingProgress active={busy} label={copy.loading} />
       {failure && <Notice action={<Button appearance="secondary" type="button" onClick={() => void resource.reload()}>{copy.retry}</Button>}><span>{failure}</span></Notice>}

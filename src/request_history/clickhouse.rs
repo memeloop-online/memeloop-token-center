@@ -19,6 +19,43 @@ pub(super) struct AppendBatch {
     pub(super) body: String,
 }
 
+impl HistorySnapshot {
+    /// List responses only, after read_snapshots verifies scope and hash. Old
+    /// exports may have lost the transient hints before freezing the payload,
+    /// but retain the observation selected by request, key and cluster.
+    pub(crate) fn into_list_payload(self, scope: &HistoryScope) -> Option<Value> {
+        let mut payload = self.payload?;
+        let context = &payload["session_context"];
+        let execution = &self.read_model["execution"];
+        let structure = &self.read_model["structure"];
+        if context.get("captured").is_none()
+            && context["association"] == "confirmed"
+            && context["session_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+            && context["semantics_source"] == "declared"
+            && matches!(self.identity.source.as_str(), "native" | "archive")
+            && payload["request_id"] == self.identity.request_id.to_string()
+            && payload["created_at"] == self.identity.created_at
+            && payload["credential_identity"]["key_id"] == self.identity.key_id.to_string()
+            && execution["source"] == "declared"
+            && structure["source"] == "client_protocol"
+            && let Some(id) = structure["session_id"].as_str()
+            && let Some(source) = execution["labels"]["mtc_session_identity_source"].as_str()
+            && let Some(captured) = crate::model::CapturedRequestSessionIdentity::from_observation(
+                id.to_owned(),
+                source.to_owned(),
+            )
+        {
+            payload["session_context"]["captured"] = serde_json::json!(captured);
+        }
+        if matches!(scope, HistoryScope::Key { .. }) {
+            payload["credential_identity"] = Value::Null;
+        }
+        Some(payload)
+    }
+}
+
 // JSONEachRow may quote 64-bit integers. Parse only declared integer fields;
 // numeric-looking identities and snapshot strings must remain byte-for-byte intact.
 #[derive(Deserialize)]
@@ -204,9 +241,22 @@ impl ClickHouse {
         &self,
         query: BoundQuery,
     ) -> Result<Vec<Row>, HistoryError> {
+        let mut rows = Vec::new();
+        self.visit_rows(query, |row| {
+            rows.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(rows)
+    }
+
+    pub(super) async fn visit_rows<Row: DeserializeOwned>(
+        &self,
+        query: BoundQuery,
+        mut visit: impl FnMut(Row) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError> {
         let mut response = self.execute(query, None).await?;
         let mut pending = Vec::new();
-        let mut rows = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
@@ -217,7 +267,7 @@ impl ClickHouse {
             for (index, byte) in pending.iter().enumerate() {
                 if *byte == b'\n' {
                     if index > consumed {
-                        rows.push(serde_json::from_slice(&pending[consumed..index])?);
+                        visit(serde_json::from_slice(&pending[consumed..index])?)?;
                     }
                     consumed = index + 1;
                 }
@@ -225,9 +275,9 @@ impl ClickHouse {
             pending.drain(..consumed);
         }
         if !pending.is_empty() {
-            rows.push(serde_json::from_slice(&pending)?);
+            visit(serde_json::from_slice(&pending)?)?;
         }
-        Ok(rows)
+        Ok(())
     }
 
     pub async fn initialize(&self) -> Result<(), HistoryError> {
@@ -280,11 +330,19 @@ impl ClickHouse {
     pub(super) fn prepare_append(
         snapshots: &[HistorySnapshot],
     ) -> Result<Vec<AppendBatch>, HistoryError> {
+        Self::prepare_append_indices(snapshots, 0..snapshots.len())
+    }
+
+    pub(super) fn prepare_append_indices(
+        snapshots: &[HistorySnapshot],
+        indices: impl IntoIterator<Item = usize>,
+    ) -> Result<Vec<AppendBatch>, HistoryError> {
         let mut batches: Vec<AppendBatch> = Vec::new();
         let mut body = String::new();
         let mut current_indices = Vec::new();
         let mut identities = std::collections::BTreeMap::<_, (String, usize)>::new();
-        for (snapshot_index, snapshot) in snapshots.iter().enumerate() {
+        for snapshot_index in indices {
+            let snapshot = &snapshots[snapshot_index];
             if snapshot.revision <= 0 {
                 return Err(HistoryError::Invalid("durable revision is required"));
             }
@@ -532,13 +590,7 @@ impl ClickHouse {
         };
         let requests = snapshots
             .into_iter()
-            .filter_map(|snapshot| snapshot.payload)
-            .map(|mut payload| {
-                if matches!(query.scope, HistoryScope::Key { .. }) {
-                    payload["credential_identity"] = Value::Null;
-                }
-                payload
-            })
+            .filter_map(|snapshot| snapshot.into_list_payload(&query.scope))
             .collect();
         Ok(HistoryPage {
             requests,

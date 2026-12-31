@@ -22,7 +22,10 @@ type SurfaceLayout = { client: number; scroll: number; left: number; right: numb
 type LayoutStability = { observer: ResizeObserver; generation: number; checkedGeneration: number; stableFrames: number };
 
 declare global {
-  interface Window { __uiSystemLayoutStability?: Record<string, LayoutStability> }
+  interface Window {
+    __uiSystemLayoutStability?: Record<string, LayoutStability>;
+    __uiCopyFrame?: { element: Element; width: number; height: number };
+  }
 }
 
 async function measuredLayout(page: import('playwright').Page, surface: string): Promise<{ documentClient: number; documentScroll: number; surfaces: SurfaceLayout[] }> {
@@ -235,28 +238,23 @@ test('shared surfaces contain long content and retain keyboard actions across lo
             await requestCopy.click({ trial: true });
             // A visible Fluent surface can still be sliding into place. Include
             // descendant and pseudo-element motion, but not looping decoration.
-            const measurement = await page.waitForFunction(async element => {
+            // Return a synchronous false to the RAF poller, not a truthy
+            // Promise that can resolve to false after polling has stopped.
+            const measurement = await page.waitForFunction(element => {
               const surface = element.closest('.request-metadata-surface');
-              if (!surface) return false;
-              // Sample finite motion and geometry inline across two frames. A
-              // named helper is wrapped by the tsx keepNames transform and is
-              // undefined once the predicate is serialized into the page.
-              let measured: { width: number; height: number } | undefined;
-              for (let frame = 0; frame < 2; frame += 1) {
-                if (!element.isConnected) return false;
-                if (surface.getAnimations({ subtree: true }).some(animation =>
-                  (animation.pending || animation.playState === 'running')
-                  && Number.isFinite(animation.effect?.getComputedTiming().endTime))) return false;
-                const { width, height } = element.getBoundingClientRect();
-                if (measured && (width !== measured.width || height !== measured.height)) return false;
-                measured = { width, height };
-                if (frame === 0) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+              const previous = window.__uiCopyFrame;
+              delete window.__uiCopyFrame;
+              if (!surface || !element.isConnected || surface.getAnimations({ subtree: true }).some(animation =>
+                (animation.pending || animation.playState === 'running')
+                && Number.isFinite(animation.effect?.getComputedTiming().endTime))) return false;
+              const { width, height } = element.getBoundingClientRect();
+              if (previous?.element !== element || previous.width !== width || previous.height !== height) {
+                window.__uiCopyFrame = { element, width, height };
+                return false;
               }
-              if (!measured) return false;
-              const { width, height } = measured;
               const { minWidth, minHeight } = getComputedStyle(element);
               return { width, height, minWidth, minHeight };
-            }, await requestCopy.elementHandle());
+            }, await requestCopy.elementHandle(), { polling: 'raf' });
             const target = await measurement.jsonValue();
             await measurement.dispose();
             assert.ok(target && target.width >= 44 && target.height >= 44, `${label}: request ID copy target ${JSON.stringify(target)}`);

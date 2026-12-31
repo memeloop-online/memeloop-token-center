@@ -375,6 +375,24 @@ async fn reviewed_events(db: &Database) {
         .await
         .unwrap();
     if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        // A held event cursor must exhaust the bounded manifest budget
+        // without claiming a terminal or publishing any part of this page.
+        let mut cursor = db.pool.begin().await.unwrap();
+        crate::db::requests::lock_request_event_cursor(&mut cursor)
+            .await
+            .unwrap();
+        let blocked = tokio::time::timeout(
+            Duration::from_secs(8),
+            db.recover_reviewed_terminal_events(batch, &reviewed),
+        )
+        .await
+        .expect("a pinned repair must not wait indefinitely for the event cursor");
+        assert!(matches!(blocked, Err(AppError::Conflict(_))));
+        cursor.rollback().await.unwrap();
+        for id in [first, neighbor, last] {
+            assert_eq!(pending(db, id.request_id).await, (1, 1));
+            assert_financial_counts(db, id.request_id, id.reservation_id, 1).await;
+        }
         let mut gate = db.pool.begin().await.unwrap();
         sqlx::query(
             "SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 FOR UPDATE",
@@ -383,11 +401,20 @@ async fn reviewed_events(db: &Database) {
         .fetch_one(&mut *gate)
         .await
         .unwrap();
-        assert!(
-            db.recover_reviewed_terminal_events(batch, &reviewed)
-                .await
-                .is_err()
+        // Let go of the cursor while the first identity is retried. The
+        // second identity stays locked and must still fail independently.
+        let mut cursor = db.pool.begin().await.unwrap();
+        crate::db::requests::lock_request_event_cursor(&mut cursor)
+            .await
+            .unwrap();
+        let (result, ()) = tokio::join!(
+            db.recover_reviewed_terminal_events(batch, &reviewed),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                cursor.rollback().await.unwrap();
+            },
         );
+        assert!(matches!(result, Err(AppError::Conflict(_))));
         gate.rollback().await.unwrap();
     } else {
         db.recover_one_terminal_stats_write(first, true)

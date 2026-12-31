@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Page } from 'playwright';
 
@@ -35,9 +36,25 @@ export async function seedNavigationIdentity(page: Page, locale: string, preserv
   })(${JSON.stringify({ locale, preserveLocale })});` });
 }
 
+const directoryFor = (surface: Surface) => `${root}/${surface === 'proxy-groups' ? 'proxy-groups' : 'identity'}`;
+
+// Each surface has one test-file owner. Keep PNGs and checks in the case;
+// publish its complete index once, with write failures reported by node:test.
+after(async () => {
+  for (const [surface, screenshots] of manifests) {
+    await writeFile(`${directoryFor(surface)}/${surface}--manifest.json`, `${JSON.stringify({
+      integrated_sha: process.env.GITHUB_SHA ?? null,
+      owner_sha: process.env.MTC_NAVIGATION_IDENTITY_OWNER_SHA ?? ownerSha,
+      surface,
+      evidence: 'synthetic fixture with real product components; not production acceptance',
+      screenshots,
+    }, null, 2)}\n`);
+  }
+}, { timeout: 30_000 });
+
 export async function captureNavigationIdentity(page: Page, surface: Surface, scenario: string, locale: string) {
-  const directory = `${root}/${surface === 'proxy-groups' ? 'proxy-groups' : 'identity'}`;
-  await mkdir(directory, { recursive: true });
+  const directory = directoryFor(surface);
+  if (!manifests.has(surface)) await mkdir(directory, { recursive: true });
   await page.emulateMedia({ colorScheme: 'light' });
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light', 'artifact theme must match the actual product theme');
   const entries = manifests.get(surface) ?? [];
@@ -52,12 +69,5 @@ export async function captureNavigationIdentity(page: Page, surface: Surface, sc
     assert.ok(bytes.byteLength > 0);
     entries.push({ file, sha256: createHash('sha256').update(bytes).digest('hex'), scenario, locale, viewport,
       route: new URL(page.url()).searchParams.get('view'), theme: 'light', assertions: 'passed' });
-    await writeFile(`${directory}/${surface}--manifest.json`, `${JSON.stringify({
-      integrated_sha: process.env.GITHUB_SHA ?? null,
-      owner_sha: process.env.MTC_NAVIGATION_IDENTITY_OWNER_SHA ?? ownerSha,
-      surface,
-      evidence: 'synthetic fixture with real product components; not production acceptance',
-      screenshots: entries,
-    }, null, 2)}\n`);
   }
 }

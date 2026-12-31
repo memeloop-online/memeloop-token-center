@@ -277,13 +277,19 @@ export async function run64(waveSql: (ids: string[]) => string,
         AND t.projected_at IS NOT NULL
         AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
     const background: Row[] = [];
-    // Reuse the read-only observer inside the existing sampling interval.
-    // A response header alone is not evidence that accounting has started.
+    // A first commit can be isolated. Look for a moving front in both the
+    // committed count and the transaction-start marks, not a stale backlog.
     let settled = 0, probes = 0, probeMs = 0;
+    let submitted = false;
+    const progress: { n: number; latest: number; at: number }[] = [];
     assert(ids.every(id => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)));
-    const settlements = `SELECT json_build_object('n',count(*))
-      FROM request_records r JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
-      WHERE r.id IN ('${ids.join("','")}') AND u.status='settled' AND u.settled_at IS NOT NULL;`;
+    // The dispatch claim is keyed by request_id; avoid revisiting request
+    // partitions on each probe. Final acceptance still joins the original rows.
+    const settlements = `SELECT json_build_object('n',count(*),'latest',max(u.settled_at))
+      FROM pending_proxy_settlements p JOIN usage_reservations u
+        ON u.id=p.reservation_id AND u.key_id=p.key_id AND u.account_id=p.account_id
+      WHERE p.request_id IN ('${ids.join("','")}') AND p.state='applied'
+        AND u.status='settled' AND u.settled_at IS NOT NULL;`;
     for (let attempt = 0; attempt < 90; attempt++) {
       const load = await pressure.sample();
       assert(load);
@@ -293,31 +299,51 @@ export async function run64(waveSql: (ids: string[]) => string,
       for (const row of rows) if (seen.get(row.id)?.revision !== row.revision)
         seen.set(row.id, { revision: row.revision, ms: now() - start });
       const next = now() + 2000;
-      while (credentials && live && settled === 0 && probes < 32) {
-        if (!credentials.readyForSettlement()) {
-          if (rows.length === width || now() + 100 >= next) break;
-          await delay(100);
+      while (credentials && live && !submitted && settled < width && probes < 32) {
+        const windowMs = credentials.settlementWindowMs();
+        if (!windowMs) {
+          // Check local readiness within the shortest (60 ms) window. No SQL yet.
+          if (rows.length === width || now() + 15 >= next) break;
+          await delay(15);
           continue;
         }
         const beganProbe = now();
         const [sample] = await pg.query(settlements);
         probes++;
         probeMs += now() - beganProbe;
-        assert(sample && Number.isInteger(sample.n) && sample.n >= 0 && sample.n <= width);
+        assert(sample && Number.isInteger(sample.n) && sample.n >= settled && sample.n <= width);
         settled = sample.n;
         if (settled === width) break;
-        if (settled > 0) {
-          evidence({ phase: 'wave_credential_trigger', settled, pending: width - settled });
-          credentials.submit('first_settlement', live.overlap);
-          break;
+        if (settled > (progress.at(-1)?.n ?? 0)) {
+          const latest = sample.latest;
+          assert(Number.isSafeInteger(latest));
+          const observed = now();
+          // Require two more receipts within one short window after a
+          // positive snapshot. Repeated reads of the same total don't count.
+          const prior = progress.find(p => observed - p.at <= windowMs && settled - p.n >= 2
+            && latest > p.latest && latest - p.latest <= windowMs);
+          progress.push({ n: settled, latest, at: beganProbe });
+          if (prior) {
+            evidence({ phase: 'wave_credential_trigger', settled, pending: width - settled,
+              advanced: settled - prior.n, observed_ms: observed - prior.at, mark_span_ms: latest - prior.latest,
+              latest_age_ms: Date.now() - latest, window_ms: windowMs });
+            submitted = true;
+            credentials.submit('first_settlement', live.overlap);
+            break;
+          }
         }
-        if (attempt >= 4 || rows.length === width || now() + 100 >= next) break;
-        await delay(100);
+        // Even before the first commit, leave room for a quarter-window
+        // follow-up. Slow back down on a stall without resetting the budget.
+        const last = progress.at(-1);
+        const interval = last && now() - last.at < windowMs ? Math.ceil(windowMs / 4) : Math.ceil(2 * windowMs / 3);
+        if (rows.length === width || probes === 32 || now() + interval >= next) break;
+        await delay(interval);
       }
       if (rows.length === width) break;
       await delay(Math.max(0, next - now()));
     }
-    if (credentials) evidence({ phase: 'wave_credential_probes', probes, probeMs, settled });
+    if (credentials) evidence({ phase: 'wave_credential_probes', probes, probeMs, settled, submitted,
+      advances: progress.length });
     const atProjection = reads?.count() ?? 0;
     const readResult = reads?.stop();
     void credentials?.stop();

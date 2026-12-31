@@ -16,6 +16,7 @@ import type { RequestDrilldown } from './overviewDrilldown';
 import { isUnlinkedSession, restoreRequestSessionOrigin, unlinkedRequestFilter, type SessionRequestOrigin } from './sessionNavigation';
 import { useOperatorDirectory } from './hooks/useOperatorDirectory';
 import { useOperatorScope } from './hooks/useOperatorScope';
+import { TenantDirectoryControls } from './TenantDirectoryControls';
 import { useOperatorRequestStream } from './hooks/useOperatorRequestStream';
 import { useRequestRefreshPreference } from './hooks/useRequestRefreshPreference';
 import { defaultSessionRefreshInterval, sessionRefreshPreferenceKey } from './sessionRefresh.js';
@@ -96,7 +97,6 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   const scope = useOperatorScope();
   const guardedNavigation = useGuardedNavigation();
   const [proxyContext, setProxyContext] = useState<ProxyGroupNavigationContext>(() => navigationContext ?? {});
-  const restoredProxyContext = useRef<string | undefined>(undefined);
   const [internalRoute, setInternalRoute] = useState<OperatorApplicationRoute>('requests');
   const [sessionFocus, setSessionFocus] = useState<SessionFocus>();
   const [requestFocus, setRequestFocus] = useState<{ requestId: string; revision: number; restore?: { scrollY: number; openDetail: boolean } }>();
@@ -152,7 +152,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   }, [scope.loginCycle, scope.validated, scope.status.kind, scope.tenant, scope.tenants, requestFilters, filterScope]);
   const requestedRoute = route ?? internalRoute;
   const mountableRoutes = operatorRoutesFor(scope.sessionAccess, Boolean(scope.tenant));
-  const routes = scope.canSelectKnownTenant ? operatorRoutesFor(scope.sessionAccess, true) : mountableRoutes;
+  const routes = scope.canSelectKnownTenant || scope.tenantPage ? operatorRoutesFor(scope.sessionAccess, true) : mountableRoutes;
   const allowedRoutes = new Set<string>(routes);
   if (scope.activeSessionKey) allowedRoutes.add('identity');
   if (scope.activeSessionKey && renderWorkspace) {
@@ -170,6 +170,8 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   const pluginRoute = isPluginRouteKey(requestedRoute) && Boolean(scope.tenant) && allowedRoutes.has('plugins');
   const fallback = scope.validated && !allowedRoutes.has(requestedRoute) && !pluginRoute ? mountableRoutes[0] ?? routes[0] : undefined;
   const activeRoute = fallback ?? requestedRoute;
+  // Never deliver a pending exact selection to a different workspace.
+  useEffect(() => { scope.cancelTenantLookup(); }, [activeRoute]);
   useEffect(() => {
     if (!fallback) return;
     if (route === undefined) setInternalRoute(fallback);
@@ -181,7 +183,10 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   useEffect(() => {
     setPluginNavigationContext(current => current?.route === activeRoute ? current : undefined);
   }, [activeRoute]);
-  const pageScopeKey = `${sessionScope.current.generation}:${scope.tenant}:${activeRoute}`;
+  // Tenant management is global. Revalidating its own rename/archive must not
+  // remount the page or lose the exact result. Explicit guarded switches still do.
+  const [managerRevision, setManagerRevision] = useState(0);
+  const pageScopeKey = `${sessionScope.current.generation}:${activeRoute === 'tenants' ? managerRevision : scope.tenant}:${activeRoute}`;
   const trafficRefresh = useRequestRefreshPreference();
   const sessionRefresh = useRequestRefreshPreference(sessionRefreshPreferenceKey, defaultSessionRefreshInterval);
   const requestRefresh = activeRoute === 'sessions' ? sessionRefresh : trafficRefresh;
@@ -206,13 +211,26 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     if (route) setProxyContext(navigationContext ?? {});
   }, [route, navigationContext]);
 
+  const proxyTarget = activeRoute === 'proxy-groups' && allowedRoutes.has(activeRoute) ? proxyContext.tenant : undefined;
   useEffect(() => {
-    if (activeRoute !== 'proxy-groups' || !proxyContext.tenant || !scope.validated) return;
-    const key = `${scope.activeSessionKey}\0${proxyContext.tenant}\0${proxyContext.accountId ?? ''}`;
-    if (restoredProxyContext.current === key || !scope.tenants.some(tenant => tenant.external_id === proxyContext.tenant)) return;
-    restoredProxyContext.current = key;
-    if (scope.tenant !== proxyContext.tenant) scope.setTenant(proxyContext.tenant);
-  }, [activeRoute, proxyContext, scope.activeSessionKey, scope.validated, scope.tenants, scope.tenant, scope.setTenant]);
+    if (!proxyTarget || proxyTarget === scope.tenant || !scope.validated || scope.revalidating || scope.signingOut) return;
+    if (scope.setTenant(proxyTarget) || !scope.tenantPage) return;
+    let current = true;
+    void scope.browseTenants({ exact: proxyTarget }, commit => { if (current) commit(); });
+    return () => { current = false; };
+    // The lookup itself changes progress/error state, not the target or session.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [proxyTarget, scope.activeSessionKey, scope.tenantPage, scope.tenant, scope.validated, scope.revalidating, scope.signingOut]);
+
+  function switchTenant(commit: () => boolean) {
+    void guardedNavigation(() => {
+      if (!commit()) return;
+      if (activeRoute === 'tenants') setManagerRevision(revision => revision + 1);
+      clearRequestFilterReload();
+      reloadPending.current = false;
+      setProxyContext({});
+    });
+  }
 
   async function navigate(next: OperatorApplicationRoute, context?: ProxyGroupNavigationContext, pluginContext?: Record<string, unknown>) {
     if (next === activeRoute || !allowedRoutes.has(next)) return false;
@@ -343,6 +361,8 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   // Never turn that empty selection into an all-tenant resource request.
   if (activeRoute === 'identity') {
     page = allowedRoutes.has('identity') && <PersonalSettingsPage session={sessionDisplay}>{signOut}</PersonalSettingsPage>;
+  } else if (proxyTarget && proxyTarget !== scope.tenant) {
+    page = <div role="status">{scope.finding || scope.revalidating ? t('common.loading') : t('tenants.notFound')}</div>;
   } else if (activeRoute === 'system-settings' && !mountableRoutes.includes(activeRoute)) {
     page = <AppearanceSettings />;
   } else if (scope.activeSessionKey && scope.validated && (isOperatorRouteKey(activeRoute) ? mountableRoutes.includes(activeRoute) : pluginRoute)) {
@@ -356,23 +376,25 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
         case 'usage': page = <UsagePage {...pageProps} onOpenSession={openSession} />; break;
         case 'providers': page = <ProvidersPage {...pageProps} tenantBound={scope.sessionAccess?.authorizationScope === 'tenant'} renderResetSettings={(account, snapshot) => <PluginUpstreamAccountResetSettings contributions={pluginRegistry.upstreamAccountResetSettings} quotaSnapshot={snapshot} token={scope.activeSessionKey} accountId={account.id} accountName={account.name} provider={account.driver} tenant={account.tenant_external_id ?? scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} onOpenProxyGroups={openProxyGroups} onOpenRequest={openRequestById} onOpenPricing={(tenant) => {
           if (!allowedRoutes.has('pricing')) return;
-          if (tenant !== scope.tenant) {
-            if (!scope.tenants.some(value => value.external_id === tenant)) return;
-            scope.setTenant(tenant);
+          if (tenant !== scope.tenant && !scope.setTenant(tenant)) {
+            if (scope.tenantPage) void scope.browseTenants({ exact: tenant }, commit => { if (commit()) void navigate('pricing'); });
+            return;
           }
           navigate('pricing');
         }} />; break;
         case 'proxy-groups': page = <ProxyGroupsPage token={scope.activeSessionKey} tenant={scope.tenant} initialAccountId={!proxyContext.tenant || proxyContext.tenant === scope.tenant ? proxyContext.accountId : undefined} onBack={() => navigate('providers')} />; break;
         case 'routes': page = <RoutesPage {...pageProps} renderModelRouteActions={(modelRoute) => <PluginModelRouteActions actions={pluginRegistry.modelRouteActions} modelRoute={modelRoute} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} />; break;
         case 'pricing': page = <PricingPage {...pageProps} pricingAccess={pricingAccessFor(scope.sessionAccess)} />; break;
-        case 'tenants': page = <GuardedManagementPage><TenantManager token={scope.activeSessionKey} onChanged={scope.refreshTenants} /></GuardedManagementPage>; break;
+        case 'tenants': page = <GuardedManagementPage><TenantManager token={scope.activeSessionKey} epoch={scope.sessionEpoch} signingOut={scope.signingOut} onSessionChanged={scope.rejectManagementSession} onChanged={scope.managementChanged} /></GuardedManagementPage>; break;
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
         case 'service-credentials': page = <GuardedManagementPage><ServiceCredentialsPage {...pageProps} writeTenant={scope.sessionAccess?.scopes?.includes('service_tokens:write') ? scope.writeTenant : ''} /></GuardedManagementPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
         case 'system-settings': page = <><AppearanceSettings /><SystemSettingsPage {...pageProps} /></>; break;
       }
-      const extensions = pluginRegistry.pageExtensions.get(activeRoute);
-      if (page && extensions && scope.tenant) {
+      // The directory can arrive after the page. Keep the page in the same
+      // sibling slot so adding an extension cannot remount it and repeat reads.
+      if (page && scope.tenant) {
+        const extensions = pluginRegistry.pageExtensions.get(activeRoute) ?? { before: [], after: [] };
         page = <>
           <PluginPageExtensions extensions={extensions.before} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />
           {page}
@@ -413,10 +435,13 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       <Field className="tenant-picker" label={t('tenants.name')}><Input name="tenant" required defaultValue={scope.tenant} /></Field>
       <Button type="submit" appearance="primary">{locale.startsWith('zh') ? '使用此租户' : 'Use tenant'}</Button>
     </form>}
-    {!scope.canSelectKnownTenant && scope.activeSessionKey && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><Field className="tenant-picker" label={t('operator.tenant')}><Select value={scope.tenant} onChange={(event) => {
+    {!scope.canSelectKnownTenant && scope.activeSessionKey && (scope.tenantPage || scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><Field className="tenant-picker" label={t('operator.tenant')}><Select value={scope.tenant} disabled={scope.signingOut || scope.revalidating} onChange={(event) => {
       const tenant = event.target.value;
-      void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.setTenant(tenant); });
-    }}>{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</Select></Field></div>}
+      switchTenant(() => scope.setTenant(tenant));
+    }}>{!scope.tenant && <option disabled value="">{t('tenants.choose')}</option>}{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</Select></Field>
+      {scope.tenantPage && <TenantDirectoryControls key={scope.activeSessionKey} page={scope.tenantPage} switchScope={activeRoute !== 'service-credentials'} disabled={scope.finding || scope.revalidating || scope.signingOut || scope.status.kind !== 'ready'} onRead={position => void scope.browseTenants(position, activeRoute === 'service-credentials' ? undefined : switchTenant)} />}
+      {scope.lookupError && <Notice>{scope.lookupError}</Notice>}
+    </div>}
     </>}
     {showNavigation && visibleNavigation.length > 0 && <nav className="tabs" role="tablist" aria-label={t('operator.sections')}>{visibleNavigation.map((item) => {
       const selected = activeRoute === item.route || activeRoute === 'generations' && item.route === 'requests';

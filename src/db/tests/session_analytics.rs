@@ -1027,7 +1027,7 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     };
     let directory = state
         .db
-        .history_session_directory(key.tenant_id, &filter)
+        .history_session_directory(key.tenant_id, &filter, None)
         .await
         .unwrap();
     assert_eq!(directory.len(), 101);
@@ -1035,7 +1035,7 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
     filter.query = Some("previous".into());
     let named = state
         .db
-        .history_session_directory(key.tenant_id, &filter)
+        .history_session_directory(key.tenant_id, &filter, None)
         .await
         .unwrap();
     let entry = named
@@ -1043,11 +1043,23 @@ async fn postgres_public_session_and_conversation_lists_preserve_page_boundaries
         .find(|entry| entry.session_id == all_ids[0])
         .unwrap();
     assert_eq!(entry.names, ["previous name"]);
+    let pairs = [
+        (key.key_id, all_ids[0].clone()),
+        (Uuid::now_v7(), all_ids[1].clone()),
+    ];
+    let exact = state
+        .db
+        .history_session_directory(key.tenant_id, &filter, Some(&pairs))
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), 1);
+    assert_eq!(exact[0].session_id, all_ids[0]);
+    assert_eq!(exact[0].names, ["previous name"]);
     filter.key_id = Some(Uuid::now_v7());
     assert!(
         state
             .db
-            .history_session_directory(key.tenant_id, &filter)
+            .history_session_directory(key.tenant_id, &filter, None)
             .await
             .unwrap()
             .is_empty()

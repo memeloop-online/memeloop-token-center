@@ -142,11 +142,11 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $_ := set $primary "endpoint" (printf "http://%s:9000" (include "memeloop-token-center.rustfsName" .)) }}
 {{- $_ := set $primary "allowHttp" true }}
 {{- end }}
-{{- $stores := dict "S3" $primary "ARCHIVE_OBJECT_S3" .Values.config.archiveObjectS3 "ARCHIVE_STAGING_S3" .Values.config.archiveStagingS3 }}
+{{- $stores := dict "S3" $primary "ARCHIVE_OBJECT_S3" .Values.config.archiveObjectS3 "ARCHIVE_STAGING_S3" .Values.config.archiveStagingS3 "ARCHIVE_HISTORICAL_OBJECT_S3" .Values.config.archiveHistoricalObjectS3 }}
 {{- $seen := dict }}
-{{- range $kind := list "S3" "ARCHIVE_OBJECT_S3" "ARCHIVE_STAGING_S3" }}
+{{- range $kind := list "S3" "ARCHIVE_OBJECT_S3" "ARCHIVE_STAGING_S3" "ARCHIVE_HISTORICAL_OBJECT_S3" }}
 {{- with index $stores $kind }}
-{{- if $.root.Values.config.archiveStagingS3 }}
+{{- if or $.root.Values.config.archiveStagingS3 $.root.Values.config.archiveHistoricalObjectS3 }}
 {{- $identity := toJson (list (regexReplaceAll "/+$" .endpoint "") .bucket) }}
 {{- if hasKey $seen $identity }}{{ fail "split archive stores must use distinct endpoint/bucket pairs" }}{{ end }}
 {{- $_ := set $seen $identity true }}

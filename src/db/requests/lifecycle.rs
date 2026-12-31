@@ -579,6 +579,7 @@ pub struct FinishProxyRequest<'a> {
 }
 
 /// Terminal contract paired with [`StartMeteredSynchronousRequest`].
+#[derive(Clone, Copy)]
 pub struct FinishMeteredSynchronousRequest<'a> {
     pub request_id: Uuid,
     pub tenant_id: Uuid,
@@ -590,6 +591,31 @@ pub struct FinishMeteredSynchronousRequest<'a> {
     pub duration_ms: i64,
     pub error_code: Option<&'a str>,
     pub response_object: &'a str,
+}
+
+impl<'a> FinishMeteredSynchronousRequest<'a> {
+    pub(crate) fn as_proxy(&self) -> FinishProxyRequest<'a> {
+        FinishProxyRequest {
+            terminal_cause: None,
+            usage_basis: None,
+            first_output_ms: None,
+            generation_duration_ms: self.generation_duration_ms,
+            request_id: self.request_id,
+            tenant_id: self.tenant_id,
+            reservation: &self.reservation.reservation,
+            input_token_ceiling: 0,
+            output_token_ceiling: 0,
+            requested_service_tier: None,
+            status_code: self.status_code,
+            duration_ms: self.duration_ms,
+            usage: TokenUsage::default(),
+            error_code: self.error_code,
+            response_object: self.response_object,
+            routing_session_id: None,
+            routing_terminal_observed_at: None,
+            conversation: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -726,7 +752,7 @@ impl Database {
         output_token_limit: Option<i64>,
         owner: AdmissionOwner<'_>,
     ) -> Result<StartedProxyRequest, AppError> {
-        let publish = self.legacy163_mode()?;
+        self.require_current_schema()?;
         let retry_owner = match &owner {
             AdmissionOwner::Initialize(_) | AdmissionOwner::Dispatch(_) => {
                 AdmissionOwner::Initialize(None)
@@ -737,7 +763,7 @@ impl Database {
             .start_proxy_request_inner(
                 input,
                 None,
-                publish,
+                false,
                 upstream_model,
                 output_token_limit,
                 owner,
@@ -767,7 +793,7 @@ impl Database {
                 .start_proxy_request_inner(
                     input,
                     None,
-                    publish,
+                    false,
                     upstream_model,
                     output_token_limit,
                     retry_owner,
@@ -809,13 +835,8 @@ impl Database {
         let Some(row) = row else {
             return Ok(());
         };
-        if !self.legacy163_mode()? {
-            publish_pending_started_in_transaction(
-                &mut transaction,
-                &identity.request_id.to_string(),
-            )
+        publish_pending_started_in_transaction(&mut transaction, &identity.request_id.to_string())
             .await?;
-        }
         let published: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE request_id = $1 AND tenant_id = $2 AND event_kind = 'started'")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
             .fetch_one(&mut *transaction).await?;
@@ -877,11 +898,7 @@ impl Database {
             model_route_id: input.model_route_id,
         };
         insert_request_started_record_in_transaction(&mut transaction, &started, now).await?;
-        if self.legacy163_mode()? {
-            insert_request_started_event_in_transaction(&mut transaction, &started, now).await?;
-        } else {
-            mark_started_event_pending(&mut transaction, &started, now).await?;
-        }
+        mark_started_event_pending(&mut transaction, &started, now).await?;
         transaction.commit().await?;
         Ok(reservation)
     }
@@ -1098,7 +1115,7 @@ impl Database {
                     &started_request,
                     now,
                     upstream_model,
-                    self.tracks_request_source(&started_request),
+                    Self::tracks_request_source(&started_request),
                 )
                 .await
             );
@@ -1921,28 +1938,8 @@ impl Database {
                 "metered request usage exceeds its admitted unit ceiling".into(),
             ));
         }
-        let proxy_input = FinishProxyRequest {
-            terminal_cause: None,
-            usage_basis: None,
-            first_output_ms: None,
-            generation_duration_ms: input.generation_duration_ms,
-            request_id: input.request_id,
-            tenant_id: input.tenant_id,
-            reservation: &input.reservation.reservation,
-            input_token_ceiling: 0,
-            output_token_ceiling: 0,
-            requested_service_tier: None,
-            status_code: input.status_code,
-            duration_ms: input.duration_ms,
-            usage: TokenUsage::default(),
-            error_code: input.error_code,
-            response_object: input.response_object,
-            routing_session_id: None,
-            routing_terminal_observed_at: None,
-            conversation: None,
-        };
         self.finish_proxy_request_inner(
-            proxy_input,
+            input.as_proxy(),
             None,
             None,
             ProxyRequestUpstreamAttribution::KeepSelected,
@@ -1952,6 +1949,63 @@ impl Database {
             None,
         )
         .await
+    }
+
+    // A missing commit ACK is not a reason to write a second terminal. Check
+    // both halves of the original metered transaction, not just the HTTP code.
+    pub(crate) async fn audio_rejection_committed(
+        &self,
+        input: FinishMeteredSynchronousRequest<'_>,
+    ) -> Result<bool, AppError> {
+        let owner = &input.reservation.reservation;
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT CASE
+                WHEN r.completed_at IS NULL AND r.status_code IS NULL
+                 AND u.status='reserved' AND u.actual_micros IS NULL THEN 'pending'
+                WHEN r.completed_at IS NOT NULL AND u.status='settled' AND u.actual_micros=0
+                 AND r.cost_micros=0 AND r.billed_units=0 AND r.billing_unit='second'
+                 AND r.status_code=$11 AND r.error_code=$12 AND r.duration_ms=$13
+                 AND r.generation_duration_ms=$14 THEN 'confirmed'
+                ELSE 'conflict' END
+             FROM request_record_locators l
+             JOIN request_records r ON r.id=l.id AND r.created_at=l.created_at
+              AND r.tenant_id=l.tenant_id AND r.key_id=l.key_id
+             JOIN usage_reservations u ON u.id=r.reservation_id AND u.key_id=r.key_id
+             WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND r.reservation_id=$4
+               AND r.protocol='audio-transcription' AND u.account_id=$5
+               AND u.reserved_tokens=0 AND u.billing_unit='second' AND u.reserved_units=$6
+               AND u.micros_per_unit=$7 AND u.reserved_micros=$8
+               AND u.enforcement_mode=$9 AND u.rate_window_start=$10
+               AND u.status=(
+                   SELECT CASE WHEN COUNT(*)=0 THEN 'reserved'
+                               WHEN COUNT(*)=1 AND MAX(e.amount_micros)=0 THEN 'settled' END
+                   FROM ledger_entries e WHERE e.account_id=u.account_id AND e.key_id=u.key_id
+                     AND e.source=u.id AND e.kind='usage'
+               )",
+        )
+        .bind(input.request_id.to_string())
+        .bind(input.tenant_id.to_string())
+        .bind(owner.key_id.to_string())
+        .bind(owner.id.to_string())
+        .bind(owner.account_id.to_string())
+        .bind(input.unit_ceiling)
+        .bind(input.reservation.micros_per_unit)
+        .bind(owner.reserved_micros)
+        .bind(owner.enforcement_mode.as_str())
+        .bind(owner.rate_window_start)
+        .bind(input.status_code)
+        .bind(input.error_code)
+        .bind(input.duration_ms)
+        .bind(input.generation_duration_ms)
+        .fetch_optional(&self.pool)
+        .await?;
+        match outcome.as_deref() {
+            Some("confirmed") => Ok(true),
+            Some("pending") => Ok(false),
+            _ => Err(AppError::Conflict(
+                "audio rejection ownership or outcome changed".into(),
+            )),
+        }
     }
 
     /// Commits a terminal proxy response and its durable staging binding as a
@@ -2668,7 +2722,7 @@ impl Database {
                 } else {
                     TerminalStatsGate::AlreadyHeld
                 },
-                started_marker: !self.legacy163_mode()?,
+                started_marker: true,
                 defer_finished_event,
                 cause: input.terminal_cause,
                 cache_coverage: usage.cache_coverage.filter(|coverage| {
@@ -3105,13 +3159,12 @@ const CLAIM_SOURCE_LOCATOR: &str = "WITH claimed AS (INSERT INTO request_record_
 const RECORD_COLUMNS: &str = "id, tenant_id, key_id, created_at, protocol, model, request_object, reservation_id, upstream_account_id, model_route_id, upstream_model, currency, input_tokens, output_tokens, cost_micros";
 
 impl Database {
-    fn tracks_request_source(&self, request: &NewRequest) -> bool {
-        self.supports_request_bound_receipt()
-            && super::super::object_bodies::is_bare_legacy_request(
-                request.request_id,
-                "request",
-                &request.request_object,
-            )
+    fn tracks_request_source(request: &NewRequest) -> bool {
+        super::super::object_bodies::is_bare_legacy_request(
+            request.request_id,
+            "request",
+            &request.request_object,
+        )
     }
 
     // The locator gates the insert, so a duplicate cannot acquire an owner.
@@ -3125,7 +3178,7 @@ impl Database {
         upstream_model: Option<&str>,
         owner: &ProxyRequestOwner,
     ) -> Result<bool, AppError> {
-        let claim = if self.tracks_request_source(request) {
+        let claim = if Self::tracks_request_source(request) {
             CLAIM_SOURCE_LOCATOR
         } else {
             CLAIM_LOCATOR

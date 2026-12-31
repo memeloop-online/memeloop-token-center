@@ -40,7 +40,7 @@ test('confirmed empty tenant scope allows global plugin management and first ten
           tenants.push(tenant);
           return route.fulfill({ json: tenant });
         }
-        return route.fulfill({ json: tenants });
+        return route.fulfill({ headers: operatorFixtureSessionHeaders, json: tenants });
       }
       if (url.pathname === '/internal/v1/plugins/runtime-access') return route.fulfill({ json: { can_view_runtime: true, can_manage_runtime: true } });
       if (url.pathname === '/internal/v1/plugin-runtime') return route.fulfill({ json: { current: null, candidates: [] } });
@@ -116,6 +116,7 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       if (route.request().method() !== 'GET') writes.push(path);
       if (discovery.every(path => calls.includes(path))) discoveryStarted.resolve();
       if (path === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
+      if (path === '/internal/v1/tenant-management') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
       if (path === '/internal/v1/tenants') {
         await gate;
         return unavailable

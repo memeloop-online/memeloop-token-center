@@ -6,6 +6,11 @@ use uuid::Uuid;
 use super::{ArchiveStore, StagedArchiveObject, compressed, path};
 use crate::error::AppError;
 
+enum StreamTarget {
+    Staging,
+    Cas(Option<std::sync::Arc<dyn Send + Sync>>),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CasArchiveObject {
@@ -15,7 +20,7 @@ pub struct CasArchiveObject {
 }
 
 impl CasArchiveObject {
-    pub(super) fn validate_tenant(&self, tenant_id: Uuid) -> Result<(), AppError> {
+    pub(crate) fn validate_tenant(&self, tenant_id: Uuid) -> Result<(), AppError> {
         let compressed = self.object_locator.ends_with(super::compressed::SUFFIX);
         if path::tenant_cas_location(tenant_id, &self.blake3_digest, compressed)?
             != super::routing::split(&self.object_locator)?
@@ -215,7 +220,7 @@ impl ArchiveStore {
             return self.publish_small_atom(tenant_id, data).await;
         } else {
             // No completed intermediate key. Validate before conditional completion.
-            self.stream_verified(staged, locator, true)
+            self.stream_verified(staged, locator, StreamTarget::Cas(None))
                 .await?
                 .finish_multipart(true)
                 .await?;
@@ -223,6 +228,27 @@ impl ArchiveStore {
 
         self.verify_exact_object(locator, staged.size_bytes, &staged.blake3_digest)
             .await?;
+        Ok(object)
+    }
+
+    /// A carrier's raw scratch locator is also its exact cleanup capability.
+    /// Transcode only the immutable destination, even on the same backend.
+    pub(crate) async fn promote_compressed_response(
+        &self,
+        tenant: Uuid,
+        staged: &StagedArchiveObject,
+        workspace: std::sync::Arc<dyn Send + Sync>,
+    ) -> Result<CasArchiveObject, AppError> {
+        let object = self.staged_cas_reference_with_compression(tenant, staged, true)?;
+        self.stream_verified(
+            staged,
+            &object.object_locator,
+            StreamTarget::Cas(Some(workspace)),
+        )
+        .await?
+        .finish_multipart(true)
+        .await?;
+        self.verify_tenant_content(tenant, &object).await?;
         Ok(object)
     }
 
@@ -247,7 +273,7 @@ impl ArchiveStore {
         source: &StagedArchiveObject,
         target: &str,
     ) -> Result<StagedArchiveObject, AppError> {
-        self.stream_verified(source, target, false)
+        self.stream_verified(source, target, StreamTarget::Staging)
             .await?
             .finish_staged()
             .await
@@ -257,7 +283,7 @@ impl ArchiveStore {
         &self,
         source: &StagedArchiveObject,
         target: &str,
-        cas: bool,
+        destination: StreamTarget,
     ) -> Result<super::ArchiveWriter, AppError> {
         let integrity = || AppError::storage("archive_cas_object_integrity_failure");
         let (store, path) = self.resolve_read(&source.object_locator)?;
@@ -269,18 +295,22 @@ impl ArchiveStore {
         if download.object_size != source.size_bytes {
             return Err(integrity());
         }
-        let compressed = source.object_locator.ends_with(super::compressed::SUFFIX);
-        let mut writer = if cas {
-            let writer = self.begin_writer(target, true).await?;
-            if compressed {
-                writer.with_compression().await?
-            } else {
-                writer
+        let mut writer = match destination {
+            StreamTarget::Cas(workspace) => {
+                let mut writer = self.begin_writer(target, true).await?;
+                if let Some(workspace) = workspace {
+                    writer.retain_workspace(workspace);
+                }
+                if target.ends_with(compressed::SUFFIX) {
+                    writer.with_compression().await?
+                } else {
+                    writer
+                }
             }
-        } else if compressed {
-            self.start_compressed_writer(target).await?
-        } else {
-            self.start_writer(target).await?
+            StreamTarget::Staging if source.object_locator.ends_with(compressed::SUFFIX) => {
+                self.start_compressed_writer(target).await?
+            }
+            StreamTarget::Staging => self.start_writer(target).await?,
         };
         let mut stream = download.stream;
         while let Some(chunk) = stream.next().await {
@@ -312,10 +342,19 @@ impl ArchiveStore {
         tenant_id: Uuid,
         staged: &StagedArchiveObject,
     ) -> Result<CasArchiveObject, AppError> {
+        self.staged_cas_reference_with_compression(tenant_id, staged, false)
+    }
+
+    pub(crate) fn staged_cas_reference_with_compression(
+        &self,
+        tenant_id: Uuid,
+        staged: &StagedArchiveObject,
+        compress: bool,
+    ) -> Result<CasArchiveObject, AppError> {
         if super::routing::split(&staged.object_locator)?.is_some() {
             return Err(AppError::storage("archive_staging_backend_mismatch"));
         }
-        let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
+        let compressed = compress || staged.object_locator.ends_with(super::compressed::SUFFIX);
         let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
         let staging = super::routing::split_staging(&staged.object_locator)?;
         let locator =
@@ -400,4 +439,66 @@ impl ArchiveStore {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn compressed_response_checks_source_before_create_and_keeps_raw_cas_readable() {
+    let archive = ArchiveStore::memory_for_test();
+    let tenant = Uuid::now_v7();
+    let key = archive
+        .new_response_staging_key(Uuid::now_v7(), None)
+        .unwrap();
+    let locator = format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id);
+    let bytes = Bytes::from(vec![0xff; 332_767]);
+    let mut writer = archive.start_writer(&locator).await.unwrap();
+    writer.write(bytes.clone()).await.unwrap();
+    let staged = writer.finish_staged().await.unwrap();
+    let original = archive
+        .promote_staged_text_to_cas(tenant, &staged)
+        .await
+        .unwrap();
+    let workspace = std::sync::Arc::new(());
+    let mut wrong = staged.clone();
+    wrong.blake3_digest = "0".repeat(64);
+    let rejected = archive
+        .staged_cas_reference_with_compression(tenant, &wrong, true)
+        .unwrap();
+    assert!(
+        archive
+            .promote_compressed_response(tenant, &wrong, workspace.clone())
+            .await
+            .is_err()
+    );
+    let (store, path) = archive.resolve_read(&rejected.object_locator).unwrap();
+    assert!(matches!(
+        store.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+
+    let expected = archive
+        .staged_cas_reference_with_compression(tenant, &staged, true)
+        .unwrap();
+    for _ in 0..2 {
+        let published = archive
+            .promote_compressed_response(tenant, &staged, workspace.clone())
+            .await
+            .unwrap();
+        assert_eq!(published, expected);
+    }
+    let (store, path) = archive.resolve_read(&expected.object_locator).unwrap();
+    assert!(store.head(&path).await.unwrap().size < staged.size_bytes);
+    for object in [&original, &expected] {
+        assert_eq!(
+            archive
+                .get_tenant_content(tenant, object, bytes.len())
+                .await
+                .unwrap(),
+            bytes
+        );
+    }
+    assert_eq!(
+        archive.get_bounded(&locator, bytes.len()).await.unwrap(),
+        bytes
+    );
 }

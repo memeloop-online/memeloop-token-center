@@ -328,14 +328,19 @@ fixtureTest('a delayed sign-out 503 stays actionable after navigating away from 
   const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
   await signOut.click();
   await page.waitForFunction(() => window.degradedOidc.logoutRequests.length === 1);
+  const reads = async () => (await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenant-management ')).length;
+  const before = await reads();
   await page.locator('.app-navigation a[href="/tenants"]').click();
-  await page.locator('.tenant-list').waitFor();
+  await page.locator('.tenant-manager[aria-busy="true"]').waitFor();
+  assert.equal(await reads(), before, 'the new route cannot read while sign-out owns the session');
   await page.evaluate(() => {
     window.degradedOidc.deferLogout = false;
     window.degradedOidc.releaseLogout(503);
   });
   const alert = page.getByRole('alert').filter({ hasText: 'Could not sign out. Try again.' });
   await alert.waitFor();
+  await tenantRow(page, 'north').waitFor();
+  assert.equal(await reads(), before + 1, 'a failed sign-out resumes the missing first page exactly once');
   assert.equal(await signOut.count(), 1);
   await alert.getByRole('button', { name: 'Sign out', exact: true }).click();
   await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();

@@ -113,16 +113,12 @@ impl Database {
         snapshots
             .into_iter()
             .map(|snapshot| {
-                let mut view: RequestView = serde_json::from_value(
+                serde_json::from_value(
                     snapshot
-                        .payload
+                        .into_list_payload(&scope)
                         .ok_or_else(|| AppError::internal("history_payload_missing"))?,
                 )
-                .map_err(|_| AppError::internal("history_payload_invalid"))?;
-                if matches!(scope, HistoryScope::Key { .. }) {
-                    view.credential_identity = None;
-                }
-                Ok(view)
+                .map_err(|_| AppError::internal("history_payload_invalid"))
             })
             .collect()
     }
@@ -192,10 +188,32 @@ impl Database {
         &self,
         tenant_id: Uuid,
         filter: &LogicalSessionListFilter,
+        identities: Option<&[(Uuid, String)]>,
     ) -> Result<Vec<crate::request_history::SessionDirectory>, HistoryError> {
         use futures_util::TryStreamExt;
+        if matches!(identities, Some([])) {
+            return Ok(Vec::new());
+        }
         let key_id = filter.key_id.map(|key| key.to_string()).unwrap_or_default();
-        let mut stream = sqlx::query(
+        // Keep the directory and its optional historical name search on the
+        // same exact pairs. A key IN (...) and a separate session IN (...) can
+        // cross credentials sharing a cluster.
+        let restriction = identities.map_or_else(String::new, |ids| {
+            format!(
+                " AND (p.key_id,p.cluster_id) IN (VALUES {})",
+                super::session_analytics::session_identity_values(ids.len(), 3)
+            )
+        });
+        let scoped = |sql: &'static str| {
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("{sql}{restriction}")))
+                .bind(tenant_id.to_string())
+                .bind(key_id.clone());
+            for (key, session) in identities.unwrap_or_default() {
+                query = query.bind(key.to_string()).bind(session);
+            }
+            query
+        };
+        let mut stream = scoped(
             "SELECT p.key_id,p.cluster_id,p.updated_at,COALESCE(k.alias,'__retired_credential__') AS key_alias,title.title
              FROM conversation_key_clusters p JOIN conversation_clusters c ON c.id=p.cluster_id
              LEFT JOIN key_records k ON k.id=p.key_id AND k.tenant_id=c.tenant_id
@@ -203,8 +221,6 @@ impl Database {
              WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2)
              AND NOT EXISTS (SELECT 1 FROM key_records wrong WHERE wrong.id=p.key_id AND wrong.tenant_id<>c.tenant_id)",
         )
-        .bind(tenant_id.to_string())
-        .bind(&key_id)
         .fetch(&self.pool);
         let mut directory = Vec::new();
         while let Some(row) = stream.try_next().await? {
@@ -228,13 +244,11 @@ impl Database {
             .enumerate()
             .map(|(index, d)| ((d.key_id.to_string(), d.session_id.clone()), index))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut names = sqlx::query(
-            "SELECT o.key_id,o.cluster_id,o.session_name FROM conversation_observations o
-             JOIN conversation_clusters c ON c.id=o.cluster_id
-             WHERE c.tenant_id=$1 AND ($2='' OR o.key_id=$2) AND o.session_name IS NOT NULL",
+        let mut names = scoped(
+            "SELECT p.key_id,p.cluster_id,p.session_name FROM conversation_observations p
+             JOIN conversation_clusters c ON c.id=p.cluster_id
+             WHERE c.tenant_id=$1 AND ($2='' OR p.key_id=$2) AND p.session_name IS NOT NULL",
         )
-        .bind(tenant_id.to_string())
-        .bind(&key_id)
         .fetch(&self.pool);
         while let Some(row) = names.try_next().await? {
             let identity = (
@@ -728,15 +742,23 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
         }
+        self.verify_generation_receipt_capture_in(&mut tx).await?;
+        tx.commit().await
+    }
+
+    pub(super) async fn verify_generation_receipt_capture_in(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), sqlx::Error> {
         let mode: String = sqlx::query_scalar("SELECT mode FROM request_history_state WHERE id=1")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         if mode != "off" {
             let definition = self
                 .generation_receipt_capture_definition(true)
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
             if !self
-                .update_capture_matches(&mut tx, &definition)
+                .update_capture_matches(tx, &definition)
                 .await
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
             {
@@ -745,7 +767,6 @@ impl Database {
                 ));
             }
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -1271,16 +1292,23 @@ impl Database {
         order: PageOrder,
     ) -> Result<Vec<HistorySnapshot>, HistoryError> {
         let started = std::time::Instant::now();
-        self.history_capture_pending_scoped(page_size, ceiling, scope, order)
+        let captured = self
+            .history_capture_pending_scoped(page_size, ceiling, scope, order)
             .await?;
         let capture_ms = started.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
-        let immutable = self
-            .history_immutable_pending_scoped(page_size, ceiling, scope, order)
-            .await?;
+        let reused_capture_page = captured.is_some();
+        let immutable = match captured {
+            Some(rows) => self.prepare_immutable_history_page(rows).await?,
+            None => {
+                self.history_immutable_pending_scoped(page_size, ceiling, scope, order)
+                    .await?
+            }
+        };
         if !immutable.is_empty() {
             tracing::info!(
                 rows = immutable.len(),
+                reused_capture_page,
                 capture_ms,
                 build_envelope_ms = phase.elapsed().as_millis() as u64,
                 "request history capture storage timings"
@@ -1330,15 +1358,60 @@ impl Database {
         snapshots: &[HistorySnapshot],
     ) -> Result<usize, HistoryError> {
         let snapshots = snapshots.iter().collect::<Vec<_>>();
-        self.history_acknowledge_refs(&snapshots).await
+        self.history_acknowledge_refs(&snapshots, None).await
     }
 
     pub(crate) async fn history_acknowledge_refs(
         &self,
         snapshots: &[&HistorySnapshot],
+        expected_native_head: Option<i64>,
     ) -> Result<usize, HistoryError> {
-        let mut transaction = self.pool.begin().await?;
+        self.history_acknowledge_leased(None, snapshots, expected_native_head)
+            .await
+    }
+
+    /// Commit the ACK on the same connection that owns the delivery locks.
+    /// A cancelled/ambiguous COMMIT must not release them on another connection.
+    pub(crate) async fn history_acknowledge_leased(
+        &self,
+        lease: Option<Transaction<'static, Any>>,
+        snapshots: &[&HistorySnapshot],
+        expected_native_head: Option<i64>,
+    ) -> Result<usize, HistoryError> {
+        let mut transaction = match lease {
+            Some(transaction) => transaction,
+            None => self.pool.begin().await?,
+        };
         let acknowledged = acknowledgement::remove_deliveries(&mut transaction, snapshots).await?;
+        // Keep the normal journal -> identity lock order. A source update can
+        // advance the head during CH I/O; roll back both journal removals if
+        // it won. Never hold the identity lock across a remote request.
+        if let Some(revision) = expected_native_head {
+            let [snapshot] = snapshots else {
+                return Err(HistoryError::Mismatch);
+            };
+            let id = &snapshot.identity;
+            if id.source != "native" || snapshot.revision != revision {
+                return Err(HistoryError::Mismatch);
+            }
+            let lock = match self.backend {
+                DatabaseBackend::PostgreSql => " FOR UPDATE NOWAIT",
+                DatabaseBackend::Sqlite => "",
+            };
+            let head = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT head_revision FROM request_history_identities WHERE source='native'
+                 AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4{lock}"
+            )))
+            .bind(id.request_id.to_string())
+            .bind(id.tenant_id.to_string())
+            .bind(id.key_id.to_string())
+            .bind(id.created_at)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if head != Some(revision) {
+                return Err(HistoryError::Changed);
+            }
+        }
         acknowledgement::record_receipts(&mut transaction, acknowledged.iter().copied()).await?;
         self.allocation_history_acknowledged(&mut transaction, acknowledged.iter().copied())
             .await?;
@@ -1532,8 +1605,8 @@ impl Database {
             None
         };
         let mut read_model = if let Some(payload) = &payload {
-            let mut archive = self
-                .source_request_archive_refs(identity.key_id, identity.request_id)
+            let (mut archive, failed_unknown) = self
+                .source_request_archive_refs_inner(identity.key_id, identity.request_id, true)
                 .await?;
             archive.view = serde_json::from_value(payload.clone())?;
             let fact = HistoryRead::Pool(&self.pool)
@@ -1571,7 +1644,11 @@ impl Database {
                 } else {
                     None
                 };
-                serde_json::json!({"archive": archive, "fact": fact, "upstream_name": upstream_name, "execution": execution, "structure": structure, "egress_attempts":egress_attempts, "transport_diagnostics":transport_diagnostics})
+                let mut model = serde_json::json!({"archive": archive, "fact": fact, "upstream_name": upstream_name, "execution": execution, "structure": structure, "egress_attempts":egress_attempts, "transport_diagnostics":transport_diagnostics});
+                if failed_unknown && identity.source == "native" {
+                    model["failed_unknown"] = Value::Bool(true);
+                }
+                model
             }
         } else {
             Value::Null
@@ -1834,7 +1911,7 @@ fn parse_uuid(value: String) -> Result<Uuid, HistoryError> {
         .map_err(|_| HistoryError::Invalid("stored history identity"))
 }
 
-fn history_identity(row: &AnyRow) -> Result<HistoryIdentity, HistoryError> {
+pub(super) fn history_identity(row: &AnyRow) -> Result<HistoryIdentity, HistoryError> {
     Ok(HistoryIdentity {
         tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
         key_id: parse_uuid(row.try_get("key_id")?)?,

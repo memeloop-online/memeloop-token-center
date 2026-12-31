@@ -18,11 +18,89 @@ use crate::{
     },
     db::Database,
     error::AppError,
+    request_history::ClickHouse,
 };
 
 pub const ARCHIVE_REAPER_INTERVAL: Duration = Duration::from_secs(10);
 pub const ARCHIVE_REAPER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const ARCHIVE_REAPER_CLAIM_BATCH: usize = 4;
+
+// Do not use reader_from_env here: the service client intentionally supports
+// a shared account and default credentials. Neither is a verification role.
+fn request_copy_reader(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<impl FnOnce(&Database) -> Result<ClickHouse, AppError>, AppError> {
+    let required = |name: &str| {
+        get(name)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| AppError::storage("request_copy_reader_unavailable"))
+    };
+    let endpoint = required("MTC_REQUEST_HISTORY_URL")?;
+    let database = required("MTC_REQUEST_HISTORY_DATABASE")?;
+    let user = required("MTC_REQUEST_HISTORY_READER_USER")?;
+    if user.trim().eq_ignore_ascii_case("default") {
+        return Err(AppError::storage("request_copy_reader_unavailable"));
+    }
+    let password = required("MTC_REQUEST_HISTORY_READER_PASSWORD")?;
+    Ok(move |db: &Database| {
+        ClickHouse::new(
+            db.http_clients
+                .handle(crate::http_settings::HttpPurpose::General),
+            &endpoint,
+            database,
+            user,
+            password,
+        )
+        .map_err(AppError::from)
+    })
+}
+
+/// Inspect one reviewed copy without constructing a reaper or a cleanup owner.
+/// This is a readback, not a delivery receipt or authorization to retire.
+pub async fn verify_request_copy_read_only(
+    config: crate::config::Config,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    request_id: uuid::Uuid,
+    expected_revision: i64,
+) -> Result<bool, AppError> {
+    let reader = request_copy_reader(|name| std::env::var(name).ok())?;
+    verify_request_copy_with_reader(config, exact, request_id, expected_revision, reader).await
+}
+
+pub(crate) async fn verify_request_copy_with_reader(
+    mut config: crate::config::Config,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    request_id: uuid::Uuid,
+    expected_revision: i64,
+    reader: impl FnOnce(&Database) -> Result<ClickHouse, AppError>,
+) -> Result<bool, AppError> {
+    if exact.request_id != request_id || expected_revision <= 0 {
+        return Ok(false);
+    }
+    // SQLite startup sets WAL and local archive startup may create directories.
+    // Apply the PostgreSQL guard at connection startup, including replacement
+    // sockets, before the reviewed reader opens any stores.
+    let mut url = url::Url::parse(&config.database_url)
+        .map_err(|_| AppError::storage("request_copy_read_only_database"))?;
+    if !matches!(url.scheme(), "postgres" | "postgresql")
+        || !matches!(config.archive_backend, crate::config::ArchiveBackend::S3)
+    {
+        return Ok(false);
+    }
+    url.query_pairs_mut()
+        .append_pair("options", "-cdefault_transaction_read_only=on");
+    config.database_url = url.into();
+    // Both startup and later pool acquisitions can wait indefinitely.
+    // Share one deadline across initialization, remote reads and the final fence.
+    tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
+        let (db, _) = crate::worker::connect_reviewed_session_archive(&config).await?;
+        let reader = reader(&db)?;
+        db.verify_request_copy_read_only(exact, &reader, expected_revision)
+            .await
+    })
+    .await
+    .unwrap_or(Ok(false))
+}
 
 // Only crash recovery needs prefix discovery. Normal publication and carrier
 // release use exact keys; SQL cleanup has its own independent drain loop.
@@ -174,12 +252,13 @@ impl ArchiveReaper {
         key: crate::archive_staging::ArchiveStagingKey,
         marker: &str,
     ) -> Result<ReviewedStagingCleanup, AppError> {
-        if key.backend_identity.is_none() && self.archive.legacy_staging_frozen() {
+        let scope = self.archive.staging_cleanup_scope();
+        if !scope.allows(key) {
             return Ok(ReviewedStagingCleanup::Protected);
         }
         let Some(lease) = self
             .database
-            .claim_reviewed_staging_cleanup(self.owner.clone(), key, marker)
+            .claim_reviewed_staging_cleanup(self.owner.clone(), key, marker, scope)
             .await?
         else {
             return Ok(ReviewedStagingCleanup::RetryLater);
@@ -244,7 +323,7 @@ impl ArchiveReaper {
                 .claim_archive_staging_cleanup_batch(
                     self.owner.clone(),
                     ARCHIVE_REAPER_CLAIM_BATCH - pass.claimed as usize,
-                    self.archive.legacy_staging_frozen(),
+                    self.archive.staging_cleanup_scope(),
                 )
                 .await?;
             if leases.is_empty() {
@@ -523,6 +602,27 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_copy_reader_requires_explicit_reader_settings_only() {
+        let settings = |user: Option<&str>, password: Option<&str>| {
+            request_copy_reader(|name| match name {
+                "MTC_REQUEST_HISTORY_URL" => Some("http://localhost".into()),
+                "MTC_REQUEST_HISTORY_DATABASE" => Some("history".into()),
+                "MTC_REQUEST_HISTORY_READER_USER" => user.map(str::to_owned),
+                "MTC_REQUEST_HISTORY_READER_PASSWORD" => password.map(str::to_owned),
+                _ => panic!("verification must not consult shared or writer settings"),
+            })
+            .is_ok()
+        };
+        assert!(settings(Some("reader"), Some("fixture")));
+        for user in [None, Some(" "), Some("default")] {
+            assert!(!settings(user, Some("fixture")));
+        }
+        for password in [None, Some("")] {
+            assert!(!settings(Some("reader"), password));
+        }
+    }
 
     #[test]
     fn idle_discovery_backs_off_without_disabling_historical_recovery() {

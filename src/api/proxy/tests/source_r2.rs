@@ -164,8 +164,17 @@ async fn postgres_source_archive_pool_locked_still_dispatches_and_reaches_eof() 
             0,
             "{endpoint}: no source write may fail while its archive connection is held"
         );
-        drop(held);
-        responses_transport::wait_for_key_settlement(&state, issued.key_id).await;
+        // Dropping a PostgreSQL RequestConnection cancels its socket. Return
+        // these idle checkouts instead of forcing every queued writer to
+        // reconnect. Include release in the existing settlement budget.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            for mut connection in held {
+                connection.return_to_pool().await;
+            }
+            responses_transport::wait_for_financial_events(&state, issued.key_id, 1).await;
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{endpoint}: archive pool release and settlement: {error}"));
         let requests = state.db.list_requests(issued.key_id, 10).await.unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].status_code, Some(200));
@@ -173,7 +182,15 @@ async fn postgres_source_archive_pool_locked_still_dispatches_and_reaches_eof() 
         // tasks alive until their owners finish, before closing its pools.
         tokio::time::timeout(Duration::from_secs(5), state.drain_proxy_tasks())
             .await
-            .expect("bounded source fixture shutdown");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{endpoint}: bounded source fixture shutdown: {error}; active lifecycles={}, pending archives={}, source shutdown requested={}, source write failures={}",
+                    state.proxy_lifecycles.active(),
+                    state.persistence.pending_archives_for_test(),
+                    state.db.is_source_shutdown_requested(),
+                    state.db.request_source_write_failures_for_test(),
+                )
+            });
         let archived = state
             .db
             .request_archive_refs(issued.key_id, requests[0].request_id)

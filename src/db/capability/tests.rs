@@ -109,11 +109,11 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
     .unwrap();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        db.validate_legacy163_startup(CapabilityRole::Gateway),
+        db.verify_startup_capabilities(CapabilityRole::Gateway),
     )
     .await
     .expect("legacy planner must never attempt recursive exclusive DDL")
-    .unwrap();
+    .unwrap_err();
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM schema_migrations ORDER BY version")
             .fetch_all(&db.pool)
@@ -122,7 +122,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
     assert_eq!(versions.last(), Some(&163));
     let marker:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='request_records'::regclass AND attname='started_event_pending' AND NOT attisdropped)").fetch_one(&db.pool).await.unwrap();
     assert!(!marker);
-    db.publish_pending_proxy_started_events().await.unwrap();
+    assert!(db.publish_pending_proxy_started_events().await.is_err());
     holder.rollback().await.unwrap();
     // Unknown partial objects cannot be silently promoted into capabilities.
     sqlx::query("ALTER TABLE request_records ADD COLUMN started_event_pending BIGINT")
@@ -160,6 +160,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
             .track,
         SchemaTrack::StartedDuty { generation: 179 }
     );
+    db.publish_pending_proxy_started_events().await.unwrap();
 }
 
 #[tokio::test]
@@ -326,14 +327,14 @@ async fn postgres_capability_startup_rejects_absent_and_below_floor_ledger() {
 }
 
 #[tokio::test]
-async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
+async fn postgres_capability_serving_roles_require_migration_before_startup() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("PG contract requires PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
     db.migrate().await.unwrap();
-    crate::db::migrations::remove_post172_fixture_schema(&db).await;
     sqlx::raw_sql(
-        "DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178,179); DROP TABLE operator_human_grants; DELETE FROM schema_migrations WHERE version = 172",
+        "ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt;
+         DROP TABLE upstream_quota_history; DELETE FROM schema_migrations WHERE version IN (178,179)",
     )
     .execute(&db.pool)
     .await
@@ -341,23 +342,19 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
     db.close().await;
 
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
-    let outcome = db
-        .verify_startup_capabilities(CapabilityRole::Control)
-        .await
-        .unwrap_err();
-    assert!(
-        outcome
-            .to_string()
-            .contains("requires verified operator human grants schema 172")
-    );
-    assert_eq!(
-        db.verify_startup_capabilities(CapabilityRole::Worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .track,
-        SchemaTrack::StartedDuty { generation: 171 }
-    );
+    let roles = [
+        CapabilityRole::Gateway,
+        CapabilityRole::Control,
+        CapabilityRole::Worker,
+    ];
+    for role in roles {
+        let outcome = db.verify_startup_capabilities(role).await.unwrap_err();
+        assert!(
+            outcome
+                .to_string()
+                .contains("migrate to the current schema")
+        );
+    }
     let ledger = sqlx::query_scalar::<_, String>(
         "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations ORDER BY version",
     )
@@ -374,13 +371,13 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
     assert_eq!(
         ledger,
         sqlx::query_scalar::<_, String>(
-            "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations WHERE version < 172 ORDER BY version",
+            "SELECT version || ':' || name || ':' || applied_at FROM schema_migrations WHERE version < 178 ORDER BY version",
         )
         .fetch_all(&db.pool)
         .await
         .unwrap()
     );
-    for role in [CapabilityRole::Control, CapabilityRole::Worker] {
+    for role in roles {
         let report = db.verify_startup_capabilities(role).await.unwrap().unwrap();
         assert_eq!(report.track, SchemaTrack::StartedDuty { generation: 179 });
         assert!(

@@ -266,10 +266,14 @@ config:
   # External S3 remains the default. rustfs.connectArchive selects the dedicated
   # chart-managed S3 service after bucket provisioning and reader validation.
   archiveBackend: s3
-  # Optional archiveObjectS3 and archiveStagingS3 each take bucket, endpoint,
-  # region, allowHttp and credentialsSecret as below, sharing s3 timeouts.
+  # Optional archiveObjectS3, archiveStagingS3 and archiveHistoricalObjectS3
+  # take bucket, endpoint, region, allowHttp and credentialsSecret as below.
   # Staging requires archiveResponseWriteRulesSecret: {name: ..., key: ...}
   # containing the reviewed JSON placement rules for this rollout phase.
+  # Only after fencing all old writers: staging_rollout=frozen_reader keeps
+  # s3, archiveStagingS3 and any historical mapping read-only. Both CAS and
+  # staging defaults must name archiveObjectS3. Do not enable legacy root writes
+  # or historical cleanup. Helm passes the reference, never the rule contents.
   s3:
     # Shared by all roles; configuration changes need a rolling restart, not a build.
     # connect/readiness: 100..30000; request: 100..120000; connect <= request.

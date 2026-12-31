@@ -98,10 +98,15 @@ impl ArchiveStore {
 
     #[cfg(test)]
     pub(crate) fn bound_object_memory_for_test() -> Self {
+        Self::bound_object_memory_with_identity_for_test("a".repeat(64))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_object_memory_with_identity_for_test(identity: String) -> Self {
         let mut archive = super::tests::memory_store();
         archive.bound_objects = Some(super::routing::BoundObjectBackend {
             store: Arc::new(SinglePutMemoryTransport::default()),
-            identity: "a".repeat(64),
+            identity,
         });
         archive.set_write_defaults_for_test(Some(true), None);
         archive
@@ -226,54 +231,52 @@ impl ArchiveStore {
             .transpose()?;
         let rules = config.archive_response_write_rules.as_deref();
         let active = bound_objects.as_ref().map(|s| s.identity.as_str());
-        let mut legacy_staging = None;
-        let (inner, write_rules) = if let Some(cache) = &staging_objects {
-            let overlaps = |s: &crate::config::ArchiveObjectS3Config| {
-                config.s3_bucket.as_deref() == Some(s.bucket.as_str())
-                    && config
-                        .s3_endpoint
-                        .as_deref()
-                        .map(|url| url.trim_end_matches('/'))
-                        == Some(s.endpoint.trim_end_matches('/'))
-            };
-            if !matches!(config.archive_backend, ArchiveBackend::S3)
+        let overlaps = |s: &crate::config::ArchiveObjectS3Config| {
+            config.s3_bucket.as_deref() == Some(s.bucket.as_str())
+                && config
+                    .s3_endpoint
+                    .as_deref()
+                    .map(|url| url.trim_end_matches('/'))
+                    == Some(s.endpoint.trim_end_matches('/'))
+        };
+        if config.archive_staging_s3.as_ref().is_some_and(|s| {
+            config
+                .archive_object_s3
+                .iter()
+                .chain(&config.archive_historical_object_s3)
+                .any(|b| same_bucket(s, b))
+        }) {
+            return Err(AppError::storage("archive_split_backend_invalid"));
+        }
+        let write_rules = if let Some(cache) = &staging_objects {
+            super::routing::ArchiveWriteRules::parse_backends(rules, active, Some(&cache.identity))?
+        } else {
+            super::routing::ArchiveWriteRules::parse(rules, active)?
+        };
+        if (staging_objects.is_some() || write_rules.freezes_primary())
+            && (!matches!(config.archive_backend, ArchiveBackend::S3)
                 || config.archive_object_s3.as_ref().is_some_and(overlaps)
                 || config.archive_staging_s3.as_ref().is_some_and(overlaps)
                 || config
                     .archive_historical_object_s3
                     .as_ref()
-                    .is_some_and(overlaps)
-                || config.archive_staging_s3.as_ref().is_some_and(|s| {
-                    config
-                        .archive_object_s3
-                        .iter()
-                        .chain(&config.archive_historical_object_s3)
-                        .any(|b| same_bucket(s, b))
-                })
-            {
-                return Err(AppError::storage("archive_split_backend_invalid"));
-            }
-            let rules = super::routing::ArchiveWriteRules::parse_backends(
-                rules,
-                active,
-                Some(&cache.identity),
-            )?;
-            if rules.staging_only() {
-                // Both rolling phases keep the original physical root. Only
-                // the separately frozen full cutover may install the overlay.
-                (inner, rules)
-            } else {
-                let durable = bound_objects
-                    .as_ref()
-                    .ok_or_else(|| AppError::storage("archive_object_backend_missing"))?;
-                legacy_staging = Some(inner.clone());
-                (super::cutover::overlay(durable.store.clone(), inner), rules)
-            }
-        } else {
+                    .is_some_and(overlaps))
+        {
+            return Err(AppError::storage("archive_split_backend_invalid"));
+        }
+        // Freezing the original bucket does not require a separate cache.
+        let (inner, legacy_staging) = if write_rules.freezes_primary()
+            || (staging_objects.is_some() && !write_rules.staging_only())
+        {
+            let durable = bound_objects
+                .as_ref()
+                .ok_or_else(|| AppError::storage("archive_object_backend_missing"))?;
             (
-                inner,
-                super::routing::ArchiveWriteRules::parse(rules, active)?,
+                super::cutover::overlay(durable.store.clone(), inner.clone()),
+                Some(inner),
             )
+        } else {
+            (inner, None)
         };
         write_rules.validate_cleanup_backend(historical_objects.as_ref())?;
         let readiness_path = archive_path(&format!("readiness/{}.bin", uuid::Uuid::now_v7()))?;
@@ -285,7 +288,6 @@ impl ArchiveStore {
             historical_objects,
             write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
-            reader_readiness: Arc::default(),
             readiness_path,
             readiness_deadline: Duration::from_millis(config.s3_timeouts.readiness_millis.into()),
             readiness_metrics: Arc::default(),

@@ -1093,6 +1093,12 @@ async fn proxy_with_cancellation_guard(
     };
     let candidate_price = snapshot.price.clone();
     let candidates = snapshot.select(route_selection, pinned_account.is_some())?;
+    let cooldown = if candidates.is_empty() && pinned_route.is_none() && pinned_account.is_none() {
+        snapshot.cooldown_hint()
+    } else {
+        None
+    };
+    drop(snapshot);
     candidate_query.finish("completed", None, None);
     let request_json = Box::pin(queued.resume(memory.clone())).await?;
     let codex_multi_agent_v2_request = matches!(protocol, Protocol::OpenAiResponses)
@@ -1124,6 +1130,12 @@ async fn proxy_with_cancellation_guard(
         candidate_price,
     ))
     .await
+    .map_err(|error| match (&error, cooldown) {
+        (AppError::NoAuthorizedUpstreamCandidate, Some((code, retry_at_ms))) => {
+            AppError::SupplierCooldown { code, retry_at_ms }
+        }
+        _ => error,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -288,6 +288,58 @@ enum TextReference {
 }
 type References = HashMap<String, TextReference>;
 
+// Only the accumulator owns this unpublished marker. Keep one writer across
+// consecutive appends, never one per output index/tool. Seal it before another
+// field spills, before composing references, and before resolving the result.
+#[derive(Default)]
+struct DeltaSpill<'a> {
+    open: Option<(String, Sink<'a>)>,
+}
+
+impl<'a> DeltaSpill<'a> {
+    fn compact(
+        &mut self,
+        context: &'a Context,
+        references: &mut References,
+        text: &mut String,
+    ) -> Result<(), AppError> {
+        if text.len() < CHUNK {
+            return Ok(());
+        }
+        if let Some((marker, sink)) = &mut self.open
+            && let Some(tail) = text.strip_prefix(marker.as_str())
+            && find_reference(tail, references).is_none()
+        {
+            if let Some(scratch) = &context.scratch {
+                scratch.check()?;
+            }
+            sink.write_all(tail.as_bytes()).map_err(io_error)?;
+            text.truncate(marker.len());
+            return Ok(());
+        }
+        self.finish(references)?;
+        if find_reference(text, references).is_some() {
+            return context.compact(references, text);
+        }
+        let mut sink = Sink::new(context);
+        sink.write_all(text.as_bytes()).map_err(io_error)?;
+        *text = format!("@mtc-stream:{}@", Uuid::now_v7());
+        self.open = Some((text.clone(), sink));
+        Ok(())
+    }
+
+    fn finish(&mut self, references: &mut References) -> Result<(), AppError> {
+        if let Some((marker, sink)) = self.open.take() {
+            // Reading through EOF can outlive the lease after the last append.
+            if let Some(scratch) = &sink.context.scratch {
+                scratch.check()?;
+            }
+            references.insert(marker, TextReference::Object(sink.finish_temporary()?));
+        }
+        Ok(())
+    }
+}
+
 struct SequenceReader<'a> {
     context: &'a Context,
     objects: std::collections::VecDeque<super::StagedArchiveObject>,
@@ -843,14 +895,9 @@ impl Context {
         Ok(object)
     }
 
-    fn compact(
-        &self,
-        references: &mut References,
-        text: &mut String,
-        force: bool,
-    ) -> Result<(), AppError> {
+    fn compact(&self, references: &mut References, text: &mut String) -> Result<(), AppError> {
         if references.contains_key(text)
-            || (text.len() < CHUNK && (!force || find_reference(text, references).is_none()))
+            || (text.len() < CHUNK && find_reference(text, references).is_none())
         {
             return Ok(());
         }
@@ -1113,6 +1160,44 @@ impl<R: BufRead> Read for SseFrame<'_, R> {
 }
 
 impl ArchiveStore {
+    pub(super) async fn publish_prefix_nodes(
+        &self,
+        manifest: &super::SemanticManifestV2,
+        nodes: &[PrefixNode],
+    ) -> Result<(), AppError> {
+        fn semantic(node: &PrefixNode) -> super::SemanticNode {
+            super::SemanticNode {
+                node_hash: node.node_hash.clone(),
+                parent_hash: node.parent_hash.clone(),
+                atom_hash: node.atom_hash.clone(),
+                depth: node.depth as u64,
+            }
+        }
+
+        // A page tip commits to its parents, but cannot prove they still exist.
+        // Stop probing at the first cold page; short sessions never probe.
+        let mut shared = nodes.len() > PAGE_SIZE;
+        for mut page in nodes.chunks(PAGE_SIZE) {
+            if shared && let Some((tip, parents)) = page.split_last() {
+                shared = self
+                    .semantic_prefix_present(manifest, &semantic(tip))
+                    .await?;
+                if shared {
+                    page = parents;
+                }
+            }
+            futures_util::future::try_join_all(page.iter().map(|node| async move {
+                let node = semantic(node);
+                if shared && self.semantic_prefix_present(manifest, &node).await? {
+                    return Ok(());
+                }
+                self.put_semantic_prefix_node(manifest, &node).await
+            }))
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Parse retained source objects without a whole-body read or a total body
     /// ceiling. Each long decoded string is written through a bounded writer.
     #[cfg(test)]
@@ -1323,6 +1408,7 @@ impl Context {
                 }
             } else {
                 let mut accumulator = crate::conversation::ReturnDocumentAccumulator::default();
+                let mut spill = DeltaSpill::default();
                 let mut events = 0_u64;
                 while !source.fill_buf().map_err(io_error)?.is_empty() {
                     let frame = SseFrame {
@@ -1379,7 +1465,7 @@ impl Context {
                             substitute_media(&mut document, &media, &mut media_substitutes);
                             accumulator.push(document);
                             accumulator.try_map_strings(|text| {
-                                self.compact(&mut references, text, false)
+                                spill.compact(self, &mut references, text)
                             })?;
                         }
                         Err(error) if matches!(&error, AppError::Storage { code, .. } if *code == "session_body_json_invalid") =>
@@ -1393,7 +1479,8 @@ impl Context {
                 if events == 0 {
                     response_valid = false;
                 }
-                accumulator.try_map_strings(|text| self.compact(&mut references, text, true))?;
+                spill.finish(&mut references)?;
+                accumulator.try_map_strings(|text| self.compact(&mut references, text))?;
                 accumulator.finish_with_tool_input(|input| {
                     if references.contains_key(input) {
                         let reader = self.referenced_reader(&references, input).ok()?;
@@ -1539,24 +1626,8 @@ impl Context {
             },
         };
         let prefix_start = std::time::Instant::now();
-        for page in nodes.chunks(PAGE_SIZE) {
-            self.runtime
-                .block_on(futures_util::future::try_join_all(page.iter().map(
-                    |node| async {
-                        self.archive
-                            .put_semantic_prefix_node(
-                                &manifest,
-                                &super::SemanticNode {
-                                    node_hash: node.node_hash.clone(),
-                                    parent_hash: node.parent_hash.clone(),
-                                    atom_hash: node.atom_hash.clone(),
-                                    depth: node.depth as u64,
-                                },
-                            )
-                            .await
-                    },
-                )))?;
-        }
+        self.runtime
+            .block_on(self.archive.publish_prefix_nodes(&manifest, &nodes))?;
         tracing::debug!(request_id = %request, stage = "prefix_nodes_published",
             nodes = nodes.len(), pages = nodes.len().div_ceil(PAGE_SIZE),
             elapsed_ms = prefix_start.elapsed().as_millis(), "conversation archive stage");
@@ -1859,6 +1930,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delta_spill_fenced_after_last_append_aborts_at_eof() {
+        let store = ArchiveStore::bound_object_memory_for_test();
+        let archive = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let key = ArchiveStagingKey::new(
+                ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
+                ArchiveStagingPurpose::Media,
+                Uuid::now_v7(),
+            )
+            .unwrap()
+            .with_backend_identity(archive.cas_backend_identity().unwrap())
+            .unwrap();
+            let context = Context {
+                scratch: Some(ScratchScope::for_test(archive.clone(), key)),
+                archive,
+                runtime: tokio::runtime::Handle::current(),
+                tenant: Uuid::now_v7(),
+                exact_sources: None,
+                scratch_key: tokio::sync::OnceCell::new(),
+                temporary: std::sync::Mutex::new(Vec::new()),
+            };
+            let mut spill = DeltaSpill::default();
+            let mut references = References::new();
+            let mut text = "x".repeat(CHUNK);
+            spill.compact(&context, &mut references, &mut text).unwrap();
+            context.scratch.as_ref().unwrap().fence_for_test();
+            let error = spill.finish(&mut references).unwrap_err();
+            assert_eq!(error.diagnostic_category(), "compact_scratch_writer_fenced");
+            assert!(spill.open.is_none());
+            assert!(references.is_empty());
+            assert!(context.temporary.lock().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                // Readiness also renders zero-valued canary operations. Only
+                // actual writes on this store belong to the fenced upload.
+                let metrics = store.write_observations.render();
+                assert!(!metrics.contains("operation=\"multipart_complete\""));
+                if metrics.lines().any(|line| {
+                    line.ends_with("archive_logical_operations_total{backend=\"configured_archive\",purpose=\"staging\",operation=\"multipart_abort\",outcome=\"success\"} 1")
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the fenced spill must abort the unfinished upload");
+        assert!(store.write_observations.render().lines().any(|line| {
+            line.ends_with("archive_logical_operations_total{backend=\"configured_archive\",purpose=\"staging\",operation=\"multipart_begin\",outcome=\"success\"} 1")
+        }));
+    }
+
+    #[tokio::test]
+    async fn responses_deltas_share_one_spill_and_yield_to_the_final_snapshot() {
+        for completed in [false, true] {
+            let store = ArchiveStore::bound_object_memory_for_test();
+            let tenant = Uuid::now_v7();
+            let input = store
+                .put_tenant_content(tenant, Bytes::from_static(br#"{"input":"hello"}"#))
+                .await
+                .unwrap();
+            let mut wire = String::new();
+            let mut expected = String::new();
+            // Distinct 4 KiB deltas; crossing a block must not close the upload.
+            for i in 0..(4 * CHUNK / 4096) {
+                let delta = format!("{i:04}{}", "x".repeat(4092));
+                expected.push_str(&delta);
+                wire.push_str(&format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":delta})
+                ));
+            }
+            if completed {
+                expected = "final".into();
+                let item = serde_json::json!({"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":expected}]});
+                let event =
+                    serde_json::json!({"type":"response.completed","response":{"output":[item]}});
+                wire.push_str(&format!("data: {event}\n\n"));
+            }
+            let output = store
+                .put_tenant_content(tenant, Bytes::from(wire))
+                .await
+                .unwrap();
+            let prepared = store
+                .prepare_session_body_streamed(
+                    tenant,
+                    Uuid::now_v7(),
+                    ConversationHints::default(),
+                    input.object_locator,
+                    Some(output.object_locator),
+                    true,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prepared.coverage_complete, completed);
+            assert_eq!(prepared.atoms.len(), 2);
+            let reply = atom_document(&store, tenant, &prepared.atoms[1]).await;
+            assert_eq!(reply["parts"][0]["text"].as_str(), Some(expected.as_str()));
+            // One delta spill. Only the partial stream also stages a large final atom.
+            let uploads = if completed { 1 } else { 2 };
+            let metrics = store.readiness_metrics();
+            for operation in ["multipart_begin", "multipart_complete"] {
+                let counter = format!(
+                    "archive_logical_operations_total{{backend=\"configured_archive\",purpose=\"staging\",operation=\"{operation}\",outcome=\"success\"}} {uploads}"
+                );
+                assert!(
+                    metrics.lines().any(|line| line.ends_with(&counter)),
+                    "{counter}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn streamed_sse_reassembles_long_deltas_and_decodes_inline_media() {
         use base64::Engine;
         let store = ArchiveStore::memory_for_test();
@@ -1872,9 +2062,10 @@ mod tests {
             .unwrap()
             .object_locator;
         let fragment = "工具😀\n\"\\".repeat(1000);
+        let arguments = "参数😀\n\"\\".repeat(900);
         let mut response = String::new();
         for _ in 0..40 {
-            response.push_str(&format!("event: chunk\r\ndata: {}\r\n\r\n", serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","content":fragment,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":fragment}}]}}]})));
+            response.push_str(&format!("event: chunk\r\ndata: {}\r\n\r\n", serde_json::json!({"choices":[{"index":0,"delta":{"role":"assistant","content":fragment,"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":arguments}}]}}]})));
         }
         response.push_str("data: [DONE]\r\n\r\n");
         let expected_return =

@@ -12,7 +12,7 @@ import '../../src/styles.css';
 import '../../src/theme.css';
 import '../../src/app-shell.css';
 
-type Scenario = 'default' | 'multiple' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty';
+type Scenario = 'default' | 'multiple' | 'large' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty';
 
 interface TenantRecord {
   external_id: string;
@@ -44,6 +44,23 @@ function managementTenant(pathname: string) {
   return decodeURIComponent(pathname.slice('/internal/v1/tenant-management/'.length).split('/')[0] ?? '');
 }
 
+// A virtual 100k directory: never allocate or return the full collection.
+function directory(url: URL, management: boolean) {
+  let rows = tenantRecords;
+  if (scenario === 'large') {
+    const exact = url.searchParams.get('external_id');
+    const after = url.searchParams.get('after_external_id');
+    const id = (i: number) => `tenant-${String(i).padStart(6, '0')}`;
+    const start = after ? Number(after.slice(7)) + 1 : 0;
+    if (exact && after || !exact && url.searchParams.get('limit') !== '100') return json({}, 400);
+    if (exact === 'wrong') return Response.json([{ external_id: 'unrelated', status: 'active' }], { headers: operatorFixtureSessionHeaders });
+    const ids = exact ? (/^tenant-\d{6}$/.test(exact) && Number(exact.slice(7)) < 100_000 ? [exact] : [])
+      : Array.from({ length: Math.min(100, 100_000 - start) }, (_, offset) => id(start + offset));
+    rows = ids.map(external_id => ({ external_id, status: external_id === 'tenant-099998' ? 'archived' : 'active' }));
+  }
+  return Response.json(management ? rows : rows.filter(row => row.status === 'active').map(({ external_id }) => ({ external_id })), { headers: operatorFixtureSessionHeaders });
+}
+
 globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === 'string' ? input : input.toString(), location.origin);
   if (url.pathname === '/operator/auth/session') return Response.json(scenario === 'multiple' ? { ...operatorFixtureSession, scopes: [...operatorFixtureSession.scopes, 'fixture:unlisted'] } : operatorFixtureSession);
@@ -52,18 +69,18 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   window.tenantFixture.calls.push(call);
   if (url.pathname === '/internal/v1/tenants') {
     if (scenario === 'denied') return json({ error: { message: 'Tenant access denied' } }, 403);
-    return Response.json(tenantRecords.filter((tenant) => tenant.status === 'active').map(({ external_id }) => ({ external_id })), { headers: operatorFixtureSessionHeaders });
+    return directory(url, false);
   }
   if (url.pathname === '/internal/v1/tenant-management') {
     if (scenario === 'management-denied') return json({ error: { message: 'Tenant management denied' } }, 403);
     if (scenario === 'management-error') return json({ error: { message: 'Tenant management temporarily unavailable' } }, 503);
     if (method === 'GET' && window.tenantFixture.holdNext) {
       window.tenantFixture.holdNext = false;
-      return new Promise<Response>(resolve => { window.tenantFixture.release = () => resolve(json(tenantRecords)); });
+      return new Promise<Response>(resolve => { window.tenantFixture.release = () => resolve(directory(url, true)); });
     }
-    if (scenario === 'slow' && method === 'GET') return new Promise<Response>(resolve => { window.tenantFixture.release = () => resolve(json(tenantRecords)); });
-    if (scenario === 'empty' && method === 'GET') return json([]);
-    if (method === 'GET') return json(tenantRecords);
+    if (scenario === 'slow' && method === 'GET') return new Promise<Response>(resolve => { window.tenantFixture.release = () => resolve(directory(url, true)); });
+    if (scenario === 'empty' && method === 'GET') return Response.json([], { headers: operatorFixtureSessionHeaders });
+    if (method === 'GET') return directory(url, true);
     if (method === 'POST') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { external_id?: string };
       const created = { external_id: body.external_id?.trim() || 'unnamed', status: 'active' as const };

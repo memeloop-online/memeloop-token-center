@@ -39,6 +39,13 @@
   width: 100%;
 }
 
+.request-session-cell > .request-session-history {
+  margin-top: 0.2rem;
+  font-size: 0.8125rem;
+  white-space: normal;
+  text-align: left;
+}
+
 /* Secondary agent identifiers should not set every live row's height. The
    shared anchored popover preserves the complete value for every input mode. */
 .request-session-metadata-trigger {
@@ -323,6 +330,7 @@ table.request-table .request-model-cell code {
 
   .request-id-control > .copy-control button,
   .request-diagnostic-session,
+  .request-session-history,
   .request-session-metadata-trigger,
   .request-session-metadata-popover .copy-control button {
     min-height: 44px;

@@ -105,11 +105,9 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
     let observation = state.observation_db.clone();
     let serve = state.db.clone();
     let archive = state.archive.clone();
-    let reader =
-        state.service_auth_role == Some(RuntimeRole::Control) && archive.legacy_root_bridge();
     let (database_ready, archive_ready) = state
         .metrics
-        .readiness(reader, move || async move {
+        .readiness(move || async move {
             let progress = crate::db::DatabaseReadinessProgress::new();
             // Both pools target the same database. Prefer observation, including
             // cold starts. If history reads occupy it, use an idle serve slot.
@@ -127,13 +125,7 @@ pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
                 check_database_readiness(database, &serve, &progress),
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
-                    async {
-                        if reader {
-                            archive.reader_readiness_check().await
-                        } else {
-                            archive.readiness_check().await
-                        }
-                    }
+                    archive.readiness_check()
                 ),
             );
             let database_timed_out = database.is_err();

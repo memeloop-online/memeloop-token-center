@@ -94,8 +94,9 @@ pub(super) async fn assert_same_day_reads(
         for (id, found) in cases {
             let view = if path == "capture" {
                 match Database::history_native_views_in_transaction(&mut tx, id, &[]).await {
-                    Ok((view, refs)) => {
+                    Ok((view, refs, failed_unknown)) => {
                         assert!(found);
+                        assert!(!failed_unknown);
                         assert_eq!(refs.request_object, format!("gap://{}", id.request_id));
                         assert!(
                             refs.view.credential_identity.is_none() && refs.view.egress.is_none()
@@ -107,7 +108,8 @@ pub(super) async fn assert_same_day_reads(
                 }
             } else if path == "archive" {
                 match Database::history_native_archive_in_transaction(&mut tx, id).await {
-                    Ok(refs) => {
+                    Ok((refs, failed_unknown)) => {
+                        assert!(!failed_unknown);
                         assert_eq!(refs.request_object, format!("gap://{}", id.request_id));
                         Some(refs.view)
                     }

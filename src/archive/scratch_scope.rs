@@ -120,6 +120,11 @@ impl ScratchScope {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fence_for_test(&self) {
+        self.fenced.store(true, Ordering::Release);
+    }
+
     fn locator(&self, page: u64) -> String {
         format!("{}/scratch/page-{page:016x}", self.key.canonical_prefix())
     }

@@ -1546,8 +1546,7 @@ async fn stage_captured_response(
     memory: &CaptureQueueMemory,
     acknowledged_owner: &mut Option<crate::archive::CarrierObjectOwner>,
 ) -> Result<crate::archive::StagedArchiveObject, AppError> {
-    // A single acknowledged spill is already the complete staged body. It
-    // needs neither multipart credit nor an upload slot to proceed to CAS.
+    // A single acknowledged spill needs no additional staging upload.
     if let Some(staged) = source.sealed_staged_reference() {
         return Ok(staged.clone());
     }
@@ -1704,6 +1703,11 @@ async fn publish_captured_response(
     target: CaptureTarget,
 ) -> Result<WriterOutcome, AppError> {
     let source = captured.source;
+    // Choose by complete wire length, not by spill timing or segment count.
+    // LocalFileSystem lacks conditional multipart creation; keep its copy path.
+    let compress = state.config.archive_object_compression_enabled
+        && source.len() > CAPTURE_COALESCE_BYTES as u64
+        && state.config.archive_backend != crate::config::ArchiveBackend::Filesystem;
     let resident = source.resident_segments(CAPTURE_COALESCE_BYTES);
     let scratch = (resident.is_none() && source.sealed_staged_reference().is_none())
         .then_some(captured.staging);
@@ -1796,13 +1800,31 @@ async fn publish_captured_response(
                     .await,
             )
         } else if let Some(staged) = &staged {
-            (
-                "cas_promote",
+            let result = if compress {
+                // Staging has returned its grant. Bound transcoding and decoded
+                // readback together, without nesting two workspace acquisitions.
+                let workspace = if memory._archive_permit.is_some() {
+                    memory.clone()
+                } else {
+                    response_upload_workspace(&state, None).await?
+                };
+                let _metrics = state.metrics.memory_usage(
+                    crate::metrics::MemoryComponent::StreamCapture,
+                    super::CAPTURE_MEMORY_BYTES,
+                );
+                Box::pin(state.archive.promote_compressed_response(
+                    identity.tenant_id,
+                    staged,
+                    workspace.clone(),
+                ))
+                .await
+            } else {
                 state
                     .archive
                     .promote_staged_text_to_cas(identity.tenant_id, staged)
-                    .await,
-            )
+                    .await
+            };
+            ("cas_promote", result)
         } else {
             match stage_captured_response(
                 &state,
@@ -1838,9 +1860,10 @@ async fn publish_captured_response(
                     "complete carrier source awaits object storage publication");
                 let candidate = state
                     .archive
-                    .staged_cas_reference(
+                    .staged_cas_reference_with_compression(
                         identity.tenant_id,
                         staged.as_ref().unwrap_or(&expected()),
+                        compress,
                     )
                     .ok();
                 if reconcile_or_back_off(publication_attempt, candidate)
@@ -2061,6 +2084,108 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn large_response_uses_one_bound_cas_format_across_spill_and_replay() {
+        use crate::gateway_body::carrier::{BodyCarrier, CarrierCapture};
+        use std::time::Duration;
+
+        let (_dir, mut state, _pool, identity) =
+            crate::response_archive_spool::tests::fixture().await;
+        Arc::make_mut(&mut state.config).archive_object_compression_enabled = true;
+        state.archive = crate::archive::ArchiveStore::bound_staging_memory_for_test();
+        state.db = state.db.clone().with_archive(state.archive.clone());
+        state.persistence_db = state
+            .persistence_db
+            .clone()
+            .with_archive(state.archive.clone());
+        let archive = &state.archive;
+        let body = Bytes::from(b"data: {\"delta\":\"sample\"}\r\n\r\n".repeat(12_000));
+        let key = archive
+            .new_response_staging_key(identity.request_id, None)
+            .unwrap();
+        let locator = format!("{}/carrier-{}", key.canonical_prefix(), key.attempt_id);
+        let mut writer = archive.start_writer(&locator).await.unwrap();
+        writer.write(body.clone()).await.unwrap();
+        let staged = writer.finish_staged().await.unwrap();
+        let plain = archive
+            .staged_cas_reference(identity.tenant_id, &staged)
+            .unwrap();
+        let expected = archive
+            .staged_cas_reference_with_compression(identity.tenant_id, &staged, true)
+            .unwrap();
+        assert!(expected.object_locator.starts_with("stores/training/"));
+        assert_eq!(
+            expected.object_locator,
+            format!("{}.mtcz1", plain.object_locator)
+        );
+
+        // EOF and seal must not wait for a multipart grant.
+        let slots = state.proxy_archive_stream_permits.clone();
+        let held = slots
+            .clone()
+            .acquire_many_owned(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let mut producer = ResponseArchiveProducer::begin_original(&state, identity)
+            .await
+            .unwrap();
+        assert!(producer.try_offer(body.slice(..131_073)));
+        assert!(producer.try_offer(body.slice(131_073..)));
+        let sealed = producer.seal().unwrap();
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(5), sealed.wait_result_for_test())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let root =
+            || archive.raw_capture_reference(identity.tenant_id, identity.request_id, "response");
+        assert_eq!(root().await.unwrap().unwrap(), expected);
+
+        // A single already-owned spill replays to the same immutable winner.
+        let source = BodyCarrier::from_owned_staged(
+            staged,
+            key,
+            CarrierCapture::new(
+                state.proxy_memory_budget.clone(),
+                Some(archive.clone()),
+                key,
+            ),
+            Arc::new(()),
+        )
+        .unwrap();
+        let (entered, release, _gate) =
+            crate::archive::multipart_test_gate::install(&expected.object_locator);
+        ResponseArchiveProducer::publish_captured_original(&state, identity, source, key, None);
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), state.persistence.drain_for_test())
+            .await
+            .unwrap();
+        assert_eq!(root().await.unwrap().unwrap(), expected);
+        assert!(archive.head_size(&plain.object_locator).await.is_err());
+        assert_eq!(
+            archive
+                .get_tenant_content(identity.tenant_id, &expected, body.len())
+                .await
+                .unwrap(),
+            body
+        );
+        assert!(
+            archive
+                .verify_tenant_content(uuid::Uuid::now_v7(), &expected)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            slots.available_permits(),
+            crate::PROXY_ARCHIVE_STREAM_CONCURRENCY
+        );
+    }
 
     fn offered_input(
         capacity: usize,

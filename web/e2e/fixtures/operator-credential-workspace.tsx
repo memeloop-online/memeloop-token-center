@@ -48,6 +48,8 @@ declare global {
     clientCreateKeys: (string | null)[];
     firstClientSignal?: AbortSignal | null;
     releaseClientIssue: () => void;
+    creditAttempts: Array<{ path: string; key: string; amount: string; source: string; credited: boolean }>;
+    releaseCredit: () => void;
   }
 }
 
@@ -176,6 +178,7 @@ function json(value: unknown, status = 200) {
 function credential(alias: string, tenant: string, keyId: string, principal?: string) {
   return {
     key_id: keyId,
+    ...(parameters.has('retry-grant') ? { account_id: `account-${keyId}` } : {}),
     tenant_external_id: tenant,
     principal_external_id: principal ?? `${tenant}-principal`,
     alias,
@@ -348,6 +351,23 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }));
   }
   if (scenario === 'client-form') {
+    if (parameters.has('retry-grant') && method === 'POST' && /^\/internal\/v1\/accounts\/[^/]+\/grants$/.test(url.pathname)) {
+      const key = new Headers(init?.headers).get('Idempotency-Key') ?? '';
+      const { amount, source } = JSON.parse(String(init?.body));
+      const attempts = window.creditAttempts ??= [];
+      const prior = attempts.find(entry => entry.path === url.pathname && entry.key === key);
+      const granted = amount.replace(/\.0+$/, '');
+      const mode = document.documentElement.dataset.grantReply;
+      attempts.push({ path: url.pathname, key, amount: granted, source, credited: Boolean(key) && !prior });
+      if (!key || (prior && (prior.amount !== granted || prior.source !== source))) return json({ error: { message: 'grant conflict' } }, 409);
+      if (mode === 'lost') throw new TypeError('lost after commit');
+      if (mode === 'empty') return json({}, 201);
+      if (mode === 'mismatch') return json({ granted: '99' }, 201);
+      if (mode === 'late') return new Promise<Response>(resolve => {
+        window.releaseCredit = () => resolve(json({ granted }, 201));
+      });
+      return json({ granted }, 201);
+    }
     if (url.pathname === '/internal/v1/upstreams' && parameters.has('account-catalog-failure') && document.documentElement.dataset.accountCatalogAvailable !== 'true') return json({ error: { message: 'fixture catalog unavailable' } }, 503);
     if (url.pathname === '/internal/v1/keys/key-form/routing') return json({ ...routingResponse, route_ids: ['00000000-0000-4000-8000-000000000004'], effective_route_ids: ['00000000-0000-4000-8000-000000000004'] });
     if (url.pathname === '/internal/v1/provider-types') return json([{ id: 'kimi', display_name: 'Kimi' }]);

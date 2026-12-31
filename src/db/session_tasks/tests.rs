@@ -79,7 +79,8 @@ async fn thread_usage_contract(db: &Database) {
                  '{\"mtc_session_identity_source\":\"body:thread_id\"}')",
     )
     .bind(Uuid::now_v7().to_string()).bind(mixed.session_id.to_string())
-    .bind(Uuid::now_v7().to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
+    // The newest fact sorts before the original request in primary-key order.
+    .bind(Uuid::from_u128(1).to_string()).bind(owner.key_id.to_string()).bind(thread.to_string())
     .execute(&mut *tx).await.unwrap();
     sqlx::query(
         "UPDATE conversation_key_clusters SET request_count=2 WHERE key_id=$1 AND cluster_id=$2",
@@ -137,7 +138,7 @@ async fn thread_usage_contract(db: &Database) {
         result,
         json!({"sessions":[],"thread_usage":[{
             "key_id":owner.key_id,"explicit_session_id":thread,"clusters":2,"requests":2,
-            "observed_requests":2,"last_activity_at":17_280_000_000_i64,
+            "observed_requests":2,"failed_unknown_requests":0,"last_activity_at":17_280_000_000_i64,
             "input_tokens":4_870_000_000_i64,"output_tokens":40,"cached_input_tokens":12,"cache_write_tokens":4
         }]})
     );
@@ -158,6 +159,15 @@ async fn thread_usage_contract(db: &Database) {
     assert!(
         rows.iter()
             .any(|row| row["explicit_session_id"] == json!(other) && row["input_tokens"] == 999)
+    );
+    // A single ID left over after the first batch is still a multi-thread read.
+    let mut tail: Vec<_> = (1..=100).map(|i| Uuid::from_u128(i).to_string()).collect();
+    tail.push(thread.to_string());
+    assert_eq!(
+        db.resolve_session_threads(owner.tenant_id, Some(owner.key_id), &tail, true)
+            .await
+            .unwrap(),
+        result
     );
     let hidden = db
         .resolve_session_threads(owner.tenant_id, Some(foreign.key_id), &ids, true)

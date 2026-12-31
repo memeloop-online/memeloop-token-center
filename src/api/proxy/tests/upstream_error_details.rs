@@ -1234,7 +1234,10 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
             .mount(upstream)
             .await;
     }
-    let first = send_seeded_overload_responses(&fixture, Uuid::nil()).await;
+    // The routing signal must be visible independently of settlement. Keep the
+    // latter off SQLite's single writer until this request's signal is visible.
+    let finalization = streaming::finalization_test_gate::install(selection.selection_seed);
+    let first = send_seeded_overload_responses(&fixture, selection.selection_seed).await;
     assert_eq!(first.status(), StatusCode::OK);
     let first_body = to_bytes(first.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
@@ -1244,16 +1247,33 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
         upstream.verify().await;
         upstream.reset().await;
     }
-    // This wait exists only in the acceptance test. The product publishes on
-    // the original bounded routing queue without waiting for this database.
-    tokio::time::timeout(Duration::from_secs(5),async {
+    // Observe the committed row, not a drain of every routing queue permit.
+    let published = tokio::time::timeout(Duration::from_secs(5), async {
+        finalization.entered.notified().await;
         loop {
-            fixture.state.routing_persistence.drain_for_test().await;
-            let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM session_routing_terminals WHERE request_id=$1 AND key_pair_signal='overload' AND has_explicit_session=0").bind(Uuid::nil().to_string()).fetch_one(&pool).await.unwrap();
-            if count==1 {break;}
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM session_routing_terminals
+                 WHERE request_id=$1 AND key_pair_signal='overload' AND has_explicit_session=0",
+            )
+            .bind(selection.selection_seed.to_string())
+            .fetch_one(&pool)
+            .await?;
+            if count == 1 {
+                return Ok::<(), sqlx::Error>(());
+            }
             tokio::time::sleep(DIAGNOSTIC_POLL_INTERVAL).await;
         }
-    }).await.expect("raw exact failure must reach the existing terminal queue");
+    })
+    .await;
+    finalization.release.notify_one();
+    published
+        .unwrap_or_else(|_| {
+            panic!(
+                "raw exact failure must reach the existing terminal queue: {}",
+                fixture.state.routing_persistence.render_routing()
+            )
+        })
+        .unwrap();
     let candidates = fixture
         .state
         .db

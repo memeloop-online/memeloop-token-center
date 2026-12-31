@@ -16,7 +16,7 @@ use sqlx::{
     any::{AnyConnectOptions, AnyPoolOptions, AnyQueryResult, AnyRow, AnyStatement, AnyTypeInfo},
 };
 
-use super::{DatabaseBackend, request_connection::RequestConnection};
+use super::{AppError, DatabaseBackend, request_connection::RequestConnection};
 
 #[derive(Default)]
 struct WriteEvidence {
@@ -232,6 +232,55 @@ pub(crate) struct RequestPool {
     diagnostics: Arc<PoolDiagnostics>,
     pub(super) group_reads: Arc<super::queued_reads::GroupReads>,
     pub(super) dispatch_reads: Arc<super::queued_reads::DispatchReads>,
+    // Scoped thread totals and native window summaries share one slot.
+    // Reserve the other observation slot for ordinary reads.
+    pub(super) long_read: Arc<tokio::sync::Semaphore>,
+    pub(super) scoped_threads: Arc<ScopedThreads>,
+}
+
+type ThreadScope = (uuid::Uuid, uuid::Uuid, Arc<str>);
+
+// Keep only identities, never query results. The mutex protects admission and
+// cancellation, not the wait for a connection or any database work.
+#[derive(Default)]
+pub(super) struct ScopedThreads(std::sync::Mutex<std::collections::HashSet<ThreadScope>>);
+
+pub(super) struct ThreadRead<'a>(&'a ScopedThreads, ThreadScope);
+
+impl ScopedThreads {
+    // Admit two waves of up to 32 independent lookups. This bounds retained
+    // identities and FIFO waiters; it does not increase DB concurrency.
+    const CAPACITY: usize = 64;
+
+    pub(super) fn enter(
+        &self,
+        tenant: uuid::Uuid,
+        key: uuid::Uuid,
+        thread: &str,
+    ) -> Result<ThreadRead<'_>, AppError> {
+        let scope = (tenant, key, Arc::<str>::from(thread));
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if active.len() >= Self::CAPACITY || !active.insert(scope.clone()) {
+            return Err(AppError::Overloaded);
+        }
+        Ok(ThreadRead(self, scope))
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl Drop for ThreadRead<'_> {
+    fn drop(&mut self) {
+        let Self(reads, scope) = self;
+        reads
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(scope);
+    }
 }
 
 impl fmt::Debug for RequestPool {
@@ -256,11 +305,70 @@ impl From<SqlxPool> for RequestPool {
             diagnostics: PoolDiagnostics::new("unclassified"),
             group_reads: Default::default(),
             dispatch_reads: Default::default(),
+            long_read: Arc::new(tokio::sync::Semaphore::new(1)),
+            scoped_threads: Default::default(),
         }
     }
 }
 
+// Both summary consumers have a 15s read budget. Include PG mode/scope
+// lookups and admission in that same interval, even if a proxy hides a reset.
+pub(super) struct SummaryRead<'a> {
+    pool: &'a RequestPool,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl SummaryRead<'_> {
+    pub(super) async fn wait<T, E: Into<AppError>>(
+        &self,
+        read: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, AppError> {
+        match self.deadline {
+            Some(end) => tokio::time::timeout_at(end, read)
+                .await
+                .map_err(|_| AppError::Overloaded)?,
+            None => read.await,
+        }
+        .map_err(Into::into)
+    }
+
+    pub(super) async fn fetch_all(
+        &self,
+        query: sqlx::query::Query<'_, Any, sqlx::any::AnyArguments>,
+    ) -> Result<Vec<AnyRow>, AppError> {
+        if self.deadline.is_none() {
+            return Ok(query.fetch_all(self.pool).await?);
+        }
+        // Queue before checkout. The direct executor owns the PG socket:
+        // dropping this future on timeout or disconnect cancels the read.
+        self.wait(async {
+            let _permit = self
+                .pool
+                .long_read
+                .acquire()
+                .await
+                .map_err(|_| AppError::Overloaded)?;
+            query.fetch_all(self.pool).await.map_err(|error| {
+                if crate::error::sqlx_error_kind(&error) == "query_cancelled" {
+                    AppError::Overloaded
+                } else {
+                    error.into()
+                }
+            })
+        })
+        .await
+    }
+}
+
 impl RequestPool {
+    pub(super) fn summary_read(&self) -> SummaryRead<'_> {
+        SummaryRead {
+            pool: self,
+            deadline: matches!(self.backend, DatabaseBackend::PostgreSql)
+                .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(15)),
+        }
+    }
+
     pub(super) fn with_diagnostics(mut self, diagnostics: Arc<PoolDiagnostics>) -> Self {
         self.diagnostics = diagnostics;
         self
@@ -497,10 +605,38 @@ impl<'pool> Executor<'pool> for &'pool RequestPool {
 }
 
 #[cfg(test)]
+mod http1_cancel_tests;
+#[cfg(test)]
+mod summary_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sqlx::Row;
     use std::time::Duration;
+
+    #[test]
+    fn scoped_reads_bound_waiters_and_release_each_identity_independently() {
+        let reads = ScopedThreads::default();
+        let tenant = uuid::Uuid::now_v7();
+        let key = uuid::Uuid::now_v7();
+        let first = reads.enter(tenant, key, "same").unwrap();
+        let _other_key = reads.enter(tenant, uuid::Uuid::now_v7(), "same").unwrap();
+        let _other_tenant = reads.enter(uuid::Uuid::now_v7(), key, "same").unwrap();
+        let queued: Vec<_> = (3..ScopedThreads::CAPACITY)
+            .map(|i| reads.enter(tenant, key, &i.to_string()).unwrap())
+            .collect();
+        assert_eq!(reads.len(), ScopedThreads::CAPACITY);
+        assert!(matches!(
+            reads.enter(tenant, key, "extra"),
+            Err(AppError::Overloaded)
+        ));
+        drop(first);
+        let _replacement = reads.enter(tenant, key, "extra").unwrap();
+        drop(queued);
+        assert_eq!(reads.len(), 3);
+        assert!(reads.enter(tenant, key, "same").is_ok());
+    }
 
     #[tokio::test]
     async fn postgres_any_statement_cache_respects_zero_and_eviction_on_one_backend() {

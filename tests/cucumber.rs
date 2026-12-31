@@ -304,19 +304,21 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     // precede the finished event. Verify durable completed references through
     // the authorized detail API rather than depending on event arrival order.
     let mut completed_reads = 0;
+    let mut phase = "starting";
     let mut pending = request_ids.to_vec();
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         // During fault recovery a detail probe itself reads both object roots.
         // Observe their PUTs within the same deadline before checking the API.
         if let Some(recovery) = &world.recovery {
             for &id in request_ids {
-                recovery.proxy.wait_for_raw_puts(id).await;
+                recovery.proxy.wait_for_raw_puts(id, &mut phase).await;
             }
         }
         let mut delay = Duration::from_millis(10);
         while !pending.is_empty() {
             let mut remaining = Vec::new();
             for request_id in &pending {
+                phase = "detail request";
                 let response = world
                     .client
                     .get(format!(
@@ -328,6 +330,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
                     .await
                     .expect("proxy archive detail");
                 assert_eq!(response.status(), StatusCode::OK);
+                phase = "detail body";
                 let detail: Value = response.json().await.expect("proxy archive detail JSON");
                 completed_reads += 1;
                 if detail["archive_complete"] != true {
@@ -336,6 +339,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
             }
             pending = remaining;
             if !pending.is_empty() {
+                phase = "incomplete detail";
                 pause_archive_poll(&mut delay).await;
             }
         }
@@ -343,7 +347,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     .await;
     assert!(
         result.is_ok(),
-        "proxy originals reached durable completed references: pending={pending:?}, completed detail reads={completed_reads}, worker finished={}",
+        "proxy originals reached durable completed references: pending={pending:?}, phase={phase}, completed detail reads={completed_reads}, worker finished={}",
         world
             .worker_task
             .as_ref()
@@ -7763,24 +7767,37 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
     let mut history_reads = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
         let state = world.state.as_ref().expect("state");
-        let inspection = AnyPool::connect(&state.config.database_url)
+        // A single observer never needs a pool checkout or a health query on
+        // each poll. Do not compete with the service for a writer connection.
+        let mut inspection = AnyConnection::connect(&state.config.database_url)
             .await
-            .expect("connect settled request inspection pool");
+            .expect("connect settled request observer");
         let key = world.stable_key_id.expect("settled key id").to_string();
         let mut delay = Duration::from_millis(10);
         loop {
             // Don't repeatedly authenticate and hydrate request history while
             // the terminal writer is still committing this credential's usage.
-            let (finished, pending): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(completed_at),
-                        (SELECT COUNT(*) FROM terminal_projection_outbox WHERE key_id=$1 AND projected_at IS NULL)
-                 FROM request_records WHERE key_id=$1",
+            let snapshot: (i64, i64, i64, i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(completed_at) FROM request_records WHERE key_id=$1),
+                        COUNT(*), COUNT(CASE WHEN t.attempts > 0 THEN 1 END),
+                        COUNT(t.lease_owner), COUNT(t.account_projected_at), COUNT(t.statistics_outcome),
+                        COUNT(CASE WHEN t.lease_expires_at > $2 THEN t.lease_owner END),
+                        COUNT(CASE WHEN o.finished_event_pending=1 THEN 1 END),
+                        COUNT(CASE WHEN l.finished_event_envelope_json IS NOT NULL
+                                     OR l.archive_event_envelope_json IS NOT NULL THEN 1 END)
+                 FROM terminal_projection_outbox t
+                 LEFT JOIN proxy_operational_terminals o ON o.request_id=t.request_id
+                     AND o.request_created_at=t.created_at AND o.tenant_id=t.tenant_id AND o.key_id=t.key_id
+                 LEFT JOIN request_record_locators l ON l.id=t.request_id
+                 WHERE t.key_id=$1 AND t.projected_at IS NULL",
             )
             .bind(&key)
-            .fetch_one(&inspection)
+            .bind(memeloop_token_center::db::unix_millis())
+            .fetch_one(&mut inspection)
             .await
             .expect("pending account and statistics buckets");
-            progress = Some((finished, pending));
+            let (finished, pending, ..) = snapshot;
+            progress = Some(snapshot);
             if finished < expected as i64 || pending != 0 {
                 pause_archive_poll(&mut delay).await;
                 continue;
@@ -7807,12 +7824,12 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
             }
             pause_archive_poll(&mut delay).await;
         }
-        inspection.close().await;
+        inspection.close().await.expect("close settled request observer");
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending)={progress:?}, history_reads={history_reads}"
+            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending,attempted,leased,accounted,stats_decided,live_lease,finished_waiting,locator_waiting)={progress:?}, history_reads={history_reads}"
         )
     });
     let response = world

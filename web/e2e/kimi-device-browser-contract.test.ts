@@ -409,9 +409,11 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
     assert.equal(await english.page.getByText(english.text.expired).count(), 0, 'a missing expires_at never expires the login');
     assert.equal(await english.page.getByText('MOCK-KIMI', { exact: true }).count(), 1);
     await english.page.clock.fastForward(10_000);
-    await english.page.getByText('Saved upstream connection My Kimi.', { exact: true }).waitFor();
+    // The login form shows the same message before the account list refresh finishes.
+    const savedDetails = english.page.locator('#provider-details-original-kimi');
+    await savedDetails.waitFor();
+    await savedDetails.getByText('Saved upstream connection My Kimi.', { exact: true }).waitFor();
     assert.equal(await english.page.locator('.create-journey').getAttribute('data-open'), 'false');
-    await english.page.locator('#provider-details-original-kimi').waitFor();
     assert.equal(await english.page.getByText('Upstream original-kimi is ready', { exact: true }).count(), 0);
     assert.equal(english.state.polls, 2);
     await english.page.close();

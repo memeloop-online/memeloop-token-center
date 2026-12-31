@@ -15,12 +15,19 @@ WITH hits AS MATERIALIZED (
            WHERE p.key_id = $2 AND p.cluster_id = d.cluster_id) = $2
 ), eligible AS MATERIALIZED (
     SELECT i.cluster_id, __eligible_request__
-    FROM hits i
-    WHERE i.cluster_id IN (SELECT cluster_id FROM authorized)
+    FROM (
+        SELECT i.* FROM hits i
+        -- Keep membership hashable even when a generic plan estimates one hit.
+        WHERE (i.cluster_id IN (SELECT cluster_id FROM authorized)) IS TRUE
+        -- A single PostgreSQL scope visits all three request indexes in key
+        -- order. This is not chronology: last activity still comes from MAX.
+        __request_order__
+    ) i
 )
 SELECT __threads__ AS explicit_session_id, $2 AS key_id,
        (SELECT COUNT(*) FROM authorized) AS clusters,
        __usage_totals__
 FROM eligible e LEFT JOIN request_stats_facts f
-  ON f.request_id = e.request_id AND f.tenant_id = $1 AND f.key_id = $2 AND f.session_id = e.cluster_id
+  ON f.request_id = CASE WHEN e.usage_state = 'eligible' THEN e.request_id END
+ AND f.tenant_id = $1 AND f.key_id = $2 AND f.session_id = e.cluster_id
 HAVING COUNT(*) > 0

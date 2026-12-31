@@ -1,21 +1,9 @@
 import { api } from './api.js';
 import { typedRequestQueryBody } from './operator/traffic/requestTraffic.js';
 import { createSemanticViewLoader } from './semanticViewReader.js';
-import type { ConversationRequest, KeyView, RequestListCursor, RequestListResponse, RequestView } from './types.js';
-
-export const sessionUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const threadSources = new Set(['header:thread-id', 'body:client_metadata.thread_id', 'body:metadata.thread_id', 'body:thread_id']);
-
-/** Same source allowlist as captured_identity. UUID-shaped cache and compatibility hints are not threads. */
-export function confirmedThreadId(request: RequestView & Pick<ConversationRequest, 'structure' | 'execution'>, linkedId?: string) {
-  const captured = request.session_context?.captured;
-  const source = request.execution?.labels?.mtc_session_identity_source;
-  if ((captured?.source && !threadSources.has(captured.source)) || (source && !threadSources.has(source))) return;
-  const stored = request.structure?.session_id;
-  const id = captured?.thread_id ?? (source && threadSources.has(source) ? stored : undefined) ?? linkedId;
-  if (id && sessionUuid.test(id) && (!stored || stored === id) && (!linkedId || linkedId === id)) return id;
-}
+import type { KeyView, RequestListCursor, RequestListResponse, RequestView } from './types.js';
+import { confirmedThreadId, sessionUuid } from './sessionThreadIdentity.js';
+export { confirmedThreadId, sessionUuid } from './sessionThreadIdentity.js';
 
 export interface ThreadOrigin {
   tenant?: string;
@@ -51,6 +39,8 @@ export interface ThreadUsage {
   clusters: number;
   observed_requests: number;
   requests: number;
+  /** Older servers cannot distinguish these rows from unfinished accounting. */
+  failed_unknown_requests?: number;
   last_activity_at: number | null;
   input_tokens: number;
   output_tokens: number;
@@ -70,8 +60,11 @@ export function checkedThreadUsage(rows: ThreadUsage[], keyId: string, threadId:
   if (!rows.length) return undefined;
   const row = rows[0]!;
   if (row.key_id !== keyId || row.explicit_session_id !== threadId
-    || ![row.clusters, row.observed_requests, row.requests, row.input_tokens, row.output_tokens, row.cached_input_tokens, row.cache_write_tokens]
+    || ![row.clusters, row.observed_requests, row.requests,
+      row.failed_unknown_requests === undefined ? 0 : row.failed_unknown_requests,
+      row.input_tokens, row.output_tokens, row.cached_input_tokens, row.cache_write_tokens]
       .every(n => Number.isSafeInteger(n) && n >= 0) || !row.clusters || row.clusters > row.observed_requests
+    || row.requests > row.observed_requests - (row.failed_unknown_requests ?? 0)
     || (row.last_activity_at !== null && (!Number.isSafeInteger(row.last_activity_at)
       || !Number.isFinite(new Date(row.last_activity_at).valueOf())))) throw new Error('Invalid thread usage');
   return row;

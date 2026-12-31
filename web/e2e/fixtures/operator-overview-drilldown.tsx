@@ -39,11 +39,13 @@ const tenant = 'drilldown-tenant';
 const now = Date.UTC(2026, 8, 8, 12, 0, 0);
 const bucketStart = now - 3_600_000;
 const usageSessions = new URLSearchParams(location.search).has('usage-sessions');
+let pendingFirstRead = new URLSearchParams(location.search).has('pending-first-read');
 const requestSession = new URLSearchParams(location.search).has('request-session');
 const threadSession = new URLSearchParams(location.search).has('thread');
 const explicitThread = '12345678-1234-4123-8123-123456789AbC';
 const initialSessions = new URLSearchParams(location.search).has('initial-sessions');
 const initialRequests = new URLSearchParams(location.search).has('initial-requests');
+const lateExtension = new URLSearchParams(location.search).has('late-extension');
 const sessionKey = '5dae9b5a-6bd0-54a7-ae14-fb5aa4f61650';
 const realSession = '00000000-0000-4000-8000-000000000002';
 
@@ -138,13 +140,29 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return tenantResponse(tenants);
   }
-  if (url.pathname === '/internal/v1/plugins') return Response.json([], { headers: { 'x-mtc-operator-session-epoch': currentSessionEpoch() } });
+  if (url.pathname === '/internal/v1/plugins') {
+    if (lateExtension) await new Promise<void>(resolve => window.addEventListener('release-directory', () => resolve(), { once: true }));
+    return Response.json(lateExtension ? [{
+      id: 'activity', version: '1.0.0', contributions: {
+        service_data: [{ id: 'summary' }],
+        operator_ui: [{ id: 'summary', slot: 'operator.page.before', target_route: 'requests', label: 'Late summary',
+          renderer: 'typed_data_v1', icon: 'activity', data_endpoint: 'summary' }],
+      },
+    }] : [], { headers: { 'x-mtc-operator-session-epoch': currentSessionEpoch() } });
+  }
+  if (url.pathname === '/internal/v1/plugins/activity/data/summary') return json({ partial: false, data: {}, provenance: { origin: 'fixture', fetched_at: now } });
   if (url.pathname === '/internal/v1/usage-analysis/trends') return json(usageTrends);
   if (url.pathname === '/internal/v1/usage-analysis') return json(usageAnalysis);
   if (url.pathname === '/internal/v1/monitoring-snapshot') return json(monitoring);
   if (url.pathname === '/internal/v1/requests' && method === 'GET') return json([drilledRequest]);
   if (url.pathname === `/internal/v1/requests/${drilledRequest.request_id}` && method === 'GET') return json(drilledRequestDetail);
-  if (url.pathname === '/internal/v1/upstreams') return json([]);
+  if (url.pathname === '/internal/v1/upstreams') {
+    if (lateExtension) await new Promise<void>(resolve => init?.signal?.addEventListener('abort', () => {
+      window.overviewDrilldownFixture.calls.push('abort upstreams');
+      resolve();
+    }, { once: true }));
+    return json([]);
+  }
   if (url.pathname === '/internal/v1/keys') return json([]);
   if (url.pathname === '/internal/v1/filter-presets') return json({ named: [], recent: [] });
   if (url.pathname === '/internal/v1/sessions' || url.pathname === '/internal/v1/sessions/summaries') return json({
@@ -190,6 +208,11 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (url.searchParams.has('content_cursor')) return new Response(JSON.stringify({ manifest_revision: '1', instance_id: 'checklist-answer', part_index: 0, field: 'text', format: 'text', byte_offset: 0,
       text: 'The checklist is ready for review.', next_cursor: null, complete: true }) + '\n', { headers: { 'content-type': 'application/x-ndjson' } });
     if (url.searchParams.has('atom_cursor')) return json({ role: 'assistant', parts: [{ kind: 'text', text: 'The checklist is ready for review.' }] });
+    if (pendingFirstRead) {
+      pendingFirstRead = false;
+      return json({ status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+        coverage: { observed_terminal: true, projection_state: 'partial', gaps: ['semantic_publication_pending'], omissions: [] } });
+    }
     return json({ status: 'published', manifest_revision: '1',
       coverage: { observed_terminal: true, projection_state: 'complete', gaps: [], omissions: [] },
       instances: [{ instance_id: 'checklist-answer', request_id: url.pathname.split('/').at(-2), branch_id: null,

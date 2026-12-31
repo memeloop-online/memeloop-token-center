@@ -11,7 +11,7 @@ test('operator tenant management distinguishes initial loading from a recoverabl
   assert.match(tenants, /setLoading\(false\)/);
   assert.match(tenants, /aria-busy=\{loading \|\| Boolean\(busy\)\}/);
   assert.match(tenants, /className="empty tenant-list-state"/);
-  assert.match(tenants, /onClick=\{\(\) => void load\(true\)\}/);
+  assert.match(tenants, /onClick=\{\(\) => void load\(\)\}>\{t\('common\.retry'\)\}/);
 });
 
 test('operator tenant and settings writes retain native form submission', () => {

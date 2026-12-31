@@ -84,14 +84,11 @@ impl ArchiveStore {
         Ok((authority, manifest))
     }
 
-    /// Store exactly the existing relational prefix identity as recoverable
-    /// metadata, not another body/event tree. Conflicts are never overwritten.
-    pub async fn put_semantic_prefix_node(
+    fn semantic_prefix_target(
         &self,
         manifest: &SemanticManifestV2,
         node: &super::SemanticNode,
-    ) -> Result<(), AppError> {
-        use object_store::{PutMode, PutOptions, PutPayload};
+    ) -> Result<(&dyn object_store::ObjectStore, object_store::path::Path), AppError> {
         manifest.validate(manifest.tenant_id)?;
         node.validate(&super::SemanticHead {
             node_hash: node.node_hash.clone(),
@@ -110,6 +107,48 @@ impl ArchiveStore {
             "tenants/{}/semantic/v2/nodes/{}.json",
             manifest.tenant_id, node.node_hash,
         ))?;
+        Ok((store.as_ref(), path))
+    }
+
+    /// Check the actual write target, never a historical read fallback. Only
+    /// an initial NotFound can authorize a Create, not a broken response body.
+    pub(super) async fn semantic_prefix_present(
+        &self,
+        manifest: &SemanticManifestV2,
+        node: &super::SemanticNode,
+    ) -> Result<bool, AppError> {
+        use object_store::ObjectStoreExt;
+        let (store, path) = self.semantic_prefix_target(manifest, node)?;
+        let download = match store.get(&path).await {
+            Ok(download) => download,
+            Err(object_store::Error::NotFound { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let size = download.meta.size;
+        let bytes = Self::bounded_result(download, 4096).await?;
+        let read: super::SemanticNode = serde_json::from_slice(&bytes)
+            .map_err(|_| AppError::storage("semantic_prefix_node_invalid"))?;
+        // All four fields must match the already validated local identity.
+        if bytes.len() as u64 != size
+            || read.node_hash != node.node_hash
+            || read.depth != node.depth
+            || read.atom_hash != node.atom_hash
+            || read.parent_hash != node.parent_hash
+        {
+            return Err(AppError::storage("semantic_prefix_identity_conflict"));
+        }
+        Ok(true)
+    }
+
+    /// Store exactly the existing relational prefix identity as recoverable
+    /// metadata, not another body/event tree. Conflicts are never overwritten.
+    pub async fn put_semantic_prefix_node(
+        &self,
+        manifest: &SemanticManifestV2,
+        node: &super::SemanticNode,
+    ) -> Result<(), AppError> {
+        use object_store::{PutMode, PutOptions, PutPayload};
+        let (store, path) = self.semantic_prefix_target(manifest, node)?;
         let bytes = Bytes::from(
             serde_json::to_vec(node).map_err(|_| AppError::internal("semantic_prefix_encode"))?,
         );
@@ -395,8 +434,35 @@ mod exact_read_tests {
         puts: AtomicUsize,
         miss_once: AtomicBool,
         fail_once: AtomicBool,
+        read_only: AtomicBool,
+        rejected_writes: AtomicUsize,
+    }
+    impl ObservedStore {
+        fn writable(&self) -> object_store::Result<()> {
+            if self.read_only.load(Ordering::SeqCst) {
+                self.rejected_writes.fetch_add(1, Ordering::SeqCst);
+                return Err(object_store::Error::Generic {
+                    store: "frozen",
+                    source: "read-only archive".into(),
+                });
+            }
+            Ok(())
+        }
     }
     impl ArchiveStore {
+        pub(in crate::archive) fn freezable_for_test() -> (Self, impl FnOnce(), impl Fn() -> usize)
+        {
+            let store = Arc::new(ObservedStore::default());
+            let mut archive = Self::memory_for_test();
+            archive.inner = store.clone();
+            let guard = store.clone();
+            (
+                archive,
+                move || guard.read_only.store(true, Ordering::SeqCst),
+                move || store.rejected_writes.load(Ordering::SeqCst),
+            )
+        }
+
         pub(crate) fn counting_body_reads_for_test() -> (Self, impl Fn() -> usize) {
             let store = Arc::new(ObservedStore::default());
             let mut archive = super::super::tests::memory_store();
@@ -419,6 +485,7 @@ mod exact_read_tests {
             payload: PutPayload,
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
+            self.writable()?;
             self.puts.fetch_add(1, Ordering::SeqCst);
             self.inner.put_opts(path, payload, opts).await
         }
@@ -427,7 +494,15 @@ mod exact_read_tests {
             path: &Path,
             opts: PutMultipartOptions,
         ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.writable()?;
             self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn put_multipart_create(
+            &self,
+            path: &Path,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.writable()?;
+            self.inner.put_multipart_create(path).await
         }
         async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
             // ObjectStore::head also delegates to get_opts(head=true).
@@ -468,6 +543,9 @@ mod exact_read_tests {
             &self,
             locations: BoxStream<'static, object_store::Result<Path>>,
         ) -> BoxStream<'static, object_store::Result<Path>> {
+            if let Err(error) = self.writable() {
+                return Box::pin(futures_util::stream::once(async move { Err(error) }));
+            }
             self.inner.delete_stream(locations)
         }
         fn list(
@@ -490,6 +568,7 @@ mod exact_read_tests {
             to: &Path,
             opts: CopyOptions,
         ) -> object_store::Result<()> {
+            self.writable()?;
             self.inner.copy_opts(from, to, opts).await
         }
     }
@@ -782,6 +861,103 @@ mod exact_read_tests {
         assert_eq!(counts(), (2, 1));
         assert!(publish().await.is_err());
         assert_eq!(counts(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_pages_read_every_node_and_repair_only_missing_parents() {
+        let mut archive = super::super::tests::memory_store();
+        let tenant = Uuid::now_v7();
+        let messages: Vec<_> = (0..128)
+            .map(|i| serde_json::json!({"role":"user","content":format!("turn {i}")}))
+            .collect();
+        let prepared = archive
+            .prepare_session_body_streamed(
+                tenant,
+                Uuid::now_v7(),
+                crate::conversation::ConversationHints::default(),
+                format!("inline-json:{}", serde_json::json!({"messages":messages})),
+                None,
+                false,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut manifest = archive
+            .get_semantic_manifest_streamed(tenant, &prepared.publication.manifest)
+            .await
+            .unwrap();
+        manifest.instances_head = None;
+        manifest.raw_sources = None;
+        let nodes = &prepared.nodes;
+        assert_eq!(nodes.len(), 128);
+
+        // Count only prefix operations, starting with an empty destination.
+        let store = Arc::new(ObservedStore::default());
+        archive.inner = store.clone();
+        let counts = || {
+            (
+                store.puts.swap(0, Ordering::SeqCst),
+                std::mem::take(&mut *store.gets.lock().unwrap()).len(),
+            )
+        };
+        archive
+            .publish_prefix_nodes(&manifest, nodes)
+            .await
+            .unwrap();
+        assert_eq!(counts(), (128, 129), "only one cold miss");
+        manifest.request_id = Uuid::now_v7();
+        let publish = || archive.publish_prefix_nodes(&manifest, nodes);
+        publish().await.unwrap();
+        assert_eq!(counts(), (0, 128), "shared across requests, still read");
+
+        let parent = Path::from(format!(
+            "tenants/{tenant}/semantic/v2/nodes/{}.json",
+            nodes[1].node_hash
+        ));
+        store.inner.delete(&parent).await.unwrap();
+        publish().await.unwrap();
+        assert_eq!(counts(), (1, 129), "recreate and verify the missing parent");
+        store.miss_once.store(true, Ordering::SeqCst);
+        publish().await.unwrap();
+        assert_eq!(counts(), (128, 129), "concurrent Create still needs GET");
+        store.fail_once.store(true, Ordering::SeqCst);
+        assert!(publish().await.is_err());
+        assert_eq!(counts(), (0, 1), "read failure is not absence");
+        let broken = futures_util::stream::iter([Err(object_store::Error::NotFound {
+            path: "synthetic".into(),
+            source: "interrupted download".into(),
+        })]);
+        *store.next_payload.lock().unwrap() =
+            Some(object_store::GetResultPayload::Stream(Box::pin(broken)));
+        assert!(publish().await.is_err());
+        assert_eq!(counts(), (0, 1), "a stream error cannot authorize Create");
+
+        let other = serde_json::to_vec(&nodes[2]).unwrap();
+        store.inner.put(&parent, other.into()).await.unwrap();
+        assert_eq!(
+            publish().await.unwrap_err().diagnostic_category(),
+            "semantic_prefix_identity_conflict"
+        );
+        assert_eq!(counts().0, 0, "do not overwrite a conflicting parent");
+        manifest.tenant_id = Uuid::now_v7();
+        archive
+            .publish_prefix_nodes(&manifest, nodes)
+            .await
+            .unwrap();
+        assert_eq!(counts(), (128, 129), "a different tenant is cold");
+        archive
+            .publish_prefix_nodes(&manifest, &nodes[..2])
+            .await
+            .unwrap();
+        assert_eq!(counts(), (2, 2), "short sessions keep Create + GET");
+        manifest.backend_identity = Some("a".repeat(64));
+        assert!(
+            archive
+                .publish_prefix_nodes(&manifest, nodes)
+                .await
+                .is_err()
+        );
+        assert_eq!(counts(), (0, 0), "never fall back from an unbound backend");
     }
 
     #[tokio::test]

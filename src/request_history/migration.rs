@@ -358,10 +358,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
             database.history_refresh().await?;
         }
         HistoryCommand::Backfill { page_size } => {
-            let lease_database = database
-                .clone()
-                .with_auxiliary_pool_max_connections(1)
-                .independent_persistence_pool();
+            let lease_database = database.history_delivery_pool();
             while !database.history_backfill_done().await? {
                 database.history_backfill_page(page_size).await?;
                 if export_page_with_lease(&database, &lease_database, &client, page_size).await?
@@ -399,10 +396,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
             } else {
                 1
             };
-            let lease_database = database
-                .clone()
-                .with_auxiliary_pool_max_connections(1)
-                .independent_persistence_pool();
+            let lease_database = database.history_delivery_pool();
             return Ok(
                 match export_batch_scoped(
                     &database,
@@ -410,6 +404,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
                     &client,
                     page_size,
                     exact_scope.as_slice(),
+                    None,
                 )
                 .await
                 {
@@ -448,10 +443,7 @@ pub async fn export_page(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<usize, HistoryError> {
-    let lease_database = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease_database = database.history_delivery_pool();
     export_page_with_lease(database, &lease_database, client, page_size).await
 }
 
@@ -463,7 +455,8 @@ pub(super) async fn export_page_with_lease(
 ) -> Result<usize, HistoryError> {
     export_batch(database, lease_database, client, page_size)
         .await
-        .map(|report| report.attempted)
+        // A page owned entirely by another exporter is not drain progress.
+        .map(|report| report.acked)
         .map_err(|failure| failure.error)
 }
 
@@ -486,7 +479,7 @@ pub(super) async fn export_batch(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<ExportReport, ExportFailure> {
-    export_batch_scoped(database, lease_database, client, page_size, &[]).await
+    export_batch_scoped(database, lease_database, client, page_size, &[], None).await
 }
 
 pub(super) async fn export_batch_scoped(
@@ -495,6 +488,7 @@ pub(super) async fn export_batch_scoped(
     client: &ClickHouse,
     page_size: i64,
     scopes: &[super::ExactHistoryExport],
+    pin: Option<super::exact_native::ArchivePin<'_>>,
 ) -> Result<ExportReport, ExportFailure> {
     export_ordered(
         database,
@@ -503,6 +497,7 @@ pub(super) async fn export_batch_scoped(
         page_size,
         scopes,
         PageOrder::Oldest,
+        pin,
     )
     .await
 }
@@ -529,6 +524,7 @@ async fn export_ordered(
     page_size: i64,
     scopes: &[super::ExactHistoryExport],
     order: PageOrder,
+    pin: Option<super::exact_native::ArchivePin<'_>>,
 ) -> Result<ExportReport, ExportFailure> {
     let started = std::time::Instant::now();
     let failure = |stage, error| ExportFailure {
@@ -539,14 +535,16 @@ async fn export_ordered(
         revision: None,
         error,
     };
-    database
+    if let Some(pin) = pin
+        && !matches!(scopes, [scope] if scope.identity.source == "native" && scope.revision == pin.revision)
+    {
+        return Err(failure("scope", HistoryError::Mismatch));
+    }
+    let binding = lease_database
         .history_check_export_target(client)
         .await
         .map_err(|error| failure("target", error))?;
-    let ceiling = lease_database
-        .history_delivery_ceiling()
-        .await
-        .map_err(|error| failure("lease", error))?;
+    let ceiling = binding.ceiling;
     let selection_ms = started.elapsed().as_millis() as u64;
     let phase = std::time::Instant::now();
     let snapshots = if scopes.is_empty() {
@@ -567,6 +565,17 @@ async fn export_ordered(
             for (scope, rows) in window.iter().zip(prepared) {
                 let rows = rows.map_err(|error| failure("capture_materialize", error))?;
                 if rows.iter().any(|row| !scope.matches(row)) {
+                    return Err(failure("scope", HistoryError::Mismatch));
+                }
+                if let Some(pin) = pin
+                    && rows.iter().any(|row| {
+                        !crate::worker::reviewed_archive_matches(
+                            &row.read_model["archive"],
+                            pin.request,
+                            pin.response,
+                        )
+                    })
+                {
                     return Err(failure("scope", HistoryError::Mismatch));
                 }
                 if scope.identity.source == "native" {
@@ -592,26 +601,63 @@ async fn export_ordered(
         revision: snapshots.first().map(|row| row.revision),
         error,
     };
-    // Archive reads can be slow. Only the append/ACK interval needs to
-    // exclude fence changes; recheck the selection under the shared lock.
-    let phase = std::time::Instant::now();
-    let lease = lease_database
-        .history_delivery_lease(ceiling)
-        .await
-        .map_err(|error| failure("lease_validate", Some(0), error))?;
-    let lease_ms = phase.elapsed().as_millis() as u64;
+    // Validate the entire page before acquiring any delivery locks. Each
+    // bounded HTTP request rechecks the original fence and target binding.
     let prepared = ClickHouse::prepare_append(&snapshots)
         .map_err(|error| failure("append", Some(0), error))?;
-    let append_batches = prepared.len();
+    let mut lease_ms = 0_u64;
+    let mut append_batches = 0_usize;
     let mut append_ms = 0_u64;
     let mut acknowledge_ms = 0_u64;
     let mut acked = 0_usize;
-    for batch in prepared {
+    for mut batch in prepared {
         let phase = std::time::Instant::now();
-        let indices = client
-            .append_prepared(batch)
+        let mut lease = lease_database
+            .history_delivery_lease(&binding)
             .await
-            .map_err(|error| failure("append", Some(acked), error))?;
+            .map_err(|error| failure("lease_validate", Some(acked), error))?;
+        if let Some(transaction) = &mut lease {
+            let claimed = Database::history_claim_delivery(
+                transaction,
+                &snapshots,
+                &batch.snapshot_indices,
+                !scopes.is_empty(),
+            )
+            .await
+            .map_err(|error| failure("lease_validate", Some(acked), error))?;
+            if claimed.is_empty() {
+                lease_ms += phase.elapsed().as_millis() as u64;
+                continue;
+            }
+            // Preserve page order and the original ACK indices. Only mixed
+            // batches need re-encoding; contested rows remain deferred.
+            if claimed.len() != batch.snapshot_indices.len() {
+                let retained = batch
+                    .snapshot_indices
+                    .into_iter()
+                    .filter(|i| claimed.contains(i));
+                let filtered = ClickHouse::prepare_append_indices(&snapshots, retained)
+                    .map_err(|error| failure("append", Some(acked), error))?;
+                let [only]: [_; 1] = filtered
+                    .try_into()
+                    .map_err(|_| failure("append", Some(acked), HistoryError::Mismatch))?;
+                batch = only;
+            }
+        }
+        lease_ms += phase.elapsed().as_millis() as u64;
+        append_batches += 1;
+        let phase = std::time::Instant::now();
+        let append = client.append_prepared(batch);
+        let indices = if lease.is_some() {
+            // Ordinary workers do not have the incremental command's outer
+            // deadline. Never hold delivery locks on a stalled HTTP response.
+            tokio::time::timeout(super::delivery::BATCH_TIMEOUT, append)
+                .await
+                .unwrap_or(Err(HistoryError::Unavailable))
+        } else {
+            append.await
+        }
+        .map_err(|error| failure("append", Some(acked), error))?;
         append_ms += phase.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
         let acknowledged = indices
@@ -619,16 +665,10 @@ async fn export_ordered(
             .map(|index| &snapshots[index])
             .collect::<Vec<_>>();
         acked += database
-            .history_acknowledge_refs(&acknowledged)
+            .history_acknowledge_leased(lease, &acknowledged, pin.map(|pin| pin.revision))
             .await
             .map_err(|error| failure("acknowledge", None, error))?;
         acknowledge_ms += phase.elapsed().as_millis() as u64;
-    }
-    if let Some(lease) = lease {
-        lease
-            .rollback()
-            .await
-            .map_err(|error| failure("lease_release", Some(acked), error.into()))?;
     }
     if !snapshots.is_empty() {
         tracing::info!(
@@ -655,10 +695,7 @@ pub async fn drain(
     client: &ClickHouse,
     page_size: i64,
 ) -> Result<(), HistoryError> {
-    let lease_database = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease_database = database.history_delivery_pool();
     while database.history_pending_count().await? != 0 {
         if export_page_with_lease(database, &lease_database, client, page_size).await? == 0 {
             // A durable fence may leave newer work intentionally undelivered.
@@ -679,10 +716,7 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
         }
     };
     let database = state.db.independent_persistence_pool();
-    let lease_database = database
-        .clone()
-        .with_auxiliary_pool_max_connections(1)
-        .independent_persistence_pool();
+    let lease_database = database.history_delivery_pool();
     let mut failure_buckets = BTreeMap::new();
     // Alternate attempts, not ACKs: a failing page must not pin both ends.
     let mut orders = [PageOrder::Newest, PageOrder::Oldest].into_iter().cycle();
@@ -696,7 +730,7 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
                 if let Some(client) = &client {
                     let result = match database.history_mode().await {
                         Ok(mode) if mode == "off" => Ok(ExportReport { attempted:0, acked:0 }),
-                        Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap()).await,
+                        Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap(), None).await,
                         Err(error) => Err(ExportFailure { stage:"mode",attempted:0,acked:Some(0),source:None,revision:None,error }),
                     };
                     {

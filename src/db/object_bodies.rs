@@ -53,7 +53,31 @@ pub struct ExactRequestArchiveCopy {
     pub request: crate::archive::CasArchiveObject,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RequestCopyCheck {
+    ReadOnly,
+    Recovery,
+}
+
 impl ExactRequestArchiveCopy {
+    fn valid_locations(&self) -> bool {
+        is_bare_legacy_request(self.request_id, "request", &self.old_locator)
+            && self
+                .response_gap
+                .as_ref()
+                .is_none_or(|gap| gap == &format!("gap://{}/response", self.request_id))
+            && crate::archive::is_tenant_cas_location(self.tenant_id, &self.request.object_locator)
+    }
+
+    /// Static manifest check only; live archive and history proofs remain mandatory.
+    pub fn has_valid_archive_identity(&self) -> bool {
+        self.valid_locations() && self.request.validate_tenant(self.tenant_id).is_ok()
+    }
+
+    pub fn has_expected_history_target(&self) -> bool {
+        self.expected_history_target.is_some()
+    }
+
     pub(super) fn receipt(
         &self,
         ack: Option<(
@@ -90,14 +114,7 @@ impl ExactRequestArchiveCopy {
         &'a self,
         locator: &'a str,
     ) -> Option<super::requests::conversations::ReviewedTerminalBody<'a>> {
-        if self.lease_owner.is_some()
-            || !is_bare_legacy_request(self.request_id, "request", &self.old_locator)
-            || self
-                .response_gap
-                .as_ref()
-                .is_some_and(|gap| gap != &format!("gap://{}/response", self.request_id))
-            || !crate::archive::is_tenant_cas_location(self.tenant_id, &self.request.object_locator)
-        {
+        if self.lease_owner.is_some() || !self.valid_locations() {
             return None;
         }
         Some(super::requests::conversations::ReviewedTerminalBody {
@@ -789,8 +806,7 @@ impl Database {
         .await?;
         // Missing spool metadata alone does not prove first publication.
         // Only take over an explicitly pending request-side obligation.
-        if self.supports_request_bound_receipt()
-            && let Some(proof) = legacy.as_ref()
+        if let Some(proof) = legacy.as_ref()
             && matches!(
                 proof.staging.origin,
                 StagingOrigin::PublishedBareRequest { .. }
@@ -816,15 +832,7 @@ impl Database {
         &self,
         exact: &ExactRequestArchiveCopy,
     ) -> Result<bool, AppError> {
-        use crate::archive::is_tenant_cas_location;
-
-        if !is_bare_legacy_request(exact.request_id, "request", &exact.old_locator)
-            || exact
-                .response_gap
-                .as_ref()
-                .is_some_and(|gap| gap != &format!("gap://{}/response", exact.request_id))
-            || !is_tenant_cas_location(exact.tenant_id, &exact.request.object_locator)
-        {
+        if !exact.valid_locations() {
             return Ok(false);
         }
 
@@ -1004,7 +1012,7 @@ impl Database {
             return Ok(None);
         };
         if !self
-            .request_copy_readable(exact, reader, revision, &hash)
+            .request_copy_readable(exact, reader, revision, &hash, RequestCopyCheck::Recovery)
             .await?
         {
             return Ok(None);
@@ -1094,20 +1102,82 @@ impl Database {
         Ok((changed == 1).then_some(marker))
     }
 
+    /// Point-in-time evidence only. Do not call confirm_request_copy_readback:
+    /// it can make a hold eligible for automatic cleanup.
+    pub(crate) async fn verify_request_copy_read_only(
+        &self,
+        exact: &ExactRequestArchiveCopy,
+        reader: &crate::request_history::ClickHouse,
+        revision: i64,
+    ) -> Result<bool, AppError> {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql)
+            || revision <= 0
+            || exact.expected_history_target.is_none()
+            || exact
+                .terminal_review(&exact.request.object_locator)
+                .is_none()
+        {
+            return Ok(false);
+        }
+        // Recheck the same acknowledged head and projection across remote I/O.
+        // xmin is only a local change detector; the shared reader below checks
+        // the actual snapshot, body bytes, partial session and response gap.
+        let snapshot = async || {
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT h.acknowledged_hash, c.xmin::text, o.xmin::text
+                 FROM request_history_identities h
+                 JOIN conversation_projection_outbox c ON c.request_id=h.request_id
+                   AND c.tenant_id=h.tenant_id AND c.key_id=h.key_id
+                 JOIN conversation_observations o ON o.request_id=c.request_id AND o.key_id=c.key_id
+                 WHERE h.source='native' AND h.request_id=$1 AND h.tenant_id=$2
+                   AND h.key_id=$3 AND h.created_at=$4 AND h.head_revision=$5
+                   AND h.acknowledged_revision=$5 AND h.acknowledged_hash IS NOT NULL
+                   AND current_setting('transaction_read_only')='on'",
+            )
+            .bind(exact.request_id.to_string())
+            .bind(exact.tenant_id.to_string())
+            .bind(exact.key_id.to_string())
+            .bind(exact.created_at)
+            .bind(revision)
+            .fetch_optional(&self.pool)
+            .await
+        };
+        let Some(before) = snapshot().await? else {
+            return Ok(false);
+        };
+        Ok(self.exact_request_archive_copy_is_bound(exact).await?
+            && self
+                .request_copy_readable(
+                    exact,
+                    reader,
+                    revision,
+                    &before.0,
+                    RequestCopyCheck::ReadOnly,
+                )
+                .await?
+            && self.exact_request_archive_copy_is_bound(exact).await?
+            && snapshot().await? == Some(before))
+    }
+
     async fn request_copy_readable(
         &self,
         exact: &ExactRequestArchiveCopy,
         reader: &crate::request_history::ClickHouse,
         revision: i64,
         hash: &str,
+        check: RequestCopyCheck,
     ) -> Result<bool, AppError> {
         let Some(expected) = &exact.expected_history_target else {
             return Ok(false);
         };
-        if !self
-            .reviewed_history_target_matches(reader, expected)
-            .await?
-        {
+        let target_matches = match check {
+            RequestCopyCheck::ReadOnly => &reader.target_identity().await? == expected,
+            RequestCopyCheck::Recovery => {
+                self.reviewed_history_target_matches(reader, expected)
+                    .await?
+            }
+        };
+        if !target_matches {
             return Ok(false);
         }
         let identity = crate::request_history::HistoryIdentity {
@@ -1128,7 +1198,7 @@ impl Database {
             &exact.request.object_locator,
             exact.response_gap.as_deref(),
         ) && self.exact_request_archive_root_is_readable(exact).await?
-            && self.request_copy_projection_matches(exact).await?)
+            && self.read_request_copy_projection(exact, check).await?)
     }
 
     pub(crate) async fn reviewed_staging_root_is_readable(
@@ -1161,7 +1231,13 @@ impl Database {
                     return Ok(false);
                 };
                 if !self
-                    .request_copy_readable(&ack.exact, &reader, ack.revision, &ack.hash)
+                    .request_copy_readable(
+                        &ack.exact,
+                        &reader,
+                        ack.revision,
+                        &ack.hash,
+                        RequestCopyCheck::Recovery,
+                    )
                     .await?
                 {
                     return Ok(false);
@@ -1218,6 +1294,89 @@ impl Database {
             .fetch_optional(&mut **tx)
             .await?
             .is_some())
+    }
+
+    // The gateway receipt binds a staging pointer to logical bytes. A historical
+    // repair can publish those bytes directly to CAS without recreating staging.
+    pub(super) async fn terminal_bound_source<'e>(
+        executor: impl sqlx::Executor<'e, Database = Any>,
+        claim: &PendingProxySettlementClaim,
+        locator: &str,
+    ) -> Result<Option<(i64, String)>, AppError> {
+        if crate::gateway_body::request_spool::source_request_id(locator) != Some(claim.request_id)
+        {
+            return Ok(None);
+        }
+        Ok(sqlx::query_as(
+            "SELECT body_byte_count, body_blake3 FROM request_archive_spools
+             WHERE request_id=$1 AND tenant_id=$2 AND reservation_id=$3
+               AND state='bound' AND bound_locator=$4 AND cipher_bytes=0 AND chunk_count=0
+               AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL
+               AND body_byte_count>=0 AND length(body_blake3)=64",
+        )
+        .bind(claim.request_id.to_string())
+        .bind(claim.tenant_id.to_string())
+        .bind(claim.reservation_id.to_string())
+        .bind(locator)
+        .fetch_optional(executor)
+        .await?)
+    }
+
+    /// Probe only the current locator observed under the operational receipt's
+    /// identity. This is source evidence, not authorization to retire raw data.
+    pub(crate) async fn terminal_original_exists(
+        &self,
+        archive: &ArchiveStore,
+        claim: &PendingProxySettlementClaim,
+        locator: &str,
+    ) -> Result<bool, AppError> {
+        let request = claim.request_id;
+        let tenant = claim.tenant_id;
+        let recovered =
+            if let Some(owner) = crate::gateway_body::request_spool::source_request_id(locator) {
+                if owner != request {
+                    return Ok(false);
+                }
+                if archive.source_object_exists(locator).await? {
+                    return Ok(true);
+                }
+                // Only a definite miss may use the exact late binding; never try
+                // another bucket's staging key on an unknown read outcome.
+                let Some(receipt) = Self::terminal_bound_source(&self.pool, claim, locator).await?
+                else {
+                    return Ok(false);
+                };
+                Some(receipt)
+            } else if crate::archive::is_tenant_cas_location(tenant, locator) {
+                None
+            } else if (locator.starts_with("staging/")
+                || locator.starts_with(crate::archive_staging::LEGACY_STAGING_PREFIX))
+                && let Some(stage) = self
+                    .inspect_legacy_staging(request, "request", locator, None)
+                    .await?
+                && stage.validates_owner(request)?
+            {
+                return archive.source_object_exists(locator).await;
+            } else {
+                return Ok(false);
+            };
+        let Some(root) = archive
+            .raw_capture_reference(tenant, request, "request")
+            .await?
+        else {
+            return Ok(false);
+        };
+        let matches = match recovered {
+            Some((length, digest)) => {
+                u64::try_from(length).ok() == Some(root.size_bytes) && digest == root.blake3_digest
+            }
+            None => root.object_locator == locator,
+        };
+        if !matches {
+            return Ok(false);
+        }
+        archive.verify_tenant_content(tenant, &root).await?;
+        Ok(true)
     }
 
     async fn inspect_legacy_staging(

@@ -30,7 +30,7 @@ before(async () => {
 }, { timeout: 30_000 });
 after(async () => { await browser?.close(); }, { timeout: 30_000 });
 
-function fixture(origin: string, scenario: 'default' | 'multiple' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty', view = 'tenants') {
+function fixture(origin: string, scenario: 'default' | 'multiple' | 'large' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty', view = 'tenants') {
   return `${origin}/operator?scenario=${scenario}&view=${view}`;
 }
 
@@ -79,7 +79,8 @@ test('tenant management has one sidebar route and single-default scope stays imp
     assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
     assert.equal(await page.locator('.tenant-scope-switcher').count(), 0, 'a sole default tenant must not render scope controls');
     assert.equal(await session.count(), 0);
-    assert.ok((await fixtureCalls(page)).some((call) => call === 'GET /internal/v1/tenant-management'));
+    const firstManagementPage = 'GET /internal/v1/tenant-management?limit=100';
+    assert.ok((await fixtureCalls(page)).includes(firstManagementPage));
     assert.equal(new URL(page.url()).pathname, '/tenants');
     assert.equal(await serviceLink.getAttribute('href'), '/service-credentials');
     await page.getByLabel('Tenant ID', { exact: true }).fill('keep-this-draft');
@@ -120,28 +121,91 @@ test('tenant management has one sidebar route and single-default scope stays imp
     await page.reload();
     await page.getByRole('heading', { name: 'Tenant management', exact: true }).waitFor();
     await page.locator('.tenant-list').waitFor();
-    const lifecycleCallsBeforeBack = (await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length;
+    const lifecycleCallsBeforeBack = (await fixtureCalls(page)).filter((call) => call === firstManagementPage).length;
     progress('Back: service credentials');
     await page.goBack();
     await page.locator('.credential-compact-list').waitFor();
     assert.equal(await page.locator('.tenant-manager').count(), 0);
-    assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack, 'Back to services must not fetch inactive tenants');
+    assert.equal((await fixtureCalls(page)).filter((call) => call === firstManagementPage).length, lifecycleCallsBeforeBack, 'Back to services must not fetch inactive tenants');
     progress('Back: tenant management');
     await page.goBack();
     await page.locator('.tenant-list').waitFor();
     assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), '');
-    assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack + 1, 'Back to tenants remounts only the selected entity');
+    assert.equal((await fixtureCalls(page)).filter((call) => call === firstManagementPage).length, lifecycleCallsBeforeBack + 1, 'Back to tenants remounts only the selected entity');
     progress('Back: overview');
     await page.goBack();
     await page.waitForURL(url => url.pathname === '/' && url.search === '');
     await page.locator('.tenant-manager').waitFor({ state: 'detached' });
-    assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack + 1, 'leaving identity must not fetch tenant CRUD');
+    assert.equal((await fixtureCalls(page)).filter((call) => call === firstManagementPage).length, lifecycleCallsBeforeBack + 1, 'leaving identity must not fetch tenant CRUD');
     progress('sidebar and history contract complete');
   } finally {
     context.diagnostic('sidebar cleanup: closing page');
     await page.close();
     context.diagnostic('sidebar cleanup complete');
   }
+});
+
+test('100k tenants: bounded scope discovery, independent paging and exact lookup', { timeout: 30_000 }, async context => {
+  if (!browser) return context.skip('Chromium required');
+  const page = await browser.newPage();
+  try {
+    await page.addInitScript(() => {
+      localStorage.setItem('mtc-locale', 'en');
+      if (!localStorage.getItem('mtc.operator.tenant.v1')) localStorage.setItem('mtc.operator.tenant.v1', 'tenant-099999');
+    });
+    await page.goto(fixture(origin, 'large'));
+    const picker = page.locator('.tenant-picker select');
+    const scope = page.locator('.tenant-scope-switcher');
+    const manager = page.locator('.tenant-manager');
+    const discovery = async () => (await fixtureCalls(page)).filter(call => call.startsWith('GET /internal/v1/tenants?'));
+    const initial = [
+      'GET /internal/v1/tenants?limit=100',
+      'GET /internal/v1/tenants?limit=100&after_external_id=tenant-000099',
+      'GET /internal/v1/tenants?external_id=tenant-099999',
+    ];
+    await tenantRow(page, 'tenant-000000').waitFor();
+    assert.deepEqual(await discovery(), initial);
+    assert.equal(await picker.inputValue(), 'tenant-099999');
+    assert.equal(await picker.locator('option').count(), 201);
+    await scope.getByRole('button', { name: 'Next page' }).click();
+    await picker.locator('option[value="tenant-000200"]').waitFor({ state: 'attached' });
+    assert.equal(await picker.inputValue(), 'tenant-099999');
+    assert.equal(await picker.locator('option').count(), 101);
+    assert.equal((await discovery()).length, 4);
+    await manager.getByRole('button', { name: 'Next page' }).click();
+    await tenantRow(page, 'tenant-000100').waitFor();
+    await manager.getByRole('button', { name: 'Previous page' }).click();
+    await tenantRow(page, 'tenant-000000').waitFor();
+    await manager.getByRole('textbox', { name: 'Find tenant by ID' }).fill('tenant-099998');
+    await manager.getByRole('button', { name: 'Find tenant by ID' }).click();
+    await tenantRow(page, 'tenant-099998').getByRole('button', { name: 'Restore' }).waitFor();
+    assert.equal(await picker.inputValue(), 'tenant-099999');
+    assert.equal((await discovery()).length, 4, 'management navigation never changes the active scope');
+    const find = async (id: string) => {
+      await scope.getByRole('textbox', { name: 'Switch tenant by ID' }).fill(id);
+      await scope.getByRole('button', { name: 'Switch tenant by ID' }).click();
+    };
+    await find('wrong');
+    await scope.getByRole('alert').waitFor();
+    assert.equal(await picker.inputValue(), 'tenant-099999', 'a nonmatching exact reply cannot switch scope');
+    await find('tenant-099998');
+    await scope.getByText('No matching tenant is available. Check the tenant ID.').waitFor();
+    assert.equal(await picker.inputValue(), 'tenant-099999', 'archived tenants are not selectable');
+    await find('tenant-088888');
+    await page.waitForFunction(() => localStorage.getItem('mtc.operator.tenant.v1') === 'tenant-088888');
+    assert.equal(await picker.inputValue(), 'tenant-088888');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await picker.locator('option[value="tenant-000000"]').waitFor({ state: 'attached' });
+    assert.deepEqual((await discovery()).slice(7), [...initial.slice(0, 2), 'GET /internal/v1/tenants?external_id=tenant-088888']);
+    assert.equal(await picker.inputValue(), 'tenant-088888');
+    assert.ok((await fixtureCalls(page)).every(call => call.startsWith('GET ')));
+    await page.evaluate(() => localStorage.setItem('mtc.operator.tenant.v1', 'tenant-099998'));
+    await page.goto(fixture(origin, 'large', 'credentials'));
+    await scope.getByText('No matching tenant is available. Check the tenant ID.').waitFor();
+    assert.equal(await picker.inputValue(), '', 'a missing remembered tenant never silently selects the first credential owner');
+    assert.deepEqual(await discovery(), [...initial.slice(0, 2), 'GET /internal/v1/tenants?external_id=tenant-099998']);
+    assert.equal((await fixtureCalls(page)).some(call => call.includes('/internal/v1/keys')), false);
+  } finally { await page.close(); }
 });
 
 test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization boundaries, and screenshot widths', { timeout: 30_000 }, async (context) => {

@@ -28,6 +28,9 @@ pub(crate) struct PendingProxyOperationalTerminalAck {
     pub fence: Uuid,
     pub receipt_id: Uuid,
     pub operational_digest: String,
+    // The local partition pin is never taken from a wire receipt.
+    #[serde(skip)]
+    pub request_created_at: i64,
 }
 
 #[derive(Clone, Default)]
@@ -415,7 +418,7 @@ impl Database {
                     let pending_started = super::lifecycle::prepare_pending_started_in_transaction(
                         &mut tx,
                         &claim.request_id.to_string(),
-                        !self.legacy163_mode()?,
+                        true,
                     )
                     .await?;
                     let finished = crate::db::history_immutable_outbox::EventDraft {
@@ -485,6 +488,7 @@ impl Database {
                 fence: claim.fence,
                 receipt_id,
                 operational_digest,
+                request_created_at: created_at,
             })
         })
     }

@@ -30,7 +30,12 @@ test('operator exit history keeps addresses, coverage, scope and failed reads di
       await page.getByRole('button', { name: locale === 'zh-CN' ? '新建代理组' : 'Create proxy group', exact: true }).waitFor();
       await page.getByText('Current exit · socks5h://current.proxy.test:1080', { exact: true }).waitFor();
       const summary = page.getByRole('region', { name: copy.title, exact: true });
+      const view = summary.getByRole('button', { name: copy.view, exact: true });
+      await view.waitFor();
+      assert.equal(await page.evaluate(() => window.egressFixture.reads.length), 0);
+      await view.click();
       await summary.locator('[data-egress-summary]').first().waitFor();
+      assert.equal(await page.evaluate(() => window.egressFixture.reads.length), 1);
       assert.equal(copy.title, locale === 'zh-CN' ? '流量用量' : 'Traffic usage');
       await summary.getByText(copy.scope, { exact: true }).waitFor();
       await summary.getByRole('button', { name: copy.measurementDetailsTitle, exact: true }).click();
@@ -70,6 +75,9 @@ test('operator exit history keeps addresses, coverage, scope and failed reads di
       await summary.getByRole('group', { name: copy.loading, exact: true }).waitFor();
       await page.screenshot({ path: `${artifactRoot}/egress-loading-${locale}-390.png`, fullPage: true });
       await page.evaluate(() => { window.egressFixture.mode = 'ready'; window.egressFixture.switchTenant(); });
+      await view.waitFor();
+      assert.equal(await summary.locator('[data-egress-summary]').count(), 0);
+      await view.click();
       await summary.getByText(copy.empty, { exact: true }).waitFor();
       await page.evaluate(() => window.egressFixture.release?.());
       assert.equal(await summary.locator('[data-egress-summary]').count(), 0);

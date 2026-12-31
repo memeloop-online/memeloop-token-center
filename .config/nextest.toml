@@ -34,6 +34,8 @@ threads-required = 4
 # budgets even with a saturated archive queue or concurrent file writes.
 # Keep the 3s unknown-receipt and 5s original-writer recovery checks clear
 # of unrelated fixture I/O, without serializing the writers inside each case.
+# The truncated 402 keeps its owner through the operational and unknown
+# writes. Keep the adjacent 11- and 12-database matrices out of its 3s window.
 # Interrupted resize also drains a real journal after the PostgreSQL commit.
 # Keep these before the broader memory_admission and SQLite overrides (first match).
 [[profile.default.overrides]]
@@ -53,22 +55,24 @@ or (binary(=plugin_provider_gateway) and test(=component_provider_forwards_and_a
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
 or test(=api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections)
 or test(=api::proxy::tests::codex_quota::codex_single_route_delayed_capacity_respects_live_delivery_owner)
-or test(=api::operator_inference::tests::control_messages_returns_tool_use_and_settles_selected_billing_key)
-or test(=api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation)
-or test(=api::operator_inference::tests::control_responses_preserves_image_generation_and_archives_the_conversation)
+or test(/^api::operator_inference::tests::control_/)
 or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
 or test(=api::proxy::tests::supplier_quota::stream::two_candidates_deliver_first_event_before_release_and_keep_the_selected_stream)
+or test(=api::proxy::tests::upstream_error_details::compatible_http_rejection_keeps_status_when_the_supplier_body_is_truncated)
 or test(=api::proxy::tests::pending_delivery::runtime_ack_survives_unknown_annotation_failure_before_journal_publication)
 or test(=api::proxy::tests::pending_delivery::second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack)
 or test(=api::proxy::tests::pending_delivery::streaming_delivery_queues_operational_observation_without_waiting_for_its_writer)
 or test(=api::proxy::tests::pending_delivery::unavailable_journal_keeps_output_and_explicit_unacknowledged_financial_responsibility)
+or test(=api::proxy::tests::pending_delivery::unknown_failure_retries_operational_sql_after_financial_arbitration_without_replay)
+or test(=api::proxy::tests::pending_delivery::upstream_429_preserves_response_bytes_and_releases_lifecycle_without_settlement)
 or test(=api::proxy::tests::persistence_isolation::deferred_persistence_normal_failure_and_saturation_preserve_forwarding)
 or test(=api::proxy::tests::responses_transport::http_json_multi_agent_chat_actual_usage_survives_independent_connection_finish)
 or test(=db::requests::conversations::archive_readiness_tests::sqlite_source_failed_state_write_retries_and_lost_writer_converges)
 or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_preserve_prepaid_finance_and_recovery)
 or test(=db::tests::proxy_lifecycle::concurrent_proxy_starts_serialize_in_sqlite)
+or (binary(=archive_reaper) and test(=protected_and_first_empty_batches_drain_without_waiting_for_the_next_tick))
 '''
 threads-required = 4
 

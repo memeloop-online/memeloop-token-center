@@ -5,6 +5,7 @@ export class ApiError extends Error {
     public readonly code?: string,
     public readonly requestId?: string,
     public readonly messageEn?: string,
+    public readonly retryableReason?: string,
   ) {
     super(message);
   }
@@ -51,6 +52,9 @@ export function apiRequestInit(path: string, credential: string, init: RequestIn
   if (!prefix || !(url.pathname === prefix || url.pathname.startsWith(`${prefix}/`))) throw new Error('API path escaped its scope');
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  if (url.pathname === '/self/v1/stats' && (init.method ?? 'GET') === 'GET' && init.signal) {
+    headers.set('X-MTC-Cancel-On-Close', '1');
+  }
   if (prefix === '/internal/v1') {
     if (isWrite(init)
       && (!operatorWrites?.sessionKey || operatorWrites.sessionKey !== credential)) throw new Error(operatorWrites?.message ?? 'Operator session is not confirmed');
@@ -78,9 +82,10 @@ export async function apiResponse<T>(
   }
   const requestId = responseRequestId(response);
   const text = await response.text();
-  let body: T | { error?: { code?: string; message?: string; message_en?: string } } = {} as T;
+  type ErrorEnvelope = { error?: { code?: string; message?: string; message_en?: string; reason?: unknown; retryable?: unknown } };
+  let body: T | ErrorEnvelope = {} as T;
   if (text) {
-    try { body = JSON.parse(text) as T | { error?: { code?: string; message?: string; message_en?: string } }; }
+    try { body = JSON.parse(text) as T | ErrorEnvelope; }
     catch {
       if (!response.ok) throw new ApiError(`HTTP ${response.status}`, response.status, undefined, requestId);
       throw new ApiError(`HTTP ${response.status}: invalid JSON response`, response.status, undefined, requestId);
@@ -88,7 +93,8 @@ export async function apiResponse<T>(
   }
   if (!response.ok) {
     const error = typeof body === 'object' && body && 'error' in body ? body.error : undefined;
-    throw new ApiError(error?.message ?? `HTTP ${response.status}`, response.status, error?.code, requestId, error?.message_en);
+    const retryableReason = error?.retryable === true && typeof error.reason === 'string' ? error.reason : undefined;
+    throw new ApiError(error?.message ?? `HTTP ${response.status}`, response.status, error?.code, requestId, error?.message_en, retryableReason);
   }
   return { data: body as T, headers: response.headers };
 }

@@ -48,7 +48,7 @@ impl PortableRequestListQuery {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RequestListFilter {
     pub limit: i64,
     /// Internal-only request for one bounded lookahead row. This keeps the
@@ -77,6 +77,29 @@ pub struct RequestListFilter {
     /// Strict, schema-backed predicates submitted by the professional filter
     /// builder.  They are adapted through a closed SQL-column allow-list.
     pub typed_ast: Option<TypedFilterAst>,
+}
+
+impl RequestListFilter {
+    // A sparse tenant, a filter or a cursor must never lose earlier history.
+    fn recent_operator_page(&self, now: i64) -> Option<Self> {
+        let mut first = Self {
+            limit: self.limit,
+            lookahead: true,
+            typed_ast: self.typed_ast.as_ref().map(|_| TypedFilterAst::default()),
+            ..Self::default()
+        };
+        if self != &first || self.limit <= 0 || self.limit == i64::MAX {
+            return None;
+        }
+        const DAY: i64 = 86_400_000;
+        first.from_created_at = Some(
+            now.div_euclid(DAY)
+                .saturating_sub(1)
+                .saturating_mul(DAY)
+                .max(0),
+        );
+        Some(first)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -649,7 +672,29 @@ impl Database {
         &self,
         filter: &RequestListFilter,
     ) -> Result<Vec<RequestView>, AppError> {
-        self.fetch_request_list(build_request_list_query(RequestListScope::Global, filter))
+        self.source_operator_request_list(None, filter).await
+    }
+
+    pub(crate) async fn source_operator_request_list(
+        &self,
+        tenant: Option<&str>,
+        filter: &RequestListFilter,
+    ) -> Result<Vec<RequestView>, AppError> {
+        validate_request_filter(filter)?;
+        let scope = tenant.map_or(RequestListScope::Global, RequestListScope::Tenant);
+        if matches!(self.backend, DatabaseBackend::PostgreSql)
+            && let Some(recent) = filter.recent_operator_page(unix_millis())
+        {
+            let query = build_request_list_query_with_partition(scope, &recent, None, true);
+            let rows = self.fetch_request_rows(query).await?;
+            // The bound applies to all three sources before sorting. A full
+            // page, including lookahead, proves no older row can displace it.
+            // Otherwise discard it entirely, never splice two snapshots.
+            if rows.len() as i64 > filter.limit {
+                return self.request_rows_with_egress(rows).await;
+            }
+        }
+        self.fetch_request_list(build_request_list_query(scope, filter))
             .await
     }
 
@@ -657,6 +702,14 @@ impl Database {
         &self,
         query: PortableRequestListQuery,
     ) -> Result<Vec<RequestView>, AppError> {
+        let rows = self.fetch_request_rows(query).await?;
+        self.request_rows_with_egress(rows).await
+    }
+
+    async fn fetch_request_rows(
+        &self,
+        query: PortableRequestListQuery,
+    ) -> Result<Vec<AnyRow>, AppError> {
         // Both drivers accept `$N`. Native PostgreSQL point reads have one
         // statement shape per UTC partition day.
         let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
@@ -666,7 +719,13 @@ impl Database {
                 RequestListBind::Text(value) => statement.bind(value),
             };
         }
-        let rows = statement.fetch_all(&self.pool).await?;
+        Ok(statement.fetch_all(&self.pool).await?)
+    }
+
+    async fn request_rows_with_egress(
+        &self,
+        rows: Vec<AnyRow>,
+    ) -> Result<Vec<RequestView>, AppError> {
         let mut native_ids = Vec::new();
         let mut native_indices = Vec::new();
         for (index, row) in rows.iter().enumerate() {
@@ -758,13 +817,13 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
         attempts: &[crate::db::egress::RequestEgressAttempt],
-    ) -> Result<(Option<RequestView>, RequestArchiveRefs), AppError> {
+    ) -> Result<(Option<RequestView>, RequestArchiveRefs, bool), AppError> {
         if transaction.as_mut().backend_name() != "PostgreSQL" {
             let payload =
                 Self::history_view_with_attempts(transaction, identity, Some(attempts)).await?;
-            let archive =
+            let (archive, failed_unknown) =
                 Self::history_native_archive_in_transaction(transaction, identity).await?;
-            return Ok((payload, archive));
+            return Ok((payload, archive, failed_unknown));
         }
         let row =
             Self::history_native_row(transaction, identity, NativeArchiveScope::PostgresCapture)
@@ -778,16 +837,18 @@ impl Database {
             payload
         });
         view.credential_identity = None;
-        Ok((payload, archive_refs_with_view(row, view)?))
+        let failed_unknown = row.try_get::<i64, _>("failed_unknown")? == 1;
+        Ok((payload, archive_refs_with_view(row, view)?, failed_unknown))
     }
 
     /// Preserve the exact owner and raw SQL locators before object-store enrichment.
     pub(crate) async fn history_native_archive_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
-    ) -> Result<RequestArchiveRefs, AppError> {
+    ) -> Result<(RequestArchiveRefs, bool), AppError> {
         let row = Self::history_native_row(transaction, identity, NativeArchiveScope::Key).await?;
-        request_archive_refs_from_row(row)
+        let failed_unknown = row.try_get::<i64, _>("failed_unknown")? == 1;
+        Ok((request_archive_refs_from_row(row)?, failed_unknown))
     }
 
     // Only supplement the exact, bound identity. Constant day limits prune
@@ -843,14 +904,15 @@ impl Database {
     ) -> Result<RequestArchiveRefs, AppError> {
         self.source_request_archive_refs_inner(key_id, request_id, true)
             .await
+            .map(|(archive, _)| archive)
     }
 
-    async fn source_request_archive_refs_inner(
+    pub(in crate::db) async fn source_request_archive_refs_inner(
         &self,
         key_id: Uuid,
         request_id: Uuid,
         resolve_native: bool,
-    ) -> Result<RequestArchiveRefs, AppError> {
+    ) -> Result<(RequestArchiveRefs, bool), AppError> {
         let request_id = request_id.to_string();
         let locator = self.request_record_locator(&request_id).await?;
         if let Some(locator) = locator.filter(|locator| locator.key_id == key_id.to_string()) {
@@ -863,12 +925,14 @@ impl Database {
             .fetch_optional(&self.pool)
             .await?
             .ok_or(AppError::internal("queries_site_1"))?;
+            let failed_unknown = row.try_get::<i64, _>("failed_unknown")? == 1;
             let refs = request_archive_refs_from_row(row)?;
             if resolve_native {
                 self.resolve_raw_archive_roots(parse_uuid(locator.tenant_id)?, refs)
                     .await
+                    .map(|refs| (refs, failed_unknown))
             } else {
-                Ok(refs)
+                Ok((refs, failed_unknown))
             }
         } else if !resolve_native {
             Err(AppError::NotFound)
@@ -884,6 +948,7 @@ impl Database {
                 }
                 Err(error) => Err(error),
             }
+            .map(|refs| (refs, false))
         }
     }
 
@@ -1285,6 +1350,21 @@ fn native_archive_sql(scope: NativeArchiveScope) -> String {
     let mut query = PortableRequestListQuery::new(NATIVE_VIEW_SQL);
     query.push(OBSERVED_IDENTITY);
     query.push(NATIVE_ARCHIVE_LOCATORS);
+    // Capture the exact reason from the existing owner-scoped joins. The
+    // public financial_state = unknown also covers unrelated reasons.
+    if matches!(
+        scope,
+        NativeArchiveScope::Key | NativeArchiveScope::PostgresCapture
+    ) {
+        query.push(
+            ", CAST(CASE WHEN financial.state = 'pending'
+               AND financial.unknown_reason = 'authoritative_usage_unavailable'
+               AND op.status_code >= 400 AND op.account_id = financial.account_id
+               AND op.owner_token = financial.owner_token AND op.fence = financial.fence
+               AND op.contract_digest = financial.contract_digest
+             THEN 1 ELSE 0 END AS BIGINT) AS failed_unknown",
+        );
+    }
     match scope {
         NativeArchiveScope::Key => query.push(", CAST(NULL AS TEXT) AS tenant_external_id, CAST(NULL AS TEXT) AS credential_key_id, CAST(NULL AS TEXT) AS key_alias, CAST(NULL AS TEXT) AS principal_external_id"),
         NativeArchiveScope::Global | NativeArchiveScope::Tenant => query.push(", t.external_id AS tenant_external_id, r.key_id AS credential_key_id, k.alias AS key_alias, p.external_id AS principal_external_id"),
@@ -1400,7 +1480,18 @@ fn build_request_list_query_with_partition(
         || filter.route_id.is_some()
         || filter.min_duration_ms.is_some()
         || filter.max_duration_ms.is_some()
-        || filter.typed_ast.is_some()
+        || filter.typed_ast.as_ref().is_some_and(|ast| {
+            ast.conditions.iter().any(|condition| {
+                matches!(
+                    condition.field,
+                    TypedFilterField::Status
+                        | TypedFilterField::ErrorCode
+                        | TypedFilterField::UpstreamAccountId
+                        | TypedFilterField::RouteId
+                        | TypedFilterField::DurationMs
+                )
+            })
+        })
     {
         query.push(" LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
     }
@@ -1412,6 +1503,13 @@ fn build_request_list_query_with_partition(
         && let Some(identity) = identity.filter(|identity| identity.source == "native")
     {
         query.push(&Database::native_day_guard(identity.created_at));
+    } else if prune_postgres
+        && identity.is_none()
+        && let Some(start) = filter.from_created_at
+    {
+        // The server's UTC day is constant across a day of homepage reads.
+        // Prune at plan time even when PostgreSQL reuses a generic plan.
+        query.push(&format!(" AND r.created_at >= {start}"));
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
@@ -1443,7 +1541,10 @@ fn build_request_list_query_with_partition(
         query.push(" FROM (SELECT g.* FROM generation_jobs g");
         if filter.min_cost_micros.is_some()
             || filter.max_cost_micros.is_some()
-            || filter.typed_ast.is_some()
+            || filter
+                .typed_ast
+                .as_ref()
+                .is_some_and(|ast| ast.uses_field(TypedFilterField::CostMicros))
         {
             query.push(" LEFT JOIN generation_stats_facts facts ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id");
         }
@@ -1567,6 +1668,19 @@ fn push_identity_filter_joins(
     source_alias: &str,
     filter: &RequestListFilter,
 ) {
+    // request_id is unique. Both supported comparisons (=, <>) exclude
+    // absent/NULL observations. An inner join allows the explicit-session
+    // index to drive a sparse page instead of probing once per historical row.
+    if filters_client_session(filter) {
+        let id = match source_alias {
+            "r" => "r.id",
+            "u" => "u.archive_request_id",
+            _ => unreachable!("generation jobs have no client session"),
+        };
+        query.push(&format!(
+            " JOIN conversation_observations session_match ON session_match.request_id = {id} AND session_match.key_id = {source_alias}.key_id AND session_match.cluster_id = {source_alias}.conversation_cluster_id"
+        ));
+    }
     // Key scope suppresses display enrichment; the UUID is unused by this join helper.
     // Keeping ORDER/LIMIT inside the derived source prevents the planner from expanding
     // every historical request through identity, observation and spool joins first.
@@ -1846,17 +1960,7 @@ fn push_typed_filters(
                 RequestSourceKind::Generation => "CAST(NULL AS TEXT)".to_owned(),
                 _ => format!("{source_alias}.conversation_cluster_id"),
             },
-            TypedFilterField::ClientSessionId => match source {
-                RequestSourceKind::Generation => "CAST(NULL AS TEXT)".to_owned(),
-                _ => {
-                    let id_column = if source == RequestSourceKind::Archive {
-                        "archive_request_id"
-                    } else {
-                        "id"
-                    };
-                    format!("(SELECT session_observation.explicit_session_id FROM conversation_observations session_observation WHERE session_observation.request_id = {source_alias}.{id_column} AND session_observation.key_id = {source_alias}.key_id AND session_observation.cluster_id = {source_alias}.conversation_cluster_id LIMIT 1)")
-                }
-            },
+            TypedFilterField::ClientSessionId => "session_match.explicit_session_id".to_owned(),
             TypedFilterField::SessionAssociation => match source {
                 RequestSourceKind::Generation => "'unlinked'".to_owned(),
                 _ => format!("(CASE WHEN {source_alias}.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END)"),
@@ -2140,11 +2244,19 @@ fn filter_uses_principal(filter: &RequestListFilter) -> bool {
             .is_some_and(|ast| ast.uses_field(TypedFilterField::Principal))
 }
 
-fn generation_branch_can_match(filter: &RequestListFilter) -> bool {
+fn filters_client_session(filter: &RequestListFilter) -> bool {
     filter
-        .protocol
-        .as_deref()
-        .is_none_or(|protocol| protocol == "generation")
+        .typed_ast
+        .as_ref()
+        .is_some_and(|ast| ast.uses_field(TypedFilterField::ClientSessionId))
+}
+
+fn generation_branch_can_match(filter: &RequestListFilter) -> bool {
+    !filters_client_session(filter)
+        && filter
+            .protocol
+            .as_deref()
+            .is_none_or(|protocol| protocol == "generation")
 }
 
 fn archive_branch_can_match(filter: &RequestListFilter) -> bool {

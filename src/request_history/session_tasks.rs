@@ -15,6 +15,8 @@ pub(crate) struct ThreadUsage {
     pub clusters: i64,
     #[serde(deserialize_with = "super::clickhouse::integer")]
     pub observed_requests: i64,
+    #[serde(deserialize_with = "super::clickhouse::integer")]
+    pub failed_unknown_requests: i64,
     #[serde(deserialize_with = "super::clickhouse::nullable_integer")]
     pub last_activity_at: Option<i64>,
     #[serde(deserialize_with = "super::clickhouse::integer")]
@@ -90,9 +92,11 @@ impl ClickHouse {
         );
         // Membership and accounting can both change between revisions. A
         // projected operational failure alone can already have a zero fact.
+        // Older snapshots conflate different unknown reasons: require proof.
         sql.sql = format!(
             "SELECT explicit_session_id, key_id, uniqExact(session_id) AS clusters,
                     count() AS observed_requests,
+                    countIf(NOT settled AND failed_unknown) AS failed_unknown_requests,
                     if(countIf(settled)=0,NULL,maxIf(created_at,settled)) AS last_activity_at,
                     countIf(settled) AS requests,
                     sumIf(JSONExtractInt(fact,'input_tokens'),settled) AS input_tokens,
@@ -101,6 +105,8 @@ impl ClickHouse {
                     sumIf(JSONExtractInt(fact,'cache_write_tokens'),settled) AS cache_write_tokens
              FROM (
                  SELECT key_id, session_id, created_at, JSONExtractString(snapshot,'read_model','structure','session_id') AS explicit_session_id,
+                        source='native' AND filter_status='error' AND settlement_state='unknown'
+                        AND JSONExtractBool(snapshot,'read_model','failed_unknown') AS failed_unknown,
                         JSONExtractRaw(snapshot,'read_model','fact') AS fact,
                         source='native' AND JSONExtractBool(fact,'settled_fact')
                         AND JSONExtract(snapshot,'payload','completed_at','Nullable(Int64)') IS NOT NULL

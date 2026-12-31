@@ -834,7 +834,7 @@ impl Database {
         let mut held_carrier = false;
         if let Some(owner) = receipt.cleanup_owner()? {
             let key = owner.key()?;
-            if !entry.carrier_held(archive, key) {
+            if !entry.carrier_held(archive, key)? {
                 held_carrier = self.historical_staging_retirement_held(key).await?;
                 if !held_carrier {
                     archive.release_carrier_object(&owner).await?;
@@ -1080,9 +1080,7 @@ impl Database {
         };
         // The request row is already fenced. Read the receipt after that fence,
         // not from a pre-lock locator snapshot or a possibly retired spool.
-        let receipt = if self.supports_request_bound_receipt()
-            && matches!(transition, ArchiveEventTransition::Bound)
-        {
+        let receipt = if matches!(transition, ArchiveEventTransition::Bound) {
             ", (SELECT request_bound_receipt FROM request_record_locators WHERE id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7) AS source_receipt"
         } else {
             ""

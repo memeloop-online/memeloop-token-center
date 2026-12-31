@@ -73,7 +73,7 @@ async fn expired_owner_replay(fixture: Fixture) {
     };
     for _ in 0..2 {
         fixture.record(receipt, &terminal).await.unwrap();
-        db.enqueue_operational_conversation_archive(&fixture.claim, receipt, &input)
+        db.enqueue_operational_conversation_archive(&fixture.claim, receipt, &input, None)
             .await
             .unwrap();
     }
@@ -125,40 +125,91 @@ async fn enqueue_contract(fixture: Fixture) {
     assert!(
         fixture
             .database
-            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
+            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation, None)
             .await
             .is_err()
     );
-    fixture
+    let ack = fixture
         .record(receipt, &fixture.operational(429))
         .await
         .unwrap();
     let mut forged = fixture.claim.clone();
     forged.fence = Uuid::now_v7();
-    assert!(
-        fixture
-            .database
-            .enqueue_operational_conversation_archive(&forged, receipt, &conversation)
+    for (claim, id) in [(&forged, receipt), (&fixture.claim, Uuid::now_v7())] {
+        let mut source = None;
+        assert!(matches!(
+            fixture
+                .database
+                .enqueue_operational_conversation_archive(
+                    claim,
+                    id,
+                    &conversation,
+                    Some((ack.request_created_at, &mut source)),
+                )
+                .await,
+            Err(AppError::NotFound)
+        ));
+        assert!(source.is_none());
+    }
+    // A settlement mismatch invalidates enqueue authority, not the original receipt.
+    let claim = &fixture.claim;
+    for (field, original) in [
+        ("tenant_id", claim.tenant_id),
+        ("key_id", claim.key_id),
+        ("account_id", claim.account_id),
+        ("reservation_id", claim.reservation_id),
+        ("fence", claim.fence),
+    ] {
+        let set = async |value: Uuid| {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE pending_proxy_settlements SET {field}=$1 WHERE request_id=$2"
+            )))
+            .bind(value.to_string())
+            .bind(claim.request_id.to_string())
+            .execute(&fixture.database.pool)
             .await
-            .is_err()
-    );
-    assert!(
+            .unwrap();
+        };
+        set(Uuid::now_v7()).await;
+        let mut source = None;
+        let result = fixture
+            .database
+            .enqueue_operational_conversation_archive(
+                claim,
+                receipt,
+                &conversation,
+                Some((ack.request_created_at, &mut source)),
+            )
+            .await;
+        assert!(matches!(result, Err(AppError::NotFound)), "{field}");
+        assert_eq!(
+            source.as_deref(),
+            Some("gap://operational/request"),
+            "{field}"
+        );
+        set(original).await;
+    }
+    let enqueued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(claim.request_id.to_string())
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(enqueued, 0);
+    for _ in 0..2 {
+        let mut source = None;
         fixture
             .database
             .enqueue_operational_conversation_archive(
                 &fixture.claim,
-                Uuid::now_v7(),
+                receipt,
                 &conversation,
+                Some((ack.request_created_at, &mut source)),
             )
             .await
-            .is_err()
-    );
-    for _ in 0..2 {
-        fixture
-            .database
-            .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
-            .await
             .unwrap();
+        assert_eq!(source.as_deref(), Some("gap://operational/request"));
     }
     let owner = Uuid::now_v7();
     let tasks = fixture
@@ -187,7 +238,7 @@ async fn enqueue_contract(fixture: Fixture) {
     );
     fixture
         .database
-        .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation)
+        .enqueue_operational_conversation_archive(&fixture.claim, receipt, &conversation, None)
         .await
         .unwrap();
     let remaining: i64 = sqlx::query_scalar(

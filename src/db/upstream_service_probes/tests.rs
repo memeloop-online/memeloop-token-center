@@ -597,6 +597,55 @@ async fn scoped_evidence_contract(database: &Database) {
         "an ordinary rate limit without timing cannot clear known exhaustion"
     );
 
+    let snapshot = || {
+        database.authorize_proxy_dispatch(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            None,
+            "USD",
+        )
+    };
+    assert!(snapshot().await.unwrap().cooldown_hint().is_none());
+    // A has a model reset at +60s and an account restriction until +120s.
+    // B can reopen sooner, at +90s. Neither +60s nor +120s is the route hint.
+    for (account, until) in [(a, now + 120_000), (b, now + 90_000)] {
+        sqlx::query(
+            "INSERT INTO upstream_account_health
+             (upstream_account_id,consecutive_failures,cooldown_until,probe_lease_until,
+              probe_lease_token,credential_generation,transport_revision,last_failure_kind,updated_at)
+             SELECT id,1,$1,0,'',credential_generation,updated_at,'rate_limited',$2
+             FROM upstream_accounts WHERE id=$3",
+        )
+        .bind(until)
+        .bind(now)
+        .bind(account.to_string())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    }
+    let blocked = snapshot().await.unwrap();
+    assert!(
+        blocked
+            .select(selection(Some(a)), false)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(blocked.select(selection(None), true).unwrap().len(), 2);
+    assert_eq!(
+        blocked.cooldown_hint(),
+        Some(("upstream_quota_or_rate_limited", now + 90_000))
+    );
+    sqlx::query("UPDATE upstream_account_health SET transport_revision=transport_revision-1 WHERE upstream_account_id=$1")
+        .bind(b.to_string()).execute(&database.pool).await.unwrap();
+    let reopened = snapshot().await.unwrap();
+    assert!(reopened.cooldown_hint().is_none());
+    assert_eq!(
+        reopened.select(selection(None), false).unwrap()[0].account_id,
+        b
+    );
+
     let mut stale = route.clone();
     stale.credential_generation -= 1;
     database

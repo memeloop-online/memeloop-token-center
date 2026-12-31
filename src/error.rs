@@ -163,6 +163,8 @@ pub enum AppError {
     NotFound,
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("conflict: session dialogue is still being prepared")]
+    SessionDialoguePending,
     #[error("transport proxy configuration conflict: {0}")]
     ProxyGroupConflict(&'static str),
     #[error("invalid request: {0}")]
@@ -201,6 +203,11 @@ pub enum AppError {
     },
     #[error("no authorized upstream candidate is currently available")]
     NoAuthorizedUpstreamCandidate,
+    #[error("authorized upstream capacity unavailable: {code}")]
+    SupplierCooldown {
+        code: &'static str,
+        retry_at_ms: i64,
+    },
     #[error("storage error: {code}")]
     Storage {
         code: &'static str,
@@ -240,6 +247,7 @@ impl AppError {
             Self::LimitExceeded { .. } => "limit_exceeded",
             Self::NotFound => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::SessionDialoguePending => "session_dialogue_pending",
             Self::ProxyGroupConflict(code) => code,
             Self::BadRequest(_) | Self::CandidateIncompatible { .. } => "invalid_request",
             Self::CompactionProducerUnavailable => "compaction_producer_unavailable",
@@ -250,6 +258,7 @@ impl AppError {
             Self::Overloaded => "service_overloaded",
             Self::Capacity { code, .. } => code,
             Self::NoAuthorizedUpstreamCandidate => "no_authorized_upstream_candidate",
+            Self::SupplierCooldown { code, .. } => code,
             Self::Storage { code, .. } => code,
             Self::DatabaseUnavailable(failure) => failure.code(),
             Self::Internal { code, .. } => code,
@@ -366,7 +375,9 @@ impl IntoResponse for AppError {
                 ErrorFacts::new().stage(reason.as_str()),
             ),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found", ErrorFacts::new()),
-            Self::Conflict(_) => (StatusCode::CONFLICT, "conflict", ErrorFacts::new()),
+            Self::Conflict(_) | Self::SessionDialoguePending => {
+                (StatusCode::CONFLICT, "conflict", ErrorFacts::new())
+            }
             Self::ProxyGroupConflict(group_code) => {
                 (StatusCode::CONFLICT, *group_code, ErrorFacts::new())
             }
@@ -411,6 +422,9 @@ impl IntoResponse for AppError {
                 "no_authorized_upstream_candidate",
                 ErrorFacts::new(),
             ),
+            Self::SupplierCooldown { code, .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, *code, ErrorFacts::new())
+            }
             Self::DatabaseUnavailable(failure) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 failure.code(),
@@ -444,6 +458,45 @@ impl IntoResponse for AppError {
             _ => {}
         }
         let mut response = match &self {
+            Self::SupplierCooldown { retry_at_ms, .. } => {
+                // The snapshot may have waited behind request parsing. Never
+                // advertise an expired or unrepresentable restriction.
+                let now = crate::db::unix_millis();
+                let Some(at) =
+                    crate::db::format_rfc3339_millis(*retry_at_ms).filter(|_| *retry_at_ms > now)
+                else {
+                    return Self::NoAuthorizedUpstreamCandidate.into_response();
+                };
+                let seconds = retry_at_ms.abs_diff(now).div_ceil(1000);
+                (
+                    status,
+                    [(header::RETRY_AFTER, seconds.to_string())],
+                    Json(json!({"error": {
+                        "code": code,
+                        "message": format!("{message}按当前限制，最早可于 {at} 重试。"),
+                        "message_en": format!("{message_en} Earliest retry under current limits: {at}."),
+                        "retry_at_ms": retry_at_ms,
+                    }})),
+                )
+                    .into_response()
+            }
+            // Only an authorized observation with a pending body projection
+            // may advertise a retry. Missing/corrupt prefix nodes stay errors.
+            Self::SessionDialoguePending => (
+                status,
+                [
+                    (header::CACHE_CONTROL, "private, no-store"),
+                    (header::RETRY_AFTER, "1"),
+                ],
+                Json(json!({"error": {
+                    "code": code,
+                    "message": "会话正文正在生成，请稍后重试。",
+                    "message_en": self.to_string(),
+                    "reason": self.diagnostic_category(),
+                    "retryable": true,
+                }})),
+            )
+                .into_response(),
             Self::LimitExceeded { reason, .. } => (
                 status,
                 Json(json!({"error": {
@@ -1553,6 +1606,18 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "网关当时接不住新的请求",
             "service is temporarily overloaded",
         ),
+        "upstream_quota_exhausted" => (
+            "此模型的上游额度暂时用尽",
+            "Upstream quota for this model is exhausted",
+        ),
+        "upstream_rate_limited" => (
+            "此模型的上游暂时限流",
+            "This model is temporarily rate limited upstream",
+        ),
+        "upstream_quota_or_rate_limited" => (
+            "此模型的上游暂时受额度和限流约束",
+            "This model is temporarily unavailable due to upstream quota and rate limits",
+        ),
         "database_storage_full" => (
             "数据库存储已满，暂时不能写入。请联系服务操作员。服务凭据不需要重新填写",
             "Database storage is full. Database writes are unavailable; contact the service operator. Service credentials do not need to be re-entered",
@@ -1888,12 +1953,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_dialogue_pending_is_not_inferred_from_conflict_text() {
+        let response =
+            AppError::Conflict("session dialogue is still being prepared".into()).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["code"], "conflict");
+        assert!(body["error"].get("reason").is_none());
+        assert!(body["error"].get("retryable").is_none());
+    }
+
+    #[tokio::test]
     async fn secret_schema_complexity_has_a_distinct_safe_error_code() {
         let response = AppError::SchemaSecretAnalysisTooComplex.into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = to_bytes(response.into_body(), 4096).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["code"], "schema_secret_analysis_too_complex");
+    }
+
+    #[tokio::test]
+    async fn stale_or_invalid_cooldown_does_not_advertise_a_reset() {
+        for retry_at_ms in [crate::db::unix_millis() - 1, i64::MAX] {
+            let response = AppError::SupplierCooldown {
+                code: "upstream_quota_exhausted",
+                retry_at_ms,
+            }
+            .into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["error"]["code"], "no_authorized_upstream_candidate");
+            assert!(body["error"].get("retry_at_ms").is_none());
+        }
     }
 
     #[tokio::test]

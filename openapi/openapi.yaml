@@ -969,6 +969,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/ControlListLimit100'
         - $ref: '#/components/parameters/AfterExternalId'
+        - $ref: '#/components/parameters/ExactTenantId'
       responses:
         '200':
           description: A scoped credential sees only its own tenant.
@@ -982,6 +983,7 @@ paths:
                   required: [external_id]
                   properties:
                     external_id: { type: string }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
@@ -992,6 +994,14 @@ paths:
       summary: List tenant lifecycle metadata for a global operator
       security: [{ serviceBearer: [] }]
       x-required-scope: tenants:read
+      parameters:
+        - $ref: '#/components/parameters/ControlListLimit100'
+        - $ref: '#/components/parameters/AfterExternalId'
+        - $ref: '#/components/parameters/ExactTenantId'
+        - name: active_only
+          in: query
+          description: Exclude archived tenants before applying the page limit.
+          schema: { type: boolean, default: false }
       responses:
         '200':
           description: Active and archived tenant metadata. No tenant-owned data is returned.
@@ -1001,6 +1011,7 @@ paths:
                 type: array
                 maxItems: 100
                 items: { $ref: '#/components/schemas/TenantManagement' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
     post:
@@ -8213,6 +8224,12 @@ components:
       required: false
       description: Exclusive ascending tenant cursor from the final row of the prior page.
       schema: { type: string, minLength: 1, maxLength: 200 }
+    ExactTenantId:
+      name: external_id
+      in: query
+      required: false
+      description: Match a visible tenant by exact ID. Cannot be combined with after_external_id.
+      schema: { type: string, minLength: 1, maxLength: 200 }
     BeforeId:
       name: before_id
       in: query
@@ -8482,8 +8499,9 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorResponse' }
     SessionDialoguePending:
-      description: The request is linked to this session but its dialogue is still being prepared. Retry the same GET later. This transient conflict is not an empty dialogue, even if the original request and response archives are complete.
+      description: A confirmed session association does not imply a readable dialogue. Only session_dialogue_pending with retryable true permits retrying the same GET. Other conflicts are not readiness signals.
       headers:
+        Retry-After: { description: Delay in seconds for a pending dialogue only., schema: { type: string } }
         X-MTC-Request-Id: { $ref: '#/components/headers/RequestId' }
         X-MTC-API-Version: { $ref: '#/components/headers/ApiVersion' }
       content:
@@ -8499,6 +8517,8 @@ components:
                   code: { type: string, enum: [conflict] }
                   message: { type: string }
                   message_en: { type: string }
+                  reason: { type: string, const: session_dialogue_pending }
+                  retryable: { type: boolean, const: true }
     Conflict:
       description: The idempotency key has another payload, a version is stale, or the requested stable identity/state conflicts with existing history.
       headers:
@@ -9016,12 +9036,13 @@ components:
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["explicit_session_id", "key_id", "clusters", "observed_requests", "last_activity_at", "requests", "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens"],
+            "required": ["explicit_session_id", "key_id", "clusters", "observed_requests", "failed_unknown_requests", "last_activity_at", "requests", "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_tokens"],
             "properties": {
               "explicit_session_id": { "type": "string", "format": "uuid" },
               "key_id": { "type": "string", "format": "uuid" },
               "clusters": { "type": "integer", "format": "int64" },
               "observed_requests": { "type": "integer", "format": "int64" },
+              "failed_unknown_requests": { "type": "integer", "format": "int64", "description": "Observed native requests outside requests with terminal HTTP status >= 400 and explicit evidence that authoritative usage is unavailable. Older snapshots without that evidence remain unclassified." },
               "last_activity_at": { "type": ["integer", "null"], "format": "int64", "description": "Latest counted request creation time in Unix milliseconds, not a delivery watermark." },
               "requests": { "type": "integer", "format": "int64" },
               "input_tokens": { "type": "integer", "format": "int64" },

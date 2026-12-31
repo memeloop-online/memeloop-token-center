@@ -19,6 +19,8 @@ use crate::{
     model::{AuthenticatedKey, TokenUsage, UsageReservation},
 };
 
+mod audio_rejection;
+pub(crate) use audio_rejection::is_audio_rejection_status;
 #[cfg(test)]
 mod recovery_tests;
 
@@ -249,6 +251,8 @@ async fn conversation_source(
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_rejection: Option<audio_rejection::AudioRejection>,
     pub(crate) receipt_id: Uuid,
     pub(crate) request_id: Uuid,
     tenant_id: Uuid,
@@ -313,6 +317,7 @@ impl Snapshot {
         };
         Self {
             version: 1,
+            audio_rejection: None,
             receipt_id: Uuid::now_v7(),
             request_id: input.request_id,
             tenant_id: input.tenant_id,
@@ -439,7 +444,7 @@ impl Snapshot {
                 ))
             })
             .transpose()?;
-        if self.version != 1
+        if !self.valid_financial_contract()
             || self
                 .input_token_ceiling
                 .checked_add(self.output_token_ceiling)
@@ -489,7 +494,8 @@ struct ReceiptWrites {
     // Different receipts for the same request must arbitrate independently,
     // but must not park a second connection behind the same owner row.
     owner: Arc<tokio::sync::Mutex<()>>,
-    operational: tokio::sync::OnceCell<()>,
+    // Cache the immutable partition pin, not a mutable archive locator.
+    operational: tokio::sync::OnceCell<Option<i64>>,
     unknown: tokio::sync::OnceCell<()>,
 }
 
@@ -1471,7 +1477,7 @@ impl Journal {
             .operational
             .get_or_try_init(|| self.write_operational(database, &snapshot, &writes))
             .await
-            .copied()
+            .map(|_| ())
     }
 
     async fn write_operational(
@@ -1479,12 +1485,12 @@ impl Journal {
         database: &Database,
         snapshot: &Snapshot,
         writes: &ReceiptWrites,
-    ) -> Result<(), crate::error::AppError> {
+    ) -> Result<Option<i64>, crate::error::AppError> {
         let request_id = snapshot.request_id;
         if snapshot.claim.is_none() {
             // Legacy claimless finish owns both the financial transaction and
             // conversation. Its background attempt waits for preparation.
-            return Ok(());
+            return Ok(None);
         }
         let receipt_id = snapshot.receipt_id;
         let claim = snapshot
@@ -1523,7 +1529,7 @@ impl Journal {
             ));
         }
         tracing::info!(%request_id, %receipt_id, operational_state = "acknowledged", "runtime terminal recorded independently of financial settlement");
-        Ok(())
+        Ok(Some(ack.request_created_at))
     }
 
     pub(crate) fn register_claim(
@@ -1909,6 +1915,26 @@ impl Journal {
             .get(&receipt_id)
             .is_some_and(|entry| entry.durable)
             || self.directory.join(format!("{receipt_id}.json")).is_file()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settled_awaiting_source_for_test(&self, receipt_id: Uuid) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(&receipt_id)
+            .is_some_and(|entry| {
+                entry.applied
+                    && entry.snapshot.financial_ack.is_some()
+                    && entry.writes.operational.initialized()
+                    && !entry.operational_running
+                    && entry.durable
+                    && entry.published_revision == Some(entry.snapshot_revision)
+                    && !entry.publication_running
+                    && !entry.running
+                    && entry.conversation_pending
+                    && !entry.conversation_enqueued
+            })
     }
 
     #[cfg(test)]
@@ -2948,6 +2974,9 @@ impl Journal {
         snapshot: Snapshot,
         copies: ReceiptCopies,
     ) -> bool {
+        if !snapshot.valid_financial_contract() {
+            return false;
+        }
         let digest = serde_json::to_vec(&snapshot)
             .ok()
             .map(|bytes| *blake3::hash(&bytes).as_bytes());
@@ -3438,6 +3467,10 @@ impl Journal {
                                 Err(error) => Err(error),
                             }
                         }
+                    } else if let Some(rejection) = &snapshot.audio_rejection {
+                        Box::pin(rejection.reconcile(&database, &snapshot))
+                            .await
+                            .map(Some)
                     } else {
                         finish_proxy_request_with_retry(&database, input, None, attribution)
                             .await
@@ -3501,7 +3534,8 @@ impl Journal {
             pending
                 .get(&receipt_id)
                 .filter(|entry| {
-                    !entry.conversation_enqueued
+                    entry.snapshot.audio_rejection.is_none()
+                        && !entry.conversation_enqueued
                         && (!entry.conversation_pending
                             || (entry.snapshot.separate_conversation
                                 && entry.snapshot.conversation.is_some()))
@@ -3531,24 +3565,35 @@ impl Journal {
                         // content. Publish it even while the durable source is
                         // pending, without acknowledging conversation completion
                         // or releasing receipt/body ownership below.
+                        let mut source = None;
                         let identity_enqueued = {
                             let _turn = writes.owner.lock().await;
                             database
-                                .enqueue_operational_conversation_archive(claim, receipt_id, &input)
+                                .enqueue_operational_conversation_archive(
+                                    claim,
+                                    receipt_id,
+                                    &input,
+                                    writes
+                                        .operational
+                                        .get()
+                                        .copied()
+                                        .flatten()
+                                        .map(|at| (at, &mut source)),
+                                )
                                 .await
                         };
                         // A recovered receipt can predate raw retirement. Check
                         // the exact coverage ACK only after validating identity.
                         // Live requests still take the source-first path.
                         let raw_exists = async {
-                            let source =
-                                crate::gateway_body::request_spool::request_body_object_key(
-                                    &request_id.to_string(),
-                                );
-                            match (&self.archive, source) {
-                                (Some(archive), Some(source)) => {
-                                    archive.source_object_exists(&source).await.unwrap_or(false)
-                                }
+                            // The same bare key can exist on a different backend. Only
+                            // probe the exact admission binding, never today's default.
+                            match (&self.archive, source.as_deref()) {
+                                (Some(archive), Some(source)) => Box::pin(
+                                    database.terminal_original_exists(archive, claim, source),
+                                )
+                                .await
+                                .unwrap_or(false),
                                 _ => false,
                             }
                         };
@@ -3621,12 +3666,16 @@ impl Journal {
         if applied && operational_acknowledged {
             let _retirement = self.retirement_gate.acquire().await.unwrap();
         }
-        let conversation_complete = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&receipt_id)
-            .is_some_and(|entry| !entry.conversation_pending && entry.conversation_enqueued);
+        // An audio rejection has no conversation duty. A conflicting terminal
+        // (e.g. request_expired) can release memory after arbitration is
+        // published, but only a verified financial outcome may retire it.
+        let conversation_complete = snapshot.audio_rejection.is_some()
+            || self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&receipt_id)
+                .is_some_and(|entry| !entry.conversation_pending && entry.conversation_enqueued);
         // A publication owns its PUT and local-cache write until completion.
         // Pin retirement under the same lock used to start publishers so no
         // late writer can recreate a receipt after deletion.
@@ -3838,7 +3887,7 @@ mod tests {
             })
             .await
         );
-        writes.operational.set(()).unwrap();
+        writes.operational.set(None).unwrap();
         assert!(
             !original_for_reconciliation(&writes, false, async { panic!("not reconciling") }).await
         );
@@ -3975,7 +4024,7 @@ mod tests {
         assert!(finance.as_mut().now_or_never().is_none());
         assert!(duplicate.as_mut().now_or_never().is_none());
         drop(finance);
-        a.operational.set(()).unwrap();
+        a.operational.set(None).unwrap();
         drop(operational);
         let next = duplicate.as_mut().now_or_never().unwrap();
         assert!(!b.operational.initialized());

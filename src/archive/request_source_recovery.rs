@@ -53,15 +53,25 @@ impl InboxEntry {
         &self,
         archive: &ArchiveStore,
         key: crate::archive_staging::ArchiveStagingKey,
-    ) -> bool {
-        self.source.frozen
+    ) -> Result<bool, AppError> {
+        // A durable receipt can outlive its separate cache writer. Never
+        // interpret an unconfigured backend as a known frozen original.
+        archive.validate_staging_read_key(key)?;
+        Ok(self.source.frozen
             || match key.backend_identity_text() {
-                None => archive.legacy_staging.is_some(),
-                Some(id) => archive
-                    .historical_objects
-                    .as_ref()
-                    .is_some_and(|old| old.identity == id),
-            }
+                None => archive.legacy_staging_frozen(),
+                Some(id) => {
+                    archive
+                        .historical_objects
+                        .as_ref()
+                        .is_some_and(|old| old.identity == id)
+                        || (archive.staging_writer().is_none()
+                            && archive
+                                .staging_objects
+                                .as_ref()
+                                .is_some_and(|cache| cache.identity == id))
+                }
+            })
     }
 
     async fn read_version(&self) -> Result<SourceReceipt, AppError> {
@@ -80,6 +90,14 @@ impl InboxEntry {
 
     pub(crate) async fn read(&self, archive: &ArchiveStore) -> Result<SourceReceipt, AppError> {
         let receipt = self.read_version().await?;
+        // Requests without private scratch still name their staging backend.
+        if receipt.response.is_none() && receipt.cleanup_attempt.is_none() {
+            let key = crate::gateway_body::request_spool::request_body_staging_key(
+                &receipt.staged_locator,
+            )
+            .ok_or_else(|| AppError::storage("request_source_recovery_identity"))?;
+            archive.validate_staging_read_key(key)?;
+        }
         archive
             .verify_tenant_content(receipt.tenant_id, &receipt.object)
             .await?;
@@ -416,21 +434,22 @@ mod tests {
         let cache = bare
             .with_backend_identity(Some(&split.staging_objects.as_ref().unwrap().identity))
             .unwrap();
-        assert!(frozen.carrier_held(&split, cache));
-        assert!(frozen.carrier_held(&split, bare));
+        assert!(frozen.carrier_held(&split, cache).unwrap());
+        assert!(frozen.carrier_held(&split, bare).unwrap());
+        assert!(frozen.carrier_held(&active, cache).is_err());
         let live = split
             .source_entry(&current.location().unwrap())
             .await
             .unwrap();
-        assert!(live.carrier_held(&split, bare));
-        assert!(!live.carrier_held(&split, cache));
+        assert!(live.carrier_held(&split, bare).unwrap());
+        assert!(!live.carrier_held(&split, cache).unwrap());
         let mut rotated = active.clone();
         rotated.historical_objects = rotated.bound_objects.take();
         let historical = bare
             .with_backend_identity(Some(&rotated.historical_objects.as_ref().unwrap().identity))
             .unwrap();
-        assert!(live.carrier_held(&rotated, historical));
-        assert!(!live.carrier_held(&active, bare));
+        assert!(live.carrier_held(&rotated, historical).unwrap());
+        assert!(!live.carrier_held(&active, bare).unwrap());
         assert_eq!(frozen.read(&split).await.unwrap(), receipt);
         let marker = frozen.retirement.clone();
         let meta = old

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { readWindowedTableColumn, revealWindowedTableRow } from './support/windowed-table.js';
-import { chromium, type Route } from 'playwright';
+import { chromium, type Page, type Route } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { fixtureOrigin } from './support/fixture-origin.js';
 
@@ -22,7 +22,10 @@ const request = (request_id: string, created_at: number, model = request_id) => 
   request_id, created_at, completed_at: created_at + 1, protocol: 'openai', model, status_code: 200, duration_ms: 1,
   input_tokens: 1, output_tokens: 1, cost: '0', error_code: null, currency: 'USD', archive_state: 'complete', usage_basis: 'provider_reported',
 });
-const firstPage = Array.from({ length: 50 }, (_, index) => request(`second-${String(index).padStart(2, '0')}`, 1_000 - index));
+const firstPage = Array.from({ length: 50 }, (_, index) => ({
+  ...request(`second-${String(index).padStart(2, '0')}`, 1_000 - index),
+  ...(index === 0 ? { session_context: { association: 'confirmed', session_id: 'self-linked', session_name: 'Linked' } } : {}),
+}));
 
 function deferredRoute() {
   let resolve!: (route: Route) => void;
@@ -30,13 +33,55 @@ function deferredRoute() {
   return { promise, resolve };
 }
 
-async function verifySelfThread(page: import('playwright').Page) {
+async function visibility(page: Page, hidden: boolean) {
+  const changed = await page.evaluate(value => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    const at = performance.now();
+    document.dispatchEvent(new Event('visibilitychange'));
+    return at;
+  }, hidden);
+  await page.locator(`[role="status"][data-refresh-state="${hidden ? 'paused' : 'polling'}"]`).waitFor();
+  return changed;
+}
+
+async function resumePolling(page: Page) {
+  const visibleAt = await visibility(page, false);
+  // The polling status commits before the passive effect arms its interval.
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await page.clock.fastForward(5_000);
+  return visibleAt;
+}
+
+// Observe starts synchronously, before Playwright's route event can cross the
+// process boundary. Never retain credentials or bodies or change the response.
+async function observePolls(page: Page) {
+  const monitor = await page.evaluateHandle(() => {
+    const original = window.fetch;
+    const starts: { hidden: boolean; at: number }[] = [];
+    window.fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      if (url.pathname === '/self/v1/requests') starts.push({ hidden: document.hidden, at: performance.now() });
+      return original(input, init);
+    };
+    return { original, starts };
+  });
+  return {
+    starts: () => monitor.evaluate(state => state.starts),
+    stop: async () => {
+      await monitor.evaluate(state => { window.fetch = state.original; });
+      await monitor.dispose();
+    },
+  };
+}
+
+async function verifySelfThread(page: Page) {
   const threadId = '12345678-1234-4123-8123-123456789AbC';
   const latest = { request_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', session_id: '11111111-1111-4111-8111-111111111111', created_at: 1000 };
   const older = { request_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', session_id: '22222222-2222-4222-8222-222222222222', created_at: 1000 };
   const bodies: string[] = [];
   const violations: string[] = [];
   const pages: string[] = [];
+  let usageReads = 0;
   await page.route('**/internal/**', route => { violations.push('management request'); return route.abort(); });
   await page.route('**/self/v1/**', route => {
     const request = route.request();
@@ -46,9 +91,16 @@ async function verifySelfThread(page: import('playwright').Page) {
       if (request.method() !== 'POST' || url.search || request.postData() !== JSON.stringify({ explicit_session_ids: [threadId] })) {
         violations.push('unexpected resolve parameters');
       }
+      usageReads++;
+      if (usageReads <= 2) return route.fulfill({ status: usageReads === 1 ? 504 : 503, json: {} });
+      const allUnknown = usageReads === 4;
       return route.fulfill({ json: { sessions: [], thread_usage: [{
-        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: 2, requests: 1,
-        input_tokens: 42, output_tokens: 12, cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000,
+        key_id: 'key-second credential', explicit_session_id: threadId, clusters: 2, observed_requests: usageReads === 3 ? 3 : 2,
+        ...(allUnknown
+          ? { requests: 0, failed_unknown_requests: 2, input_tokens: 0, output_tokens: 0,
+            cached_input_tokens: 0, cache_write_tokens: 0, last_activity_at: null }
+          : { requests: 1, failed_unknown_requests: 1, input_tokens: 42, output_tokens: 12,
+            cached_input_tokens: 30, cache_write_tokens: 3, last_activity_at: 1000 }),
       }] } });
     }
     if (url.pathname === '/self/v1/sessions/history') {
@@ -77,19 +129,53 @@ async function verifySelfThread(page: import('playwright').Page) {
     page.getByRole('button', { name: 'Look up thread ID', exact: true }).click(),
   ]);
   await region.getByText(/^Requests listed: 1\./).waitFor();
-  await region.getByText('Metered tokens for the whole thread: 54', { exact: true }).waitFor();
-  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('The thread usage query timed out.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Confirmed thread tokens:/).count(), 0);
   await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
   await region.getByText(/^Requests listed: 2\./).waitFor();
   const query = `?explicit_session_id=${threadId}&limit=100`;
   assert.deepEqual(pages, [query, `${query}&before_created_at=1000&before_id=${latest.request_id}`]);
-  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.equal(await region.getByText(/^Request history and session totals are out of sync/).count(), 0);
   assert.deepEqual(bodies, [semanticPath(latest)], 'paging only loads the index, not other request bodies');
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
     region.getByRole('button', { name: 'Previous request', exact: true }).click(),
   ]);
   assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  const retryUsage = region.getByRole('button', { name: 'Retry usage', exact: true });
+  await retryUsage.click();
+  await region.getByText('Could not load thread usage.', { exact: true }).waitFor();
+  await retryUsage.click();
+  await region.getByText('Confirmed thread tokens: 54', { exact: true }).waitFor();
+  await region.getByText('2 MTC sessions · Linked: 3 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('Failed requests with unknown usage: 1. Excluded from the total.', { exact: true }).waitFor();
+  await region.getByText('Other requests not yet counted: 1.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).isVisible(), true);
+  assert.equal(usageReads, 3);
+  assert.equal(pages.length, 2);
+  assert.deepEqual(bodies, [semanticPath(latest), semanticPath(older)]);
+  assert.equal(await region.locator('.session-detail select').inputValue(), older.request_id);
+  const refreshThread = region.getByRole('button', { name: 'Refresh thread', exact: true });
+  await refreshThread.click();
+  await region.getByText('Failed requests with unknown usage: 2. Excluded from the total.', { exact: true }).waitFor();
+  await region.getByText('Thread usage is unavailable. This does not mean zero usage.', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Confirmed thread tokens:/).count(), 0);
+  assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(latest)),
+    refreshThread.click(),
+  ]);
+  await region.getByText('2 MTC sessions · Linked: 2 · Counted: 1', { exact: true }).waitFor();
+  await region.getByText('Confirmed thread tokens: 54', { exact: true }).waitFor();
+  assert.equal(await region.getByText(/^Other requests not yet counted:/).count(), 0);
+  assert.equal(await region.getByText(/^History or usage may be incomplete/).count(), 0);
+  await region.getByRole('button', { name: 'Load earlier requests', exact: true }).click();
+  await region.getByText(/^Requests listed: 2\./).waitFor();
+  assert.equal(await region.getByText(/^Request history and session totals are out of sync/).count(), 0);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === semanticPath(older)),
+    region.getByRole('button', { name: 'Previous request', exact: true }).click(),
+  ]);
   await page.evaluate(path => {
     const original = window.fetch;
     window.fetch = async (input, init) => {
@@ -114,12 +200,17 @@ async function verifySelfThread(page: import('playwright').Page) {
 
 test('self request polling is accessible, identity-safe, visibility-aware, and history-stable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
+  const started = performance.now();
+  const checkpoint = (phase: string) => context.diagnostic(`self refresh: ${phase} +${Math.round(performance.now() - started)}ms`);
   let heldFirstRequest: Route | undefined;
-  let heldHistoryRefresh: Route | undefined;
+  const heldHistoryRefresh = deferredRoute();
   let listReads = 0;
   let historyRefresh = false;
   await openFixture(context).then(async ([origin, browser]) => {
     const page = await browser.newPage();
+    await page.clock.install();
+    const sessionReads: string[] = [];
+    await page.route('**/internal/**', route => { sessionReads.push('unexpected operator read'); return route.abort(); });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.route('**/self/v1/**', async route => {
       const url = new URL(route.request().url());
@@ -128,11 +219,16 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       if (url.pathname.endsWith('/key')) return route.fulfill({ json: first ? key('First credential', 1) : key('Second credential', 2) });
       if (url.pathname.endsWith('/stats')) return route.fulfill({ json: stats(first ? 'key-first credential' : 'key-second credential') });
       if (url.pathname.endsWith('/sessions')) return route.fulfill({ json: { generated_at: 1, sessions: [], next_cursor: null } });
+      if (url.pathname.endsWith('/semantic-view')) {
+        sessionReads.push(authorization === 'Bearer second' ? url.pathname + url.search : 'wrong credential');
+        return route.fulfill({ json: { status: 'pending', manifest_revision: null, instances: [], next_cursor: null,
+          coverage: { observed_terminal: false, projection_state: 'pending', gaps: [], omissions: [] } } });
+      }
       if (!url.pathname.endsWith('/requests')) return route.fulfill({ json: [] });
       if (first) { heldFirstRequest = route; return; }
       listReads += 1;
       if (url.searchParams.has('before_id')) return route.fulfill({ json: [request('older-second', 900)] });
-      if (historyRefresh) { heldHistoryRefresh = route; return; }
+      if (historyRefresh) return heldHistoryRefresh.resolve(route);
       return route.fulfill({ json: firstPage });
     });
     await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
@@ -171,26 +267,34 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await cadence.press('Home');
     assert.equal(await cadence.inputValue(), '0');
     await waitForCadenceText('Manual');
+    assert.deepEqual(sessionReads, []);
+    await page.getByRole('button', { name: 'Conversation history', exact: true }).click();
+    const contextDrawer = page.getByRole('dialog', { name: 'Conversation history' });
+    await contextDrawer.getByText('The semantic record is not fully published.', { exact: true }).waitFor();
+    assert.deepEqual(sessionReads, ['/self/v1/sessions/self-linked/requests/second-00/semantic-view']);
+    await contextDrawer.getByRole('button', { name: 'Close', exact: true }).click();
     await cadence.press('ArrowRight');
     assert.equal(await cadence.inputValue(), '1');
 
+    // Advance the application's interval, not the Node deadline.
+    checkpoint('identity and drawer');
     const beforeHidden = listReads;
-    const noHiddenPoll = page.waitForRequest(request => new URL(request.url()).pathname === '/self/v1/requests', { timeout: 5_200 })
-      .then(() => true).catch(() => false);
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await page.locator('[role="status"][data-refresh-state="paused"]').waitFor();
-    assert.equal(await noHiddenPoll, false, 'hidden pages do not poll');
+    const polls = await observePolls(page);
+    await visibility(page, true);
+    await page.clock.fastForward(5_200);
+    assert.deepEqual(await polls.starts(), []);
     assert.equal(listReads, beforeHidden, 'hidden pages do not poll');
-    const resumedPoll = page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/requests', { timeout: 7_000 });
-    await page.evaluate(() => {
-      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
-      document.dispatchEvent(new Event('visibilitychange'));
-    });
-    await resumedPoll;
-    assert.ok(listReads > beforeHidden, 'visible pages resume polling');
+    const [, visibleAt] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/requests' && response.ok(), { timeout: 7_000 }),
+      resumePolling(page),
+    ]);
+    const starts = await polls.starts();
+    assert.equal(starts.length, 1);
+    assert.ok(!starts[0]!.hidden && starts[0]!.at >= visibleAt && starts[0]!.at - visibleAt <= 7_000,
+      'resume stays within the original browser-time budget');
+    await polls.stop();
+    assert.equal(listReads, beforeHidden + 1, 'visible pages resume polling once');
+    checkpoint('visibility and resumed GET');
 
     await cadence.press('Home');
     await waitForCadenceText('Manual');
@@ -205,12 +309,15 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.getByRole('button', { name: 'Refresh', exact: true }).click();
     await refreshStarted;
     await page.locator('[role="status"][data-refresh-state="refreshing"]').waitFor();
-    await heldHistoryRefresh!.fulfill({ json: [request('new-injected', 2_000), ...firstPage.slice(0, 49)] });
+    const historyRoute = await heldHistoryRefresh.promise;
+    await historyRoute.fulfill({ json: [request('new-injected', 2_000), ...firstPage.slice(0, 49)] });
+    await page.locator('[role="status"][data-refresh-state="manual"]').waitFor();
     await waitForCadenceText('Manual');
     const refreshed = await readWindowedTableColumn(table, '.request-id-control.compact code');
     assert.deepEqual(refreshed, loaded, 'refresh cannot inject or reorder an explicit history window');
     assert.equal(refreshed.includes('new-injected'), false);
     assert.equal(await page.getByText('new-injected', { exact: true }).count(), 0);
+    checkpoint('history order');
 
     historyRefresh = false;
     await cadence.press('ArrowRight');
@@ -385,9 +492,62 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
       page.waitForResponse(response => new URL(response.url()).pathname === '/self/v1/sessions'),
       refresh.click(),
     ]);
+    checkpoint('session recovery and pagination');
     await verifySelfThread(page);
+    checkpoint('thread and cancellation');
     assert.deepEqual(searches, [exact, exact, exact], 'older pages and refresh stay scoped to the same search');
   });
+});
+
+test('self polling skips hidden and in-flight ticks without losing the resumed response', { timeout: 20_000 }, async context => {
+  if (!hasDefaultChromium(context)) return;
+  const [origin, browser] = await openFixture(context);
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+  const held = deferredRoute();
+  const reads: string[] = [];
+  await page.route('**/self/v1/**', route => {
+    const req = route.request();
+    if (req.headers().authorization !== 'Bearer polling') return route.abort();
+    switch (new URL(req.url()).pathname) {
+      case '/self/v1/key': return route.fulfill({ json: key('Polling', 1) });
+      case '/self/v1/stats': return route.fulfill({ json: stats('key-polling') });
+      case '/self/v1/requests':
+        reads.push(req.method());
+        if (reads.length === 2) return held.resolve(route);
+        return route.fulfill({ json: [request(reads.length === 1 ? 'initial' : 'overlap', 1000)] });
+      default: return route.abort();
+    }
+  });
+  await page.goto(`${origin}/e2e/fixtures/self-request-refresh.html`);
+  await page.getByLabel('Client credential', { exact: true }).fill('polling');
+  await page.getByRole('button', { name: 'Continue', exact: true }).click();
+  const model = page.locator('.request-model-cell code');
+  await model.filter({ hasText: /^initial$/ }).waitFor();
+  const polls = await observePolls(page);
+  await visibility(page, true);
+  await page.clock.fastForward(5_000);
+  await page.clock.fastForward(5_000);
+  assert.deepEqual(await polls.starts(), []);
+  assert.deepEqual(reads, ['GET']);
+  const visibleAt = await resumePolling(page);
+  const pending = await held.promise;
+  await page.locator('[role="status"][data-refresh-state="refreshing"]').waitFor();
+  await page.clock.fastForward(5_000);
+  const starts = await polls.starts();
+  assert.equal(starts.length, 1);
+  assert.ok(!starts[0]!.hidden && starts[0]!.at >= visibleAt);
+  assert.deepEqual(reads, ['GET', 'GET']);
+  await pending.fulfill({ json: [request('resumed', 2000)] });
+  await model.filter({ hasText: /^resumed$/ }).waitFor();
+  await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).press('Home');
+  await page.locator('[role="status"][data-refresh-state="manual"]').waitFor();
+  await page.clock.fastForward(5_000);
+  assert.deepEqual(await polls.starts(), starts);
+  await polls.stop();
+  assert.deepEqual(reads, ['GET', 'GET']);
+  assert.equal(await model.textContent(), 'resumed');
 });
 
 test('Portal and Operator refresh preferences stay isolated in both directions', { timeout: 20_000 }, async (context) => {

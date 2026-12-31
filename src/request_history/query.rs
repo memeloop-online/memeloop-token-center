@@ -161,6 +161,10 @@ impl HistoryQuery {
     }
 
     pub(crate) fn latest(&self) -> Result<BoundQuery, HistoryError> {
+        self.latest_rows(false)
+    }
+
+    fn latest_rows(&self, requests_only: bool) -> Result<BoundQuery, HistoryError> {
         self.validate()?;
         // Explicit PREWHERE keeps automatic movement from filtering revisions
         // before FINAL. Only immutable sorting-key columns belong here.
@@ -183,9 +187,15 @@ impl HistoryQuery {
         }
         let from = query.bind(self.from_created_at.unwrap_or(0), "Int64");
         let to = query.bind(self.to_created_at.unwrap_or(i64::MAX), "Int64");
-        query.sql.push_str(&format!(
-            " AND created_at >= {from} AND created_at <= {to}) WHERE deleted = 0"
-        ));
+        query
+            .sql
+            .push_str(&format!(" AND created_at >= {from} AND created_at <= {to}"));
+        // `source` is part of the replacement key. Event revisions can never
+        // supersede request rows, so skip their snapshots before FINAL.
+        if requests_only {
+            query.sql.push_str(" AND source != 'event'");
+        }
+        query.sql.push_str(") WHERE deleted = 0");
         for predicate in &self.predicates {
             predicate.append(&mut query)?;
         }
@@ -193,7 +203,7 @@ impl HistoryQuery {
     }
 
     pub(crate) fn list_sql(&self) -> Result<BoundQuery, HistoryError> {
-        let mut query = self.latest()?;
+        let mut query = self.latest_rows(true)?;
         if let Some(cursor) = &self.cursor {
             let created = query.bind(cursor.before_created_at, "Int64");
             let request = query.bind(cursor.before_id, "String");
@@ -201,7 +211,6 @@ impl HistoryQuery {
                 " AND (created_at, toString(request_id)) < ({created}, {request})"
             ));
         }
-        query.sql.push_str(" AND source != 'event'");
         let limit = query.bind(self.limit + 1, "UInt64");
         query.sql = format!(
             "SELECT snapshot, snapshot_hash FROM ({}) ORDER BY created_at DESC, toString(request_id) DESC LIMIT {limit} FORMAT JSONEachRow",

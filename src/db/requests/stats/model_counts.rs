@@ -155,7 +155,7 @@ impl Database {
             .model_counts_locator_window_index()
             .await
             .unwrap_or(false);
-        let rows = match sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
+        let query = sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
             self.backend,
             tenant_external_id.is_some(),
             locator_coverage,
@@ -163,12 +163,11 @@ impl Database {
         .bind(tenant_external_id.unwrap_or_default())
         .bind(from)
         .bind(to)
-        .persistent(false)
-        .fetch_all(&self.pool)
-        .await
-        {
+        .persistent(false);
+        let rows = match self.pool.summary_read().fetch_all(query).await {
             Ok(rows) => rows,
-            Err(_) => return Ok(response),
+            Err(_) if matches!(self.backend, DatabaseBackend::Sqlite) => return Ok(response),
+            Err(error) => return Err(error),
         };
         for row in rows {
             let reason: String = row.try_get("reason")?;

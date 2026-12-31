@@ -2579,6 +2579,9 @@
           },
           {
             "$ref": "#/components/parameters/AfterExternalId"
+          },
+          {
+            "$ref": "#/components/parameters/ExactTenantId"
           }
         ],
         "responses": {
@@ -2604,6 +2607,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/InvalidRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -2626,6 +2632,26 @@
           }
         ],
         "x-required-scope": "tenants:read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ControlListLimit100"
+          },
+          {
+            "$ref": "#/components/parameters/AfterExternalId"
+          },
+          {
+            "$ref": "#/components/parameters/ExactTenantId"
+          },
+          {
+            "name": "active_only",
+            "in": "query",
+            "description": "Exclude archived tenants before applying the page limit.",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Active and archived tenant metadata. No tenant-owned data is returned.",
@@ -2640,6 +2666,9 @@
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/InvalidRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -17950,6 +17979,17 @@
           "maxLength": 200
         }
       },
+      "ExactTenantId": {
+        "name": "external_id",
+        "in": "query",
+        "required": false,
+        "description": "Match a visible tenant by exact ID. Cannot be combined with after_external_id.",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
       "BeforeId": {
         "name": "before_id",
         "in": "query",
@@ -18478,8 +18518,12 @@
         }
       },
       "SessionDialoguePending": {
-        "description": "The request is linked to this session but its dialogue is still being prepared. Retry the same GET later. This transient conflict is not an empty dialogue, even if the original request and response archives are complete.",
+        "description": "A confirmed session association does not imply a readable dialogue. Only session_dialogue_pending with retryable true permits retrying the same GET. Other conflicts are not readiness signals.",
         "headers": {
+          "Retry-After": {
+            "description": "Delay in seconds for a pending dialogue only.",
+            "schema": { "type": "string" }
+          },
           "X-MTC-Request-Id": {
             "$ref": "#/components/headers/RequestId"
           },
@@ -18499,7 +18543,9 @@
                   "properties": {
                     "code": { "type": "string", "enum": ["conflict"] },
                     "message": { "type": "string" },
-                    "message_en": { "type": "string" }
+                    "message_en": { "type": "string" },
+                    "reason": { "type": "string", "const": "session_dialogue_pending" },
+                    "retryable": { "type": "boolean", "const": true }
                   }
                 }
               }
@@ -33365,6 +33411,7 @@
                 "key_id",
                 "clusters",
                 "observed_requests",
+                "failed_unknown_requests",
                 "last_activity_at",
                 "requests",
                 "input_tokens",
@@ -33388,6 +33435,11 @@
                 "observed_requests": {
                   "type": "integer",
                   "format": "int64"
+                },
+                "failed_unknown_requests": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Observed native requests outside requests with terminal HTTP status >= 400 and explicit evidence that authoritative usage is unavailable. Older snapshots without that evidence remain unclassified."
                 },
                 "last_activity_at": {
                   "type": [

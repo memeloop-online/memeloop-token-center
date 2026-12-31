@@ -1020,12 +1020,35 @@ async fn sqlite_terminal_replay_survives_source_deletion_and_consumer_order() {
 #[tokio::test]
 async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() {
     let directory = tempfile::tempdir().unwrap();
-    let database = Database::connect(&format!(
+    terminal_ack_failure_recovers_across_pools(&format!(
         "sqlite://{}?mode=rwc",
         directory.path().join("rollback.db").display()
     ))
-    .await
-    .unwrap();
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_terminal_ack_failure_recovers_across_pools_without_recharging() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    terminal_ack_failure_recovers_across_pools(isolated.url()).await;
+    isolated.cleanup().await;
+}
+
+async fn terminal_ack_failure_recovers_across_pools(url: &str) {
+    use crate::db::capability::CapabilityRole;
+
+    // SQLite verifies on connect; every replacement PG pool needs its own track.
+    let reconnect = |role| async move {
+        let db = Database::connect(url).await.unwrap();
+        if matches!(db.backend, DatabaseBackend::PostgreSql) {
+            db.verify_startup_capabilities(role).await.unwrap();
+        }
+        db
+    };
+    let database = Database::connect(url).await.unwrap();
     database.migrate().await.unwrap();
     let (key, reservation, request_id) = admitted(&database, true).await;
     database
@@ -1033,34 +1056,95 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
         .await
         .unwrap();
     let owner = Uuid::now_v7();
+    assert_eq!(
+        database
+            .claim_terminal_stats_write_tasks(owner, 32)
+            .await
+            .unwrap(),
+        [request_id]
+    );
+    let (other_key, other_reservation, other_id) = admitted(&database, true).await;
     database
-        .claim_terminal_stats_write_tasks(owner, 32)
+        .finish_proxy_request_deferred(finish(&other_key, &other_reservation, other_id))
         .await
         .unwrap();
-    sqlx::raw_sql(
-        "CREATE TRIGGER reject_terminal_lock_write BEFORE UPDATE OF lease_owner ON terminal_projection_outbox
-         WHEN NEW.lease_owner IS OLD.lease_owner
-         BEGIN SELECT RAISE(ABORT, 'lease lock must not rewrite the row'); END;",
-    )
+    sqlx::raw_sql(match database.backend {
+        DatabaseBackend::Sqlite => {
+            "CREATE TRIGGER reject_terminal_lock_write BEFORE UPDATE OF lease_owner ON terminal_projection_outbox
+             WHEN NEW.lease_owner IS OLD.lease_owner
+             BEGIN SELECT RAISE(ABORT, 'lease lock must not rewrite the row'); END;
+             CREATE TRIGGER reject_terminal_ack BEFORE UPDATE OF projected_at ON terminal_projection_outbox
+             BEGIN SELECT RAISE(ABORT, 'injected ack failure'); END;"
+        }
+        // Sequence increments survive rollback. Count only ACKs that actually
+        // reached the trigger with the matching fact in the writer transaction.
+        DatabaseBackend::PostgreSql => {
+            "CREATE SEQUENCE rejected_terminal_acks;
+             CREATE FUNCTION reject_terminal_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+               PERFORM nextval('rejected_terminal_acks') FROM request_stats_facts
+                 WHERE request_id = NEW.request_id AND key_id = NEW.key_id AND cost_micros = NEW.cost_micros;
+               RAISE EXCEPTION 'injected ack failure';
+             END $$;
+             CREATE TRIGGER reject_terminal_ack BEFORE UPDATE OF projected_at ON terminal_projection_outbox
+             FOR EACH ROW WHEN (OLD.projected_at IS NULL AND NEW.projected_at IS NOT NULL)
+             EXECUTE FUNCTION reject_terminal_ack()"
+        }
+    })
     .execute(&database.pool)
     .await
     .unwrap();
-    sqlx::raw_sql("CREATE TRIGGER reject_terminal_ack BEFORE UPDATE OF projected_at ON terminal_projection_outbox BEGIN SELECT RAISE(ABORT, 'injected ack failure'); END;").execute(&database.pool).await.unwrap();
+    // The first request is still leased. A sibling gets one immediate retry,
+    // then must keep its second lease instead of crowding out the first.
+    let second = Uuid::now_v7();
+    for worker in [Uuid::now_v7(), second] {
+        let claims = database
+            .claim_terminal_stats_batch(worker, 32)
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].request_id, other_id);
+        let (result, timings) = database
+            .write_claimed_terminal_stats_with_timings(worker, claims[0])
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            TERMINAL_STATS_STAGE_NAMES[timings.failure_stage.unwrap()],
+            "ack_update"
+        );
+    }
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox
+         WHERE request_id=$1 AND lease_owner=$2 AND lease_expires_at>$3 AND attempts=2
+           AND projected_at IS NULL AND statistics_outcome IS NULL AND account_projected_at IS NOT NULL",
+    )
+    .bind(other_id.to_string())
+    .bind(second.to_string())
+    .bind(unix_millis())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
+    assert_financial_counts(&database, other_id, other_reservation.id, 0).await;
+    assert!(projected_event_ids(&database, other_id).await.is_empty());
     assert!(
         database
             .write_claimed_terminal_stats_task(owner, request_id)
             .await
             .is_err()
     );
-    let facts: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM request_stats_facts WHERE request_id = $1")
-            .bind(request_id.to_string())
-            .fetch_one(&database.pool)
-            .await
-            .unwrap();
-    assert_eq!(facts, 0);
-    let receipt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND account_projected_at IS NOT NULL")
-        .bind(request_id.to_string()).fetch_one(&database.pool).await.unwrap();
+    assert_financial_counts(&database, request_id, reservation.id, 0).await;
+    assert!(projected_event_ids(&database, request_id).await.is_empty());
+    let receipt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NULL AND account_projected_at IS NOT NULL
+           AND statistics_outcome IS NULL AND lease_owner IS NULL AND lease_expires_at IS NULL
+           AND attempts=1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
     assert_eq!(receipt, 1);
     let lifetime: i64 = sqlx::query_scalar(
         "SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = $1",
@@ -1070,22 +1154,25 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     .await
     .unwrap();
     assert_eq!(lifetime, 10);
-    sqlx::query("DROP TRIGGER reject_terminal_ack")
+    let drop_trigger = match database.backend {
+        DatabaseBackend::Sqlite => "DROP TRIGGER reject_terminal_ack",
+        DatabaseBackend::PostgreSql => {
+            let rejected: i64 =
+                sqlx::query_scalar("SELECT last_value FROM rejected_terminal_acks WHERE is_called")
+                    .fetch_one(&database.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(rejected, 3, "two sibling ACKs and the original ACK");
+            "DROP TRIGGER reject_terminal_ack ON terminal_projection_outbox"
+        }
+    };
+    sqlx::query(drop_trigger)
         .execute(&database.pool)
         .await
         .unwrap();
-    database.pool.close().await;
-    let database = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("rollback.db").display()
-    ))
-    .await
-    .unwrap();
-    sqlx::query("UPDATE terminal_projection_outbox SET lease_expires_at = 0 WHERE request_id = $1")
-        .bind(request_id.to_string())
-        .execute(&database.pool)
-        .await
-        .unwrap();
+    database.close().await;
+    let database = reconnect(CapabilityRole::Worker).await;
+    // Reclaim from another pool without waiting for or simulating lease expiry.
     let recovery_owner = Uuid::now_v7();
     let claims = database
         .claim_terminal_stats_batch(recovery_owner, 32)
@@ -1117,13 +1204,8 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
             .unwrap()
     );
     assert_eq!(transfers() - before, 1, "only the statistics transaction");
-    database.pool.close().await;
-    let database = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("rollback.db").display()
-    ))
-    .await
-    .unwrap();
+    database.close().await;
+    let database = reconnect(CapabilityRole::Gateway).await;
     assert!(matches!(
         database
             .finish_proxy_request_deferred(finish(&key, &reservation, request_id))
@@ -1156,6 +1238,73 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
     .unwrap();
     assert_eq!(lifetime, 10);
     assert_counts(&database, request_id, reservation.id, 1).await;
+    let totals: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT CAST(SUM(requests) AS BIGINT) FROM request_daily_aggregates WHERE key_id=$1),
+                (SELECT CAST(SUM(requests) AS BIGINT) FROM session_usage_totals WHERE key_id=$1)
+         FROM terminal_projection_outbox WHERE key_id=$1 AND request_id=$2 AND attempts=2
+           AND statistics_outcome='applied' AND projected_at IS NOT NULL AND account_projected_at IS NOT NULL
+           AND lease_owner IS NULL AND lease_expires_at IS NULL",
+    )
+    .bind(key.key_id.to_string())
+    .bind(request_id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(totals, (1, 1), "daily and session usage must not replay");
+    database.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_terminal_ack_without_rollback_confirmation_keeps_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("ack.db").display()
+    );
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    let (key, reservation, request_id) = admitted(&db, true).await;
+    db.finish_proxy_request_deferred(finish(&key, &reservation, request_id))
+        .await
+        .unwrap();
+    let owner = Uuid::now_v7();
+    let claims = db.claim_terminal_stats_batch(owner, 1).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].request_id, request_id);
+    // Unlike ABORT, ROLLBACK ends SQLite's transaction inside the statement.
+    // The driver's explicit ROLLBACK therefore cannot confirm the handback.
+    sqlx::raw_sql(
+        "CREATE TRIGGER end_terminal_tx BEFORE UPDATE OF projected_at ON terminal_projection_outbox
+         BEGIN SELECT RAISE(ROLLBACK, 'injected transaction end'); END;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (result, timings) = db
+        .write_claimed_terminal_stats_with_timings(owner, claims[0])
+        .await;
+    assert!(result.is_err());
+    assert_eq!(
+        TERMINAL_STATS_STAGE_NAMES[timings.failure_stage.unwrap()],
+        "ack_update"
+    );
+    db.pool.close().await;
+
+    let observer = Database::connect(&url).await.unwrap();
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox
+         WHERE request_id=$1 AND lease_owner=$2 AND lease_expires_at>$3
+           AND projected_at IS NULL AND statistics_outcome IS NULL AND account_projected_at IS NOT NULL",
+    )
+    .bind(request_id.to_string())
+    .bind(owner.to_string())
+    .bind(unix_millis())
+    .fetch_one(&observer.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
+    assert_financial_counts(&observer, request_id, reservation.id, 0).await;
+    assert!(projected_event_ids(&observer, request_id).await.is_empty());
 }
 
 #[tokio::test]

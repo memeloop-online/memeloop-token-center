@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { api, apiDiagnosticMessage, ApiError, consumeSseResponse, streamSse } from '../src/api.js';
+import { api, apiDiagnosticMessage, ApiError, apiRequestInit, consumeSseResponse, streamSse } from '../src/api.js';
 
 const requestId = '01900000-0000-7000-8000-000000000001';
 const labels = { requestId: '关联请求 ID', streamInterrupted: '事件流响应中断或格式无效' };
+
+test('only abortable portal statistics opt in to cancelling on HTTP/1 close', () => {
+  const { signal } = new AbortController();
+  const header = (path: string, init: RequestInit) =>
+    new Headers(apiRequestInit(path, 'credential-canary', init).headers).get('X-MTC-Cancel-On-Close');
+  assert.equal(header('/self/v1/stats?model=m', { signal }), '1');
+  assert.equal(header('/self/v1/stats', {}), null);
+  assert.equal(header('/self/v1/stats', { signal, method: 'POST' }), null);
+  assert.equal(header('/self/v1/requests', { signal }), null);
+});
 
 test('JSON and plain ingress errors retain HTTP status and only a validated service ID', async () => {
   const original = globalThis.fetch;

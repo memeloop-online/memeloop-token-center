@@ -138,9 +138,7 @@ impl Database {
         .ok_or(AppError::NotFound)?;
         let leaf: Option<String> = row.try_get("leaf")?;
         if leaf.is_none() && row.try_get::<Option<String>, _>("pending")?.is_some() {
-            return Err(AppError::Conflict(
-                "session dialogue is still being prepared".into(),
-            ));
+            return Err(AppError::SessionDialoguePending);
         }
         Ok(leaf)
     }

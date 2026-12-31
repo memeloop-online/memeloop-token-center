@@ -163,6 +163,7 @@ fn classify_probe_error(error: &AppError) -> ProbeDisposition {
         }
         AppError::Forbidden
         | AppError::NoAuthorizedUpstreamCandidate
+        | AppError::SupplierCooldown { .. }
         | AppError::Unauthorized
         | AppError::BadRequest(_)
         | AppError::QuotaExceeded
@@ -171,6 +172,7 @@ fn classify_probe_error(error: &AppError) -> ProbeDisposition {
         | AppError::LimitExceeded { .. }
         | AppError::NotFound
         | AppError::Conflict(_)
+        | AppError::SessionDialoguePending
         | AppError::ProxyGroupConflict(_)
         | AppError::CandidateIncompatible { .. }
         | AppError::CompactionProducerUnavailable

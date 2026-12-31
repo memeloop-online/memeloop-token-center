@@ -839,6 +839,35 @@ async fn request_history_real_services_acceptance() {
         named[0].session_name.as_deref(),
         Some("History generated title")
     );
+    // The native request moved out of the unlinked bucket. Do not revive its
+    // old revision, or pair its cluster with another requested credential.
+    let exact = database
+        .operator_session_summaries(
+            "history-tenant",
+            &[
+                (key.key_id, format!("unlinked:{}", key.key_id)),
+                (Uuid::now_v7(), cluster.to_string()),
+            ],
+            crate::db::LogicalSessionListFilter::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.len(), 1);
+    assert!(exact[0].unlinked);
+    assert_eq!(exact[0].active_requests, 2);
+    assert_eq!(exact[0].requests, 0);
+    let linked_summary = database
+        .operator_session_summaries(
+            "history-tenant",
+            &[(key.key_id, cluster.to_string())],
+            crate::db::LogicalSessionListFilter::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(linked_summary).unwrap(),
+        serde_json::to_value(named).unwrap()
+    );
     let mut accounts = Vec::new();
     for name in ["history-traffic", "history-zero"] {
         let id = Uuid::now_v7();
@@ -1758,6 +1787,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     &reader,
                     &native.identity,
                     Some(&other),
+                    None,
                 )
                 .await
                 .map_err(crate::error::AppError::from),
@@ -1766,12 +1796,38 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     ..
                 })
             ));
+            // Even a matching revision and target cannot authorize another
+            // archive. Reject the frozen snapshot before appending anything.
+            assert!(matches!(
+                crate::request_history::exact_native::deliver(
+                    &database,
+                    &writer,
+                    &reader,
+                    &native.identity,
+                    Some(&target),
+                    Some(crate::request_history::exact_native::ArchivePin {
+                        revision: native.revision,
+                        request: "not-the-reviewed-request",
+                        response: None,
+                    }),
+                )
+                .await,
+                Err(crate::request_history::HistoryError::Mismatch)
+            ));
+            assert!(
+                reader
+                    .baseline_snapshot(&native.identity)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let delivered = crate::request_history::exact_native::deliver(
                 &database,
                 &writer,
                 &reader,
                 &native.identity,
                 Some(&target),
+                None,
             )
             .await
             .unwrap();
@@ -1784,6 +1840,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                     &writer,
                     &native.identity,
                     None,
+                    None,
                 )
                 .await
                 .is_err(),
@@ -1795,6 +1852,7 @@ async fn request_history_real_services_acceptance_native_original_survives_ack_a
                 &reader,
                 &native.identity,
                 Some(&target),
+                None,
             )
             .await
             .unwrap();
