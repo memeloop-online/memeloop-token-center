@@ -14,7 +14,6 @@ import { messageOf } from './scope/operatorShared';
 export interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstream_model' | 'protocol' | 'priority'> {
   context_window: number | null;
   upstream_models_by_account: Record<string, string>;
-  upstream_account_id: string;
   upstream_account_ids: string[];
   included_provider_group_ids: string[];
   excluded_provider_group_ids: string[];
@@ -27,7 +26,7 @@ export interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstr
 export const emptyRouteDraft: RouteDraft = {
   upstream_models_by_account: {},
   custom_model_confirmed_accounts: [],
-  public_model: '', upstream_account_id: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0, context_window: null,
+  public_model: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0, context_window: null,
   included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [], route_group_names: [], granted_credential_ids: [], custom_model_confirmed: false,
 };
 
@@ -119,7 +118,6 @@ export function explicitModels(ids: string[], models: Record<string, string> = {
 }
 
 export function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
-  const { upstream_account_id: _legacyAccountId, ...request } = draft;
   const upstream_model = draft.upstream_model.trim();
   const upstream_models_by_account = Object.fromEntries(
     Object.entries(explicitModels(draft.upstream_account_ids, draft.upstream_models_by_account))
@@ -127,7 +125,7 @@ export function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
       .map(([id, name]) => [id, name.trim()]),
   );
   const confirmed = new Set(draft.custom_model_confirmed_accounts);
-  return { ...request, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed,
+  return { ...draft, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed,
     custom_model_confirmed_accounts: Object.keys(upstream_models_by_account).filter(id => confirmed.has(id)) };
 }
 
@@ -231,9 +229,8 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
     </FormSection><FormSection title={t('routes.upstreamSection')}>
     <MultiCombobox label={t('routes.explicitUpstreams')} options={upstreamOptions} value={selections(draft.upstream_account_ids, upstreamOptions)} onChange={(selected) => {
       const upstream_account_ids = selected.map((item) => item.value);
-      const upstream_account_id = upstream_account_ids[0] ?? '';
       if (editingId && !upstream_account_ids.includes(editingId)) setEditingId(undefined);
-      onChange({ ...draft, upstream_account_id, upstream_account_ids, upstream_models_by_account: explicitModels(upstream_account_ids, models),
+      onChange({ ...draft, upstream_account_ids, upstream_models_by_account: explicitModels(upstream_account_ids, models),
         custom_model_confirmed_accounts: draft.custom_model_confirmed_accounts.filter(id => upstream_account_ids.includes(id)) });
     }} placeholder={t('routes.searchUpstreams')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.explicitUpstreamsHint')} />
     <FormSection title={journey.candidates} description={journey.candidatesHint}>
