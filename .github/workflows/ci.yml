@@ -16,12 +16,17 @@ env:
   # Run these wall-clock fixtures on the hosted disk, in the existing lib build.
   # Reserving the entire nextest shard cannot isolate other jobs' volume I/O.
   HOSTED_PROXY_CASES: |-
+    api::proxy::tests::buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies
+    api::proxy::tests::cancellation::cancelled_buffered_request_preserves_unknown_without_zero_settlement
+    api::proxy::tests::cancellation::cancelled_stream_request_preserves_unknown_without_zero_settlement
     api::proxy::tests::codex_http2_downstream_cancel::real_http2_downstream_reset_and_tcp_close_cancel_once_and_release_permits
     api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections
     api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once
     api::proxy::tests::upstream_error_details::compatible_http_errors_classify_safe_reasons_and_preserve_financial_attribution
     api::proxy::tests::upstream_error_details::codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_response
     db::gateway_persistence::tests::saturated_memory_permits_queue_the_raw_request_without_blocking_admission
+    db::gateway_persistence::tests::slow_optional_pool_does_not_wait_or_steal_the_only_safety_connection
+    db::gateway_persistence::tests::sqlite_busy_retry_keeps_the_original_queued_job_deadline_and_reports_failure
   CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}

@@ -875,7 +875,7 @@ fn prepare_scanner<W: Write + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::new_api_transport::{compact_to_responses, responses_to_sse};
+    use crate::api::kimi_transport::responses::compaction_item;
     use serde_json::{Value, json};
 
     #[tokio::test]
@@ -932,7 +932,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let response: Value = serde_json::from_slice(translated.file.get_ref()).unwrap();
-        assert_eq!(response, compact_to_responses(&fixture).unwrap());
+        assert_eq!(
+            response["output"],
+            json!([compaction_item("cmp_carrier-large", &text)])
+        );
         assert_eq!(
             translated.evidence.expected_body_bytes(),
             translated.file.get_ref().len() as u64
@@ -1190,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn file_translation_matches_existing_json_and_every_sse_event() {
+    fn file_translation_preserves_metadata_and_orders_every_sse_event() {
         let fixtures = [
             json!({"id":"native","future":{"nested":[1,2]},"usage":{"input_tokens":8},"output":[
                 {"type":"compaction","encrypted_content":"first","extra":true},
@@ -1209,24 +1212,55 @@ mod tests {
                 {"type":"message","content":[{"type":123,"text":"accepted by existing semantics"}]}
             ]}),
         ];
-        for compact in fixtures {
+        for (index, compact) in fixtures.into_iter().enumerate() {
             // Pretty JSON exercises whitespace removal for the single-line SSE payload.
             let bytes = serde_json::to_vec_pretty(&compact).unwrap();
-            let expected = compact_to_responses(&compact).unwrap();
+            let mut expected = compact;
+            expected["object"] = json!("response");
+            expected["status"] = json!("completed");
+            expected["error"] = Value::Null;
+            if index == 1 {
+                expected["output"][0] = compaction_item("cmp_legacy\"_0", "a中😀\nbc");
+                expected["output"][2] = compaction_item("cmp_legacy\"_2", "second");
+            } else if index == 2 {
+                expected["id"] = json!("resp_compact");
+                expected["output"][0] =
+                    compaction_item("cmp_compact", "accepted by existing semantics");
+            }
             assert_eq!(
                 serde_json::from_slice::<Value>(&run(&bytes, false).unwrap()).unwrap(),
                 expected
             );
+            let frames = events(&run(&bytes, true).unwrap());
+            let items = expected["output"].as_array().unwrap();
+            assert_eq!(frames.len(), 2 + 2 * items.len());
+            let mut created = expected.clone();
+            created["status"] = json!("in_progress");
+            created["output"] = json!([]);
             assert_eq!(
-                events(&run(&bytes, true).unwrap()),
-                events(&responses_to_sse(&expected).unwrap())
+                frames[0],
+                json!({"type":"response.created","response":created})
+            );
+            for (i, item) in items.iter().enumerate() {
+                for (offset, kind) in ["response.output_item.added", "response.output_item.done"]
+                    .iter()
+                    .enumerate()
+                {
+                    assert_eq!(
+                        frames[1 + 2 * i + offset],
+                        json!({"type":kind,"output_index":i,"item":item})
+                    );
+                }
+            }
+            assert_eq!(
+                frames.last().unwrap(),
+                &json!({"type":"response.completed","response":expected})
             );
         }
         let escaped = br#"{"output":[{"type":"message","content":"a\uD83D\uDE00\u4E2D\nb"}]}"#;
-        let expected = compact_to_responses(&serde_json::from_slice(escaped).unwrap()).unwrap();
         assert_eq!(
-            serde_json::from_slice::<Value>(&run(escaped, false).unwrap()).unwrap(),
-            expected
+            serde_json::from_slice::<Value>(&run(escaped, false).unwrap()).unwrap()["output"],
+            json!([compaction_item("cmp_compact", "a😀中\nb")])
         );
     }
 
@@ -1263,6 +1297,17 @@ mod tests {
 
     #[test]
     fn rejects_unfinished_and_malformed_results() {
+        for status in ["failed", "incomplete", "queued", "cancelled", "in_progress"] {
+            for response in [
+                json!({"status":status,"output":[{"type":"message","content":"partial"}]}),
+                json!({"output":[{"type":"compaction","status":status,"encrypted_content":"opaque"}]}),
+            ] {
+                assert_eq!(
+                    run(&serde_json::to_vec(&response).unwrap(), true).unwrap_err(),
+                    "provider_not_completed"
+                );
+            }
+        }
         for (compact, expected) in [
             (
                 json!({"error":{"code":"bad"},"output":[]}),
@@ -1322,7 +1367,10 @@ mod tests {
             String::from_utf8(decoded).unwrap(),
             format!("{text}😀b\n结束")
         );
-        assert_eq!(response, compact_to_responses(&compact).unwrap());
+        assert_eq!(
+            response["output"][1],
+            compaction_item("cmp_boundary_1", "next")
+        );
     }
 
     #[test]

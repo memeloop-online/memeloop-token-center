@@ -234,8 +234,7 @@ const MAX_CONVERSATION_FINGERPRINT_JSON_BYTES: usize = 70_000;
 // PostgreSQL's much larger protocol limit.
 const CONVERSATION_INSERT_BATCH_BIND_LIMIT: usize = 900;
 const SEMANTIC_ATOM_INSERT_BIND_COUNT: usize = 7;
-// The worker streams body objects; SQL insert batches contain references and
-// stay below the worker's memory budget.
+// Flush on raw JSON bytes before replacing the batch with object references.
 const CONVERSATION_INSERT_BATCH_BYTES: usize = 256 * 1024;
 const CONTEXT_NODE_INSERT_BIND_COUNT: usize = 6;
 const EXPLICIT_SESSION_LOCK_SEED: i64 = 734_627_102_948_338;
@@ -2422,29 +2421,21 @@ impl Database {
                         .await?;
                     return Ok(false);
                 }
-                let (leaf, atom_hashes) = conversation_prefix_from_request_json(body.as_bytes())
-                    .map_err(|_| {
-                        AppError::internal("conversations_archive_claimed_conversation_task_2")
-                    })?;
-                let rebuilt = ConversationSemanticSnapshot {
-                    leaf,
-                    atom_hashes,
-                    payload_digest: None,
-                };
+                let rebuilt = self
+                    .store_streamed_conversation_content(
+                        request_id,
+                        lease_owner,
+                        &prepare.try_get::<String, _>("tenant_id")?,
+                        body,
+                        prepare.try_get("observed_at")?,
+                        None,
+                    )
+                    .await?;
                 if empty_semantic_snapshot(&rebuilt) {
                     self.release_conversation_archive_lease(request_id, lease_owner)
                         .await?;
                     return Ok(false);
                 }
-                self.store_streamed_conversation_content(
-                    request_id,
-                    lease_owner,
-                    &prepare.try_get::<String, _>("tenant_id")?,
-                    body,
-                    prepare.try_get("observed_at")?,
-                    Some(&rebuilt),
-                )
-                .await?;
                 // Keep the persisted sentinel until the final transaction has
                 // rechecked the source token. A crash or changed source must
                 // retry the read rather than bypass it with a derived snapshot.
@@ -4974,22 +4965,20 @@ fn conversation_prefix_from_request_json(
     request_json: &[u8],
 ) -> Result<(Option<String>, Vec<String>), serde_json::Error> {
     let mut parent = None;
-    let mut leaf = None;
     let mut fingerprint = Vec::new();
     crate::conversation::try_for_each_request_atom(request_json, |atom| {
         if fingerprint.len() < MAX_CONVERSATION_FINGERPRINT_ATOMS {
             fingerprint.push(atom.content_hash.clone());
         }
         let node_hash = crate::conversation::digest_parts(parent.as_deref(), &atom.content_hash);
-        parent = Some(node_hash.clone());
-        leaf = Some(node_hash);
+        parent = Some(node_hash);
         Ok::<(), serde_json::Error>(())
     })
     .map_err(|error| match error {
         crate::conversation::RequestAtomError::Json(error)
         | crate::conversation::RequestAtomError::Visitor(error) => error,
     })?;
-    Ok((leaf, fingerprint))
+    Ok((parent, fingerprint))
 }
 
 impl Database {
@@ -5007,7 +4996,7 @@ impl Database {
         request_json: String,
         observed_at: i64,
         snapshot: Option<&ConversationSemanticSnapshot>,
-    ) -> Result<(), AppError> {
+    ) -> Result<ConversationSemanticSnapshot, AppError> {
         let (leaf, fingerprint) = conversation_prefix_from_request_json(request_json.as_bytes())
             .map_err(|_| {
                 AppError::internal("conversations_store_streamed_conversation_content_1")
@@ -5018,6 +5007,14 @@ impl Database {
             return Err(AppError::Conflict(
                 "conversation semantic snapshot integrity mismatch".into(),
             ));
+        }
+        let rebuilt = ConversationSemanticSnapshot {
+            leaf,
+            atom_hashes: fingerprint,
+            payload_digest: None,
+        };
+        if empty_semantic_snapshot(&rebuilt) {
+            return Ok(rebuilt);
         }
         let mut transaction = self.begin_write_transaction().await?;
         let result = insert_streamed_conversation_content(
@@ -5044,7 +5041,7 @@ impl Database {
             return Err(error.into());
         }
         transaction.commit().await?;
-        Ok(())
+        Ok(rebuilt)
     }
 }
 
@@ -5082,9 +5079,6 @@ async fn insert_streamed_conversation_content(
             );
             break;
         };
-        let content_json = database
-            .store_body_reference(parse_uuid(tenant_id.to_owned())?, content_json)
-            .await?;
         drop(content);
         depth += 1;
         let node_hash = crate::conversation::digest_parts(parent.as_deref(), &content_hash);
@@ -5104,9 +5098,15 @@ async fn insert_streamed_conversation_content(
             instance_hash,
         });
         if atoms.len() >= max_rows || batch_bytes >= CONVERSATION_INSERT_BATCH_BYTES {
-            if let Err(error) =
-                flush_conversation_batches(transaction, tenant_id, observed_at, &atoms, &nodes)
-                    .await
+            if let Err(error) = flush_conversation_batches(
+                database,
+                transaction,
+                tenant_id,
+                observed_at,
+                &mut atoms,
+                &nodes,
+            )
+            .await
             {
                 failed = Some(error);
                 break;
@@ -5129,7 +5129,15 @@ async fn insert_streamed_conversation_content(
         return Err(error);
     }
     if !atoms.is_empty() {
-        flush_conversation_batches(transaction, tenant_id, observed_at, &atoms, &nodes).await?;
+        flush_conversation_batches(
+            database,
+            transaction,
+            tenant_id,
+            observed_at,
+            &mut atoms,
+            &nodes,
+        )
+        .await?;
     }
     match walk_result {
         Ok(()) => Ok(()),
@@ -5144,13 +5152,68 @@ async fn insert_streamed_conversation_content(
 }
 
 async fn flush_conversation_batches(
+    database: &Database,
     transaction: &mut Transaction<'_, Any>,
     tenant_id: &str,
     observed_at: i64,
-    atoms: &[PendingAtom],
+    atoms: &mut Vec<PendingAtom>,
     nodes: &[PendingNode],
 ) -> Result<(), ConversationContentError> {
+    // Probe immutable tenant-local identities before object I/O. Preserve the
+    // first occurrence (as ON CONFLICT would) and every node in the path.
     if !atoms.is_empty() {
+        let mut seen = std::collections::HashMap::new();
+        atoms.retain(|atom| {
+            let index = seen.len();
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                seen.entry(atom.content_hash.clone())
+            {
+                slot.insert(index);
+                true
+            } else {
+                false
+            }
+        });
+        let sql = format!(
+            "SELECT content_hash, content_json FROM semantic_atoms WHERE tenant_id = $1 AND content_hash IN ({})",
+            prefix_storage::placeholders(atoms.len())
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(tenant_id);
+        for atom in atoms.iter() {
+            query = query.bind(&atom.content_hash);
+        }
+        let tenant = parse_uuid(tenant_id.to_owned())?;
+        let archive = database.body_archive()?;
+        for row in query.fetch_all(&mut **transaction).await? {
+            let hash: String = row.try_get("content_hash")?;
+            let encoded: String = row.try_get("content_json")?;
+            let binding: crate::archive::ConversationBodyReference = serde_json::from_str(&encoded)
+                .map_err(|_| AppError::storage("conversation_object_migration_required"))?;
+            let index = seen
+                .remove(&hash)
+                .ok_or_else(|| AppError::storage("conversation_object_invalid"))?;
+            // Request atom hashes cover exactly the canonical serialized
+            // value. A readable object belonging to another turn is not a hit.
+            let source = &mut atoms[index].content_json;
+            if binding.conversation_body_v1.blake3_digest != hash
+                || binding.conversation_body_v1.size_bytes != source.len() as u64
+                || binding.chars != source.chars().count() as u64
+            {
+                return Err(AppError::storage("conversation_atom_binding_mismatch").into());
+            }
+            archive
+                .verify_or_restore_atom(tenant, &binding.conversation_body_v1, source)
+                .await?;
+        }
+        atoms.retain(|atom| seen.contains_key(&atom.content_hash));
+    }
+    if !atoms.is_empty() {
+        let tenant = parse_uuid(tenant_id.to_owned())?;
+        for atom in atoms.iter_mut() {
+            atom.content_json = database
+                .store_body_reference(tenant, std::mem::take(&mut atom.content_json))
+                .await?;
+        }
         let statement = conversation_batch_insert_statement(
             "INSERT INTO semantic_atoms (tenant_id, content_hash, instance_hash, role, kind, content_json, created_at) VALUES ",
             atoms.len(),
@@ -5272,13 +5335,9 @@ async fn store_conversation_content_with_statement_error<
         let mut query = sqlx::query(sqlx::AssertSqlSafe(statement));
         for owned_atom in atom_batch {
             let atom = owned_atom.borrow();
-            let encoded_length = crate::gateway_body::memory::json_encoded_length(&atom.content)?;
-            let mut encoded = Vec::with_capacity(encoded_length);
-            serde_json::to_writer(&mut encoded, &atom.content).map_err(|_| {
+            let encoded = serde_json::to_string(&atom.content).map_err(|_| {
                 AppError::internal("conversations_store_conversation_content_with_statement_er")
             })?;
-            let encoded =
-                String::from_utf8(encoded).expect("serialized conversation JSON is UTF-8");
             query = query
                 .bind(tenant_id)
                 .bind(atom.content_hash.clone())
@@ -5471,6 +5530,8 @@ mod tests {
         messages.extend((0..200).map(|index| {
             serde_json::json!({"role": "user", "content": format!("turn-{index}"), "id": format!("id-{index}")})
         }));
+        messages.push(messages[3].clone());
+        messages.push(messages[3].clone());
         messages.push(serde_json::json!({"role": "user", "content": "tail"}));
         let body = serde_json::json!({
             "model": "session-rebuild",
@@ -5502,6 +5563,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(untouched, 0);
+        sqlx::query("CREATE TRIGGER reject_repeated_atom BEFORE INSERT ON semantic_atoms
+            WHEN EXISTS (SELECT 1 FROM semantic_atoms WHERE tenant_id = NEW.tenant_id AND content_hash = NEW.content_hash)
+            BEGIN SELECT RAISE(ABORT, 'already persisted'); END")
+            .execute(&db.pool).await.unwrap();
         db.store_streamed_conversation_content(
             Uuid::now_v7(),
             Uuid::now_v7(),
@@ -5516,6 +5581,36 @@ mod tests {
         )
         .await
         .unwrap();
+        let encoded: String = sqlx::query_scalar(
+            "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 LIMIT 1",
+        )
+        .bind(&tenant)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let binding: crate::archive::ConversationBodyReference =
+            serde_json::from_str(&encoded).unwrap();
+        db.body_archive()
+            .unwrap()
+            .remove_raw_body_for_test(&binding.conversation_body_v1)
+            .await;
+        let replayed = db
+            .store_streamed_conversation_content(
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                &tenant,
+                text.clone(),
+                7,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed.leaf, leaf);
+        assert_eq!(replayed.atom_hashes, fingerprint);
+        sqlx::query("DROP TRIGGER reject_repeated_atom")
+            .execute(&db.pool)
+            .await
+            .unwrap();
         let atoms = extract_atoms(&body);
         let nodes = build_prefix(&atoms);
         let rows = sqlx::query(
@@ -5610,6 +5705,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owned_nodes, expected_nodes);
+        let other: String = sqlx::query_scalar(
+            "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 AND content_json<>$2 LIMIT 1",
+        ).bind(&tenant).bind(&encoded).fetch_one(&db.pool).await.unwrap();
+        let original_hash = binding.conversation_body_v1.blake3_digest.clone();
+        let mut corrupt = binding;
+        corrupt.conversation_body_v1.size_bytes += 1;
+        for invalid in [other, serde_json::to_string(&corrupt).unwrap()] {
+            sqlx::query(
+                "UPDATE semantic_atoms SET content_json=$1 WHERE tenant_id=$2 AND content_hash=$3",
+            )
+            .bind(invalid)
+            .bind(&tenant)
+            .bind(&original_hash)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            assert!(matches!(
+                db.store_streamed_conversation_content(
+                    Uuid::now_v7(),
+                    Uuid::now_v7(),
+                    &tenant,
+                    text.clone(),
+                    7,
+                    None
+                )
+                .await,
+                Err(AppError::Storage {
+                    code: "conversation_atom_binding_mismatch",
+                    ..
+                })
+            ));
+        }
         db.pool.close().await;
     }
 
