@@ -237,6 +237,16 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
         const layout = await stage(`${theme} ${width}px read layout`, () => page!.evaluate(() => {
           const tableScroller = document.querySelector<HTMLElement>('.table-scroll')!;
           const compactId = document.querySelector<HTMLElement>('.request-id-control.compact code')!;
+          const metrics = [...document.querySelectorAll<HTMLElement>('.request-traffic-metrics .metric')].map(card => {
+            const label = getComputedStyle(card.querySelector('.metric-label')!);
+            const number = card.querySelector<HTMLElement>('.metric-exact')!;
+            const value = getComputedStyle(number);
+            return {
+              text: number.textContent, title: number.title, fits: card.scrollWidth <= card.clientWidth,
+              labelSize: parseFloat(label.fontSize), labelHeight: parseFloat(label.lineHeight),
+              size: parseFloat(value.fontSize), height: parseFloat(value.lineHeight), numeric: value.fontVariantNumeric,
+            };
+          });
           const diagnostics = [...document.querySelectorAll<HTMLElement>('.request-diagnostics')].map((element) => ({
             clientWidth: element.clientWidth,
             scrollWidth: element.scrollWidth,
@@ -247,12 +257,22 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
             tableClientWidth: tableScroller.clientWidth,
             tableScrollWidth: tableScroller.scrollWidth,
             summaryColumns: getComputedStyle(document.querySelector('.request-traffic-metrics')!).gridTemplateColumns.split(' ').length,
+            metrics,
             compactIdClientWidth: compactId.clientWidth,
             compactIdScrollWidth: compactId.scrollWidth,
             diagnostics,
           };
         }), history, current);
         assert.ok(layout.documentScrollWidth <= layout.documentClientWidth, `${theme} ${width}px fixture must not create page overflow`);
+        assert.equal(layout.metrics.length, 6);
+        assert.equal(layout.metrics[0].title.replace(/\D/g, ''), '1250000000000');
+        assert.ok(layout.metrics[0].text && layout.metrics[0].text !== layout.metrics[0].title);
+        for (const metric of layout.metrics) {
+          assert.ok(metric.fits && metric.labelSize >= 12 && metric.labelHeight >= metric.labelSize * 1.3, `${theme} ${width}px readable metric card`);
+          assert.ok(metric.size >= 24 && metric.height >= metric.size * 1.1, `${theme} ${width}px readable primary number`);
+          assert.match(metric.numeric, /tabular-nums/);
+          assert.match(metric.numeric, /lining-nums/);
+        }
         const accountDisplay = await recordedRow.locator('.request-upstream-name').evaluate(element => {
           const style = getComputedStyle(element);
           return { text: element.textContent, height: element.getBoundingClientRect().height, lineHeight: parseFloat(style.lineHeight), clientWidth: element.clientWidth, scrollWidth: element.scrollWidth, whiteSpace: style.whiteSpace, ellipsis: style.textOverflow, overflow: style.overflow };

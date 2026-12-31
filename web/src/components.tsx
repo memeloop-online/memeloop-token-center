@@ -10,7 +10,7 @@ import type { KeyView, RequestView, StatsBucket } from './types.js';
 import type { RequestHistoryAnchor } from './RequestHistory.js';
 import { confirmedThreadId } from './sessionThreadIdentity.js';
 import { useI18n } from './i18n.js';
-import { formatCurrency, formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatMetricNumber, formatMilliseconds, formatNumber } from './format.js';
+import { formatCurrency, formatCurrencyDisplay, formatDurationDisplay, formatMetricDisplay, formatMilliseconds, formatNumber } from './format.js';
 import { useAnchoredPopover } from './useAnchoredPopover.js';
 import { DetailTooltip } from './design-system';
 import { RequestStatus } from './RequestStatus';
@@ -49,18 +49,16 @@ export function NumberMetric({
   label,
   value,
   tone,
-  showCompact = true,
 }: {
   label: string;
   value: number | null | undefined;
   tone?: string;
-  showCompact?: boolean;
 }) {
   const { locale } = useI18n();
-  const formatted = formatMetricNumber(value, locale);
+  const formatted = formatMetricDisplay(value, locale);
   return <Metric label={label} tone={tone} value={
-    <span className={`metric-number${showCompact && formatted.compact ? ' has-compact' : ''}`}>
-      <span className="metric-exact" title={formatted.text}>{showCompact && formatted.compact ? formatted.compact : formatted.text}</span>
+    <span className="metric-number">
+      <span className="metric-exact" title={formatted.title ?? formatted.text}>{formatted.text}</span>
     </span>
   } />;
 }
