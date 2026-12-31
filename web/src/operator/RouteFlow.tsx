@@ -75,7 +75,7 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
       if (directRoutes.has(route.id)) grants.unshift(t('routes.flowGrant'));
       if (!grants.length) continue;
       const included = new Set(route.included_provider_group_ids);
-      const direct = new Set(route.upstream_account_ids ?? [route.upstream_account_id]);
+      const direct = new Set(route.upstream_account_ids ?? []);
       const confirmed = new Set(route.custom_model_confirmed_accounts);
       for (const id of route.candidate_upstream_account_ids ?? []) {
         const account = accounts.get(id);

@@ -1318,7 +1318,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setCredentialsRequested(true);
     setEditing(route);
     setEditCatalog({ valid: false, allowCustom: false });
-    const accountIds = route.upstream_account_ids ?? (route.upstream_account_id ? [route.upstream_account_id] : []);
+    const accountIds = route.upstream_account_ids ?? [];
     setEditForm({
       public_model: route.public_model,
       upstream_models_by_account: explicitModels(accountIds, route.upstream_models_by_account),

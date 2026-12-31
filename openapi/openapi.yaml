@@ -11467,7 +11467,6 @@ components:
       additionalProperties: false
       required: [public_model, upstream_model, protocol]
       anyOf:
-        - required: [upstream_account_id]
         - required: [upstream_account_ids]
           properties:
             upstream_account_ids:
@@ -11479,11 +11478,6 @@ components:
       properties:
         tenant_external_id: { type: string, minLength: 1, maxLength: 200, default: default }
         public_model: { type: string, minLength: 1, maxLength: 200 }
-        upstream_account_id:
-          type: string
-          format: uuid
-          deprecated: true
-          description: Legacy single-account input; new callers use `upstream_account_ids`.
         upstream_account_ids:
           type: array
           maxItems: 500
@@ -11542,7 +11536,6 @@ components:
       additionalProperties: false
       required: [tenant_external_id, public_model, upstream_model, protocol, priority, expected_updated_at, expected_grant_revision]
       anyOf:
-        - required: [upstream_account_id]
         - required: [upstream_account_ids]
           properties:
             upstream_account_ids:
@@ -11554,11 +11547,6 @@ components:
       properties:
         tenant_external_id: { type: string, minLength: 1, maxLength: 200 }
         public_model: { type: string, minLength: 1, maxLength: 200 }
-        upstream_account_id:
-          type: string
-          format: uuid
-          deprecated: true
-          description: Legacy single-account input; new callers use `upstream_account_ids`.
         upstream_account_ids:
           type: array
           maxItems: 500

@@ -155,7 +155,7 @@ import { reuseFixture } from "./fixture-setup.ts";
 test("existing isolated fixture is verified and copied without creating or rotating entities", async()=>{
   const tenant="staging-peak-run", model="staging-peak-run-normal";
   const upstream={id:"u",name:model,tenant_external_id:tenant,driver:"http-json",auth_kind:"none",status:"active",has_proxy:false,config:{base_url:"http://mock:18080/scenario/normal",network_scope:"private"}};
-  const route={id:"r",public_model:model,tenant_external_id:tenant,enabled:true,protocol:"openai",upstream_model:model,upstream_account_id:"u",priority:0};
+  const route={id:"r",public_model:model,tenant_external_id:tenant,enabled:true,protocol:"openai",upstream_model:model,upstream_account_ids:["u"],priority:0};
   const key={key_id:"k",alias:"Isolated run",tenant_external_id:tenant,currency:"USD",credential_copy_available:true,policy:{max_concurrency:198,requests_per_minute:11880,tokens_per_minute:1_000_000_000,enforcement_mode:"metered_unlimited",daily_budget:null,weekly_budget:null,lifetime_budget:null}};
   const calls:string[]=[];
   const request=(async(input:any,init:any)=>{const u=new URL(input);calls.push(`${init?.method??"GET"} ${u.pathname}`);const data=u.pathname.endsWith("/copy")?{key_id:"k",key:"in-memory-fixture"}:u.pathname.endsWith("/routing")?{route_ids:["r"],effective_route_ids:["r"],route_group_ids:[]}:u.pathname.endsWith("/model-prices")?[{model,currency:"USD",input_per_million:"0.01",output_per_million:"0.02",tiers:[]}]:u.pathname.endsWith("/upstreams")?[upstream]:u.pathname.endsWith("/model-routes")?[route]:[key];return new Response(JSON.stringify(data));}) as typeof fetch;

@@ -36,7 +36,7 @@ export function sharedRouteAccounts(tenant: string, routes: ModelRouteView[], ac
     if (candidates.size < 2) continue;
     const protocol = inferManagedRouteProtocol(route.protocol);
     if (!protocol || protocol !== route.protocol) continue;
-    const direct = new Set(route.upstream_account_ids ?? [route.upstream_account_id]);
+    const direct = new Set(route.upstream_account_ids ?? []);
     for (const accountId of candidates) {
       const account = byId.get(accountId);
       if (!account) continue;

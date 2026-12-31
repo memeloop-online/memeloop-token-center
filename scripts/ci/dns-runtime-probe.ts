@@ -136,7 +136,7 @@ async function run() {
         credential: { type: "api_key", value: CANARY },
       });
       const route = await control("/internal/v1/model-routes", {
-        public_model: `dns-${phase}`, upstream_account_id: account.id,
+        public_model: `dns-${phase}`, upstream_account_ids: [account.id],
         upstream_model: "dns-probe", protocol: "openai", custom_model_confirmed: true,
       });
       await control(`/internal/v1/prices/USD/dns-${phase}`, {
