@@ -63,13 +63,13 @@ test('candidate publishing preserves exact existing image scan and verification 
   assert.deepEqual(Object.keys(candidate.on), ['workflow_dispatch']);
   assert.deepEqual(candidate.permissions, { contents: 'read' });
   const build = (job: Job) => job.steps.find((step) => step.uses?.startsWith('docker/build-push-action@'))!;
-  const scan = (job: Job) => job.steps.find((step) => step.uses?.startsWith('aquasecurity/trivy-action@'))!;
+  const check = (job: Job) => job.steps.find(step => step.uses === './.github/actions/check-published-image');
   const publication = candidate.jobs['publish-ghcr']!;
   const existing = normal.jobs['publish-ghcr']!;
-  assert.equal(scan(publication).uses, scan(existing).uses);
-  const { 'image-ref': _candidateImage, ...candidateScan } = scan(publication).with!;
-  const { 'image-ref': _normalImage, ...normalScan } = scan(existing).with!;
-  assert.deepEqual(candidateScan, normalScan);
+  assert.deepEqual(check(publication), check(existing));
+  assert.deepEqual(check(existing)?.with, {
+    image: '${{ matrix.image }}', digest: '${{ steps.build.outputs.digest }}', scope: '${{ matrix.cache_scope }}',
+  });
   for (const field of ['outputs', 'platforms', 'provenance', 'sbom']) assert.equal(build(publication).with![field], build(existing).with![field]);
   assert.equal(build(publication).with!.tags, '${{ matrix.image }}:sha-${{ needs.validate-candidate.outputs.revision }}');
   assert.deepEqual(publication.permissions, { contents: 'read', packages: 'write' });
