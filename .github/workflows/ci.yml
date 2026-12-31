@@ -1296,7 +1296,8 @@ jobs:
       gateway_sha256: ${{ steps.gateway.outputs.sha256 }}
       gateway_xz_sha256: ${{ steps.gateway-xz.outputs.sha256 }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Allow artifact transfer and Buildx teardown after a cold build.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -1428,6 +1429,7 @@ jobs:
       - if: steps.release-input.outcome == 'success'
         uses: ./.github/actions/setup-hosted-buildx
       - name: Build, runtime-smoke, and export the exact Docker-native service input
+        timeout-minutes: 35
         if: steps.release-input.outcome == 'success'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
