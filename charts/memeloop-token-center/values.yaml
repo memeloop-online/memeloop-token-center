@@ -211,12 +211,9 @@ config:
   # Count admission for readers without complete shared byte accounting.
   # Metered default text bodies use bytes; other readers retain 1..8192 permits.
   gatewayBodyReadConcurrency: 1024
-  # Legacy u32 setting retained for compatibility; spooled Responses uploads do not use it.
-  responsesBodyMaxBytes: 33554432
   # Independent multipart ceiling for `/v1/audio/transcriptions`; changing it
   # does not widen `/v1/responses` or other text endpoints.
   audioBodyMaxBytes: 26214400
-  responsesBodyReadConcurrency: 4
   # Shared account-pool circuit breaker. A half-open lease permits exactly one
   # recovery request per account; every duration is in milliseconds.
   upstreamHealth:

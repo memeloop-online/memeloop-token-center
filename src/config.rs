@@ -8,12 +8,9 @@ pub const DEFAULT_PRICING_LITELLM_URL: &str =
 pub const DEFAULT_PRICING_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/models";
 pub const DEFAULT_GATEWAY_BODY_READ_CONCURRENCY: u32 = 1_024;
 pub const MAX_GATEWAY_BODY_READ_CONCURRENCY: u32 = 8_192;
-pub const DEFAULT_RESPONSES_BODY_MAX_BYTES: u32 = 64 * 1024 * 1024;
-pub const DEFAULT_RESPONSES_BODY_READ_CONCURRENCY: u32 = DEFAULT_GATEWAY_BODY_READ_CONCURRENCY;
 pub const DEFAULT_RESPONSES_REQUEST_SPOOL_PATH: &str =
     "/var/lib/memeloop-token-center/request-spool";
 pub const DEFAULT_PROXY_MEMORY_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
-pub const MAX_RESPONSES_BODY_READ_CONCURRENCY: u32 = MAX_GATEWAY_BODY_READ_CONCURRENCY;
 pub const DEFAULT_AUDIO_BODY_MAX_BYTES: u32 = 25 * 1024 * 1024;
 pub const DEFAULT_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 1;
 pub const MAX_UPSTREAM_SHARED_PROBE_ATTEMPTS: u32 = 4;
@@ -243,9 +240,6 @@ pub struct Config {
     /// Maximum concurrent readers without complete shared byte admission.
     /// Byte-metered default text bodies do not consume these count permits.
     pub gateway_body_read_concurrency: u32,
-    /// Maximum `/v1/responses` request body size. It is separately admitted so
-    /// its 16 MiB default cannot consume all general body-read capacity.
-    pub responses_body_max_bytes: u32,
     /// Absolute writable directory mounted only into gateway-capable roles.
     #[serde(default = "default_responses_request_spool_path")]
     pub responses_request_spool_path: String,
@@ -257,8 +251,6 @@ pub struct Config {
     /// independent from Responses so audio uploads cannot widen text ingress.
     #[serde(default = "default_audio_body_max_bytes")]
     pub audio_body_max_bytes: u32,
-    /// Legacy compatibility setting; Responses body reads use gateway_body_read_concurrency.
-    pub responses_body_read_concurrency: u32,
     /// Shared per-upstream-account circuit-breaker and half-open probe timings.
     pub upstream_health: UpstreamHealthConfig,
     #[serde(
@@ -360,16 +352,11 @@ impl std::fmt::Debug for Config {
                 "gateway_body_read_concurrency",
                 &self.gateway_body_read_concurrency,
             )
-            .field("responses_body_max_bytes", &self.responses_body_max_bytes)
             .field(
                 "responses_request_spool_path",
                 &self.responses_request_spool_path,
             )
             .field("audio_body_max_bytes", &self.audio_body_max_bytes)
-            .field(
-                "responses_body_read_concurrency",
-                &self.responses_body_read_concurrency,
-            )
             .field("upstream_health", &self.upstream_health)
             .field("run_migrations_on_start", &self.run_migrations_on_start)
             .field("key_pepper", &"[redacted]")
@@ -642,10 +629,6 @@ impl Config {
                 "MTC_GATEWAY_BODY_READ_CONCURRENCY",
                 DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
             )?),
-            responses_body_max_bytes: env_u32(
-                "MTC_RESPONSES_BODY_MAX_BYTES",
-                DEFAULT_RESPONSES_BODY_MAX_BYTES,
-            )?,
             responses_request_spool_path: env_string(
                 "MTC_RESPONSES_REQUEST_SPOOL_PATH",
                 DEFAULT_RESPONSES_REQUEST_SPOOL_PATH,
@@ -671,10 +654,6 @@ impl Config {
                 "MTC_AUDIO_BODY_MAX_BYTES",
                 DEFAULT_AUDIO_BODY_MAX_BYTES,
             )?,
-            responses_body_read_concurrency: responses_body_read_concurrency(env_u32(
-                "MTC_RESPONSES_BODY_READ_CONCURRENCY",
-                DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
-            )?),
             upstream_health,
             oauth_refresh_at_percent: oauth_refresh_at_percent(env_u32(
                 "MTC_OAUTH_REFRESH_AT_PERCENT",
@@ -833,7 +812,6 @@ impl Config {
             deferred_request_events: DeferredRequestEvents::Off,
             proxy_memory_budget_bytes: DEFAULT_PROXY_MEMORY_BUDGET_BYTES,
             gateway_body_read_concurrency: DEFAULT_GATEWAY_BODY_READ_CONCURRENCY,
-            responses_body_max_bytes: DEFAULT_RESPONSES_BODY_MAX_BYTES,
             responses_request_spool_path: std::env::temp_dir()
                 .join("memeloop-token-center-request-spool")
                 .to_string_lossy()
@@ -841,7 +819,6 @@ impl Config {
             terminal_namespace: None,
             terminal_history_namespaces: Vec::new(),
             audio_body_max_bytes: DEFAULT_AUDIO_BODY_MAX_BYTES,
-            responses_body_read_concurrency: DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             upstream_health: UpstreamHealthConfig::DEFAULT,
             oauth_refresh_at_percent: default_oauth_refresh_at_percent(),
             quota_observation_interval_millis: 10_000,
@@ -1039,10 +1016,6 @@ const fn default_audio_body_max_bytes() -> u32 {
     DEFAULT_AUDIO_BODY_MAX_BYTES
 }
 
-fn responses_body_read_concurrency(value: u32) -> u32 {
-    value
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("MTC_OAUTH_REFRESH_AT_PERCENT must be between 1 and 100")]
@@ -1234,9 +1207,6 @@ mod tests {
         assert!(config.validate_proxy_memory_budget().is_ok());
         config.proxy_memory_budget_bytes = 192 * 1024 * 1024;
         assert!(config.validate_proxy_memory_budget().is_err());
-        config.proxy_memory_budget_bytes = DEFAULT_PROXY_MEMORY_BUDGET_BYTES;
-        config.responses_body_max_bytes = u32::MAX;
-        assert!(config.validate_proxy_memory_budget().is_ok());
         config.proxy_memory_budget_bytes = 2 * 1024 * 1024 * 1024 + 1;
         assert!(config.validate_proxy_memory_budget().is_ok());
         config.proxy_memory_budget_bytes = 4 * 1024 * 1024 * 1024;
@@ -1437,23 +1407,8 @@ mod tests {
 
     #[test]
     fn responses_body_configuration_keeps_large_reads_bounded() {
-        assert_eq!(DEFAULT_RESPONSES_BODY_READ_CONCURRENCY, 1_024);
-        assert_eq!(responses_body_read_concurrency(1_024), 1_024);
-        assert_eq!(DEFAULT_RESPONSES_BODY_MAX_BYTES, 64 * 1024 * 1024);
-        assert_eq!(
-            responses_body_read_concurrency(MAX_RESPONSES_BODY_READ_CONCURRENCY + 1),
-            MAX_RESPONSES_BODY_READ_CONCURRENCY + 1
-        );
         assert_eq!(DEFAULT_AUDIO_BODY_MAX_BYTES, 25 * 1024 * 1024);
         let mut config = Config::for_test("sqlite::memory:".to_owned());
-        assert_eq!(
-            config.responses_body_max_bytes,
-            DEFAULT_RESPONSES_BODY_MAX_BYTES
-        );
-        assert_eq!(
-            config.responses_body_read_concurrency,
-            DEFAULT_RESPONSES_BODY_READ_CONCURRENCY
-        );
         assert!(std::path::Path::new(&config.responses_request_spool_path).is_absolute());
         assert!(config.validate_proxy_memory_budget().is_ok());
         config.responses_request_spool_path = "relative/request-spool".to_owned();
