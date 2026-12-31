@@ -74,7 +74,7 @@ the integrated head. Validation is GitHub Actions only; no production changes.
 Only GitHub Actions runs builds/tests. Local commands are restricted to source
 review, formatting and `git diff --check`.
 
-- `deferred_persistence_normal_failure_and_saturation_preserve_forwarding`:
+- `persistence_faults_preserve_forwarding`:
   real gateway, buffered and streaming output, SQL archive failure, all four
   background slots occupied, all persistence connections held, and a closed
   persistence pool; one upstream invocation and one settlement.

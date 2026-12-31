@@ -200,7 +200,7 @@ async fn buffered_codex_output_with_malformed_usage_is_rejected_before_delivery(
         .await
         .unwrap();
     assert!(!String::from_utf8_lossy(&response_body).contains("private billable output"));
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert_eq!(receipt["error_code"], "upstream_invalid_usage");
     let rows = fixture

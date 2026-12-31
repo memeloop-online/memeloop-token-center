@@ -298,6 +298,9 @@ pub struct ConversationArchiveTask {
 }
 
 pub(crate) struct SessionBodyLocators {
+    pub(crate) tenant_id: Uuid,
+    pub(crate) hints: ConversationHints,
+    pub(crate) response_complete: bool,
     pub(crate) request: String,
     pub(crate) response: Option<String>,
     pub(crate) pending: bool,
@@ -1604,12 +1607,12 @@ impl Database {
         Ok((tasks, advanced))
     }
 
-    /// 读取这条请求上的原始请求 JSON locator 和原始返回 JSON locator。
-    /// 没有记录时两个都空，调用方应跳过会话正文归档，而不是让客户端失败。
+    /// Read the claim context and both sources in one snapshot. The global
+    /// locator pins the partition and must agree with the queue's owner.
     pub(crate) async fn session_body_locators(
         &self,
         request_id: Uuid,
-    ) -> Result<Option<SessionBodyLocators>, AppError> {
+    ) -> Result<SessionBodyLocators, AppError> {
         #[cfg(test)]
         if let Ok(gate) = BEFORE_LOCATOR_CHECKOUT.try_with(Clone::clone) {
             gate.wait().await;
@@ -1626,9 +1629,16 @@ impl Database {
     async fn session_body_locators_on(
         connection: &mut sqlx::AnyConnection,
         request_id: Uuid,
-    ) -> Result<Option<SessionBodyLocators>, AppError> {
+    ) -> Result<SessionBodyLocators, AppError> {
+        // The scalar timestamp becomes an InitPlan. A plain join can put the
+        // partitioned table first and probe every day's request-id index.
         let row = sqlx::query(
-            "SELECT r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
+            "WITH body_locator AS MATERIALIZED (
+               SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1
+             )
+             SELECT o.hints_json, r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
+             CAST(CASE WHEN r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299
+                AND r.error_code IS NULL THEN 1 ELSE 0 END AS BIGINT) AS response_complete,
              CAST(CASE WHEN s.state IN ('capturing', 'pending', 'uploading')
                 OR (s.request_id IS NULL AND r.response_object = 'gap://' || r.id || '/response')
                 THEN 1 ELSE 0 END AS BIGINT) AS response_pending,
@@ -1638,17 +1648,19 @@ impl Database {
                 OR (q.request_id IS NULL AND r.request_object = 'gap://' || r.id || '/request')
                 OR (s.request_id IS NULL AND r.response_object = 'gap://' || r.id || '/response')
                 THEN 1 ELSE 0 END AS BIGINT) AS archives_pending
-             FROM request_records r
+             FROM conversation_projection_outbox o
+             JOIN body_locator l ON l.tenant_id = o.tenant_id AND l.key_id = o.key_id
+             JOIN request_records r ON r.id = o.request_id AND r.created_at = (SELECT created_at FROM body_locator)
+               AND r.tenant_id = l.tenant_id AND r.key_id = l.key_id
              LEFT JOIN request_archive_spools q ON q.request_id = r.id AND q.tenant_id = r.tenant_id AND q.reservation_id = r.reservation_id
              LEFT JOIN response_archive_spools s ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id
-             WHERE r.id = $1 LIMIT 1",
+             WHERE o.request_id = $1",
         )
         .bind(request_id.to_string())
         .fetch_optional(connection)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
+        .await?
+        .ok_or(AppError::NotFound)?;
+        let tenant_id = parse_uuid(row.try_get("tenant_id")?)?;
         let request: String = row.try_get("request_object")?;
         let source_state: Option<String> = row.try_get("source_state")?;
         let source_identity = (crate::gateway_body::request_spool::source_request_id(&request)
@@ -1656,12 +1668,16 @@ impl Database {
         .then(|| -> Result<_, AppError> {
             Ok(ArchiveSpoolIdentity {
                 request_id,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                tenant_id,
                 reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
             })
         })
         .transpose()?;
-        Ok(Some(SessionBodyLocators {
+        Ok(SessionBodyLocators {
+            tenant_id,
+            hints: serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
+                .map_err(|_| AppError::storage("conversation_hints_invalid"))?,
+            response_complete: row.try_get::<i64, _>("response_complete")? == 1,
             request,
             response: row.try_get("response_object")?,
             pending: row.try_get::<i64, _>("response_pending")? != 0
@@ -1669,7 +1685,7 @@ impl Database {
             source_identity,
             source_failed: source_state.as_deref() == Some("gap"),
             source_recorded: source_state.as_deref() == Some("bound"),
-        }))
+        })
     }
 
     pub(crate) async fn defer_pending_session_body_archive(
@@ -1687,9 +1703,9 @@ impl Database {
         .execute(&mut *transaction)
         .await?;
         if updated.rows_affected() == 1
-            && Self::session_body_locators_on(&mut transaction, request_id)
+            && !Self::session_body_locators_on(&mut transaction, request_id)
                 .await?
-                .is_some_and(|locators| !locators.pending)
+                .pending
         {
             wake_session_body_archive_in_transaction(&mut transaction, request_id).await?;
         }
@@ -1743,13 +1759,24 @@ impl Database {
         Ok(())
     }
 
-    /// Long object streams retain their claim while an independent worker
-    /// continues to own the unfinished relational archive write.
-    pub(crate) async fn renew_session_body_archive(
+    /// A freshly claimed body can cross multiple raw-source boundaries before
+    /// the first heartbeat. Check ownership there without rewriting the outbox.
+    /// Each actual binding and the final commit still fence the owner.
+    pub(crate) async fn ensure_session_body_claim(
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
+        let Some(until) = self.owned_archive_expiry(lease_owner, request_id).await? else {
+            return Ok(false);
+        };
+        let remaining = until.saturating_sub(unix_millis());
+        if remaining <= 0 {
+            return Ok(false);
+        }
+        if remaining > 2 * Self::ARCHIVE_HEARTBEAT_INTERVAL.as_millis() as i64 {
+            return Ok(true);
+        }
         Ok(self.extend_archive_lease(lease_owner, request_id).await?)
     }
 
@@ -1771,21 +1798,29 @@ impl Database {
         }
         // A nonlocking snapshot is not a renewal. Continue only if the same
         // committed owner already has enough time for the next heartbeat.
-        let expiry: Option<i64> = sqlx::query_scalar(
-            "SELECT CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END
-             FROM conversation_projection_outbox WHERE request_id=$1
-             AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner)=$2
-             AND CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END IS NOT NULL",
-        )
-        .bind(request_id.to_string())
-        .bind(lease_owner.to_string())
-        .fetch_optional(&self.pool)
-        .await?;
+        let expiry = self.owned_archive_expiry(lease_owner, request_id).await?;
         let next =
             unix_millis().saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
         let valid = expiry.is_some_and(|until| until > next);
         tracing::warn!(%request_id, valid, stage="archive_heartbeat_contended", "archive heartbeat could not extend the lease");
         Ok(valid)
+    }
+
+    async fn owned_archive_expiry(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END
+             FROM conversation_projection_outbox WHERE request_id=$1
+             AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner)=$2",
+        )
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map(Option::flatten)
     }
 
     async fn extend_archive_lease(
@@ -1795,7 +1830,11 @@ impl Database {
     ) -> Result<bool, sqlx::Error> {
         let now = unix_millis();
         let updated = sqlx::query(
-            "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END, lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $4",
+            "UPDATE conversation_projection_outbox
+             SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END,
+                 lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END
+             WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3
+               AND CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END > $4",
         )
         .bind(now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS))
         .bind(request_id.to_string())

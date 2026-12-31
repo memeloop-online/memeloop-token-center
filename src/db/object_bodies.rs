@@ -1492,26 +1492,6 @@ impl Database {
         Ok(updated.rows_affected() == 1)
     }
 
-    pub(crate) async fn conversation_object_context(
-        &self,
-        request_id: Uuid,
-    ) -> Result<(Uuid, crate::conversation::ConversationHints, bool), AppError> {
-        let row = sqlx::query(
-            "SELECT o.tenant_id, o.hints_json, (SELECT CAST(CASE WHEN r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL THEN 1 ELSE 0 END AS BIGINT) FROM request_records r WHERE r.id = o.request_id LIMIT 1) AS complete FROM conversation_projection_outbox o WHERE o.request_id = $1",
-        )
-        .bind(request_id.to_string())
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(AppError::NotFound)?;
-        let hints: String = row.try_get("hints_json")?;
-        Ok((
-            parse_uuid(row.try_get("tenant_id")?)?,
-            serde_json::from_str(&hints)
-                .map_err(|_| AppError::storage("conversation_hints_invalid"))?,
-            row.try_get::<Option<i64>, _>("complete")? == Some(1),
-        ))
-    }
-
     pub fn with_archive(mut self, archive: ArchiveStore) -> Self {
         self.archive = Some(archive.into());
         self
@@ -1679,8 +1659,15 @@ mod tests {
         };
         sqlx::query("INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, input_tokens, output_tokens, cost_micros, request_object, response_object, reservation_id) VALUES ($1, $2, $3, 1, 'openai', 'test', 0, 0, 0, 'gap://' || $1 || '/request', 'gap://' || $1 || '/response', $4)")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(Uuid::now_v7().to_string()).bind(identity.reservation_id.to_string()).execute(pool).await.unwrap();
-        sqlx::query("INSERT INTO conversation_projection_outbox (request_id, tenant_id, key_id, principal_id, observed_at, request_json, hints_json, lease_expires_at) VALUES ($1, $2, $3, $4, 1, '{}', $5, 9223372036854775807)")
-            .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(serde_json::to_string(&crate::conversation::ConversationHints::default()).unwrap()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO request_record_locators (id,created_at,tenant_id,key_id)
+            SELECT id,created_at,tenant_id,key_id FROM request_records WHERE id=$1 ON CONFLICT(id) DO NOTHING")
+            .bind(identity.request_id.to_string()).execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO conversation_projection_outbox (request_id, tenant_id, key_id, principal_id, observed_at, request_json, hints_json, lease_expires_at)
+            SELECT id,tenant_id,key_id,$2,created_at,'{}',$3,9223372036854775807 FROM request_record_locators WHERE id=$1")
+            .bind(identity.request_id.to_string())
+            .bind(Uuid::now_v7().to_string())
+            .bind(serde_json::to_string(&crate::conversation::ConversationHints::default()).unwrap())
+            .execute(pool).await.unwrap();
         let object = state
             .archive
             .put_tenant_content(
