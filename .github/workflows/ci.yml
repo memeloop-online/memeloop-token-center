@@ -920,7 +920,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
       - name: Verify migration and admission on the suite PostgreSQL instance
-        if: matrix.name == 'suite' && needs.changes.outputs.migration_contracts == 'true'
+        if: matrix.name == 'suite' && needs.changes.outputs.migration_contracts != 'false'
         run: |
           set -euo pipefail
           cases=(

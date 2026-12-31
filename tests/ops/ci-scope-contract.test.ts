@@ -123,12 +123,13 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
+    assert.equal(verified.migration_contracts, 'false');
     assert.equal(verified.archive, 'false');
     assert.equal(verified.backup, 'false');
     assert.equal(verified.schemas, 'false');
@@ -139,6 +140,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     for (const [checkout, head] of [[merge, actualBase], [merge, 'not-a-sha'], [prHead, prHead]]) {
       const fallback = resolve(checkout!, head!);
       assert.equal(fallback.unit_only, 'false');
+      assert.equal(fallback.migration_contracts, 'true');
       assert.equal(fallback.skip_host, 'false');
       assert.equal(fallback.loader, 'true');
       assert.equal(fallback.vectors, 'true');
@@ -277,6 +279,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      if (paths.some(path => path.startsWith('src/db/migrations/'))) {
+        assert.equal(result.migration_contracts, 'true');
+      }
       if (paths.length === 1 && paths[0] === conversation) {
         assert.equal(result.skip_host, 'true');
         assert.equal(result.loader, 'false');
