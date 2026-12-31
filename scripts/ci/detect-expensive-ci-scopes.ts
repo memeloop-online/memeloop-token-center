@@ -268,6 +268,9 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
   // Mixed changes that touch Cucumber steps still need the integration job.
   const unitOnly = rustUnitLane || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
   appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
+  const migrationContracts = !verifiedPr || paths.some(path =>
+    /^(?:src\/db\/migrations\/|migrations\/|\.github\/workflows\/ci\.yml$|scripts\/ci\/detect-expensive-ci-scopes\.ts$)/.test(path));
+  appendFileSync(outputValue, `migration_contracts=${migrationContracts}\n`, 'utf8');
   // Exercise signed packages once on master unless the PR touches their
   // host, integration cases or build inputs. Unknown roots stay in scope.
   const skipHost = verifiedPr && paths.every(path =>

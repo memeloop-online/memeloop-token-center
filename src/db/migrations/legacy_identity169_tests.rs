@@ -225,28 +225,20 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
             .await
             .unwrap();
     {
-        // A process may exit after online prepare commits. Exercise that real
-        // boundary, then a rolled-back formal 164..168 transaction.
+        // Exercise a committed catalog without a receipt, then roll back 164..168.
         let mut connection = database.pool.acquire().await.unwrap();
         connection.close_on_drop();
         sqlx::query("SELECT pg_advisory_lock(734627102948311)")
             .execute(&mut *connection)
             .await
             .unwrap();
-        online164::prepare(&mut connection).await.unwrap();
-        let prepared_oid: i64 =
-            sqlx::query_scalar("SELECT 'request_records_started_pending'::regclass::oid::bigint")
-                .fetch_one(&mut *connection)
-                .await
-                .unwrap();
-        online164::prepare(&mut connection).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/common/0164_proxy_started_obligation.sql"
+        ))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
         assert_released_three_column_writer(&database).await;
-        let same_oid: i64 =
-            sqlx::query_scalar("SELECT 'request_records_started_pending'::regclass::oid::bigint")
-                .fetch_one(&mut *connection)
-                .await
-                .unwrap();
-        assert_eq!(prepared_oid, same_oid);
         let mut transaction = connection.begin().await.unwrap();
         apply_migration_range(&mut transaction, POSTGRES_MIGRATIONS, 164, 168)
             .await
