@@ -1448,11 +1448,22 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
 }
 
 fn prune_sql() -> String {
-    let source = include_str!("../../../scripts/maintenance/reconcile-postgres-request-stats.ts");
-    let (_, function) = source.split_once("function pruneApply").unwrap();
-    let (_, input) = function.split_once("input: `").unwrap();
-    let (statement, _) = input.split_once("` });").unwrap();
-    statement.replace(":'cutoff'", "'2021-01-01'")
+    include_str!("../../../scripts/maintenance/prune-observability-before.sql")
+        .replace(":'cutoff'", "'2021-01-01'")
+}
+
+async fn assert_prune_blocked(database: &Database) {
+    let error = maintenance(database, prune_sql()).await.unwrap_err();
+    let guard = error.as_database_error().expect("PostgreSQL prune guard");
+    assert_eq!(guard.code().as_deref(), Some("23514"), "{error}");
+    assert_eq!(guard.table(), Some("mtc_request_stats_prune_guard"));
+    let advanced: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM observability_prune_boundaries WHERE scope='global'",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(advanced, 0);
 }
 
 #[tokio::test]
@@ -1460,19 +1471,8 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("terminal_mixed_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&database_url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(isolated.as_str(), 8)
-        .await
-        .unwrap();
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     let (key, legacy_reservation, legacy_id) = admitted(&database, true).await;
     let model: String = sqlx::query_scalar("SELECT model FROM request_records WHERE id = $1")
@@ -1525,12 +1525,8 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
             .unwrap(),
         vec![terminal_id]
     );
-    let legacy = Database::connect_with_max(isolated.as_str(), 1)
-        .await
-        .unwrap();
-    let terminal = Database::connect_with_max(isolated.as_str(), 1)
-        .await
-        .unwrap();
+    let legacy = Database::connect_with_max(isolated.url(), 1).await.unwrap();
+    let terminal = Database::connect_with_max(isolated.url(), 1).await.unwrap();
     for worker in [&legacy, &terminal] {
         worker
             .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
@@ -1548,7 +1544,7 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     // Pause after the legacy worker locks the account but before it locks
     // any usage row, so only the account lock can gate the terminal worker.
     let trigger = format!(
-        "CREATE FUNCTION mixed_account_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF pg_backend_pid() = {legacy_pid} THEN PERFORM pg_advisory_xact_lock(hashtextextended('{schema}', 0)); END IF; RETURN NULL; END $$; CREATE TRIGGER mixed_account_gate BEFORE UPDATE ON account_usage_state FOR EACH STATEMENT EXECUTE FUNCTION mixed_account_gate();"
+        "CREATE FUNCTION mixed_account_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF pg_backend_pid() = {legacy_pid} THEN PERFORM pg_advisory_xact_lock(hashtextextended(current_database()::text, 0)); END IF; RETURN NULL; END $$; CREATE TRIGGER mixed_account_gate BEFORE UPDATE ON account_usage_state FOR EACH STATEMENT EXECUTE FUNCTION mixed_account_gate();"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(trigger))
         .execute(&database.pool)
@@ -1556,9 +1552,8 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .unwrap();
     let mut gate = database.begin_write_transaction().await.unwrap();
     let gate_pid: i32 = sqlx::query_scalar(
-        "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended($1, 0))",
+        "SELECT pg_backend_pid() FROM pg_advisory_xact_lock(hashtextextended(current_database()::text, 0))",
     )
-    .bind(&schema)
     .fetch_one(&mut *gate)
     .await
     .unwrap();
@@ -1598,11 +1593,8 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
     .unwrap();
     assert_eq!(requests, 2);
     assert_counts(&database, terminal_id, terminal_reservation.id, 1).await;
-    database.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    database.close().await;
+    isolated.cleanup().await;
 }
 
 async fn wait_for_stats_lock(gate: &mut sqlx::AnyConnection, pid: i32, blocker: i32) {
@@ -1758,7 +1750,7 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     let (key, reservation, request_id) = historical(&database).await;
-    assert!(maintenance(&database, prune_sql()).await.is_err());
+    assert_prune_blocked(&database).await;
     let rebuild = include_str!("../../../scripts/maintenance/reconcile-observability-day.sql")
         .replace(":'day'", "'2020-01-01'");
     maintenance(&database, rebuild.clone()).await.unwrap();
@@ -1801,7 +1793,8 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
     .await
     .unwrap();
     assert_eq!(requests, 1);
-    assert!(maintenance(&database, prune_sql()).await.is_err());
+    assert_prune_blocked(&database).await;
+    assert_counts(&database, request_id, reservation.id, 1).await;
     let account_owner = Uuid::now_v7();
     let tasks = database
         .claim_metered_usage_write_tasks(account_owner, 32)
@@ -1922,19 +1915,8 @@ async fn postgres_terminal_prune_rebuild_and_delayed_commit_share_durable_bounda
 #[ignore = "requires the CI PostgreSQL fixture"]
 async fn postgres_terminal_writer_does_not_capture_sibling_events() {
     let database_url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("writer_capture_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&database_url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(isolated.as_str(), 8)
-        .await
-        .unwrap();
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     database.history_bootstrap_capture().await.unwrap();
     database.history_activate_capture().await.unwrap();
@@ -2026,10 +2008,7 @@ async fn postgres_terminal_writer_does_not_capture_sibling_events() {
     assert_eq!(finished, 1);
     assert_counts(&database, request_id, reservation.id, 1).await;
     database.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    isolated.cleanup().await;
 }
 
 /// Diagnostic for the ungated compatibility path on the release baseline.
