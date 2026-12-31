@@ -7,6 +7,7 @@ import { MtcFluentProvider } from '../../src/design-system';
 import type { RequestView } from '../../src/types';
 import '../../src/styles.css';
 import '../../src/theme.css';
+import '../../src/styles/metrics.css';
 import '../../src/styles/request-table.css';
 
 const request: RequestView = {
@@ -79,7 +80,7 @@ function Fixture() {
   // The production shell places main in grid column two after its rail. Keep
   // the fixture's layout contract identical so narrow-table behavior is real.
   return <div className="app-shell" data-fixture-ready="request-diagnostics"><aside className="rail" aria-hidden="true" /><main className="main">
-    <section className="metrics request-traffic-metrics">{['Requests', 'Success', 'Failure', 'Running', 'Success rate', 'Average latency'].map(label => <NumberMetric key={label} label={label} value={100} />)}</section>
+    <section className="metrics request-traffic-metrics">{['Requests', 'Success', 'Failure', 'Running', 'Success rate', 'Average latency'].map(label => <NumberMetric key={label} label={label} value={label === 'Requests' ? 1_250_000_000_000 : 100} />)}</section>
     <RequestTable requests={[request, historicalGap, { ...request, request_id: 'running-request', status_code: null, duration_ms: null, completed_at: null, input_tokens: 0, cached_input_tokens: 0, cache_write_tokens: 0, output_tokens: 0, cost: '0', error_code: null, terminal_cause_code: null }, { ...request, request_id: 'timed-request', status_code: 200, error_code: null, terminal_cause_code: null, first_output_ms: 234, generation_duration_ms: 1000 }]} upstreamNames={new Map([[request.upstream_account_id!, 'Production Codex · csil.ai.automation@example.test']])} currency="USD" onOpenSession={setOpenedSession} />
     <section data-fixture-request="recorded"><RequestDiagnostics request={request} currency="USD" upstreamName="Production Codex" onOpenSession={setOpenedSession} /></section>
     <section data-fixture-request="historical-gap"><RequestDiagnostics request={historicalGap} currency="USD" onOpenSession={setOpenedSession} /></section>
