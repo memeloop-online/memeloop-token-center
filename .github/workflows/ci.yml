@@ -954,7 +954,7 @@ jobs:
             cargo test --locked --all-features --test cucumber
           else
             # Keep a single filter: nextest 0.9.87 drops skip-only exact names.
-            filter='not (binary(=cucumber) or binary(=archive_s3))'
+            filter='all()'
             while IFS= read -r name; do
               filter+=" and not (binary(=memeloop_token_center) and test(=$name))"
             done <<< "$HOSTED_PROXY_CASES"
@@ -971,9 +971,15 @@ jobs:
             printf 'nextest filterset: %s\n' "$filter"
             cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
               postgres_fair_terminal_claims postgres_event_partition_locks_
-            target=--all-targets
-            if [[ "${{ needs.changes.outputs.unit_only }}" == true ]]; then target=--lib; fi
-            cargo nextest run --locked "$target" --all-features --no-fail-fast --test-threads=4 -E "$filter"
+            targets=(--lib)
+            if [[ "${{ needs.changes.outputs.unit_only }}" != true ]]; then
+              # A nextest filter runs after Cargo builds the binaries. Only the
+              # storage job needs to link the two standalone storage harnesses.
+              targets+=(--bins --benches --examples)
+              names=$(cargo metadata --locked --no-deps --format-version 1 | node .github/actions/suite-targets.ts)
+              while IFS= read -r name; do targets+=(--test "$name"); done <<< "$names"
+            fi
+            cargo nextest run --locked "${targets[@]}" --all-features --no-fail-fast --test-threads=4 -E "$filter"
           fi
       - uses: ./.github/actions/compiler-stats
         if: ${{ !cancelled() && runner.environment == 'self-hosted' }}

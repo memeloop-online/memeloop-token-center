@@ -319,10 +319,6 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   const archive = steps.find(step => step.run?.includes(command))!;
   assert.equal(archive.if, "matrix.name == 'cucumber'");
   assert.equal(archive['continue-on-error'], undefined);
-  const run = steps.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
-  assert.match(run, /cargo test --locked --all-features --test cucumber/);
-  assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
-  assert.match(run, /cargo nextest run --locked "\$target" --all-features .* -E "\$filter"/);
 });
 
 test('the Rust suite downloads only source artifacts and propagates PG and nextest failures directly', () => {
@@ -337,14 +333,17 @@ test('the Rust suite downloads only source artifacts and propagates PG and nexte
   assert.equal(tests.if, undefined);
   assert.equal(tests['continue-on-error'], undefined);
   assert.match(tests.run!, /^set -euo pipefail\n/);
-  const commands = tests.run!.trim().replace(/\\\n[ \t]*/g, '').split('\n').map(line => line.trim());
-  assert.deepEqual(commands.slice(-5), [
-    'cargo test --locked --all-features --lib -- --ignored --test-threads=1 postgres_fair_terminal_claims postgres_event_partition_locks_',
-    'target=--all-targets',
-    'if [[ "${{ needs.changes.outputs.unit_only }}" == true ]]; then target=--lib; fi',
-    'cargo nextest run --locked "$target" --all-features --no-fail-fast --test-threads=4 -E "$filter"',
-    'fi',
-  ]);
+  assert.doesNotMatch(tests.run!, /--(?:all-targets|tests)\b/);
+  const select = (names: string[]) => {
+    const targets = names.map(name => ({ kind: ['test'], name })).concat({ kind: ['bin'], name: 'server' });
+    return spawnSync(process.execPath, ['.github/actions/suite-targets.ts'], {
+      cwd: repository, encoding: 'utf8', input: JSON.stringify({ packages: [{ targets }] }),
+    });
+  };
+  const result = select(['cucumber', 'archive_s3', 'postgres', 'new_contract']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stdout.trim().split('\n'), ['postgres', 'new_contract']);
+  assert.notEqual(select([]).status, 0);
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
