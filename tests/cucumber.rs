@@ -7,7 +7,7 @@ use memeloop_token_center::{
     archive_staging::{
         ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
         ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
-        BeginArchiveStagingResult,
+        BeginArchiveStagingResult, cleanup_backoff_millis,
     },
     config::Config,
     crypto,
@@ -306,7 +306,19 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     let mut completed_reads = 0;
     let mut phase = "starting";
     let mut pending = request_ids.to_vec();
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    // Only a deliberately rejected raw PUT incurs the source retry delay.
+    // Keep the same five seconds for publication and authorized readback.
+    let retry = if world
+        .recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.proxy.failed_puts() > 0)
+    {
+        let base = Duration::from_millis(cleanup_backoff_millis(1) as u64);
+        base + base / 4
+    } else {
+        Duration::ZERO
+    };
+    let result = tokio::time::timeout(retry + Duration::from_secs(5), async {
         // During fault recovery a detail probe itself reads both object roots.
         // Observe their PUTs within the same deadline before checking the API.
         if let Some(recovery) = &world.recovery {
@@ -8565,52 +8577,22 @@ async fn failed_responses_id_is_not_a_parent(world: &mut TokenCenterWorld) {
 #[then("the delivered invalid stream is an unobserved failure without response lineage")]
 async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
     assert_eq!(world.status, Some(StatusCode::OK));
-    // The gateway owns the terminal deadline. The worker can retry after EOF.
-    let started = tokio::time::Instant::now();
-    let mut phase = "connect";
-    let mut polls = 0;
-    let mut snapshot = None;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let state = world.state.as_ref().expect("invalid stream state");
-        let key_id = world.stable_key_id.expect("invalid stream key").to_string();
-        let mut inspection = AnyConnection::connect(&state.config.database_url)
-            .await
-            .expect("connect invalid stream observer");
-        let mut delay = Duration::from_millis(10);
-        loop {
-            phase = "read";
-            // Keep readiness correlated: separate counts could match different requests.
-            let (requests, terminals, settlements, unknowns, ready) =
-                sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
-                    "SELECT COUNT(*), COUNT(op.request_id), COUNT(f.request_id),
-                            COUNT(f.unknown_reason),
-                            COUNT(CASE WHEN f.unknown_reason IS NOT NULL THEN op.request_id END)
-                     FROM request_records r
-                     LEFT JOIN proxy_operational_terminals op ON op.request_id=r.id AND op.key_id=r.key_id
-                     LEFT JOIN pending_proxy_settlements f ON f.request_id=r.id AND f.key_id=r.key_id
-                     WHERE r.key_id=$1",
-                )
-                .bind(&key_id)
-                .fetch_one(&mut inspection)
-                .await
-                .expect("invalid stream readiness");
-            if ready > 0 {
-                break;
-            }
-            polls += 1;
-            snapshot = Some((started.elapsed(), requests, terminals, settlements, unknowns));
-            phase = "backoff";
-            pause_archive_poll(&mut delay).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "invalid stream terminal exceeded 2s: phase={phase} polls={polls} \
-             last(elapsed,requests,terminals,settlements,unknowns)={snapshot:?}"
-        )
-    });
     wait_for_projected_conversation_requests(world, 1).await;
+    // After projection, the same request must still have its unresolved charge.
+    let state = world.state.as_ref().expect("invalid stream state");
+    let mut inspection = AnyConnection::connect(&state.config.database_url)
+        .await
+        .expect("connect invalid stream observer");
+    let unresolved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proxy_operational_terminals op
+         JOIN pending_proxy_settlements f ON f.request_id=op.request_id AND f.key_id=op.key_id
+         WHERE op.key_id=$1 AND f.unknown_reason IS NOT NULL",
+    )
+    .bind(world.stable_key_id.expect("invalid stream key").to_string())
+    .fetch_one(&mut inspection)
+    .await
+    .unwrap();
+    assert_eq!(unresolved, 1);
     let (requests, clusters) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
             invalid_stream_terminal_request(world),
