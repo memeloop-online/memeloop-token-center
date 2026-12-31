@@ -17,6 +17,8 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/fixture_schema.rs"]
+mod fixture_schema;
 #[path = "support/session_lease.rs"]
 mod session_lease;
 
@@ -33,10 +35,8 @@ struct Fixture {
 impl Fixture {
     async fn new(name: &str) -> Self {
         let directory = tempfile::tempdir().expect("temporary database directory");
-        let database_url = format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join(format!("{name}.sqlite")).display()
-        );
+        let database_url =
+            fixture_schema::fixture_url(directory.path().join(format!("{name}.sqlite")));
         let mut config = Config::for_test(database_url.clone());
         config.key_pepper = String::from_utf8(PEPPER.to_vec()).expect("UTF-8 pepper");
         let state = AppState::initialize(config)
@@ -699,10 +699,8 @@ async fn assert_subagent_relation_contract(state: &AppState, database_url: &str,
 #[tokio::test]
 async fn sqlite_subagent_relations_require_explicit_key_local_ancestry() {
     let directory = tempfile::tempdir().expect("temporary SQLite directory");
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("subagent-contract.sqlite").display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("subagent-contract.sqlite"));
     let mut config = Config::for_test(database_url.clone());
     config.key_pepper = String::from_utf8(PEPPER.to_vec()).expect("UTF-8 pepper");
     let state = AppState::initialize(config)

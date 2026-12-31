@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 const PEPPER: &[u8] = b"entitlement test pepper longer than thirty-two bytes";
 
+#[path = "support/fixture_schema.rs"]
+mod fixture_schema;
+
 struct Fixture {
     _directory: tempfile::TempDir,
     database_url: String,
@@ -25,10 +28,7 @@ struct Fixture {
 impl Fixture {
     async fn new(label: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database_url = format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("entitlement.db").display()
-        );
+        let database_url = fixture_schema::fixture_url(directory.path().join("entitlement.db"));
         let database = Database::connect_with_max(&database_url, 8).await.unwrap();
         database.migrate().await.unwrap();
         let tenant = format!("entitlement-{label}-{}", Uuid::now_v7());
