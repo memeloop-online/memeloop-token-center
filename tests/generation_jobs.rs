@@ -25,6 +25,9 @@ use std::sync::Arc;
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
+#[path = "support/fixture_schema.rs"]
+mod fixture_schema;
+
 #[path = "generation_jobs/settlement_feed.rs"]
 mod settlement_feed;
 
@@ -57,10 +60,7 @@ async fn fixture_with_currency(
     GenerationPrice,
 ) {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("generation.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("generation.db"));
     let database = Database::connect(&database_url).await.unwrap();
     database.migrate().await.unwrap();
     let tenant = format!("generation-test-{}", Uuid::now_v7());

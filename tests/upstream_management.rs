@@ -16,6 +16,9 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+#[path = "support/fixture_schema.rs"]
+mod fixture_schema;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{header as matches_header, method, path},
@@ -251,10 +254,8 @@ fn proxy_port_redaction_rejects_address_and_structured_port_leaks() {
 #[tokio::test]
 async fn codex_transport_proxy_rotation_is_sanitized_fenced_and_audited() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("codex-transport-proxy.db").display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("codex-transport-proxy.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -572,10 +573,7 @@ async fn codex_transport_proxy_rotation_is_sanitized_fenced_and_audited() {
 #[tokio::test]
 async fn legacy_invalid_codex_proxy_remains_listable_and_can_be_repaired() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("codex-proxy-repair.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("codex-proxy-repair.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -823,10 +821,7 @@ async fn legacy_invalid_codex_proxy_remains_listable_and_can_be_repaired() {
 #[tokio::test]
 async fn codex_proxy_rotation_fences_stale_reauthorization_and_token_rotation() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("codex-proxy-fences.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("codex-proxy-fences.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -1016,13 +1011,8 @@ async fn codex_proxy_recovery_preserves_an_expired_unknown_refresh_fence() {
 
 async fn check_codex_proxy_refresh_fence(expire_refresh: bool) {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("codex-proxy-refresh-fence.db")
-            .display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("codex-proxy-refresh-fence.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -1308,10 +1298,7 @@ async fn check_codex_proxy_refresh_fence(expire_refresh: bool) {
 #[tokio::test]
 async fn codex_reauthorization_replaces_dispatched_refresh_generation_and_proxy() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("codex-reauth-proxy.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("codex-reauth-proxy.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -1451,10 +1438,7 @@ async fn wait_for_authorized_requests(mock: &MockServer, authorization: &str, ex
 #[tokio::test]
 async fn interactive_reauthorization_preserves_stable_identity_routes_and_replays_once() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("oauth-reauthorize.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("oauth-reauthorize.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -1680,10 +1664,7 @@ async fn interactive_reauthorization_preserves_stable_identity_routes_and_replay
 #[tokio::test]
 async fn oauth_disconnect_revokes_inference_secret_but_preserves_reauthorization_identity() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("oauth-disconnect.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("oauth-disconnect.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -1761,13 +1742,8 @@ async fn oauth_disconnect_revokes_inference_secret_but_preserves_reauthorization
 #[tokio::test]
 async fn retired_provider_rows_cannot_be_reactivated_through_the_api() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("subscription-reauthorize.db")
-            .display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("subscription-reauthorize.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -1875,10 +1851,7 @@ async fn retired_provider_rows_cannot_be_reactivated_through_the_api() {
 #[tokio::test]
 async fn oauth_refresh_lease_is_account_generation_scoped_and_stale_safe() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("oauth-refresh-lease.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("oauth-refresh-lease.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -2013,10 +1986,8 @@ async fn oauth_refresh_lease_is_account_generation_scoped_and_stale_safe() {
 #[tokio::test]
 async fn oauth_refresh_finalize_failure_recovers_pending_ciphertext_without_remote_replay() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("oauth-finalize-fault.db").display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("oauth-finalize-fault.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -2181,10 +2152,7 @@ async fn unified_upstream_management_is_scoped_optimistic_and_history_safe() {
         .await;
 
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("upstream-management.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("upstream-management.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -2573,13 +2541,8 @@ async fn unified_upstream_management_is_scoped_optimistic_and_history_safe() {
 #[tokio::test]
 async fn upstream_deletion_readiness_keeps_multi_candidate_routes_and_history_visible() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("upstream-deletion-readiness.db")
-            .display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("upstream-deletion-readiness.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -2763,13 +2726,8 @@ async fn upstream_deletion_readiness_keeps_multi_candidate_routes_and_history_vi
 async fn deleting_a_disabled_unreferenced_upstream_keeps_history_and_a_sanitized_identity_snapshot()
 {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("upstream-history-delete.db")
-            .display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("upstream-history-delete.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -2919,10 +2877,8 @@ async fn deleting_a_disabled_unreferenced_upstream_keeps_history_and_a_sanitized
 async fn private_proxy_requires_global_operator_and_never_appears_in_account_view() {
     let mock = MockServer::start().await;
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("upstream-private-proxy.db").display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("upstream-private-proxy.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -3036,10 +2992,7 @@ async fn private_proxy_requires_global_operator_and_never_appears_in_account_vie
 async fn global_operator_update_still_requires_the_resource_tenant_and_supported_schema() {
     let mock = MockServer::start().await;
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("upstream-global.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("upstream-global.db"));
     let state = AppState::initialize(Config::for_test(database_url))
         .await
         .unwrap();
@@ -3098,13 +3051,8 @@ async fn global_operator_update_still_requires_the_resource_tenant_and_supported
 async fn upstream_name_only_edit_requires_write_scope_tenant_and_current_revision() {
     let mock = MockServer::start().await;
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join("upstream-rename-authorization.db")
-            .display()
-    );
+    let database_url =
+        fixture_schema::fixture_url(directory.path().join("upstream-rename-authorization.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();
@@ -3562,10 +3510,7 @@ async fn kimi_name_only_edit_preserves_expired_and_disconnected_account_state_wi
 #[tokio::test]
 async fn upstream_notes_are_tenant_scoped_markdown_and_do_not_touch_transport() {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("upstream-notes.db").display()
-    );
+    let database_url = fixture_schema::fixture_url(directory.path().join("upstream-notes.db"));
     let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .unwrap();

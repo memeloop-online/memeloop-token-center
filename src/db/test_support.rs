@@ -1,21 +1,15 @@
 use super::Database;
 
-/// A private file per fixture. Migration tests must still start from scratch.
-pub(crate) async fn fixture_sqlite_url(path: std::path::PathBuf) -> String {
-    let url = Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", path.display()));
-    let (Some(temp), Ok(run_id)) = (
-        std::env::var_os("RUNNER_TEMP"),
-        std::env::var("NEXTEST_RUN_ID"),
-    ) else {
-        return url;
-    };
-    let root = std::path::PathBuf::from(temp).join(format!("proxy-schema-{run_id}"));
-    std::fs::create_dir_all(&root).unwrap();
-    let template = root.join("schema.db");
+#[path = "../../tests/support/fixture_schema.rs"]
+mod fixture_schema;
+
+async fn publish_schema(template: &std::path::Path) {
+    let root = template.parent().unwrap();
     if !template.exists() {
         // Cold processes can race. Publish only a closed, checkpointed
         // schema, before any AppState or test-specific data exists.
-        let scratch = tempfile::tempdir_in(&root).unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let scratch = tempfile::tempdir_in(root).unwrap();
         let seed = scratch.path().join("schema.db");
         let seed_url =
             Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", seed.display()));
@@ -23,16 +17,21 @@ pub(crate) async fn fixture_sqlite_url(path: std::path::PathBuf) -> String {
         Box::pin(db.migrate()).await.unwrap();
         db.close().await;
         if scratch.path().join("schema.db-wal").exists() {
-            return url;
+            return;
         }
-        match std::fs::hard_link(&seed, &template) {
+        match std::fs::hard_link(&seed, template) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => panic!("cannot publish test schema: {e}"),
         }
     }
-    std::fs::copy(template, path).unwrap();
-    url
+}
+
+pub(crate) async fn fixture_sqlite_url(path: std::path::PathBuf) -> String {
+    if let Some(template) = fixture_schema::template() {
+        publish_schema(&template).await;
+    }
+    Database::sqlite_database_url(&fixture_schema::fixture_url(path))
 }
 
 pub(crate) async fn sqlite_database() -> (tempfile::TempDir, String) {
