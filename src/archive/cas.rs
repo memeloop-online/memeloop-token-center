@@ -11,7 +11,7 @@ enum StreamTarget {
     Cas(Option<std::sync::Arc<dyn Send + Sync>>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CasArchiveObject {
     pub object_locator: String,
