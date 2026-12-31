@@ -274,6 +274,17 @@ async fn dropping_operator_responses_body_uses_normal_cancelled_lifecycle() {
 }
 
 async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
+    let url =
+        std::env::var("MTC_TEST_POSTGRES_URL").expect("operator inference requires PostgreSQL");
+    let database = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let state = AppState::initialize(crate::config::Config::for_test(database.url().to_owned()))
+        .await
+        .unwrap();
+    exercise_inference(state, protocol, stream, cancel).await;
+    database.cleanup().await;
+}
+
+async fn exercise_inference(state: AppState, protocol: Protocol, stream: bool, cancel: bool) {
     use crate::{
         db::{CreateModelRouteInput, CreateUpstreamAccountInput},
         provider::UpstreamCredential,
@@ -367,7 +378,6 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
         .expect(if cancel { 0 } else { 1 })
         .mount(&upstream)
         .await;
-    let (state, _directory) = crate::api::tests::test_state().await;
     let account = state
         .db
         .create_upstream_account(
