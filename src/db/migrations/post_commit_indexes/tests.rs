@@ -1,12 +1,11 @@
 use super::super::{
-    POSTGRES_MIGRATIONS, apply_migration_range,
-    legacy_identity169_tests::{business_snapshot, ledger, released_prefix, seed_settled_request},
-    online173, started_duty,
+    POSTGRES_MIGRATIONS, apply_migration_range, online173, started_duty,
+    upgrade_fixtures::{business_snapshot, ledger, released_prefix, seed_settled_request},
 };
 use super::*;
 
 async fn source_177(db: &Database) {
-    released_prefix(db, false).await;
+    released_prefix(db).await;
     seed_settled_request(db).await;
     let mut tx = db.pool.begin().await.unwrap();
     started_duty::install(&mut tx).await.unwrap();
