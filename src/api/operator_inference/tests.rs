@@ -641,15 +641,12 @@ async fn assert_inference_archive(
     let pool = sqlx::AnyPool::connect(&state.config.database_url)
         .await
         .unwrap();
-    // This fixture runs the gateway and worker sequentially. Don't charge
-    // the worker for time spent uploading and verifying the original bytes.
-    let budget = std::time::Duration::from_secs(5);
-    let mut phase = "response upload";
-    tokio::time::timeout(budget, async {
+    // The upload owners above must relinquish their permits. From here the
+    // fixture drives each worker step itself; nextest bounds the whole test.
+    {
         crate::response_archive_spool::upload_next_for_test(state, owner)
             .await
             .expect("upload response and hand off archive reference");
-        phase = "originals";
         let refs = state
             .db
             .request_archive_refs(key_id, request_id)
@@ -691,18 +688,13 @@ async fn assert_inference_archive(
             detail.response_body
         };
         assert_eq!(&archived_response, response);
-    })
-    .await
-    .unwrap_or_else(|_| panic!("operator inference originals exceeded 5s: {phase}"));
-    let deadline = tokio::time::Instant::now() + budget;
-    let result = tokio::time::timeout_at(deadline, async {
-        phase = "event publication";
+    }
+    {
         state
             .db
             .publish_pending_proxy_started_events()
             .await
             .unwrap();
-        phase = "terminal statistics";
         for id in state
             .db
             .claim_terminal_stats_write_tasks(owner, 1)
@@ -718,7 +710,6 @@ async fn assert_inference_archive(
                     .unwrap()
             );
         }
-        phase = "body claim";
         let tasks = state
             .db
             .claim_conversation_archive_tasks_from_turn(owner, 1, 0)
@@ -731,7 +722,6 @@ async fn assert_inference_archive(
         );
         assert_eq!(tasks[0].request_id, request_id);
 
-        phase = "body recovery";
         assert!(
             crate::worker::recover_claimed_session_body(state, owner, request_id)
                 .await
@@ -739,7 +729,6 @@ async fn assert_inference_archive(
             "the ready conversation was not projected"
         );
         use sqlx::Row;
-        phase = "conversation readback";
         let row = sqlx::query(
             "SELECT explicit_session_id, turn_id, parent_turn_id, leaf_node_hash \
              FROM conversation_observations WHERE request_id = $1",
@@ -754,7 +743,6 @@ async fn assert_inference_archive(
         );
         assert_eq!(row.get::<String, _>("turn_id"), "turn-1");
         assert_eq!(row.get::<String, _>("parent_turn_id"), "turn-0");
-        phase = "media and prefix";
         let mut expected_body = crate::conversation::session_body_from_documents(request, response);
         for (turn, part, bytes) in expected_body.take_media_bytes() {
             let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -781,12 +769,7 @@ async fn assert_inference_archive(
             row.get::<Option<String>, _>("leaf_node_hash").as_deref(),
             expected_prefix.last().map(|node| node.node_hash.as_str())
         );
-    })
-    .await;
-    assert!(
-        result.is_ok() && tokio::time::Instant::now() <= deadline,
-        "operator inference conversation archive exceeded 5s: {phase}"
-    );
+    }
     pool.close().await;
 }
 

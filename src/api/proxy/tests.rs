@@ -2244,7 +2244,7 @@ async fn codex_retry_buffered_completion_requires_a_single_matching_response_id(
                     lifecycles.active()
                 )
             });
-            let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+            let receipt = cancellation::single_unknown_receipt(&fixture).await;
             assert_eq!(receipt["status_code"], 502);
             assert!(receipt["error_code"].as_str().is_some());
         }
@@ -2408,7 +2408,7 @@ async fn native_codex_ambiguous_transport_after_request_bytes_is_not_replayed() 
     assert!(String::from_utf8_lossy(&body).contains("upstream request failed"));
     accepted.await.unwrap();
     // The supplier disconnected, but the client consumed the complete gateway 502.
-    cancellation::assert_unknown_receipt_after_eof(&fixture, 502, "upstream_transport_request")
+    cancellation::assert_single_unknown_receipt(&fixture, 502, Some("upstream_transport_request"))
         .await;
     let rows = fixture
         .state
@@ -5191,7 +5191,7 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     assert_eq!(rendered.matches("upstream request failed").count(), 1);
 
     accepted.await.unwrap();
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert_eq!(receipt["error_code"], "upstream_stream_read_error");
     let rows = fixture
@@ -5285,7 +5285,7 @@ async fn codex_streaming_natural_failure_then_truncation_emits_one_error_termina
     assert!(!rendered.contains("data: [DONE]"));
 
     accepted.await.unwrap();
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert!(receipt["error_code"].as_str().is_some());
 }
@@ -5318,7 +5318,7 @@ async fn codex_streaming_completed_then_truncation_replaces_held_success_with_er
     assert_eq!(rendered.matches("upstream request failed").count(), 1);
 
     accepted.await.unwrap();
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert!(receipt["error_code"].as_str().is_some());
 }
@@ -5754,7 +5754,7 @@ async fn codex_streaming_output_then_failure_keeps_unobserved_usage_out_of_actua
     assert!(rendered.contains("billable output"));
     assert!(rendered.contains("provider explanation"));
     assert!(!rendered.contains("credential-fixture"));
-    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    let receipt = cancellation::single_unknown_receipt(&fixture).await;
     assert_eq!(receipt["status_code"], 502);
     assert_eq!(receipt["error_code"], "upstream_failed_response");
     let rows = fixture

@@ -53,7 +53,7 @@ async fn completed_only_codex_with_invalid_usage_never_records_recovery() {
         let _ = to_bytes(first.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
-        let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+        let receipt = cancellation::single_unknown_receipt(&fixture).await;
         assert_eq!(receipt["status_code"], 502);
         assert!(
             !fixture

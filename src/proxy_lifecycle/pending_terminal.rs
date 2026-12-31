@@ -3212,11 +3212,17 @@ impl Journal {
         let mut retry_at = tokio::time::Instant::now();
         let mut queue = RecoveryQueue::default();
         let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+        let mut sweep = PendingProxySettlementRecoveryReport::default();
+        let mut more = false;
+        let mut just_rechecked = false;
         loop {
             let periodic = tokio::select! {
                 biased;
                 _ = crate::worker::wait_for_shutdown(&mut shutdown) => return,
-                _ = ticks.tick() => true,
+                _ = ticks.tick(), if !more => true,
+                // Let a ready recheck run between pages, never ahead of two
+                // consecutive pages. Both paths keep the same serial writer.
+                _ = std::future::ready(()), if more && just_rechecked => true,
                 Ok(()) = inventory.changed() => {
                     if self.complete_namespaces().is_ok() {
                         queue.schedule_inventory();
@@ -3237,33 +3243,33 @@ impl Journal {
                     continue;
                 }
                 _ = tokio::time::sleep_until(retry_at), if !queue.ready.is_empty() => false,
+                _ = std::future::ready(()), if more => true,
             };
-            let mut report = PendingProxySettlementRecoveryReport::default();
+            just_rechecked = !periodic;
+            let mut report;
             if periodic {
-                while !*shutdown.borrow() {
-                    if let Err(error) = self
-                        .recover_periodic_page(
-                            database,
-                            100,
-                            &mut scan,
-                            &mut queue.waiting,
-                            &mut report,
-                        )
-                        .await
-                    {
-                        tracing::error!(
-                            error_category = error.diagnostic_category(),
-                            "worker failed to recover pending proxy settlements from durable operational terminals"
-                        );
-                        break;
+                match self
+                    .recover_periodic_page(database, 100, &mut scan, &mut queue.waiting, &mut sweep)
+                    .await
+                {
+                    Ok(()) if scan.has_more() => {
+                        more = true;
+                        continue;
                     }
-                    if !scan.has_more() {
-                        break;
-                    }
+                    Ok(()) => {}
+                    Err(error) => tracing::error!(
+                        error_category = error.diagnostic_category(),
+                        "worker failed to recover pending proxy settlements from durable operational terminals"
+                    ),
                 }
+                more = false;
+                // A slow sweep must not immediately run again on a missed tick.
+                ticks.reset();
+                report = std::mem::take(&mut sweep);
                 queue.ready.retain(|key| queue.waiting.contains_key(key));
                 queue.queued.retain(|key| queue.waiting.contains_key(key));
             } else {
+                report = PendingProxySettlementRecoveryReport::default();
                 // Never borrow the periodic cursor or finish a pass here. Leave
                 // the rest queued and return to select between bounded batches.
                 let confirmed = match queue.recheck_batch(database, &mut report).await {

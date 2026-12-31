@@ -159,10 +159,10 @@ async fn two_candidates_deliver_first_event_before_release_and_keep_the_selected
                 } else {
                     assert!(rendered.contains("response.failed"));
                     assert!(!rendered.contains("response.completed"));
-                    cancellation::assert_unknown_receipt_after_eof(
+                    cancellation::assert_single_unknown_receipt(
                         &fixture,
                         502,
-                        "upstream_failed_response",
+                        Some("upstream_failed_response"),
                     )
                     .await;
                 }
