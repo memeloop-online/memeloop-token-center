@@ -73,7 +73,6 @@ impl Database {
         actor: Option<Uuid>,
         key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         let mut tx = self.begin_write_transaction().await?;
         lock(&mut tx).await?;
         let current = sqlx::query("SELECT COALESCE(p.version, 0) AS policy_version, b.group_id, b.initial_member_id FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id LEFT JOIN transport_proxy_bindings b ON b.account_id = a.id LEFT JOIN network_proxy_selection_policies p ON p.account_id = a.id WHERE a.id = $1 AND t.external_id = $2")

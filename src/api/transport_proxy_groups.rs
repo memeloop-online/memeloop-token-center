@@ -117,10 +117,7 @@ pub(super) async fn list_transport_groups(
                 StatusCode::OK,
                 state
                     .db
-                    .list_transport_groups(
-                        &query.tenant_external_id,
-                        state.config.key_pepper.as_bytes(),
-                    )
+                    .list_transport_groups(&query.tenant_external_id)
                     .await?,
             ))
         }
@@ -141,11 +138,7 @@ pub(super) async fn get_transport_group(
                 StatusCode::OK,
                 state
                     .db
-                    .get_transport_group(
-                        id,
-                        &query.tenant_external_id,
-                        state.config.key_pepper.as_bytes(),
-                    )
+                    .get_transport_group(id, &query.tenant_external_id)
                     .await?,
             ))
         }
@@ -164,11 +157,7 @@ pub(super) async fn probe_transport_group(
             authority(&headers, &state, &query.tenant_external_id).await?;
             state
                 .db
-                .get_transport_group(
-                    id,
-                    &query.tenant_external_id,
-                    state.config.key_pepper.as_bytes(),
-                )
+                .get_transport_group(id, &query.tenant_external_id)
                 .await?;
             let accounts = state.db.transport_group_bound_accounts(id).await?;
             let requested = accounts

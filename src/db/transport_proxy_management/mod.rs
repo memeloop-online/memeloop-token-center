@@ -1,7 +1,5 @@
 use super::*;
-use crate::db::network_proxies::{
-    load_group_members, normalize_legacy_members, store_group_members,
-};
+use crate::db::network_proxies::{load_group_members, store_group_members};
 
 mod bindings;
 mod groups;

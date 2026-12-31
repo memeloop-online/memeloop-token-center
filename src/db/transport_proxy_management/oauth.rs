@@ -26,7 +26,6 @@ impl Database {
         selected_proxy: Option<&str>,
         key: &[u8],
     ) -> Result<OAuthGroupSnapshot, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         let mut tx = self.begin_write_transaction().await?;
         lock(&mut tx).await?;
         let tenant_id = tenant(&mut tx, external).await?;
@@ -84,7 +83,6 @@ impl Database {
         snapshot: &OAuthGroupSnapshot,
         key: &[u8],
     ) -> Result<(), AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         let mut tx = self.begin_write_transaction().await?;
         lock(&mut tx).await?;
         self.validate_oauth_transport_group_tx(&mut tx, snapshot, key)

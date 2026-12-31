@@ -1,5 +1,5 @@
 use super::*;
-use crate::db::transport_proxy_management::{BindGroup, CreateGroup, Member, UpdateProxySelection};
+use crate::db::transport_proxy_management::{BindGroup, CreateGroup, UpdateProxySelection};
 
 const KEY: &[u8] = b"managed-proxy-fixture-key-32-bytes";
 const PRIMARY: &str = "socks5h://user:password@10.20.30.40:1080";
@@ -52,14 +52,19 @@ async fn contract(database: &Database) {
             .await,
         Err(AppError::ProxyGroupConflict(_))
     ));
-    assert!(serde_json::from_value::<CreateGroup>(serde_json::json!({"tenant_external_id":external,"name":"mixed","members":[],"proxy_ids":[id]})).is_err());
-    let group = database.create_transport_group(serde_json::from_value(serde_json::json!({"tenant_external_id":external,"name":"Reusable","proxy_ids":[id]})).unwrap(), None, KEY).await.unwrap();
+    assert!(
+        serde_json::from_value::<CreateGroup>(
+            serde_json::json!({"tenant_external_id":external,"name":"invalid","members":[id]})
+        )
+        .is_err()
+    );
+    let group = database.create_transport_group(serde_json::from_value(serde_json::json!({"tenant_external_id":external,"name":"Reusable","members":[{"id":id}]})).unwrap(), None, KEY).await.unwrap();
     let group_id = parse_uuid(group["id"].as_str().unwrap().to_owned()).unwrap();
     assert_eq!(group["members"][0]["id"], proxy["id"]);
     let shared_group = database
         .create_transport_group(
             serde_json::from_value(serde_json::json!({
-                "tenant_external_id":external,"name":"Shared reference","proxy_ids":[id]
+                "tenant_external_id":external,"name":"Shared reference","members":[{"id":id}]
             }))
             .unwrap(),
             None,
@@ -68,13 +73,13 @@ async fn contract(database: &Database) {
         .await
         .unwrap();
     let shared_group_id = parse_uuid(shared_group["id"].as_str().unwrap().to_owned()).unwrap();
-    let ciphertext: String =
-        sqlx::query_scalar("SELECT members_ciphertext FROM transport_proxy_groups WHERE id = $1")
-            .bind(group_id.to_string())
-            .fetch_one(&database.pool)
-            .await
-            .unwrap();
-    assert!(ciphertext.is_empty());
+    let groups = database.list_transport_groups(&external).await.unwrap();
+    assert_eq!(groups["items"], serde_json::json!([group, shared_group]));
+    let other = database
+        .list_transport_groups(&Uuid::now_v7().to_string())
+        .await
+        .unwrap();
+    assert_eq!(other["items"], serde_json::json!([]));
     let account = database
         .create_upstream_account(
             CreateUpstreamAccountInput {
@@ -100,7 +105,6 @@ async fn contract(database: &Database) {
         )
         .await
         .unwrap();
-    normalize_legacy_members(&database.pool, KEY).await.unwrap();
     let (unchanged, credential) = database
         .upstream_account_with_credential(account.id, KEY)
         .await
@@ -172,14 +176,14 @@ async fn contract(database: &Database) {
     assert_eq!(updated["version"], 2);
     assert_eq!(
         database
-            .get_transport_group(shared_group_id, &external, KEY)
+            .get_transport_group(shared_group_id, &external)
             .await
             .unwrap()["version"],
         2
     );
     assert_eq!(
         database
-            .get_transport_group(group_id, &external, KEY)
+            .get_transport_group(group_id, &external)
             .await
             .unwrap()["version"],
         2
@@ -369,12 +373,12 @@ async fn contract(database: &Database) {
         Err(AppError::NotFound)
     ));
     let current_group = database
-        .get_transport_group(group_id, &external, KEY)
+        .get_transport_group(group_id, &external)
         .await
         .unwrap();
     database.update_transport_group(group_id, serde_json::from_value(serde_json::json!({
         "tenant_external_id":external,"expected_version":current_group["version"],"name":"Reusable",
-        "proxy_ids":[id],"probe_url":"https://example.com/check","probe_attempts":3
+        "members":[{"id":id}],"probe_url":"https://example.com/check","probe_attempts":3
     })).unwrap(), None, KEY).await.unwrap();
     let probe_config = database
         .get_network_proxy(id, &external, KEY)
@@ -392,7 +396,7 @@ async fn contract(database: &Database) {
         .await
         .unwrap();
     let group = database
-        .get_transport_group(group_id, &external, KEY)
+        .get_transport_group(group_id, &external)
         .await
         .unwrap();
     let automatic = serde_json::json!({"tenant_external_id":external,
@@ -424,7 +428,6 @@ async fn contract(database: &Database) {
     assert_eq!(state["desired"]["mode"], "auto");
     assert_eq!(state["applied"]["selected_proxy_id"], id.to_string());
     signal_contract(database, id, account.id, &external).await;
-    legacy_contract(database, &external).await;
     manual_rotation_contract(database, &external, account.id, id, shared_group_id).await;
 }
 
@@ -755,45 +758,6 @@ async fn expand_signal_batch(
     .unwrap();
 }
 
-async fn legacy_contract(database: &Database, external: &str) {
-    let tenant: String = sqlx::query_scalar("SELECT id FROM tenants WHERE external_id = $1")
-        .bind(external)
-        .fetch_one(&database.pool)
-        .await
-        .unwrap();
-    let group_id = Uuid::now_v7();
-    let member = Member {
-        id: Uuid::now_v7(),
-        label: "Old proxy".into(),
-        proxy_url: PRIMARY.into(),
-        version: 1,
-    };
-    let ciphertext = crate::plain_json::encode_json(&vec![member.clone()]).unwrap();
-    sqlx::query("INSERT INTO transport_proxy_groups (id, tenant_id, name, version, members_ciphertext, created_at, updated_at) VALUES ($1,$2,$3,1,$4,$5,$5)")
-        .bind(group_id.to_string()).bind(&tenant).bind(group_id.to_string()).bind(ciphertext).bind(unix_millis()).execute(&database.pool).await.unwrap();
-    for _ in 0..2 {
-        normalize_legacy_members(&database.pool, KEY).await.unwrap();
-    }
-    let proxy = database
-        .get_network_proxy(member.id, external, KEY)
-        .await
-        .unwrap();
-    assert_eq!(proxy["probe"]["enabled"], false);
-    let loaded = load_group_members(&database.pool, &group_id.to_string(), KEY)
-        .await
-        .unwrap();
-    assert_eq!(loaded.len(), 1);
-    assert_eq!(loaded[0].proxy_url, PRIMARY);
-    assert_eq!(loaded[0].id, member.id);
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM network_proxy_group_members WHERE group_id = $1")
-            .bind(group_id.to_string())
-            .fetch_one(&database.pool)
-            .await
-            .unwrap();
-    assert_eq!(count, 1);
-}
-
 #[test]
 fn probe_targets_reject_credentials_fragments_and_unbounded_configuration() {
     assert!(validate_probe(&ProxyProbe::default()).is_ok());
@@ -813,7 +777,7 @@ fn probe_targets_reject_credentials_fragments_and_unbounded_configuration() {
 }
 
 #[tokio::test]
-async fn sqlite_network_proxy_canonical_crud_manual_and_migration_contract() {
+async fn sqlite_network_proxy_canonical_crud_and_manual_selection() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::connect(&format!(
         "sqlite://{}?mode=rwc",
@@ -826,7 +790,7 @@ async fn sqlite_network_proxy_canonical_crud_manual_and_migration_contract() {
 }
 
 #[tokio::test]
-async fn postgres_network_proxy_canonical_crud_manual_and_migration_contract() {
+async fn postgres_network_proxy_canonical_crud_and_manual_selection() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
@@ -845,7 +809,7 @@ async fn manual_rotation_contract(
     shared_group: Uuid,
 ) {
     let shared_before = database
-        .get_transport_group(shared_group, external, KEY)
+        .get_transport_group(shared_group, external)
         .await
         .unwrap();
     let proxy_before = database
@@ -939,7 +903,7 @@ async fn manual_rotation_contract(
     assert_ne!(policy["desired"]["proxy_id"], proxy.to_string());
     assert_eq!(
         database
-            .get_transport_group(shared_group, external, KEY)
+            .get_transport_group(shared_group, external)
             .await
             .unwrap()["version"],
         shared_before["version"]

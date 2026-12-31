@@ -4,7 +4,7 @@ mod members;
 pub(crate) mod signals;
 #[cfg(test)]
 mod tests;
-pub(crate) use members::{load_group_members, normalize_legacy_members, store_group_members};
+pub(crate) use members::{load_group_members, store_group_members};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -179,7 +179,6 @@ impl Database {
         external: &str,
         key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         let rows = sqlx::query("SELECT p.* FROM network_proxies p JOIN tenants t ON t.id = p.tenant_id WHERE t.external_id = $1 ORDER BY p.name, p.id")
             .bind(external).fetch_all(&self.pool).await?;
         let mut references = self.network_proxy_references(external, None).await?;
@@ -202,7 +201,6 @@ impl Database {
         external: &str,
         key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         let row = sqlx::query("SELECT p.* FROM network_proxies p JOIN tenants t ON t.id = p.tenant_id WHERE p.id = $1 AND t.external_id = $2")
             .bind(id.to_string()).bind(external).fetch_optional(&self.pool).await?.ok_or(AppError::NotFound)?;
         let mut references = self.network_proxy_references(external, Some(id)).await?;
@@ -218,7 +216,6 @@ impl Database {
         actor: Option<Uuid>,
         key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         validate_proxy_name(&body.name)?;
         validate_probe(&body.probe)?;
         crate::network::validate_managed_codex_proxy(&body.proxy_url).await?;
@@ -258,7 +255,6 @@ impl Database {
         actor: Option<Uuid>,
         key: &[u8],
     ) -> Result<Value, AppError> {
-        normalize_legacy_members(&self.pool, key).await?;
         validate_proxy_name(&body.name)?;
         if let Some(probe) = &body.probe {
             validate_probe(probe)?;

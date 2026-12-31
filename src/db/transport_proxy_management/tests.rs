@@ -132,7 +132,7 @@ async fn contract(database: &Database) {
     let primary = Uuid::parse_str(group["members"][0]["id"].as_str().unwrap()).unwrap();
     let backup = Uuid::parse_str(group["members"][1]["id"].as_str().unwrap()).unwrap();
     assert!(matches!(
-        database.get_transport_group(id, "other-tenant", KEY).await,
+        database.get_transport_group(id, "other-tenant").await,
         Err(AppError::NotFound)
     ));
     let binding = database
@@ -298,20 +298,14 @@ async fn contract(database: &Database) {
             .is_err()
     );
     assert_eq!(
-        database
-            .get_transport_group(id, &tenant, KEY)
-            .await
-            .unwrap()["version"],
+        database.get_transport_group(id, &tenant).await.unwrap()["version"],
         1
     );
     database
         .update_transport_group(id, unchanged(None), None, KEY)
         .await
         .unwrap();
-    let probed = database
-        .get_transport_group(id, &tenant, KEY)
-        .await
-        .unwrap();
+    let probed = database.get_transport_group(id, &tenant).await.unwrap();
     assert_eq!(probed["probe_url"], "https://example.com/probe");
     assert_eq!(probed["probe_attempts"], 3);
     assert!(matches!(
@@ -479,7 +473,7 @@ async fn final_members_contract(
     tenant: &str,
 ) -> (Value, Uuid) {
     let mut group = database
-        .get_transport_group(group_id, tenant, KEY)
+        .get_transport_group(group_id, tenant)
         .await
         .unwrap();
     let mut binding = database
@@ -634,7 +628,7 @@ async fn final_members_contract(
     );
     assert_eq!(
         database
-            .get_transport_group(group_id, tenant, KEY)
+            .get_transport_group(group_id, tenant)
             .await
             .unwrap(),
         group
@@ -724,15 +718,13 @@ async fn large_group_contract(database: &Database) {
     assert_eq!(group["members"].as_array().unwrap().len(), 6);
     assert_eq!(
         database
-            .get_transport_group(group_id, &external, KEY)
+            .get_transport_group(group_id, &external)
             .await
             .unwrap(),
         group
     );
     assert!(matches!(
-        database
-            .get_transport_group(group_id, "other-tenant", KEY)
-            .await,
+        database.get_transport_group(group_id, "other-tenant").await,
         Err(AppError::NotFound)
     ));
     database
@@ -879,7 +871,7 @@ async fn large_group_contract(database: &Database) {
         .await
         .unwrap();
     assert!(matches!(
-        database.get_transport_group(group_id, &external, KEY).await,
+        database.get_transport_group(group_id, &external).await,
         Err(AppError::NotFound)
     ));
 }
