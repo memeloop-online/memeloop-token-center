@@ -859,12 +859,6 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                 info!("PostgreSQL indexes verified; schema remains at 177");
                 return Ok(());
             }
-            if let Err(error) = database
-                .convert_sealed_state(config.key_pepper.as_bytes())
-                .await
-            {
-                tracing::error!(%error, "converting sealed gateway state failed");
-            }
             info!("database schema is current");
         }
         Command::BackfillExactFailedRequestCosts {

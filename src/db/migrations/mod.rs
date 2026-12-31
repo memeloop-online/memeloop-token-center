@@ -30,7 +30,6 @@ mod operator_identity170;
 #[cfg(test)]
 mod operator_identity170_tests;
 mod operator_identity_convergence;
-mod plaintext_sweep;
 mod post_commit_indexes;
 pub(crate) mod started_duty;
 #[cfg(test)]
@@ -55,11 +54,13 @@ pub(crate) struct Migration {
     pub(crate) sql: &'static str,
 }
 
-// Rust data conversions share the historical ledger but are not SQL schema
-// steps. Keep their identity owned by the conversion that writes the receipt.
+// Existing databases may carry this completed conversion. No runtime writes it.
 pub(crate) fn is_data_conversion_receipt(version: i64, name: &str) -> bool {
-    version == plaintext_sweep::SWEEP_VERSION && name == plaintext_sweep::SWEEP_NAME
+    version == 142 && name == "plaintext state instead of sealed envelopes"
 }
+
+#[cfg(test)]
+pub(super) const INSERT_HISTORICAL_RECEIPT: &str = "INSERT INTO schema_migrations (version, name, applied_at) VALUES (142, 'plaintext state instead of sealed envelopes', 123456)";
 
 pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     Migration {

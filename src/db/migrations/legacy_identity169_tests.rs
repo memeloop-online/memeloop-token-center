@@ -86,10 +86,11 @@ pub(super) async fn released_prefix(database: &Database, with_legacy_identity: b
     // A real historical daily partition holds the nonempty old request.
     sqlx::query("CREATE TABLE request_records_19700101 PARTITION OF request_records FOR VALUES FROM (0) TO (86400000)")
         .execute(&mut *transaction).await.unwrap();
+    sqlx::query(INSERT_HISTORICAL_RECEIPT)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
     transaction.commit().await.unwrap();
-    drop(connection);
-    // Produce the unique 142 conversion receipt using the real conversion.
-    database.convert_sealed_state(&[0; 32]).await.unwrap();
 }
 
 pub(super) async fn seed_preserved_business(database: &Database) {
