@@ -3778,7 +3778,7 @@ async fn sqlite_source_failed_state_write_retries_and_lost_writer_converges() {
     run_sqlite(source_failure_contract).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_source_failed_state_write_retries_and_lost_writer_converges() {
     run_postgres(
         Some("source R2 PostgreSQL regression must not silently skip"),
