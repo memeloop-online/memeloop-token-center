@@ -43,8 +43,8 @@ pub(crate) struct StoredNode {
     pub(crate) depth: i64,
 }
 
-// One per database. Only positive, committed PG reads enter this cache;
-// neither input, uncommitted RETURNING rows nor missing keys are evidence.
+// One per database. Publish only after the PG body transaction commits.
+// Node values come from SELECT or RETURNING, never from the request.
 // Nodes are append-only and atom identity survives body relocation.
 #[derive(Default)]
 pub(super) struct CommittedPrefixes(std::sync::Mutex<HashMap<String, Probe>>);
@@ -56,11 +56,13 @@ struct Probe {
 }
 
 impl CommittedPrefixes {
-    fn remember(&self, tenant: &str, atoms: &[&str], nodes: &[&str], paths: &PrefixPaths) {
+    pub(super) fn remember_committed(
+        &self,
+        tenant: &str,
+        atoms: &[SemanticAtom],
+        paths: &PrefixPaths,
+    ) {
         const MAX_KEYS: usize = 32_768;
-        let Some(known) = &paths.known_atoms else {
-            return;
-        };
         let Ok(mut cache) = self.0.try_lock() else {
             return;
         };
@@ -68,24 +70,30 @@ impl CommittedPrefixes {
             .values()
             .map(|p| p.atoms.len() + p.nodes.len())
             .sum::<usize>();
-        if size + atoms.len() + nodes.len() > MAX_KEYS
-            || cache.len() >= 256 && !cache.contains_key(tenant)
-        {
+        let mut remaining = MAX_KEYS - size;
+        if remaining == 0 || cache.len() >= 256 && !cache.contains_key(tenant) {
             cache.clear();
+            remaining = MAX_KEYS;
         }
         let probe = cache.entry(tenant.to_owned()).or_default();
-        for &hash in atoms.iter().take(MAX_KEYS / 2) {
-            if hash.len() == 64 && known.contains(hash) {
-                probe.atoms.insert(hash.to_owned());
+        // Each atom either existed or was inserted (ON CONFLICT included).
+        // Deferred node conflicts are deliberately absent until read back.
+        for atom in atoms.iter().take(MAX_KEYS / 2) {
+            let hash = &atom.content_hash;
+            if remaining != 0 && hash.len() == 64 && !probe.atoms.contains(hash) {
+                probe.atoms.insert(hash.clone());
+                remaining -= 1;
             }
         }
-        for &hash in nodes.iter().take(MAX_KEYS / 2) {
-            if let Some(node) = paths.nodes.get(hash)
+        for (hash, node) in paths.nodes.iter().take(MAX_KEYS / 2) {
+            if remaining != 0
+                && !probe.nodes.contains_key(hash)
                 && hash.len() == 64
                 && node.atom.len() == 64
                 && node.parent.as_ref().is_none_or(|p| p.len() == 64)
             {
-                probe.nodes.insert(hash.to_owned(), node.clone());
+                probe.nodes.insert(hash.clone(), node.clone());
+                remaining -= 1;
             }
         }
     }
@@ -171,11 +179,6 @@ impl PrefixPaths {
                 .await?;
         }
         self.known_atoms = Some(atom_hashes);
-        if let Some(cache) = cache
-            && (!missing_atoms.is_empty() || !missing_nodes.is_empty())
-        {
-            cache.remember(tenant_id, &missing_atoms, &missing_nodes, self);
-        }
         Ok(())
     }
 

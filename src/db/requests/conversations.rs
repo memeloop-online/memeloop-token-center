@@ -1955,25 +1955,33 @@ impl Database {
         } else {
             None
         };
+        let cache_prefix = prepared_prefix.is_some();
         let mut transaction = self.begin_write_transaction().await?;
-        let prepared = self
+        let Some(prepared) = self
             .prepare_session_body_archive_in_transaction(
                 &mut transaction,
                 lease_owner,
                 request_id,
-                archived_atoms,
+                &archived_atoms,
                 nodes,
                 media,
                 publication,
                 prepared_prefix,
             )
-            .await?;
-        if prepared.is_none() {
+            .await?
+        else {
             transaction.rollback().await?;
             return Ok(None);
-        }
+        };
         transaction.commit().await?;
-        Ok(prepared)
+        if cache_prefix {
+            self.archive_writers.prefixes.remember_committed(
+                &prepared.tenant_id,
+                &archived_atoms,
+                &prepared.paths,
+            );
+        }
+        Ok(Some(prepared))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1982,7 +1990,7 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         lease_owner: Uuid,
         request_id: Uuid,
-        atoms: Vec<SemanticAtom>,
+        atoms: &[SemanticAtom],
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
         publication: Option<&crate::archive::SemanticPublication>,
@@ -2002,7 +2010,7 @@ impl Database {
         };
         let tenant_id: String = row.try_get("tenant_id")?;
         let observed_at: i64 = row.try_get("observed_at")?;
-        let snapshot = archived_session_snapshot(&atoms, nodes);
+        let snapshot = archived_session_snapshot(atoms, nodes);
         if let Some(proof) = publication
             && (proof.request_id != request_id || proof.tenant_id.to_string() != tenant_id)
         {
@@ -2018,7 +2026,7 @@ impl Database {
             transaction,
             &tenant_id,
             observed_at,
-            &atoms,
+            atoms,
             nodes,
             media,
             retain_prefix.then_some(&mut paths),

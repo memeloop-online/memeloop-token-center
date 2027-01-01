@@ -142,7 +142,7 @@ impl Database {
                 &mut transaction,
                 lease_owner,
                 request_id,
-                atoms,
+                &atoms,
                 &nodes,
                 &media,
                 None,

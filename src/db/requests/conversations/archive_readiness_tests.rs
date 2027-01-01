@@ -9413,6 +9413,13 @@ async fn completed_request_copy_contract(database_url: String) {
         .await
         .unwrap()
         .unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        prefix_storage::tests::assert_committed(
+            &db.archive_writers.prefixes,
+            exact.tenant_id,
+            &body.nodes,
+        );
+    }
     assert!(
         db.archive_prepared_conversation(owner, exact.request_id, prefix)
             .await
