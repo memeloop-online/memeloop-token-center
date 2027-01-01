@@ -377,8 +377,10 @@ impl Session {
 fn self_contained_checkpoint_replaces_only_its_own_previous_response() {
     let session = Session::default();
     let (_, downstream) = tokio::sync::watch::channel(());
-    let checkpoint =
-        crate::api::kimi_transport::responses::compaction_item("cmp_resp_test", "earlier history");
+    let checkpoint = crate::api::responses_via_chat::responses::compaction_item(
+        "cmp_resp_test",
+        "earlier history",
+    );
     let mut request = serde_json::json!({"type":"response.create","input":[checkpoint],"previous_response_id":"resp_test"});
     let mut unrelated = request.clone();
     unrelated["previous_response_id"] = serde_json::json!("other");

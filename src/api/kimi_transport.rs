@@ -3,8 +3,6 @@
 use super::{AppError, Protocol};
 use serde_json::{Value, json};
 mod messages;
-pub(in crate::api) mod responses;
-pub(in crate::api) mod responses_request;
 pub(in crate::api) mod usage;
 
 pub(super) fn supports(protocol: Protocol) -> bool {

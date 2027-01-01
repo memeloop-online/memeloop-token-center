@@ -1,4 +1,4 @@
-use super::responses_request::{ToolIdentity, tools};
+use super::responses_request::ToolIdentity;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,7 +12,7 @@ pub(in crate::api) use crate::provider::ResponsesViaChatDialect;
 #[derive(Clone)]
 pub(in crate::api) struct Context {
     model: String,
-    tools: BTreeMap<String, ToolIdentity>,
+    pub(super) tools: BTreeMap<String, ToolIdentity>,
     usage_dialect: ResponsesViaChatDialect,
     /// The source request carried a compaction_trigger control, so the
     /// upstream response must be wrapped as an opaque compaction checkpoint
@@ -31,16 +31,23 @@ impl Context {
         Self::with_dialect(request, ResponsesViaChatDialect::KimiV1)
     }
 
+    #[cfg(test)]
     pub(in crate::api) fn with_dialect(
         request: &Value,
         usage_dialect: ResponsesViaChatDialect,
     ) -> Self {
+        let mut context = Self::metadata(request, usage_dialect);
+        context.tools = super::responses_request::tools(request)
+            .into_iter()
+            .map(|(name, (identity, _))| (name, identity))
+            .collect();
+        context
+    }
+
+    pub(super) fn metadata(request: &Value, usage_dialect: ResponsesViaChatDialect) -> Self {
         Self {
             model: request["model"].as_str().unwrap_or("").into(),
-            tools: tools(request)
-                .into_iter()
-                .map(|(name, (identity, _))| (name, identity))
-                .collect(),
+            tools: BTreeMap::new(),
             usage_dialect,
             compaction: request["input"].as_array().is_some_and(|items| {
                 items
@@ -256,7 +263,7 @@ fn normalize_openai_chat_usage(value: &Value) -> Result<Value, &'static str> {
 
 fn usage(value: &Value, dialect: ResponsesViaChatDialect) -> Result<Value, &'static str> {
     let value = match dialect {
-        ResponsesViaChatDialect::KimiV1 => super::usage::normalize(value)?,
+        ResponsesViaChatDialect::KimiV1 => crate::api::kimi_transport::usage::normalize(value)?,
         ResponsesViaChatDialect::OpenAiChatV1 => normalize_openai_chat_usage(value)?,
     };
     let input = value["prompt_tokens"]
@@ -1091,7 +1098,7 @@ mod tests {
     #[test]
     fn buffered_rejects_every_malformed_accounting_shape_before_completed() {
         let context = Context::for_kimi(&json!({"model":"kimi-k3"}));
-        for usage in super::super::usage::invalid_examples() {
+        for usage in crate::api::kimi_transport::usage::invalid_examples() {
             let value = json!({"choices":[{"finish_reason":"stop", "message":{"content":"Hello"}}],
                 "usage": usage});
             assert!(buffered(&context, &value).is_err());

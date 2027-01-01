@@ -51,16 +51,19 @@ struct ToolRegistry {
 }
 
 impl ToolRegistry {
-    fn from_request(request: &Value) -> Self {
+    fn from_request(request: &mut Value) -> Self {
         let mut sources = BTreeMap::<(String, String), ToolSource>::new();
         let mut error = None;
-        collect_tool_declarations(&mut sources, &mut error, &request["tools"], "");
-        if let Some(input) = request["input"].as_array() {
+        collect_tool_declarations(&mut sources, &mut error, take_field(request, "tools"), "");
+        if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
             for item in input {
                 match item["type"].as_str() {
-                    Some("additional_tools") => {
-                        collect_tool_declarations(&mut sources, &mut error, &item["tools"], "")
-                    }
+                    Some("additional_tools") => collect_tool_declarations(
+                        &mut sources,
+                        &mut error,
+                        take_field(item, "tools"),
+                        "",
+                    ),
                     Some("function_call" | "custom_tool_call") => register_tool_source(
                         &mut sources,
                         &mut error,
@@ -168,16 +171,16 @@ fn register_tool_source(
 fn collect_tool_declarations(
     sources: &mut BTreeMap<(String, String), ToolSource>,
     error: &mut Option<String>,
-    value: &Value,
+    value: Value,
     namespace: &str,
 ) {
-    let Some(tools) = value.as_array() else {
+    let Value::Array(tools) = value else {
         if !value.is_null() {
             error.get_or_insert_with(|| "Responses-via-Chat tools must be an array".into());
         }
         return;
     };
-    for tool in tools {
+    for mut tool in tools {
         let kind = tool["type"].as_str().unwrap_or("function");
         if kind == "namespace" {
             let name = tool["name"].as_str().unwrap_or("").trim();
@@ -188,39 +191,44 @@ fn collect_tool_declarations(
                 continue;
             }
             let nested_namespace = nested_namespace(namespace, name);
-            collect_tool_declarations(sources, error, &tool["tools"], &nested_namespace);
+            collect_tool_declarations(
+                sources,
+                error,
+                take_field(&mut tool, "tools"),
+                &nested_namespace,
+            );
             continue;
         }
         if !matches!(kind, "function" | "custom") {
             continue;
         }
-        let definition = tool.get("function").unwrap_or(tool);
+        let custom = kind == "custom";
+        let mut definition = if tool.get("function").is_some() {
+            take_field(&mut tool, "function")
+        } else {
+            tool
+        };
         let name = definition["name"].as_str().unwrap_or("").trim();
         let identity = ToolIdentity {
             name: name.into(),
             namespace: namespace.into(),
-            custom: kind == "custom",
+            custom,
         };
-        let mut function = json!({
-            "name": qualified(namespace, name),
-            "description": definition["description"].as_str().unwrap_or("")
-        });
-        function["parameters"] = if kind == "custom" {
+        let mut declaration = json!({"type":"function","function":{}});
+        let function = &mut declaration["function"];
+        function["description"] = match take_field(&mut definition, "description") {
+            text @ Value::String(_) => text,
+            _ => Value::String(String::new()),
+        };
+        function["parameters"] = if custom {
             json!({"type":"object","properties":{"input":{"type":"string"}},"required":["input"]})
         } else {
-            definition
-                .get("parameters")
-                .or_else(|| definition.get("parametersJsonSchema"))
-                .or_else(|| definition.get("input_schema"))
-                .cloned()
+            ["parameters", "parametersJsonSchema", "input_schema"]
+                .into_iter()
+                .find_map(|key| definition.get_mut(key).map(Value::take))
                 .unwrap_or_else(|| json!({}))
         };
-        register_tool_source(
-            sources,
-            error,
-            identity,
-            Some(json!({"type":"function","function":function})),
-        );
+        register_tool_source(sources, error, identity, Some(declaration));
     }
 }
 
@@ -307,8 +315,9 @@ fn unique_wire_name(identity: &ToolIdentity, used: &mut BTreeSet<String>) -> Str
     unreachable!("tool wire-name suffix space is unbounded")
 }
 
-pub(in crate::api) fn tools(request: &Value) -> BTreeMap<String, (ToolIdentity, Value)> {
-    ToolRegistry::from_request(request).declarations
+#[cfg(test)]
+pub(super) fn tools(request: &Value) -> BTreeMap<String, (ToolIdentity, Value)> {
+    ToolRegistry::from_request(&mut request.clone()).declarations
 }
 
 fn map_tool_choice(choice: &Value, registry: &ToolRegistry) -> Result<Value, AppError> {
@@ -633,11 +642,9 @@ fn validate_strict_top_level_fields(request: &Value) -> Result<(), AppError> {
 /// Enforce the declared Responses-to-Chat capability boundary. Model-visible
 /// tools require an exact mapping. Reviewed host-managed declarations may be
 /// omitted while idle because Chat transports cannot execute them.
-fn validated_tools(request: &Value) -> Result<ToolRegistry, AppError> {
+fn validated_tools(request: &mut Value) -> Result<ToolRegistry, AppError> {
     validate_image_details(request)?;
     validate_call_pairs(request)?;
-    let registry = ToolRegistry::from_request(request);
-    registry.validate()?;
     if request.get("tools").is_some() {
         validate_tools(request, &request["tools"])?;
     }
@@ -648,6 +655,8 @@ fn validated_tools(request: &Value) -> Result<ToolRegistry, AppError> {
             }
         }
     }
+    let registry = ToolRegistry::from_request(request);
+    registry.validate()?;
     Ok(registry)
 }
 
@@ -708,16 +717,27 @@ pub(in crate::api) fn convert_with_dialect(
     convert_owned_with_dialect(request.clone(), dialect, translate_compaction)
 }
 
-pub(in crate::api) fn convert_owned_with_dialect(
+#[cfg(test)]
+fn convert_owned_with_dialect(
+    request: Value,
+    dialect: ResponsesViaChatDialect,
+    translate_compaction: bool,
+) -> Result<Value, AppError> {
+    let mut context = super::Context::metadata(&request, dialect);
+    convert_for_chat(request, dialect, translate_compaction, &mut context)
+}
+
+pub(super) fn convert_for_chat(
     mut request: Value,
     dialect: ResponsesViaChatDialect,
     translate_compaction: bool,
+    context: &mut super::Context,
 ) -> Result<Value, AppError> {
     if dialect == ResponsesViaChatDialect::KimiV1 {
         // Native Codex thread context is a message, not an unpaired tool result.
         crate::api::new_api_transport::restore_owned_thread_messages(&mut request);
     }
-    let registry = validated_tools(&request)?;
+    let registry = validated_tools(&mut request)?;
     if dialect == ResponsesViaChatDialect::OpenAiChatV1 {
         validate_strict_top_level_fields(&request)?;
     }
@@ -732,9 +752,6 @@ pub(in crate::api) fn convert_owned_with_dialect(
             AppError::BadRequest(detail.into())
         });
     }
-    // The registry owns translated declarations; discard their consumed
-    // working source instead of retaining a second complete schema tree.
-    drop(take_field(&mut request, "tools"));
     let mut output = json!({"stream":request["stream"].as_bool().unwrap_or(false)});
     output["model"] = take_field(&mut request, "model");
     let mut messages = Vec::<Value>::new();
@@ -963,16 +980,15 @@ pub(in crate::api) fn convert_owned_with_dialect(
     if preserve_reasoning && let Some(effort) = request.pointer("/reasoning/effort") {
         output["reasoning_effort"] = effort.clone();
     }
-    if let Some(format) = request.pointer("/text/format") {
+    if let Some(format) = request.pointer_mut("/text/format").map(Value::take) {
         output["response_format"] = if format["type"] == "json_schema" {
-            let mut schema = format.clone();
-            schema
-                .as_object_mut()
-                .ok_or(AppError::internal("responses_request_site_1"))?
-                .remove("type");
-            json!({"type":"json_schema","json_schema":schema})
+            let mut schema = format;
+            take_field(&mut schema, "type");
+            let mut wrapped = json!({"type":"json_schema"});
+            wrapped["json_schema"] = schema;
+            wrapped
         } else {
-            format.clone()
+            format
         };
     }
     let mapped_tool_choice = if compaction_trigger {
@@ -983,13 +999,13 @@ pub(in crate::api) fn convert_owned_with_dialect(
             .map(|choice| map_tool_choice(choice, &registry))
             .transpose()?
     };
-    let declarations = if compaction_trigger {
-        BTreeMap::new()
-    } else {
-        registry.declarations
-    };
-    if !declarations.is_empty() {
-        output["tools"] = Value::Array(declarations.into_values().map(|(_, tool)| tool).collect());
+    if !compaction_trigger && !registry.declarations.is_empty() {
+        let mut tools = Vec::with_capacity(registry.declarations.len());
+        for (wire, (identity, tool)) in registry.declarations {
+            context.tools.insert(wire, identity);
+            tools.push(tool);
+        }
+        output["tools"] = Value::Array(tools);
         if let Some(parallel) = request.get("parallel_tool_calls") {
             output["parallel_tool_calls"] = parallel.clone();
         }
@@ -1788,19 +1804,24 @@ mod tests {
                 ]}
             ]
         });
-        let registry = ToolRegistry::from_request(&request);
-        registry.validate().unwrap();
-        assert_eq!(registry.declarations.len(), 2);
-        assert!(
-            registry
-                .declarations
-                .keys()
-                .all(|wire_name| wire_name.len() <= 64)
-        );
-        let wire_names = registry.declarations.keys().cloned().collect::<Vec<_>>();
+        let (converted, context) = crate::api::responses_via_chat::prepare_owned_with_dialect(
+            "fixture",
+            request,
+            ResponsesViaChatDialect::OpenAiChatV1,
+            false,
+            None,
+        )
+        .unwrap();
+        let wire_names = converted["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(wire_names.len(), 2);
+        assert!(wire_names.iter().all(|name| name.len() <= 64));
         assert_ne!(wire_names[0], wire_names[1]);
 
-        let converted = convert(&request).unwrap();
         let calls = converted["messages"][0]["tool_calls"].as_array().unwrap();
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| {
@@ -1809,7 +1830,6 @@ mod tests {
                 .is_some_and(|name| name.len() <= 64)
         }));
 
-        let context = super::super::responses::Context::new(&request);
         let translated = super::super::responses::buffered(
             &context,
             &json!({
@@ -1922,7 +1942,9 @@ mod owned_input_tests {
     fn owned_conversion_moves_large_text_images_arguments_outputs_and_agent_tasks() {
         let request = json!({
             "model":"k3.1-pro", "instructions":"i".repeat(16384),
-            "tools":[{"type":"function","name":"inspect","parameters":{"type":"object"}}],
+            "tools":[{"type":"function","name":"inspect","description":"d".repeat(16384),
+                "parameters":{"type":"object","description":"p".repeat(16384)}}],
+            "text":{"format":{"type":"json_schema","name":"report","schema":{"type":"string","description":"s".repeat(16384)}}},
             "input":[
                 {"role":"user","content":[
                     {"type":"input_text","text":"u".repeat(16384)},
@@ -1935,7 +1957,7 @@ mod owned_input_tests {
         });
         let mut before = BTreeSet::new();
         large_string_allocations(&request, &mut before);
-        assert_eq!(before.len(), 6);
+        assert_eq!(before.len(), 9);
         let converted =
             convert_owned_with_dialect(request, ResponsesViaChatDialect::KimiV1, false).unwrap();
         let mut after = BTreeSet::new();

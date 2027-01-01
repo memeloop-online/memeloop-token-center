@@ -1,14 +1,12 @@
 //! Provider-neutral Responses-to-Chat compatibility.
 //!
-//! The implementation is shared with the native Kimi dialect adapter, but
-//! callers outside that adapter use this module so future plugin transports do
-//! not depend on Kimi-named routing state or types.
+//! Request conversion and response decoding share one tool-name registry.
 use super::AppError;
 use serde_json::{Value, json};
 
-pub(in crate::api) use super::kimi_transport::responses::{
-    Context, ResponsesViaChatDialect, Stream, buffered,
-};
+pub(in crate::api) mod responses;
+pub(in crate::api) mod responses_request;
+pub(in crate::api) use responses::{Context, ResponsesViaChatDialect, Stream, buffered};
 
 #[cfg(test)]
 pub(in crate::api) fn prepare_with_dialect(
@@ -37,7 +35,7 @@ pub(in crate::api) fn prepare_owned_with_dialect(
     translate_compaction: bool,
     rules: Option<&crate::plugin::provider_forward::RequestRules>,
 ) -> Result<(Value, Context), AppError> {
-    let context = Context::with_dialect(&request, dialect);
+    let mut context = Context::metadata(&request, dialect);
     let producer_unavailable = context.is_compaction()
         && dialect == ResponsesViaChatDialect::KimiV1
         && !translate_compaction;
@@ -50,10 +48,11 @@ pub(in crate::api) fn prepare_owned_with_dialect(
             })
         })
         .flatten();
-    let mut converted = super::kimi_transport::responses_request::convert_owned_with_dialect(
+    let mut converted = responses_request::convert_for_chat(
         request,
         dialect,
         translate_compaction || producer_unavailable,
+        &mut context,
     )?;
     let object = converted
         .as_object_mut()
@@ -72,7 +71,7 @@ pub(in crate::api) fn prepare_owned_with_dialect(
     }
     if producer_unavailable {
         if let Some(index) = unavailable_index {
-            super::kimi_transport::responses_request::report_input_rejection(
+            responses_request::report_input_rejection(
                 index,
                 &json!({"type":"compaction_trigger"}),
                 dialect,
