@@ -25,53 +25,24 @@ pub(crate) async fn lock_credit_account(
         .await?)
 }
 
-async fn ensure_account_usage_state(
+// The account and its usage row are created together. Imports must establish
+// the same invariant before traffic is enabled; never rebuild from live ledger
+// entries or treat a missing baseline as zero while holding the account lock.
+pub(crate) async fn account_usage_snapshot(
     transaction: &mut Transaction<'_, Any>,
     account_id: &str,
-    now: i64,
-) -> Result<(), AppError> {
-    // ON CONFLICT alone does not skip the INSERT's historical SELECT. Check
-    // the indexed rollup first, while preserving the original locked-account
-    // initialization and conflict handling for genuinely missing rows.
-    if sqlx::query("SELECT account_id FROM account_usage_state WHERE account_id = $1")
-        .bind(account_id)
-        .fetch_optional(&mut **transaction)
-        .await?
-        .is_some()
-    {
-        return Ok(());
-    }
-    // Migration-era and external importers may have created a legitimate
-    // credit account without the rollup row introduced in schema v22. Repair
-    // that invariant while the account is locked. Deriving the initial value
-    // from already-projected and prepaid ledger entries avoids double-counting
-    // metered settlements that still await their exactly-once outbox update.
-    sqlx::query(
-        "INSERT INTO account_usage_state (account_id, settled_lifetime_micros, updated_at) SELECT a.id, COALESCE((SELECT SUM(CASE WHEN l.amount_micros < 0 THEN -l.amount_micros ELSE 0 END) FROM ledger_entries l WHERE l.account_id = a.id AND l.kind = 'usage' AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox o WHERE o.reservation_id = l.source AND o.account_id = a.id AND o.projected_at IS NULL)), 0), $2 FROM credit_accounts a WHERE a.id = $1 ON CONFLICT(account_id) DO NOTHING",
+) -> Result<i64, AppError> {
+    let state = sqlx::query(
+        "SELECT settled_lifetime_micros, CAST(COALESCE((SELECT SUM(actual_micros) FROM metered_usage_projection_outbox WHERE account_id = $1 AND projected_at IS NULL), 0) AS BIGINT) AS pending_metered FROM account_usage_state WHERE account_id = $1",
     )
     .bind(account_id)
-    .bind(now)
-    .execute(&mut **transaction)
-    .await?;
-    Ok(())
-}
-
-async fn account_usage_snapshot(
-    transaction: &mut Transaction<'_, Any>,
-    account_id: Uuid,
-    now: i64,
-) -> Result<i64, AppError> {
-    let account_id = account_id.to_string();
-    ensure_account_usage_state(transaction, &account_id, now).await?;
-
-    let state = sqlx::query(
-        "SELECT settled_lifetime_micros + CAST(COALESCE((SELECT SUM(actual_micros) FROM metered_usage_projection_outbox WHERE account_id = $1 AND projected_at IS NULL), 0) AS BIGINT) AS settled_lifetime_micros FROM account_usage_state WHERE account_id = $1",
-    )
-    .bind(&account_id)
     .fetch_optional(&mut **transaction)
     .await?
-    .ok_or(AppError::NotFound)?;
-    Ok(state.try_get("settled_lifetime_micros")?)
+    .ok_or_else(|| AppError::Conflict("account usage state is missing".into()))?;
+    state
+        .try_get::<i64, _>("settled_lifetime_micros")?
+        .checked_add(state.try_get("pending_metered")?)
+        .ok_or_else(|| AppError::Conflict("account lifetime usage overflow".into()))
 }
 
 pub(crate) async fn apply_account_usage_in_transaction(
@@ -88,6 +59,15 @@ pub(crate) async fn apply_account_usage_in_transaction(
             "metered usage update account no longer exists".into(),
         ));
     }
+    increment_locked_account_usage(transaction, account_id, actual_micros, now).await
+}
+
+pub(crate) async fn increment_locked_account_usage(
+    transaction: &mut Transaction<'_, Any>,
+    account_id: &str,
+    actual_micros: i64,
+    now: i64,
+) -> Result<(), AppError> {
     if actual_micros < 0 {
         return Err(AppError::Conflict(
             "metered usage update amount must be non-negative".into(),
@@ -96,34 +76,18 @@ pub(crate) async fn apply_account_usage_in_transaction(
     let maximum_existing_usage = i64::MAX.checked_sub(actual_micros).ok_or_else(|| {
         AppError::Conflict("metered usage update would overflow account lifetime usage".into())
     })?;
-    // The guarded update is also the existence check on the common path.
-    // Only a missing or overflowing rollup can reach the single repair retry.
-    let increment = || {
-        sqlx::query(
+    let result = sqlx::query(
             "UPDATE account_usage_state SET settled_lifetime_micros = settled_lifetime_micros + $1, updated_at = $2 WHERE account_id = $3 AND settled_lifetime_micros <= $4",
         )
         .bind(actual_micros)
         .bind(now)
         .bind(account_id)
         .bind(maximum_existing_usage)
-    };
-    if increment()
         .execute(&mut **transaction)
-        .await?
-        .rows_affected()
-        == 1
-    {
-        return Ok(());
-    }
-    ensure_account_usage_state(transaction, account_id, now).await?;
-    if increment()
-        .execute(&mut **transaction)
-        .await?
-        .rows_affected()
-        != 1
-    {
+        .await?;
+    if result.rows_affected() != 1 {
         return Err(AppError::Conflict(
-            "metered usage update would overflow account lifetime usage".into(),
+            "account usage state is missing or would overflow".into(),
         ));
     }
     Ok(())
@@ -209,7 +173,7 @@ impl Database {
             .ok_or(AppError::NotFound)?;
         let currency: String = row.try_get("currency")?;
         super::entitlements::require_independent_wallet(&mut tx, account_id).await?;
-        let usage_snapshot = account_usage_snapshot(&mut tx, account_id, now).await?;
+        let usage_snapshot = account_usage_snapshot(&mut tx, &account_id.to_string()).await?;
         let inserted = sqlx::query(
             "INSERT INTO ledger_entries (id, account_id, kind, amount_micros, currency, source, idempotency_key, created_at, account_usage_micros_snapshot) VALUES ($1, $2, 'grant', $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
         )
@@ -287,7 +251,7 @@ impl Database {
         let amount_micros: i64 = original.try_get("amount_micros")?;
         let currency: String = original.try_get("currency")?;
         let usage_snapshot: i64 = original.try_get("account_usage_micros_snapshot")?;
-        let current_usage = account_usage_snapshot(&mut tx, account_id, now).await?;
+        let current_usage = account_usage_snapshot(&mut tx, &account_id.to_string()).await?;
         if current_usage != usage_snapshot {
             return Err(AppError::BadRequest(
                 "grant cannot be automatically reversed after account usage".into(),
@@ -450,33 +414,12 @@ mod initialization_contracts {
     }
 
     #[tokio::test]
-    async fn existing_usage_state_never_reads_historical_ledger() {
-        let pool = pool().await;
-        sqlx::query("INSERT INTO account_usage_state VALUES ('account', 321, 7)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        // No historical tables exist: evaluating the old INSERT/SELECT fails.
-        let mut tx = pool.begin().await.unwrap();
-        ensure_account_usage_state(&mut tx, "account", 99)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let row = sqlx::query("SELECT settled_lifetime_micros,updated_at FROM account_usage_state WHERE account_id='account'").fetch_one(&pool).await.unwrap();
-        assert_eq!(row.get::<i64, _>("settled_lifetime_micros"), 321);
-        assert_eq!(row.get::<i64, _>("updated_at"), 7);
-    }
-
-    #[tokio::test]
-    async fn missing_usage_state_initializes_once_excluding_pending_settlements() {
+    async fn snapshot_counts_pending_once_and_requires_a_valid_baseline() {
         let pool = pool().await;
         for sql in [
-            "CREATE TABLE credit_accounts (id TEXT PRIMARY KEY)",
-            "CREATE TABLE ledger_entries (account_id TEXT,kind TEXT,amount_micros BIGINT,source TEXT)",
-            "CREATE TABLE metered_usage_projection_outbox (reservation_id TEXT,account_id TEXT,projected_at BIGINT)",
-            "INSERT INTO credit_accounts VALUES ('account')",
-            "INSERT INTO ledger_entries VALUES ('account','usage',-200,'paid'),('account','usage',-300,'pending')",
-            "INSERT INTO metered_usage_projection_outbox VALUES ('pending','account',NULL)",
+            "CREATE TABLE metered_usage_projection_outbox (account_id TEXT,actual_micros BIGINT,projected_at BIGINT)",
+            "INSERT INTO account_usage_state VALUES ('account',200,7),('full',9223372036854775807,7)",
+            "INSERT INTO metered_usage_projection_outbox VALUES ('account',300,NULL),('account',200,7),('full',1,NULL)",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(sql))
                 .execute(&pool)
@@ -484,21 +427,19 @@ mod initialization_contracts {
                 .unwrap();
         }
         let mut tx = pool.begin().await.unwrap();
-        ensure_account_usage_state(&mut tx, "account", 10)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let mut tx = pool.begin().await.unwrap();
-        ensure_account_usage_state(&mut tx, "account", 20)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
-        let value: i64 = sqlx::query_scalar(
-            "SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id='account'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(value, 200);
+        assert_eq!(
+            account_usage_snapshot(&mut tx, "account").await.unwrap(),
+            500
+        );
+        for id in ["missing", "full"] {
+            assert!(matches!(
+                account_usage_snapshot(&mut tx, id).await,
+                Err(AppError::Conflict(_))
+            ));
+            assert!(matches!(
+                increment_locked_account_usage(&mut tx, id, 1, 10).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
     }
 }

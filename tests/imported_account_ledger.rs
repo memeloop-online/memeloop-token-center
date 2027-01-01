@@ -1,4 +1,5 @@
 use memeloop_token_center::db::{Database, unix_millis};
+use memeloop_token_center::error::AppError;
 use rust_decimal::Decimal;
 use sqlx::AnyPool;
 use uuid::Uuid;
@@ -55,6 +56,19 @@ async fn exercise_imported_account_without_usage_state(database_url: &str, label
     assert_eq!(initial_state, 0);
 
     let grant_key = format!("imported-ledger:{label}:{unique}:grant");
+    assert!(matches!(
+        database
+            .grant(account_id, Decimal::from(3), "ledger-import", &grant_key)
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let baseline = "INSERT INTO account_usage_state (account_id,settled_lifetime_micros,updated_at) VALUES ($1,0,$2)";
+    sqlx::query(baseline)
+        .bind(account_id.to_string())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("complete account import before replaying grant");
     for _ in 0..2 {
         assert_eq!(
             database
@@ -70,17 +84,33 @@ async fn exercise_imported_account_without_usage_state(database_url: &str, label
     .bind(account_id.to_string())
     .fetch_one(&pool)
     .await
-    .expect("read repaired imported account after grant replay");
+    .expect("read imported account after grant replay");
     assert_eq!(after_grant, (3_000_000, 0, 1));
 
-    // Exercise reverse independently of grant's repair. A legacy process or a
-    // partial pre-v22 import may leave the state absent again.
+    // A reversal must not assume that a missing lifetime total means no usage.
     sqlx::query("DELETE FROM account_usage_state WHERE account_id = $1")
         .bind(account_id.to_string())
         .execute(&pool)
         .await
         .expect("remove usage state before reversal");
     let reversal_key = format!("imported-ledger:{label}:{unique}:reversal");
+    assert!(matches!(
+        database
+            .reverse_grant(
+                account_id,
+                &grant_key,
+                "ledger-import-reversal",
+                &reversal_key
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    sqlx::query(baseline)
+        .bind(account_id.to_string())
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("restore verified baseline before replaying reversal");
     for _ in 0..2 {
         assert_eq!(
             database
@@ -101,12 +131,12 @@ async fn exercise_imported_account_without_usage_state(database_url: &str, label
     .bind(account_id.to_string())
     .fetch_one(&pool)
     .await
-    .expect("read repaired imported account after reversal replay");
+    .expect("read imported account after reversal replay");
     assert_eq!(after_reversal, (0, 0, 1));
 }
 
 #[tokio::test]
-async fn sqlite_imported_account_grant_replay_and_reverse_repair_usage_state() {
+async fn sqlite_imported_account_grant_and_reverse_require_usage_state() {
     let directory = tempfile::tempdir().expect("SQLite imported-account directory");
     let database_url = format!(
         "sqlite://{}?mode=rwc",
@@ -116,7 +146,7 @@ async fn sqlite_imported_account_grant_replay_and_reverse_repair_usage_state() {
 }
 
 #[tokio::test]
-async fn postgres_imported_account_grant_replay_and_reverse_repair_usage_state() {
+async fn postgres_imported_account_grant_and_reverse_require_usage_state() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         eprintln!(
             "MTC_TEST_POSTGRES_URL is unset; skipping PostgreSQL imported-account ledger test"
