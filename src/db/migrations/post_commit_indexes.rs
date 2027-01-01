@@ -128,6 +128,15 @@ pub(super) const SESSION_DUE: Index = Index {
     predicate: Some("(projected_at IS NULL)"),
 };
 
+// Live and historical identity cursors must not walk completed body receipts.
+const SESSION_IDENTITY: Index = Index {
+    added_in_178: true,
+    name: "conversation_identity_pending_request_idx",
+    keys: "request_id",
+    predicate: Some("((projected_at IS NULL) AND (key_snapshot_json IS NOT NULL))"),
+    ..SESSION_DUE
+};
+
 // Sparse lanes would otherwise walk the entire first-attempt backlog when empty.
 pub(super) const SESSION_RETRY: Index = Index {
     name: "conversation_pending_ordinary_retry_idx",
@@ -257,6 +266,7 @@ pub(super) const INDEXES: &[Index] = &[
     UNKNOWN_RECOVERY,
     ELIGIBLE_CLEANUP,
     SESSION_DUE,
+    SESSION_IDENTITY,
     SESSION_RECENT,
     SESSION_RETRY,
     SESSION_REBUILD,

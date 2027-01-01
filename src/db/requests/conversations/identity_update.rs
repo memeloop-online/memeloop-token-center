@@ -1,9 +1,8 @@
 use super::*;
 
-const IDENTITY_FORWARD_PAGE: &str = "SELECT request_id FROM conversation_projection_outbox WHERE request_id > $1 ORDER BY request_id ASC LIMIT $2";
-const IDENTITY_HISTORY_PAGE: &str = "SELECT request_id FROM conversation_projection_outbox WHERE request_id < $1 ORDER BY request_id DESC LIMIT $2";
-const IDENTITY_LATEST_PAGE: &str =
-    "SELECT request_id FROM conversation_projection_outbox ORDER BY request_id DESC LIMIT $1";
+const IDENTITY_FORWARD_PAGE: &str = "SELECT request_id FROM conversation_projection_outbox WHERE projected_at IS NULL AND key_snapshot_json IS NOT NULL AND request_id > $1 ORDER BY request_id ASC LIMIT $2";
+const IDENTITY_HISTORY_PAGE: &str = "SELECT request_id FROM conversation_projection_outbox WHERE projected_at IS NULL AND key_snapshot_json IS NOT NULL AND request_id < $1 ORDER BY request_id DESC LIMIT $2";
+const IDENTITY_LATEST_PAGE: &str = "SELECT request_id FROM conversation_projection_outbox WHERE projected_at IS NULL AND key_snapshot_json IS NOT NULL ORDER BY request_id DESC LIMIT $1";
 
 fn trusted_thread(hints: &ConversationHints) -> bool {
     super::super::session_attribution::captured_identity(hints)
@@ -31,7 +30,7 @@ impl Database {
             return Ok(());
         };
         let paths = self
-            .prepare_identity_candidate_paths(request_id, &row)
+            .prepare_identity_candidate_paths(request_id, &row, false)
             .await?;
         let Some(paths) = paths else {
             return Ok(());
@@ -157,6 +156,7 @@ impl Database {
         &self,
         request_id: Uuid,
         row: &sqlx::any::AnyRow,
+        facts_first: bool,
     ) -> Result<Option<prefix_storage::PreparedCandidatePaths>, AppError> {
         let hints: ConversationHints =
             serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
@@ -165,6 +165,7 @@ impl Database {
             .session_id
             .as_deref()
             .is_none_or(|value| value.trim().is_empty())
+            || (facts_first && !trusted_thread(&hints))
         {
             return Ok(None);
         }
@@ -267,11 +268,13 @@ impl Database {
         ids.extend(history);
         let mut seen = std::collections::HashSet::new();
         ids.retain(|id| seen.insert(id.clone()));
-        if !self.update_conversation_identity_ids(ids).await {
-            return Ok((
-                live_after.map(str::to_owned),
-                history_before.map(str::to_owned),
-            ));
+        for page in ids.chunks(64) {
+            if !self.update_conversation_identity_ids(page).await? {
+                return Ok((
+                    live_after.map(str::to_owned),
+                    history_before.map(str::to_owned),
+                ));
+            }
         }
         tracing::debug!(target: "mtc_identity_update", stage = "batch_done",
             ?next_live, ?next_history, elapsed_ms = started.elapsed().as_millis() as u64,
@@ -279,26 +282,8 @@ impl Database {
         Ok((next_live, next_history))
     }
 
-    #[cfg(test)]
-    pub(crate) async fn update_declared_conversation_identities(
-        &self,
-        after: Option<&str>,
-        limit: i64,
-    ) -> Result<Option<String>, AppError> {
-        let ids: Vec<String> = sqlx::query_scalar(IDENTITY_FORWARD_PAGE)
-            .bind(after.unwrap_or(""))
-            .bind(limit)
-            .fetch_all(&self.pool)
-            .await?;
-        let next = ids.last().cloned();
-        if !self.update_conversation_identity_ids(ids).await {
-            return Ok(after.map(str::to_owned));
-        }
-        Ok(next)
-    }
-
-    async fn update_conversation_identity_ids(&self, ids: Vec<String>) -> bool {
-        // This is a cheap point prefilter only. The shared writer rechecks
+    async fn update_conversation_identity_ids(&self, ids: &[String]) -> Result<bool, AppError> {
+        // This is a bounded prefilter only. The shared writer rechecks
         // ownership and locks the matching settled fact before moving it.
         let ready = match self.backend {
             DatabaseBackend::PostgreSql => {
@@ -312,10 +297,29 @@ impl Database {
             AND t.tenant_id = c.tenant_id AND t.key_id = c.key_id
             AND NOT EXISTS (SELECT 1 FROM conversation_observations o WHERE o.request_id = c.request_id)
             AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b WHERE b.scope = 'global' AND b.before_day > t.created_at / 86400000)";
-        let row_sql = format!(
-            "SELECT c.tenant_id, c.key_id, c.principal_id, c.hints_json, c.key_snapshot_json, c.client_name, c.upstream_response_id, c.observed_at, t.projected_at AS terminal_projected_at FROM conversation_projection_outbox c JOIN terminal_projection_outbox t ON t.request_id = c.request_id WHERE c.request_id = $1 AND {ready} AND {eligible}"
+        let source = format!(
+            "FROM conversation_projection_outbox c JOIN terminal_projection_outbox t ON t.request_id = c.request_id WHERE {ready} AND {eligible}"
         );
+        let fields = "c.tenant_id, c.key_id, c.principal_id, c.hints_json, c.observed_at, t.projected_at AS terminal_projected_at";
+        let row_sql = format!(
+            "SELECT {fields}, c.key_snapshot_json, c.client_name, c.upstream_response_id {source} AND c.request_id = $1"
+        );
+        let slots = (1..=ids.len())
+            .map(|n| format!("${n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT c.request_id, {fields} {source} AND c.request_id IN ({slots})"
+        )));
         for id in ids {
+            query = query.bind(id);
+        }
+        let mut rows = std::collections::HashMap::new();
+        for row in query.fetch_all(&self.pool).await? {
+            rows.insert(row.try_get::<String, _>("request_id")?, row);
+        }
+        for id in ids {
+            let Some(row) = rows.remove(id) else { continue };
             let started = std::time::Instant::now();
             let result = async {
                 let request_id = parse_uuid(id.clone())?;
@@ -323,29 +327,11 @@ impl Database {
                     %request_id, "conversation identity progress");
                 // Read/parse metadata before taking the shared stats writer.
                 // Invalid/unrelated historical rows must not queue on that lock.
-                let Some(row) = sqlx::query(sqlx::AssertSqlSafe(row_sql.clone()))
-                    .bind(&id)
-                    .fetch_optional(&self.pool)
-                    .await?
-                else {
-                    return Ok("eligibility_skipped");
-                };
-                let hints: crate::conversation::ConversationHints =
-                    serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
-                        .map_err(|_| AppError::internal("conversation_identity_hints"))?;
-                if hints
-                    .session_id
-                    .as_deref()
-                    .is_none_or(|session| session.trim().is_empty())
-                    || (row
-                        .try_get::<Option<i64>, _>("terminal_projected_at")?
-                        .is_none()
-                        && !trusted_thread(&hints))
-                {
-                    return Ok("undeclared_identity");
-                }
+                let facts_first = row
+                    .try_get::<Option<i64>, _>("terminal_projected_at")?
+                    .is_none();
                 let Some(paths) = self
-                    .prepare_identity_candidate_paths(request_id, &row)
+                    .prepare_identity_candidate_paths(request_id, &row, facts_first)
                     .await?
                 else {
                     return Ok("undeclared_identity");
@@ -365,7 +351,7 @@ impl Database {
             }
             .await;
             if matches!(result, Ok("stats_writer_busy")) {
-                return false;
+                return Ok(false);
             }
             match result {
                 Ok(outcome) => tracing::debug!(target: "mtc_identity_update",
@@ -381,12 +367,12 @@ impl Database {
                         "conversation identity progress");
                     tracing::error!(%error, request_id = %id, "declared conversation identity remains pending");
                     if retry_without_advancing {
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     async fn update_conversation_identity_row_in_transaction(
