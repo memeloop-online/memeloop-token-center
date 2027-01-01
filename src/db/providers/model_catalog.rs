@@ -306,12 +306,7 @@ impl Database {
         if models.len() > 10_000
             || !matches!(
                 source_kind,
-                "openai_v1"
-                    | "component"
-                    | "codex_models"
-                    | "kimi_builtin"
-                    | "cursor_native"
-                    | "antigravity_native"
+                "openai_v1" | "component" | "codex_models" | "cursor_native" | "antigravity_native"
             )
         {
             return Err(AppError::BadRequest(
@@ -447,18 +442,6 @@ impl Database {
         .bind(snapshot_id.to_string())
         .execute(&mut *transaction)
         .await?;
-        if driver == "kimi-oauth" && source_kind == "kimi_builtin" {
-            sqlx::query(
-                "DELETE FROM upstream_model_catalog_disabled \
-                 WHERE tenant_id = $1 AND upstream_account_id = $2 \
-                   AND protocol IN ('openai', 'anthropic') \
-                   AND model_id IN ('kimi-k2', 'kimi-k2-thinking', 'kimi-k2.5', 'kimi-k2.6')",
-            )
-            .bind(&tenant_id)
-            .bind(account_id.to_string())
-            .execute(&mut *transaction)
-            .await?;
-        }
 
         // Once discovery has confirmed a custom association, its availability
         // belongs to the catalog. Include the previous snapshot so the first
@@ -590,6 +573,7 @@ impl Database {
                 | "permission_denied"
                 | "rate_limited"
                 | "upstream_unavailable"
+                | "model_catalog_plugin_unavailable"
                 | "redirect_rejected"
                 | "response_too_large"
                 | "invalid_response"

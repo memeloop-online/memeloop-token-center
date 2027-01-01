@@ -29,6 +29,8 @@ pub struct ProviderForwardContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_windows: Option<QuotaWindows>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_catalog: Option<Vec<model::CatalogEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_refusal: Option<retry::RetryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     websocket: Option<websocket::WebSocketRule>,
@@ -245,6 +247,7 @@ pub(crate) struct ProviderForwardPlan {
     account_identity_header: Option<&'static str>,
     pub(crate) request_rules: Option<RequestRules>,
     pub(crate) quota_windows: Option<QuotaWindows>,
+    pub(crate) model_catalog: Option<std::sync::Arc<[model::CatalogEntry]>>,
     websocket: Option<WebSocketPlan>,
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
     pub(crate) retry_refusal: Option<retry::RetryRefusal>,
@@ -287,6 +290,12 @@ impl ProviderForwardContribution {
             );
         }
         let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        if let Some(entries) = &self.model_catalog {
+            if !native_kimi {
+                return Err(invalid_contribution());
+            }
+            model::validate_catalog(entries)?;
+        }
         if let Some(mapping) = &self.quota_windows {
             if !native_kimi {
                 return Err(invalid_contribution());
@@ -318,6 +327,7 @@ impl ProviderForwardContribution {
             headers,
             request_rules: self.request_rules.clone(),
             quota_windows: self.quota_windows.clone(),
+            model_catalog: self.model_catalog.as_deref().map(Into::into),
             account_identity_header: native_kimi
                 .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
             concurrency_refusal: self.concurrency_refusal.clone(),

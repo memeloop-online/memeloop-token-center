@@ -933,6 +933,24 @@ async fn discover_models(
     {
         return discover_anthropic_models(state, account, credential, provider, adapter).await;
     }
+    if account.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
+        credential
+            .validate(unix_millis())
+            .map_err(|_| "credential_invalid")?;
+        crate::oauth::managed::kimi::validate_credential(credential)
+            .map_err(|_| "credential_invalid")?;
+        if account.config.get("base_url").and_then(Value::as_str)
+            != Some(crate::oauth::managed::kimi::BASE_URL)
+        {
+            return Err("destination_invalid");
+        }
+        let plan = state
+            .providers
+            .bound_forward_plan(&account.driver, &account.config)
+            .map_err(|_| "model_catalog_plugin_unavailable")?
+            .ok_or("model_catalog_plugin_unavailable")?;
+        return Ok(("component", signed_catalog(plan)?));
+    }
     let plugins = state.plugins.clone();
     let driver = account.driver.clone();
     let config = account.config.clone();
@@ -972,19 +990,6 @@ async fn discover_models(
             })
             .collect();
         return Ok(("antigravity_native", models));
-    }
-    if account.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
-        credential
-            .validate(unix_millis())
-            .map_err(|_| "credential_invalid")?;
-        crate::oauth::managed::kimi::validate_credential(credential)
-            .map_err(|_| "credential_invalid")?;
-        if account.config.get("base_url").and_then(Value::as_str)
-            != Some(crate::oauth::managed::kimi::BASE_URL)
-        {
-            return Err("destination_invalid");
-        }
-        return Ok(("kimi_builtin", crate::api::kimi_transport::catalog()));
     }
     if !crate::provider::is_openai_compatible_http_driver(&account.driver)
         && !crate::provider::is_new_api_driver(&account.driver)
@@ -1776,6 +1781,27 @@ fn parse_discovered_models(
     Ok(parsed.into_values().collect())
 }
 
+fn signed_catalog(
+    plan: &crate::plugin::provider_forward::ProviderForwardPlan,
+) -> Result<Vec<DiscoveredUpstreamModel>, &'static str> {
+    let entries = plan
+        .model_catalog
+        .as_deref()
+        .ok_or("model_catalog_plugin_unavailable")?;
+    Ok(entries
+        .iter()
+        .flat_map(|entry| {
+            ["openai", "anthropic"].map(|protocol| DiscoveredUpstreamModel {
+                model_id: entry.id.clone(),
+                protocol: protocol.into(),
+                context_window: Some(entry.context_window),
+                reservation_token_bound: Some(entry.max_output_tokens),
+                reservation_bound_source: Some("provider_max_output_tokens".into()),
+            })
+        })
+        .collect())
+}
+
 fn validate_model_id(id: &str) -> Result<(), &'static str> {
     if id.is_empty()
         || id.len() > MAX_MODEL_ID_BYTES
@@ -1791,6 +1817,37 @@ fn validate_model_id(id: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn signed_catalog_only_publishes_valid_bound_entries() {
+        let compile = |items: Value| {
+            serde_json::from_value::<crate::plugin::provider_forward::ProviderForwardContribution>(
+                serde_json::json!({
+                    "api_version":"provider-forward-v1","provider_id":"kimi-oauth","method":"post",
+                    "decision":"forward","path":"host","headers":{},"model_catalog":items
+                }),
+            )
+            .unwrap()
+            .compile()
+        };
+        let entry =
+            serde_json::json!({"id":"fixture-new","context_window":8192,"max_output_tokens":3072});
+        let plan = compile(serde_json::json!([entry])).unwrap();
+        let models = signed_catalog(&plan).unwrap();
+        assert_eq!(models.len(), 2);
+        for (model, protocol) in models.iter().zip(["openai", "anthropic"]) {
+            assert_eq!(model.protocol, protocol);
+            assert_eq!(model.model_id, "fixture-new");
+            assert_eq!(model.context_window, Some(8192));
+            assert_eq!(model.reservation_token_bound, Some(3072));
+        }
+        assert!(compile(serde_json::json!([])).is_err());
+        assert!(compile(serde_json::json!([entry, entry])).is_err());
+        assert!(
+            compile(serde_json::json!([{"id":"bad","context_window":1,"max_output_tokens":2}]))
+                .is_err()
+        );
+    }
 
     #[cfg(feature = "experimental-plugin-revisions")]
     #[tokio::test]

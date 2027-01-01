@@ -387,6 +387,19 @@
                 "rate_limit_codes": {"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,"items":{"type":"string","pattern":"^[a-z0-9_]{1,64}$"}}
               }
             },
+            "model_catalog": {
+              "description": "Static model metadata for both supported coding protocols. IDs must be unique and output limits must fit the context window.",
+              "type": "array", "minItems": 1, "maxItems": 5000, "uniqueItems": true,
+              "items": {
+                "type": "object", "additionalProperties": false,
+                "required": ["id", "context_window", "max_output_tokens"],
+                "properties": {
+                  "id": {"type":"string","pattern":"^[a-z][a-z0-9_.-]{0,127}$"},
+                  "context_window": {"type":"integer","minimum":1,"maximum":10000000},
+                  "max_output_tokens": {"type":"integer","minimum":1,"maximum":10000000}
+                }
+              }
+            },
             "quota_windows": {
               "description": "Direct amount-window fields and exact labels. Defaults apply only to omitted metadata.",
               "type": "object", "additionalProperties": false,

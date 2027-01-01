@@ -2118,7 +2118,7 @@ async fn postgres_route_then_catalog_keeps_missing_custom_bound_unknown() {
 }
 
 #[tokio::test]
-async fn kimi_builtin_sync_permanently_removes_old_models_and_repeats_the_same_catalog() {
+async fn missing_bound_catalog_keeps_the_last_snapshot_and_marks_it_stale() {
     let (state, _directory) = state("kimi-current-catalog").await;
     let tenant = "kimi-current-catalog";
     let account = state
@@ -2156,8 +2156,7 @@ async fn kimi_builtin_sync_permanently_removes_old_models_and_repeats_the_same_c
         )
         .await
         .unwrap();
-    let retired = ["kimi-k2", "kimi-k2-thinking", "kimi-k2.5", "kimi-k2.6"];
-    let previous = retired
+    let previous = ["fixture-a", "fixture-b"]
         .iter()
         .flat_map(|model| {
             ["openai", "anthropic"].map(|protocol| DiscoveredUpstreamModel {
@@ -2197,7 +2196,7 @@ async fn kimi_builtin_sync_permanently_removes_old_models_and_repeats_the_same_c
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{catalog}");
-        assert_eq!(catalog["status"], "ready");
+        assert_eq!(catalog["status"], "stale");
         snapshots.push(catalog);
     }
     assert_eq!(snapshots[0]["models"], snapshots[1]["models"]);
@@ -2211,19 +2210,7 @@ async fn kimi_builtin_sync_permanently_removes_old_models_and_repeats_the_same_c
         .iter()
         .map(|model| model["id"].as_str().unwrap())
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(
-        active,
-        [
-            "kimi-k2.7-code",
-            "kimi-k2.7-code-highspeed",
-            "kimi-k3",
-            "kimi-k3-256k",
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-        ]
-        .into_iter()
-        .collect()
-    );
+    assert_eq!(active, ["fixture-a", "fixture-b"].into_iter().collect());
     assert_eq!(snapshots[0]["disabled_models"], json!([]));
     let (status, readback) = request(
         &state,
@@ -2237,19 +2224,6 @@ async fn kimi_builtin_sync_permanently_removes_old_models_and_repeats_the_same_c
     assert_eq!(status, StatusCode::OK);
     assert_eq!(readback["models"], snapshots[1]["models"]);
     assert_eq!(readback["disabled_models"], snapshots[1]["disabled_models"]);
-    let observer = sqlx::AnyPool::connect(&state.config.database_url)
-        .await
-        .unwrap();
-    let retired_disabled_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM upstream_model_catalog_disabled \
-         WHERE upstream_account_id = $1 AND protocol IN ('openai', 'anthropic') \
-           AND model_id IN ('kimi-k2', 'kimi-k2-thinking', 'kimi-k2.5', 'kimi-k2.6')",
-    )
-    .bind(account.id.to_string())
-    .fetch_one(&observer)
-    .await
-    .unwrap();
-    assert_eq!(retired_disabled_rows, 0);
 }
 
 #[tokio::test]
