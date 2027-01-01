@@ -98,7 +98,6 @@ type CandidateKey = (
     String,
     String,
     Option<&'static str>,
-    bool,
     Option<String>,
 );
 type CandidateBatch = (
@@ -106,7 +105,7 @@ type CandidateBatch = (
     Option<Arc<(String, super::ModelPrice)>>,
 );
 type DetailKey = (Uuid, Uuid, i64, i64, String);
-type FallbackKey = (Uuid, Uuid, String, String, Option<&'static str>, bool);
+type FallbackKey = (Uuid, Uuid, String, String, Option<&'static str>);
 
 #[derive(Default)]
 pub(super) struct GroupReads {

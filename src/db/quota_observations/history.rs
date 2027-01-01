@@ -103,12 +103,6 @@ pub(super) async fn record(
 }
 
 impl Database {
-    pub(super) fn supports_quota_history(&self) -> bool {
-        self.schema_track
-            .get()
-            .is_some_and(|track| track.linear_generation() >= 178)
-    }
-
     pub(crate) async fn quota_history(
         &self,
         tenant: &str,
@@ -116,9 +110,6 @@ impl Database {
         from: i64,
         to: i64,
     ) -> Result<Vec<Value>, AppError> {
-        if !self.supports_quota_history() {
-            return Err(AppError::internal("quota_history_migration_required"));
-        }
         let ids = match self.backend {
             DatabaseBackend::PostgreSql => "SELECT jsonb_array_elements_text(CAST($1 AS jsonb))",
             DatabaseBackend::Sqlite => "SELECT value FROM json_each($1)",

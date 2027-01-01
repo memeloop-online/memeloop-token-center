@@ -245,10 +245,6 @@ pub(super) async fn statistics_pruned_in_transaction(
 impl Database {
     pub(crate) fn can_drain_archive_events(&self) -> bool {
         self.can_drain_deferred_terminal_events()
-            && self
-                .schema_track
-                .get()
-                .is_some_and(|track| track.linear_generation() >= 175)
     }
 
     pub(crate) fn should_defer_archive_events(&self) -> bool {

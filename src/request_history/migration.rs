@@ -171,7 +171,7 @@ pub async fn command(config: &Config, command: HistoryCommand) -> Result<Value, 
     // or enabling deferred producers in this maintenance process.
     let database = if proof || capture {
         let report = database
-            .verify_capabilities(crate::db::capability::CapabilityRole::HistoryReader)
+            .verify_current_catalog(crate::db::capability::CapabilityRole::HistoryReader)
             .await?;
         if proof {
             require_receipt_capability(&config.database_url, report.as_ref())?;

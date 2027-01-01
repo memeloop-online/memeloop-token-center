@@ -13,8 +13,6 @@ mod archive_numbering_tests;
 #[cfg(test)]
 mod execution_lock_tests;
 pub(crate) mod forward_114;
-#[cfg(test)]
-mod legacy_identity169_tests;
 mod observation_prefix;
 mod online147;
 #[cfg(test)]
@@ -29,12 +27,12 @@ mod online175;
 mod operator_identity170;
 #[cfg(test)]
 mod operator_identity170_tests;
-mod operator_identity_convergence;
-mod plaintext_sweep;
 mod post_commit_indexes;
 pub(crate) mod started_duty;
 #[cfg(test)]
 mod transport_policy_tests;
+#[cfg(test)]
+mod upgrade_fixtures;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartitionMaintenanceReport {
@@ -55,11 +53,13 @@ pub(crate) struct Migration {
     pub(crate) sql: &'static str,
 }
 
-// Rust data conversions share the historical ledger but are not SQL schema
-// steps. Keep their identity owned by the conversion that writes the receipt.
+// Existing databases may carry this completed conversion. No runtime writes it.
 pub(crate) fn is_data_conversion_receipt(version: i64, name: &str) -> bool {
-    version == plaintext_sweep::SWEEP_VERSION && name == plaintext_sweep::SWEEP_NAME
+    version == 142 && name == "plaintext state instead of sealed envelopes"
 }
+
+#[cfg(test)]
+pub(super) const INSERT_HISTORICAL_RECEIPT: &str = "INSERT INTO schema_migrations (version, name, applied_at) VALUES (142, 'plaintext state instead of sealed envelopes', 123456)";
 
 pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -1980,7 +1980,7 @@ impl Database {
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
         let mut connection = self.pool.acquire().await?;
-        let initial_identity_ledger = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
             connection.close_on_drop();
             // A blocking advisory-lock query keeps its statement snapshot alive.
             // A concurrent index built by the lock holder can wait for that
@@ -2001,34 +2001,7 @@ impl Database {
             // Reject an unknown old branch before even committed online DDL.
             // The same session lock remains held through prepare and commit.
             let mut inspection = connection.begin().await?;
-            let rows =
-                operator_identity_convergence::read_ledger(&mut inspection, self.backend).await?;
-            let identity = match rows.iter().find(|(version, _)| *version == 169) {
-                Some((_, name)) if name == "operator_identity_links" => Some(
-                    operator_identity_convergence::inspect_locked(
-                        &mut inspection,
-                        self.backend,
-                        POSTGRES_MIGRATIONS,
-                    )
-                    .await?,
-                ),
-                Some((_, name))
-                    if POSTGRES_MIGRATIONS
-                        .iter()
-                        .any(|migration| migration.version == 169 && migration.name == name) =>
-                {
-                    None
-                }
-                Some(_) => {
-                    return Err(sqlx::Error::Protocol(
-                        "unrecognized migration 169 identity".into(),
-                    ));
-                }
-                None => None,
-            };
-            if identity.is_none() {
-                operator_identity170::inspect(&mut inspection, POSTGRES_MIGRATIONS).await?;
-            }
+            operator_identity170::inspect(&mut inspection).await?;
             inspection.rollback().await?;
             online147::prepare(&mut connection).await?;
             // The forward catalog has no partition-wide pending index. Install
@@ -2040,10 +2013,7 @@ impl Database {
             online174::prepare(&mut connection).await?;
             online175::prepare(&mut connection).await?;
             online173::prepare_history_dependencies(&mut connection).await?;
-            identity
-        } else {
-            None
-        };
+        }
         let mut transaction = connection.begin().await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             sqlx::query("SELECT pg_advisory_xact_lock(734627102948311)")
@@ -2059,44 +2029,10 @@ impl Database {
             DatabaseBackend::PostgreSql => POSTGRES_MIGRATIONS,
             DatabaseBackend::Sqlite => SQLITE_MIGRATIONS,
         };
-        if let Some(initial_identity) = initial_identity_ledger {
-            let identity = operator_identity_convergence::inspect_locked(
-                &mut transaction,
-                self.backend,
-                migrations,
-            )
-            .await?;
-            if identity != initial_identity {
-                return Err(sqlx::Error::Protocol(
-                    "operator identity ledger changed during online migration preparation".into(),
-                ));
-            }
-            if identity == operator_identity_convergence::IdentityLedger::LegacyIdentity169 {
-                operator_identity_convergence::preserve_legacy_receipt(
-                    &mut transaction,
-                    self.backend,
-                )
-                .await?;
-                // Preserve the old tuple in its audit relation before freeing
-                // 169 for the actual canonical DDL. Both receipts and all
-                // missing 164..169 operations commit or roll back together.
-                let removed = sqlx::query(
-                    "DELETE FROM schema_migrations WHERE version=169 AND name='operator_identity_links' AND applied_at=(SELECT source_applied_at FROM operator_identity_convergence_receipts WHERE source_version=169 AND source_name='operator_identity_links')",
-                )
-                .execute(&mut *transaction)
-                .await?;
-                if removed.rows_affected() != 1 {
-                    return Err(sqlx::Error::Protocol(
-                        "released operator identity receipt changed during convergence".into(),
-                    ));
-                }
-            }
-        }
-        if matches!(self.backend, DatabaseBackend::PostgreSql) && initial_identity_ledger.is_none()
-        {
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
             // Hold the validated registered170 catalog through successor DDL,
             // not only during the earlier read-only online-preparation preflight.
-            operator_identity170::inspect(&mut transaction, migrations).await?;
+            operator_identity170::inspect(&mut transaction).await?;
         }
         apply_migration_range(&mut transaction, migrations, i64::MIN, 1).await?;
         // The legacy `*` policy is a snapshot of routes that existed at the
@@ -2181,19 +2117,6 @@ impl Database {
             })?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             maintain_postgres_partitions(&mut transaction).await?;
-            if initial_identity_ledger.is_some() {
-                let identity = operator_identity_convergence::inspect_locked(
-                    &mut transaction,
-                    self.backend,
-                    migrations,
-                )
-                .await?;
-                if identity != operator_identity_convergence::IdentityLedger::Canonical {
-                    return Err(sqlx::Error::Protocol(
-                        "migration did not establish the canonical identity ledger".into(),
-                    ));
-                }
-            }
         }
         transaction.commit().await?;
         if matches!(self.backend, DatabaseBackend::Sqlite) {
@@ -2359,15 +2282,6 @@ pub(super) async fn apply_migration_range(
             online164::apply(&mut *transaction, migration.sql).await
         } else if migration.version == 165 && transaction.as_mut().backend_name() == "PostgreSQL" {
             online165::apply(transaction, migration.sql).await
-        } else if migration.version == 170 && transaction.as_mut().backend_name() == "PostgreSQL" {
-            if operator_identity170::adopt(transaction, migrations).await? {
-                Ok(())
-            } else {
-                sqlx::raw_sql(migration.sql)
-                    .execute(&mut **transaction)
-                    .await
-                    .map(|_| ())
-            }
         } else if migration.version == 173 && transaction.as_mut().backend_name() == "PostgreSQL" {
             online173::apply(&mut *transaction, migration.sql).await
         } else if migration.version == 174 && transaction.as_mut().backend_name() == "PostgreSQL" {

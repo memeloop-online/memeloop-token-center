@@ -67,11 +67,7 @@ enum Command {
         #[command(subcommand)]
         command: TerminalStatsWriteCommand,
     },
-    Migrate {
-        /// Prebuild only the additive PostgreSQL indexes on a verified 177 database.
-        #[arg(long = "prepare-178-indexes")]
-        prepare_178_indexes: bool,
-    },
+    Migrate,
     /// Recover one reviewed pending session body through the normal projector.
     RecoverSessionBody {
         #[arg(long)]
@@ -781,27 +777,14 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
         Command::VerifyPluginRuntime => {
             unreachable!("handled before configuration loading")
         }
-        Command::Migrate {
-            prepare_178_indexes,
-        } => {
-            if prepare_178_indexes
-                && !config.database_url.starts_with("postgres://")
-                && !config.database_url.starts_with("postgresql://")
-            {
-                return Err("index_preparation_requires_postgres");
-            }
+        Command::Migrate => {
             let database = Database::connect_for_migration(
                 &config.database_url,
                 config.database_max_connections,
             )
             .await
             .map_err(|_| "database_connect_failed")?;
-            let result = if prepare_178_indexes {
-                database.prepare_178_indexes().await
-            } else {
-                database.migrate().await
-            };
-            if let Err(error) = result {
+            if let Err(error) = database.migrate().await {
                 let database_error = match &error {
                     sqlx::Error::Database(database_error) => Some(database_error.as_ref()),
                     sqlx::Error::Migrate(migration_error) => {
@@ -854,16 +837,6 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                     error!("database migration failed outside a database response");
                 }
                 return Err("database_migration_failed");
-            }
-            if prepare_178_indexes {
-                info!("PostgreSQL indexes verified; schema remains at 177");
-                return Ok(());
-            }
-            if let Err(error) = database
-                .convert_sealed_state(config.key_pepper.as_bytes())
-                .await
-            {
-                tracing::error!(%error, "converting sealed gateway state failed");
             }
             info!("database schema is current");
         }
@@ -1099,18 +1072,6 @@ mod shutdown_durability_tests;
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
-
-    #[test]
-    fn prepare_178_indexes_cannot_be_combined_with_migration_actions() {
-        let args = ["mtc", "migrate", "--prepare-178-indexes"];
-        assert!(matches!(
-            Cli::try_parse_from(args).unwrap().command,
-            Command::Migrate {
-                prepare_178_indexes: true,
-                ..
-            }
-        ));
-    }
 
     #[tokio::test]
     async fn all_mode_starts_oauth_drain_before_long_http_drain_and_joins_both() {

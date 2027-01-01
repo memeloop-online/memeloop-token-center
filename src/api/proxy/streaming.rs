@@ -999,8 +999,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             } else { None };
             let observed_at = crate::db::unix_millis();
             let mut routing_terminal_pre_published = false;
-            if background_state.db.key_pair_signals_enabled()
-                && let Some(signal) = key_pair_signal
+            if let Some(signal) = key_pair_signal
                 && let Some(conversation) = conversation.as_ref()
             {
                 let key = conversation.key.clone();

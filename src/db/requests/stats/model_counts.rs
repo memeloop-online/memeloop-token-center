@@ -2,11 +2,7 @@
 //! route attempt, terminal fact, token count, or generation job.
 use super::*;
 
-fn native_count_sql(
-    backend: DatabaseBackend,
-    tenant_scoped: bool,
-    locator_coverage: bool,
-) -> String {
+fn native_count_sql(backend: DatabaseBackend, tenant_scoped: bool) -> String {
     let scope = if tenant_scoped {
         "AND tenant_id = (SELECT id FROM tenants WHERE external_id = $1)"
     } else {
@@ -18,36 +14,9 @@ fn native_count_sql(
         }
         DatabaseBackend::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)",
     };
-    // Without a usable locator window index, start at the date-pruned authority
-    // and only point-lookup locators. This cannot discover locator-only gaps, so
-    // it returns observations and must not sign complete coverage.
-    let locator = if locator_coverage {
-        format!(
-            "SELECT id,tenant_id,key_id,created_at FROM request_record_locators WHERE created_at >= $2 AND created_at <= $3 {scope}"
-        )
-    } else {
-        "SELECT id,tenant_id,key_id,created_at FROM native_window UNION ALL SELECT f.request_id AS id,f.tenant_id,f.key_id,f.created_at FROM fact_window f WHERE NOT EXISTS(SELECT 1 FROM native_window r WHERE r.id=f.request_id AND r.tenant_id=f.tenant_id AND r.key_id=f.key_id AND r.created_at=f.created_at)".into()
-    };
-    let coverage_gap = if locator_coverage {
-        ""
-    } else {
-        "WHEN 1=1 THEN 'locator_coverage_unindexed'"
-    };
-    let (locator_join, locator_gap) = if locator_coverage {
-        ("", "")
-    } else {
-        (
-            match backend {
-                DatabaseBackend::PostgreSql => {
-                    "LEFT JOIN LATERAL (SELECT * FROM request_record_locators point WHERE point.id=l.id LIMIT 1 OFFSET 0) actual ON TRUE"
-                }
-                DatabaseBackend::Sqlite => {
-                    "LEFT JOIN request_record_locators actual ON actual.id=l.id"
-                }
-            },
-            "WHEN actual.id IS NULL OR actual.tenant_id<>l.tenant_id OR actual.key_id<>l.key_id OR actual.created_at<>l.created_at THEN 1",
-        )
-    };
+    let locator = format!(
+        "SELECT id,tenant_id,key_id,created_at FROM request_record_locators WHERE created_at >= $2 AND created_at <= $3 {scope}"
+    );
     // Only closed SQL fragments above are interpolated. Window/scope values remain binds.
     format!(
         r#"
@@ -67,7 +36,6 @@ WITH native_window AS MATERIALIZED (
                 WHEN r.id IS NULL AND (f.request_id IS NULL OR COALESCE(op.reservation_id,t.reservation_id,'') = '') THEN 1
                 WHEN COALESCE(r.model, f.model, '') = '' THEN 1
                 WHEN u.id IS NULL OR a.id IS NULL THEN 1
-                {locator_gap}
                 WHEN r.id IS NOT NULL AND f.request_id IS NOT NULL AND r.model <> f.model THEN 1
                 WHEN r.id IS NULL AND t.request_id IS NOT NULL AND t.model <> f.model THEN 1
                 WHEN op.reservation_id IS NOT NULL AND t.reservation_id IS NOT NULL AND op.reservation_id <> t.reservation_id THEN 1
@@ -79,7 +47,6 @@ WITH native_window AS MATERIALIZED (
       LEFT JOIN terminal_projection_outbox t ON t.request_id=l.id AND t.tenant_id=l.tenant_id AND t.key_id=l.key_id AND t.created_at=l.created_at
       LEFT JOIN usage_reservations u ON u.id=COALESCE(r.reservation_id,op.reservation_id,t.reservation_id) AND u.key_id=l.key_id
       LEFT JOIN credit_accounts a ON a.id=u.account_id AND a.tenant_id=l.tenant_id
-      {locator_join}
 ), gaps AS (
     SELECT 1 FROM resolved WHERE unresolved=1
     UNION ALL
@@ -95,7 +62,6 @@ WITH native_window AS MATERIALIZED (
     SELECT CASE WHEN $1 <> '' AND NOT EXISTS(SELECT 1 FROM tenants WHERE external_id=$1) THEN 'tenant_unknown'
                 WHEN EXISTS(SELECT 1 FROM observability_prune_boundaries WHERE scope='global' AND before_day > $2 / 86400000) THEN 'pruned_window'
                 WHEN EXISTS(SELECT 1 FROM gaps) THEN 'identity_or_model_gap'
-                {coverage_gap}
                 ELSE 'complete' END AS reason,
            {clock} AS as_of
 )
@@ -151,14 +117,9 @@ impl Database {
             missing_model_requests: None,
             observed_model_counts: Vec::new(),
         };
-        let locator_coverage = self
-            .model_counts_locator_window_index()
-            .await
-            .unwrap_or(false);
         let query = sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
             self.backend,
             tenant_external_id.is_some(),
-            locator_coverage,
         )))
         .bind(tenant_external_id.unwrap_or_default())
         .bind(from)
@@ -190,15 +151,6 @@ impl Database {
             }
         }
         Ok(response)
-    }
-
-    async fn model_counts_locator_window_index(&self) -> Result<bool, AppError> {
-        // Startup/migration verifies the owned physical index once. A page read
-        // neither scans the catalog nor creates or repairs schema objects.
-        Ok(self
-            .schema_track
-            .get()
-            .is_some_and(|track| track.linear_generation() >= 173))
     }
 }
 
@@ -498,7 +450,6 @@ mod tests {
         let rows = sqlx::query(sqlx::AssertSqlSafe(native_count_sql(
             database.backend,
             true,
-            true,
         )))
         .bind("count-a")
         .bind(filter.from_created_at.unwrap())
@@ -680,83 +631,76 @@ mod tests {
         sqlx::query("INSERT INTO request_records SELECT 'rid-'||n,'00000000-0000-0000-0000-000000000001','key',CASE WHEN n<=200000 THEN 1 ELSE 1000001 END,'model-'||(n%151),'reservation' FROM generate_series(1,300000) n").execute(&pg).await.unwrap();
         sqlx::query("INSERT INTO request_record_locators SELECT id,tenant_id,key_id,created_at FROM request_records").execute(&pg).await.unwrap();
         sqlx::query("ANALYZE").execute(&pg).await.unwrap();
-        for indexed in [false, true] {
-            if indexed {
-                sqlx::query(include_str!(
-                    "../../../../migrations/common/0173_request_locator_window.sql"
-                ))
-                .execute(&pg)
-                .await
-                .unwrap();
-                // The bulk-loaded retained fixture has no vacuum visibility
-                // map yet. Establish normal maintained index-only eligibility;
-                // keep the optimizer free to choose the actual access path.
-                sqlx::query("VACUUM (ANALYZE) request_record_locators")
-                    .execute(&pg)
-                    .await
-                    .unwrap();
+        sqlx::query(include_str!(
+            "../../../../migrations/common/0173_request_locator_window.sql"
+        ))
+        .execute(&pg)
+        .await
+        .unwrap();
+        // The bulk-loaded retained fixture has no vacuum visibility
+        // map yet. Establish normal maintained index-only eligibility;
+        // keep the optimizer free to choose the actual access path.
+        sqlx::query("VACUUM (ANALYZE) request_record_locators")
+            .execute(&pg)
+            .await
+            .unwrap();
+        let sql = native_count_sql(DatabaseBackend::PostgreSql, true);
+        let plan_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {sql}"
+        )))
+        .bind("plan")
+        .bind(1000000_i64)
+        .bind(1999999_i64)
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        // EXPLAIN FORMAT JSON returns PostgreSQL json (text wire format).
+        // Decode that fixed result as text without adding SQLx's optional
+        // JSON feature to the product dependency graph.
+        let plan_text: String = plan_row.try_get_unchecked(0).unwrap();
+        let plan: serde_json::Value = serde_json::from_str(&plan_text).unwrap();
+        fn scans_old(plan: &serde_json::Value) -> bool {
+            if plan["Relation Name"] == "records_old"
+                && plan["Actual Loops"].as_u64().unwrap_or(0) > 0
+            {
+                return true;
             }
-            let sql = native_count_sql(DatabaseBackend::PostgreSql, true, indexed);
-            let plan_row = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {sql}"
-            )))
+            plan["Plans"]
+                .as_array()
+                .is_some_and(|nodes| nodes.iter().any(scans_old))
+        }
+        assert!(
+            !scans_old(&plan[0]["Plan"]),
+            "old native leaf must be pruned: {plan}"
+        );
+        fn scans_all_locators(plan: &serde_json::Value) -> bool {
+            (plan["Relation Name"] == "request_record_locators" && plan["Node Type"] == "Seq Scan")
+                || plan["Plans"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().any(scans_all_locators))
+        }
+        assert!(
+            !scans_all_locators(&plan[0]["Plan"]),
+            "locator must use window index or PK: {plan}"
+        );
+        println!("MODEL_COUNTS_PG_PLAN {plan}");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind("plan")
             .bind(1000000_i64)
             .bind(1999999_i64)
-            .fetch_one(&pg)
+            .fetch_all(&pg)
             .await
             .unwrap();
-            // EXPLAIN FORMAT JSON returns PostgreSQL json (text wire format).
-            // Decode that fixed result as text without adding SQLx's optional
-            // JSON feature to the product dependency graph.
-            let plan_text: String = plan_row.try_get_unchecked(0).unwrap();
-            let plan: serde_json::Value = serde_json::from_str(&plan_text).unwrap();
-            fn scans_old(plan: &serde_json::Value) -> bool {
-                if plan["Relation Name"] == "records_old"
-                    && plan["Actual Loops"].as_u64().unwrap_or(0) > 0
-                {
-                    return true;
-                }
-                plan["Plans"]
-                    .as_array()
-                    .is_some_and(|nodes| nodes.iter().any(scans_old))
-            }
-            assert!(
-                !scans_old(&plan[0]["Plan"]),
-                "old native leaf must be pruned: {plan}"
-            );
-            fn scans_all_locators(plan: &serde_json::Value) -> bool {
-                (plan["Relation Name"] == "request_record_locators"
-                    && plan["Node Type"] == "Seq Scan")
-                    || plan["Plans"]
-                        .as_array()
-                        .is_some_and(|nodes| nodes.iter().any(scans_all_locators))
-            }
-            assert!(
-                !scans_all_locators(&plan[0]["Plan"]),
-                "locator must use window index or PK: {plan}"
-            );
-            println!("MODEL_COUNTS_PG_PLAN indexed={indexed} {plan}");
-            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind("plan")
-                .bind(1000000_i64)
-                .bind(1999999_i64)
-                .fetch_all(&pg)
-                .await
-                .unwrap();
-            assert_eq!(
-                rows.iter()
-                    .map(|r| r.get::<i64, _>("requests"))
-                    .sum::<i64>(),
-                100000
-            );
-            assert!(rows.iter().all(|r| r.get::<String, _>("reason")
-                == if indexed {
-                    "complete"
-                } else {
-                    "locator_coverage_unindexed"
-                }));
-        }
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.get::<i64, _>("requests"))
+                .sum::<i64>(),
+            100000
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.get::<String, _>("reason") == "complete")
+        );
         pg.close().await;
         isolated.cleanup().await;
     }

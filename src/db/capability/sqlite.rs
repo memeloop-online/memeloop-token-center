@@ -600,8 +600,8 @@ mod tests {
         );
         db.migrate().await.unwrap();
         db.require_current_schema().unwrap();
-        // AppState legitimately records its Rust conversion after SQL migration.
-        db.convert_sealed_state(b"sqlite-runtime-test-pepper")
+        sqlx::query(crate::db::migrations::INSERT_HISTORICAL_RECEIPT)
+            .execute(&db.pool)
             .await
             .unwrap();
         db.close().await;

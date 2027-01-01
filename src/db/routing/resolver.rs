@@ -390,9 +390,7 @@ impl Database {
         // remote probe or a new per-attempt health query.
         // Reuse SQL text across requests. Only readers queued before execution
         // share rows; ordering, recovery and fallback stay request-specific.
-        static SQL: [[std::sync::OnceLock<String>; 2]; 2] =
-            [const { [const { std::sync::OnceLock::new() }; 2] }; 2];
-        let signals = self.key_pair_signals_enabled();
+        static SQL: [std::sync::OnceLock<String>; 2] = [const { std::sync::OnceLock::new() }; 2];
         let pg = matches!(self.backend, super::super::DatabaseBackend::PostgreSql);
         // Keep the catalog view correlated with the selected route. OFFSET 0
         // prevents PostgreSQL from flattening this into a tenant-wide scan.
@@ -411,7 +409,7 @@ impl Database {
                ON candidates.tenant_id = r.tenant_id AND candidates.model_route_id = r.id"
             )
         };
-        let statement = SQL[usize::from(pg)][usize::from(signals)].get_or_init(|| format!(
+        let statement = SQL[usize::from(pg)].get_or_init(|| format!(
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                      a.credential_generation, allowance.observation_json AS account_quota,
@@ -447,7 +445,7 @@ impl Database {
              ORDER BY r.priority ASC, r.id ASC, a.id ASC
              LIMIT $5",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(signals, 4, "candidates.upstream_model"),
+            key_pair_rank = key_pair_rank_sql(4, "candidates.upstream_model"),
         ));
         use crate::db::queued_reads::Read;
         let currency = match empty {
@@ -460,7 +458,6 @@ impl Database {
             public_model.to_owned(),
             protocol.to_owned(),
             request_endpoint,
-            signals,
             currency.clone(),
         );
         let queued_at = tokio::time::Instant::now();
@@ -679,14 +676,12 @@ impl Database {
         use crate::db::queued_reads::Read;
         // Both fallback statements still enforce grants. Neither a late
         // reader nor a strict refresh can consume a previous fallback result.
-        let signals = self.key_pair_signals_enabled();
         let key = (
             tenant_id,
             key_id,
             public_model.to_owned(),
             protocol.to_owned(),
             request_endpoint,
-            signals,
         );
         let (mut connection, sender) = match self
             .queue_generation(&self.pool.group_reads.fallback, key, true)
@@ -760,7 +755,7 @@ impl Database {
              ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(signals, 5, "COALESCE(link.upstream_model, r.upstream_model)"),
+            key_pair_rank = key_pair_rank_sql(5, "COALESCE(link.upstream_model, r.upstream_model)"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -821,7 +816,7 @@ impl Database {
              ORDER BY probe_rank ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(signals, 5, "r.upstream_model"),
+            key_pair_rank = key_pair_rank_sql(5, "r.upstream_model"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -1315,10 +1310,7 @@ fn order_authorized_candidates(
     disposition
 }
 
-fn key_pair_rank_sql(enabled: bool, key_parameter: u8, actual_model: &str) -> String {
-    if !enabled {
-        return "CASE WHEN CAST($7 AS TEXT) IS NULL THEN 0 ELSE 0 END".into();
-    }
+fn key_pair_rank_sql(key_parameter: u8, actual_model: &str) -> String {
     format!(
         "COALESCE((SELECT CASE WHEN signal.key_pair_signal='overload' THEN 1 ELSE 0 END
         FROM session_routing_terminals signal JOIN key_records signal_key
