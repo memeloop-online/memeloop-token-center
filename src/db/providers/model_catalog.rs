@@ -507,10 +507,7 @@ impl Database {
             }
             let existing_bounds = object
                 .get("reservation_token_bounds")
-                .or_else(|| object.get("output_token_limits"))
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+                .and_then(Value::as_object);
             let explicit_custom_models = sqlx::query(
                 "SELECT DISTINCT association.upstream_model \
                  FROM model_route_upstream_accounts association \
@@ -528,14 +525,13 @@ impl Database {
                     continue;
                 }
                 if let Some(bound) = existing_bounds
-                    .get(&model)
+                    .and_then(|bounds| bounds.get(&model))
                     .and_then(Value::as_i64)
                     .filter(|bound| (1..=1_000_000_000).contains(bound))
                 {
                     limits.insert(model, Value::from(bound));
                 }
             }
-            object.remove("output_token_limits");
             object.insert("reservation_token_bounds".to_owned(), Value::Object(limits));
             let next_config = serde_json::to_string(&config)
                 .map_err(|_| AppError::internal("model_catalog_site_2"))?;

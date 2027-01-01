@@ -1,21 +1,7 @@
 //! Read-only native Kimi quota adapter. Never refreshes credentials or sends model traffic.
 use super::*;
-use crate::plugin::provider_forward::QuotaWindows;
 
 const USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
-
-// Unbound accounts and signed packages predating quota_windows retain the
-// original two defaults. New label semantics belong to the signed recipe.
-static LEGACY: std::sync::LazyLock<QuotaWindows> = std::sync::LazyLock::new(|| QuotaWindows {
-    summary: "usage".into(),
-    windows: "limits".into(),
-    detail: "detail".into(),
-    summary_seconds: 604_800,
-    duration_unit_seconds: 60,
-    account_wide_totals: false,
-    total_labels: vec![],
-    calendar_month_labels: vec![],
-});
 
 pub(super) async fn read(
     state: &AppState,
@@ -25,26 +11,20 @@ pub(super) async fn read(
     trigger: QuotaReadTrigger,
     session: &retry::ReadSession<'_>,
 ) -> Result<QuotaSnapshot, &'static str> {
-    let pinned;
-    let mapping = if account
-        .config
-        .get(crate::plugin::provider_forward::CONFIG_KEY)
-        .is_some_and(|value| !value.is_null())
-    {
-        pinned = state
-            .clone()
-            .pin_application_plugins()
-            .await
-            .map_err(|_| "quota_provider_unavailable")?;
-        pinned
-            .providers
-            .bound_forward_plan(&account.driver, &account.config)
-            .map_err(|_| "quota_provider_unavailable")?
-            .and_then(|plan| plan.quota_windows.as_ref())
-            .unwrap_or(&LEGACY)
-    } else {
-        &LEGACY
-    };
+    let pinned = state
+        .clone()
+        .pin_application_plugins()
+        .await
+        .map_err(|_| "quota_provider_unavailable")?;
+    let plan = pinned
+        .providers
+        .bound_forward_plan(&account.driver, &account.config)
+        .map_err(|_| "quota_provider_unavailable")?
+        .ok_or("quota_provider_unavailable")?;
+    let mapping = plan
+        .quota_windows
+        .as_ref()
+        .ok_or("quota_provider_unavailable")?;
     credential
         .validate(unix_millis())
         .map_err(|_| "credential_invalid")?;
@@ -62,6 +42,7 @@ pub(super) async fn read(
     let payload = get_usage(
         &http,
         credential,
+        plan.approved_static_headers(),
         USAGE_URL,
         QuotaRequestContext::for_account(account, "usage", trigger),
         session,
@@ -81,6 +62,7 @@ pub(super) async fn read(
 async fn get_usage(
     http: &reqwest::Client,
     credential: &UpstreamCredential,
+    headers: &reqwest::header::HeaderMap,
     url: &str,
     context: QuotaRequestContext,
     session: &retry::ReadSession<'_>,
@@ -88,8 +70,9 @@ async fn get_usage(
     session
         .run(context, || async {
             let started = tokio::time::Instant::now();
-            let request = crate::oauth::managed::kimi::apply_headers(
+            let request = crate::oauth::managed::kimi::apply_account_device_header(
                 http.get(url)
+                    .headers(headers.clone())
                     .header(reqwest::header::ACCEPT, "application/json")
                     .timeout(session.budget.read),
                 credential,
@@ -120,23 +103,33 @@ async fn get_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::provider_forward::ProviderForwardContribution;
 
     fn windows(payload: &Value, now: i64) -> Result<Vec<QuotaWindow>, &'static str> {
-        LEGACY.decode(payload, now, "kimi_usage")
+        serde_json::from_value::<ProviderForwardContribution>(profile())
+            .unwrap()
+            .compile()
+            .unwrap()
+            .quota_windows
+            .unwrap()
+            .decode(payload, now, "kimi_usage")
     }
 
-    #[test]
-    fn signed_mapping_keeps_independent_allowances_and_only_supplier_resets() {
-        use crate::plugin::provider_forward::ProviderForwardContribution;
-        let mut profile = json!({
+    fn profile() -> Value {
+        json!({
             "provider_id":"kimi-oauth", "api_version":"provider-forward-v1",
-            "method":"post", "decision":"forward", "path":"host", "headers":{},
+            "method":"post", "decision":"forward", "path":"host", "headers":{"x-msh-platform":"fixture-platform"},
             "quota_windows":{
                 "summary":"usage", "windows":"limits", "detail":"detail",
                 "summary_seconds":604800, "duration_unit_seconds":60, "account_wide_totals":true,
                 "total_labels":["total","total usage","总使用量"], "calendar_month_labels":["monthly"]
             }
-        });
+        })
+    }
+
+    #[test]
+    fn signed_mapping_keeps_independent_allowances_and_only_supplier_resets() {
+        let mut profile = profile();
         let compile = |value: &Value| {
             serde_json::from_value::<ProviderForwardContribution>(value.clone())
                 .unwrap()
@@ -225,6 +218,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/coding/v1/usages"))
             .and(header("authorization", "Bearer fixture-access"))
+            .and(header("x-msh-platform", "fixture-platform"))
             .and(header("x-msh-device-id", "fixture-device"))
             .respond_with(ResponseTemplate::new(429).set_body_string("supplier-secret"))
             .expect(1)
@@ -235,6 +229,11 @@ mod tests {
             get_usage(
                 &http,
                 &credential,
+                serde_json::from_value::<ProviderForwardContribution>(profile())
+                    .unwrap()
+                    .compile()
+                    .unwrap()
+                    .approved_static_headers(),
                 &format!("{}/coding/v1/usages", server.uri()),
                 QuotaRequestContext {
                     account_id: Uuid::from_u128(1),
@@ -286,6 +285,7 @@ mod tests {
             get_usage(
                 &http,
                 &credential,
+                &reqwest::header::HeaderMap::new(),
                 &format!("{}/coding/v1/usages", server.uri()),
                 QuotaRequestContext {
                     account_id: Uuid::from_u128(1),

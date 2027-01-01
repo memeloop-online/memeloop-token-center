@@ -48,7 +48,7 @@ pub use types::{
 
 pub(in crate::db) use associations::{
     bump_model_route_relation_timestamps, bump_route_group_relation_timestamps,
-    ensure_explicit_custom_reservation_bounds, ensure_route_has_eligible_candidate,
+    ensure_route_has_eligible_candidate,
 };
 pub(in crate::db) use catalog_policy::record_group_catalog_evidence;
 pub(crate) use grant_revisions::{
