@@ -91,6 +91,16 @@ pub(crate) async fn key(database: &Database, tenant: &str) -> AuthenticatedKey {
         .unwrap()
 }
 
+pub(crate) fn assert_committed(cache: &CommittedPrefixes, tenant: Uuid, nodes: &[PrefixNode]) {
+    let tenants = cache.0.lock().unwrap();
+    let entry = &tenants[&tenant.to_string()];
+    assert!(!nodes.is_empty());
+    for node in nodes {
+        assert!(entry.atoms.contains(&node.atom_hash));
+        assert_eq!(entry.nodes[&node.node_hash].atom, node.atom_hash);
+    }
+}
+
 pub(crate) async fn observe(
     database: &Database,
     key: &AuthenticatedKey,
