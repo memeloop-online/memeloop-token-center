@@ -460,13 +460,29 @@ impl Database {
         // the full FIFO batch; equal ranks share the live batch across sources
         // even when their timestamps differ. A quiet source lends its slots.
         const PAGE: usize = 32;
+        // Keep the live half on every turn. Alternate the other half between
+        // the oldest duties and an indexed sweep past locked or busy heads.
+        // A cursor is only a scheduling hint, never an acknowledgment.
+        let pages = &self.terminal_fifo_turn.events;
+        let prior = pages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sweep = prior.range.as_ref().filter(|_| !prior.revisit_oldest);
         let mut fifo = Vec::new();
         let mut recent = Vec::new();
         let mut source = |from: &str, time: &str, id: &str, generation: i64| {
             let scan = |direction: &str| {
+                let seek = if sweep.is_some() && direction == "ASC" {
+                    let predicate = if from.contains(" WHERE ") {
+                        "AND"
+                    } else {
+                        "WHERE"
+                    };
+                    format!(" {predicate} ({time},{id}) > ($1,$2) AND ({time},{id}) <= ($3,$4)")
+                } else {
+                    String::new()
+                };
                 format!(
                     "SELECT {id} AS id,{time} AS created_at,tenant_id,key_id,
-                            CAST({generation} AS BIGINT) AS generation FROM {from}
+                            CAST({generation} AS BIGINT) AS generation FROM {from}{seek}
                      ORDER BY {time} {direction},{id} {direction} LIMIT {PAGE}"
                 )
             };
@@ -536,9 +552,45 @@ impl Database {
              )
              SELECT * FROM selected ORDER BY created_at,id,generation"
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(candidates))
-            .fetch_all(&self.pool)
-            .await?;
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(candidates));
+        if let Some(((after, id), (end, last))) = sweep {
+            query = query.bind(*after).bind(id).bind(*end).bind(last);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut next = prior.clone();
+        if prior.revisit_oldest {
+            next.revisit_oldest = false;
+        } else {
+            let key = |row: &AnyRow| -> Result<TerminalClaimKey, sqlx::Error> {
+                Ok((row.try_get("created_at")?, row.try_get("id")?))
+            };
+            next.range = None;
+            if let Some(last) = rows.last() {
+                let end = match sweep {
+                    Some((_, end)) => end.clone(),
+                    None => key(last)?,
+                };
+                let mut count = 0;
+                for row in &rows {
+                    if row.try_get::<i64, _>("priority")? == 0 {
+                        count += 1;
+                        if count == PAGE {
+                            let after = key(row)?;
+                            next.range = (after < end).then_some((after, end));
+                            break;
+                        }
+                    }
+                }
+            }
+            next.revisit_oldest = sweep.is_some() && next.range.is_some();
+        }
+        // A malformed or busy page must not pin every subsequent scan.
+        {
+            let mut current = pages.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == prior {
+                *current = next;
+            }
+        }
         self.publish_request_event_rows(rows, archives, None)
             .await?;
         Ok(())
