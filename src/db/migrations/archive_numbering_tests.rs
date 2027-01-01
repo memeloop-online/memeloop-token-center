@@ -10,8 +10,10 @@ async fn archive_upgrade_preserves_142(url: &str, migrations: &[Migration]) {
     let mut transaction = pool.begin().await.unwrap();
     sqlx::query("CREATE TEMP TABLE schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, applied_at BIGINT NOT NULL)")
         .execute(&mut *transaction).await.unwrap();
-    sqlx::query("INSERT INTO schema_migrations VALUES (142, 'plaintext state instead of sealed envelopes', 123456)")
-        .execute(&mut *transaction).await.unwrap();
+    sqlx::query(INSERT_HISTORICAL_RECEIPT)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
     assert!(migrations.iter().all(|migration| migration.version != 142));
     for schema in [
         include_str!("../../../migrations/common/0071_response_archive_spool.sql"),

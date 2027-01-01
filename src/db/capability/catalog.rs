@@ -27,6 +27,16 @@ pub(in crate::db) async fn inspect(
     c: &mut AnyConnection,
     role: CapabilityRole,
 ) -> Result<Option<CapabilityReport>, sqlx::Error> {
+    let Some((last, started_duty)) = verified_ledger(c, false).await? else {
+        return Ok(None);
+    };
+    inspect_catalog(c, role, last, started_duty).await
+}
+
+pub(in crate::db) async fn verified_ledger(
+    c: &mut AnyConnection,
+    lock_optional: bool,
+) -> Result<Option<(i64, bool)>, sqlx::Error> {
     let ledger: bool = sqlx::query_scalar("SELECT to_regclass('schema_migrations') IS NOT NULL")
         .fetch_one(&mut *c)
         .await?;
@@ -44,6 +54,13 @@ pub(in crate::db) async fn inspect(
         if version == crate::db::migrations::forward_114::VERSION {
             if !crate::db::migrations::forward_114::is_receipt(version, &name) {
                 return Err(drift("optional migration 114 identity differs"));
+            }
+            if lock_optional {
+                sqlx::query(
+                    "LOCK TABLE ledger_resource_route_switches IN ACCESS SHARE MODE NOWAIT",
+                )
+                .execute(&mut *c)
+                .await?;
             }
             crate::db::migrations::forward_114::verify_postgres(c).await?;
             continue;
@@ -82,6 +99,15 @@ pub(in crate::db) async fn inspect(
             return Err(drift("migration identity differs"));
         }
     }
+    Ok(Some((last, started_duty)))
+}
+
+async fn inspect_catalog(
+    c: &mut AnyConnection,
+    role: CapabilityRole,
+    last: i64,
+    started_duty: bool,
+) -> Result<Option<CapabilityReport>, sqlx::Error> {
     let track = match last {
         163 => SchemaTrack::Legacy163,
         164 => SchemaTrack::Linear164,

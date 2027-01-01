@@ -1076,21 +1076,18 @@ jobs:
               awk -F_ '{print $1 + 0}' | sort -nu)"
             test -n "$expected_versions"
             check_migration_ledger() {
-              # v142 is a Rust data conversion recorded by the migrate CLI
-              # separately from the SQL migrations; require both.
               if [ "$backend" = postgres ]; then
                 # migrate verifies the exact catalog and source digest before
                 # accepting this independent forward receipt instead of SQL 164.
                 test "$(sql "SELECT count(*) FROM request_started_duty_receipt WHERE singleton=1 AND contract='proxy.started-duty.v1/replaces-164' AND NOT legacy_column AND NOT legacy_writers_active AND legacy_sweep_complete AND source_digest ~ '^[0-9a-f]{64}$'")" = 1
                 test "$(sql 'SELECT count(*) FROM schema_migrations WHERE version=164')" = 0
-                covered_versions="$(sql 'SELECT version FROM schema_migrations WHERE version <> 142 UNION ALL SELECT 164 FROM request_started_duty_receipt WHERE singleton=1 ORDER BY version')"
+                covered_versions="$(sql 'SELECT version FROM schema_migrations UNION ALL SELECT 164 FROM request_started_duty_receipt WHERE singleton=1 ORDER BY version')"
               else
-                covered_versions="$(sql 'SELECT version FROM schema_migrations WHERE version <> 142 ORDER BY version')"
+                covered_versions="$(sql 'SELECT version FROM schema_migrations ORDER BY version')"
               fi
               diff -u --label "$backend expected migration coverage" --label "$backend verified migration coverage" \
                 <(printf '%s\n' "$expected_versions") \
                 <(printf '%s\n' "$covered_versions")
-              test "$(sql 'SELECT name FROM schema_migrations WHERE version = 142')" = 'plaintext state instead of sealed envelopes'
               test "$(sql 'SELECT name FROM schema_migrations WHERE version = 179')" = 'request_bound_receipt'
               if [ "$backend" = postgres ]; then
                 test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='request_record_locators' AND column_name='request_bound_receipt' AND data_type='text' AND is_nullable='YES' AND column_default IS NULL")" = 1

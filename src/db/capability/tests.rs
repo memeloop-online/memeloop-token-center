@@ -8,7 +8,8 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(isolated.url(), 6).await.unwrap();
     db.migrate().await.unwrap();
-    db.convert_sealed_state(b"postgres-runtime-test-pepper")
+    sqlx::query(crate::db::migrations::INSERT_HISTORICAL_RECEIPT)
+        .execute(&db.pool)
         .await
         .unwrap();
     db.close().await;
