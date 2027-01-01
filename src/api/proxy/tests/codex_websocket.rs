@@ -800,6 +800,11 @@ async fn websocket_queued_old_native_parent_requires_full_replay() {
             assert_eq!(event["type"], expected, "{event}");
             assert_eq!(event["response"]["id"], "resp-2");
         }
+        fixture.state.drain_proxy_tasks().await;
+        assert!(matches!(
+            client.next().await,
+            Some(Ok(Message::Close(Some(_))))
+        ));
     })
     .await
     .unwrap();
