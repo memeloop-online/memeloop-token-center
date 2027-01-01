@@ -422,6 +422,17 @@ impl Database {
         &self,
         role: CapabilityRole,
     ) -> Result<Option<CapabilityReport>, sqlx::Error> {
+        let report = self.verify_current_catalog(role).await?;
+        self.verify_generation_receipt_capture().await?;
+        Ok(report)
+    }
+
+    // History bootstrap installs the capture triggers itself, but must enforce
+    // the same schema and event-drain requirements as serving processes.
+    pub(crate) async fn verify_current_catalog(
+        &self,
+        role: CapabilityRole,
+    ) -> Result<Option<CapabilityReport>, sqlx::Error> {
         let report = self.verify_capabilities(role).await?;
         self.require_current_schema()?;
         if matches!(self.backend, DatabaseBackend::PostgreSql)
@@ -432,7 +443,6 @@ impl Database {
         {
             return Err(drift("PostgreSQL started duty forward migration required"));
         }
-        self.verify_generation_receipt_capture().await?;
         Ok(report)
     }
 
