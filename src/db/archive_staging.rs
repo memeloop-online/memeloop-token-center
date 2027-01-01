@@ -488,16 +488,24 @@ impl Database {
         } else {
             // Frozen and unknown bindings must not consume a page, lock or lease.
             let [durable, cache, historical] = scope.qualified;
-            let query = format!("SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending'
+            // A parameterized OR hides the partial index from PostgreSQL's
+            // generic planner. Keep the physical binding check in both plans.
+            let bindings = if scope.legacy_frozen {
+                "backend_identity IS NOT NULL AND backend_identity IN ($4,$5,$6)"
+            } else {
+                "(backend_identity IS NULL OR backend_identity IN ($4,$5,$6))"
+            };
+            let query = format!(
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending'
                 AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%')
                 AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2)
-                AND ((backend_identity IS NULL AND CAST($4 AS BIGINT)=1) OR backend_identity IN ($5,$6,$7))
-                ORDER BY next_cleanup_at, lease_expires_at, attempt_id{lock} LIMIT $3");
+                AND {bindings}
+                ORDER BY next_cleanup_at, lease_expires_at, attempt_id{lock} LIMIT $3"
+            );
             sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(now)
                 .bind(now)
                 .bind(limit as i64)
-                .bind(i64::from(!scope.legacy_frozen))
                 .bind(durable)
                 .bind(cache)
                 .bind(historical)

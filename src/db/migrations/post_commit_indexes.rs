@@ -145,6 +145,15 @@ pub(super) const ELIGIBLE_CLEANUP: Index = Index {
     ),
 };
 
+// Avoid walking unbound frozen attempts before the first active cleanup.
+const QUALIFIED_CLEANUP: Index = Index {
+    name: "archive_staging_qualified_cleanup_idx",
+    predicate: Some(
+        "((state = 'cleanup_pending'::text) AND ((historical_retirement IS NULL) OR (historical_retirement ~~ 'verified:%'::text)) AND (backend_identity IS NOT NULL))",
+    ),
+    ..ELIGIBLE_CLEANUP
+};
+
 pub(super) const UNKNOWN_RECOVERY: Index = Index {
     name: "pending_unknown_recovery_idx",
     table: "pending_proxy_settlements",
@@ -177,6 +186,7 @@ pub(super) const INDEXES: &[Index] = &[
     EDGE_SOURCE,
     UNKNOWN_RECOVERY,
     ELIGIBLE_CLEANUP,
+    QUALIFIED_CLEANUP,
     SESSION_DUE,
     SESSION_IDENTITY,
     SESSION_RETIRED_PAGE,
