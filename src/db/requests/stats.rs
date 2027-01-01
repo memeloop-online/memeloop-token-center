@@ -727,7 +727,7 @@ impl Database {
         }
         let source = self.source_history_stats(tenant_external_id, filter);
         if filter.key_rollup(self.backend)
-            && matches!(self.connection_profile, ConnectionProfile::Observation)
+            && matches!(self.pool.profile, ConnectionProfile::Observation)
         {
             // A proxy may keep the HTTP connection open after the page leaves.
             // Bound the interactive read, never history parity or migration.
