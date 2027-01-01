@@ -973,7 +973,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
         .await
         .unwrap();
     assert_eq!(
-        cursor.as_deref(),
+        cursor.0.as_deref(),
         Some(fixture.request_id.to_string().as_str())
     );
     fixture
