@@ -231,7 +231,7 @@ async fn http_json_native_transports_preserve_codex_multi_agent_wire() {
             .await;
 
         let mut request: Value = serde_json::from_str(include_str!(
-            "../../kimi_transport/fixtures/codex-multi-agent-v2.json"
+            "../../responses_via_chat/fixtures/codex-multi-agent-v2.json"
         ))
         .unwrap();
         request["model"] = Value::String(fixture.model.clone());
@@ -288,7 +288,7 @@ async fn http_json_chat_transport_translates_wire_response_and_usage() {
         .await;
 
     let mut request: Value = serde_json::from_str(include_str!(
-        "../../kimi_transport/fixtures/codex-multi-agent-v2.json"
+        "../../responses_via_chat/fixtures/codex-multi-agent-v2.json"
     ))
     .unwrap();
     request["model"] = Value::String(fixture.model.clone());
@@ -503,7 +503,7 @@ fn multi_agent_chat_limit_request(
     limit: Option<i64>,
 ) -> Value {
     let mut request: Value = serde_json::from_str(include_str!(
-        "../../kimi_transport/fixtures/codex-multi-agent-v2.json"
+        "../../responses_via_chat/fixtures/codex-multi-agent-v2.json"
     ))
     .unwrap();
     request["model"] = json!(fixture.model);

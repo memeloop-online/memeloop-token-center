@@ -1584,7 +1584,7 @@ mod tests {
     #[test]
     fn captured_codex_multi_agent_fixture_normalizes_to_anthropic_messages() {
         let mut request: Value = serde_json::from_str(include_str!(
-            "kimi_transport/fixtures/codex-multi-agent-v2.json"
+            "responses_via_chat/fixtures/codex-multi-agent-v2.json"
         ))
         .unwrap();
         crate::api::request_normalization::normalize_codex_multi_agent_v2(&mut request, true)
