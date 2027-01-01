@@ -60,7 +60,7 @@ impl Writer {
         tokio::pin!(operation);
         tokio::select! {
             result = &mut operation => result.map_err(|_| ()),
-            _ = draining.wait_for(|v| *v) => {
+            _ = async { let _ = draining.wait_for(|v| *v).await; } => {
                 // Continue the same write; never replay a partially sent frame.
                 tokio::time::timeout(std::time::Duration::from_secs(5), operation)
                     .await.map_err(|_| ())?.map_err(|_| ())
