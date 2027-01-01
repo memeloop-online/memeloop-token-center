@@ -1,0 +1,50 @@
+name: Check published image
+description: Pull one immutable digest for runtime validation and scanning.
+inputs:
+  image:
+    description: Published repository
+    required: true
+  digest:
+    description: BuildKit output digest
+    required: true
+  scope:
+    description: Release matrix component
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ inputs.digest }}
+        SCOPE: ${{ inputs.scope }}
+      run: |
+        [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+        ref="$IMAGE@$DIGEST"
+        # GHCR may acknowledge a push before the digest is readable.
+        for delay in 2 4 8 16 0; do
+          if result=$(docker pull --quiet "$ref" 2>&1); then break; fi
+          printf '%s\n' "$result" >&2
+          case "$result" in
+            *"manifest unknown"*|*"MANIFEST_UNKNOWN"*|*"$ref: not found"*) ;;
+            *) exit 1 ;;
+          esac
+          if (( delay == 0 )); then exit 1; fi
+          sleep "$delay"
+        done
+        if [[ "$SCOPE" == service ]]; then
+          docker run --rm --pull=never --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --entrypoint /usr/local/bin/memeloop-token-center \
+            "$ref" --help
+        fi
+    - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        image-ref: ${{ inputs.image }}@${{ inputs.digest }}
+        trivyignores: .github/runtime.trivyignore
+        scanners: vuln
+        vuln-type: os,library
+        severity: HIGH,CRITICAL
+        ignore-unfixed: false
+        exit-code: 1
+        format: table
+        timeout: 15m0s

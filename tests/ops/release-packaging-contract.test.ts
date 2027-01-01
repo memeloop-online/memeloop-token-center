@@ -1056,11 +1056,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const publishSteps = publish.steps ?? [];
   const publishBuildIndex = publishSteps.findIndex((step) => step.id === 'build');
   assert.ok(publishBuildIndex >= 0, 'publish-ghcr build step is missing');
-  const runtimeSmoke = publishSteps[publishBuildIndex + 1];
-  assert.equal(runtimeSmoke?.name, 'Start the exact published service image');
-  assert.equal(runtimeSmoke?.if, "matrix.cache_scope == 'service'");
-  assert.equal(runtimeSmoke?.env?.IMAGE, '${{ matrix.image }}');
-  assert.equal(runtimeSmoke?.env?.DIGEST, '${{ steps.build.outputs.digest }}');
+  assert.equal(publishSteps[publishBuildIndex + 1]?.uses, './.github/actions/check-published-image');
 
   const serializedMatrix = JSON.stringify((parsed.jobs?.['publish-ghcr'] as unknown as { strategy?: unknown })?.strategy);
   assert.match(serializedMatrix, /memeloop-token-center/);
