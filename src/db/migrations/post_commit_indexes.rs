@@ -130,7 +130,7 @@ pub(super) const SESSION_DUE: Index = Index {
 
 // Live and historical identity cursors must not walk completed body receipts.
 const SESSION_IDENTITY: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "conversation_identity_pending_request_idx",
     keys: "request_id",
     predicate: Some("((projected_at IS NULL) AND (key_snapshot_json IS NOT NULL))"),
