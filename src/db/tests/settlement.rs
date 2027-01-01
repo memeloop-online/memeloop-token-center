@@ -602,13 +602,41 @@ async fn metered_usage_write_is_exactly_once_and_skips_prepaid_hot_rows() {
     .execute(&database.pool)
     .await
     .unwrap();
+    let first_owner = Uuid::now_v7();
     let projector = Uuid::now_v7();
     let tasks = database
-        .claim_metered_usage_write_tasks(projector, 32)
+        .claim_metered_usage_write_tasks(first_owner, 32)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].reservation_id, reservation.id);
+    assert!(
+        database
+            .claim_metered_usage_write_tasks(projector, 32)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query(
+        "UPDATE metered_usage_projection_outbox SET lease_expires_at = 1 WHERE reservation_id = $1",
+    )
+    .bind(reservation.id.to_string())
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        database
+            .claim_metered_usage_write_tasks(projector, 32)
+            .await
+            .unwrap(),
+        tasks
+    );
+    assert!(
+        !database
+            .apply_claimed_metered_usage_task(first_owner, reservation.id)
+            .await
+            .unwrap()
+    );
     let overflow = database
         .apply_claimed_metered_usage_task(projector, reservation.id)
         .await
