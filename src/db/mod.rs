@@ -364,6 +364,13 @@ struct TerminalClaimLane {
 struct TerminalFifoTurns {
     ordered: TerminalClaimLane,
     facts: TerminalClaimLane,
+    events: std::sync::Mutex<EventSweep>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct EventSweep {
+    range: Option<(TerminalClaimKey, TerminalClaimKey)>,
+    revisit_oldest: bool,
 }
 
 #[derive(Clone)]

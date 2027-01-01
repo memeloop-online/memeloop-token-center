@@ -456,13 +456,29 @@ impl Database {
         // the full FIFO batch; equal ranks share the live batch across sources
         // even when their timestamps differ. A quiet source lends its slots.
         const PAGE: usize = 32;
+        // Keep the live half on every turn. Alternate the other half between
+        // the oldest duties and an indexed sweep past locked or busy heads.
+        // A cursor is only a scheduling hint, never an acknowledgment.
+        let pages = &self.terminal_fifo_turn.events;
+        let prior = pages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sweep = prior.range.as_ref().filter(|_| !prior.revisit_oldest);
         let mut fifo = Vec::new();
         let mut recent = Vec::new();
         let mut source = |from: &str, time: &str, id: &str, generation: i64| {
             let scan = |direction: &str| {
+                let seek = if sweep.is_some() && direction == "ASC" {
+                    let predicate = if from.contains(" WHERE ") {
+                        "AND"
+                    } else {
+                        "WHERE"
+                    };
+                    format!(" {predicate} ({time},{id}) > ($1,$2) AND ({time},{id}) <= ($3,$4)")
+                } else {
+                    String::new()
+                };
                 format!(
                     "SELECT {id} AS id,{time} AS created_at,tenant_id,key_id,
-                            CAST({generation} AS BIGINT) AS generation FROM {from}
+                            CAST({generation} AS BIGINT) AS generation FROM {from}{seek}
                      ORDER BY {time} {direction},{id} {direction} LIMIT {PAGE}"
                 )
             };
@@ -532,12 +548,58 @@ impl Database {
              )
              SELECT * FROM selected ORDER BY created_at,id,generation"
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(candidates))
-            .fetch_all(&self.pool)
-            .await?;
-        self.publish_request_event_rows(rows, archives, None)
-            .await?;
-        Ok(())
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(candidates));
+        if let Some(((after, id), (end, last))) = sweep {
+            query = query.bind(*after).bind(id).bind(*end).bind(last);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut next = prior.clone();
+        if prior.revisit_oldest {
+            next.revisit_oldest = false;
+        } else {
+            let key = |row: &AnyRow| -> Result<TerminalClaimKey, sqlx::Error> {
+                Ok((row.try_get("created_at")?, row.try_get("id")?))
+            };
+            next.range = None;
+            if let Some(last) = rows.last() {
+                let end = match sweep {
+                    Some((_, end)) => end.clone(),
+                    None => key(last)?,
+                };
+                let mut count = 0;
+                for row in &rows {
+                    if row.try_get::<i64, _>("priority")? == 0 {
+                        count += 1;
+                        if count == PAGE {
+                            let after = key(row)?;
+                            next.range = (after < end).then_some((after, end));
+                            break;
+                        }
+                    }
+                }
+            }
+            next.revisit_oldest = sweep.is_some() && next.range.is_some();
+        }
+        // A malformed or busy page must not pin every subsequent scan.
+        {
+            let mut current = pages.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == prior {
+                *current = next;
+            }
+        }
+        // Each duty owns its transaction. Keep a failed envelope pending and
+        // report it, but let independent identities on the same page proceed.
+        let mut failure = None;
+        for row in rows {
+            match self.publish_request_event_row(row, archives, None).await {
+                Ok(_) => {}
+                Err(error @ (AppError::Storage { .. } | AppError::Conflict(_))) => {
+                    failure.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     // Select only this request, never a backlog page.
@@ -551,10 +613,10 @@ impl Database {
             return Ok(ExactEventStep::Clear);
         }
         // Use the writer's own gate, including an archive-only tail after
-        // finished committed. Older schemas have no archive envelope column.
+        // finished committed.
         let archives = self.can_drain_archive_events();
         let locator_pending = pending_locator_event(archives);
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT request_id AS id,request_created_at AS created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation
              FROM proxy_operational_terminals
              WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND request_created_at=$4
@@ -569,26 +631,24 @@ impl Database {
         .bind(identity.created_at)
         .bind(identity.account_id.to_string())
         .bind(identity.reservation_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        if rows.is_empty() {
+        .fetch_optional(&self.pool)
+        .await? else {
             return Ok(ExactEventStep::Clear);
-        }
-        self.publish_request_event_rows(rows, archives, Some((identity, events_only)))
+        };
+        self.publish_request_event_row(row, archives, Some((identity, events_only)))
             .await
     }
 
-    async fn publish_request_event_rows(
+    async fn publish_request_event_row(
         &self,
-        rows: Vec<AnyRow>,
+        row: AnyRow,
         archives: bool,
         exact: Option<(super::TerminalRecoveryIdentity, bool)>,
     ) -> Result<ExactEventStep, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
         let mut step = ExactEventStep::Blocked;
-        let mut rows = rows.into_iter().map(|row| (row, None));
-        let mut released = None;
-        while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
+        let mut released = Some((row, None));
+        while let Some((row, expected)) = released.take() {
             let id: String = row.try_get("id")?;
             let created_at: i64 = row.try_get("created_at")?;
             let tenant_id: String = row.try_get("tenant_id")?;
