@@ -917,7 +917,6 @@ async fn postgres_prefix_preload_releases_picker_scope_before_graph_receive() {
     prefix_preload_contract(false, false, false).await;
     prefix_preload_contract(true, false, false).await;
     prefix_preload_contract(false, true, false).await;
-    prefix_preload_contract(true, true, false).await;
     prefix_preload_contract(false, false, true).await;
 }
 
@@ -1050,18 +1049,53 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let worker = database.clone();
-    let task = tokio::spawn(async move {
-        if identity_only {
-            worker
-                .update_claimed_conversation_identity(owner, request)
-                .await
-                .map(|()| true)
-        } else {
-            worker
+    if identity_only {
+        // Neither a stale nor a current identity writer should ever need
+        // the candidate's graph. The body writer still verifies it below.
+        let membership = || async {
+            sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT cluster_id,leaf_node_hash FROM conversation_observations WHERE request_id=$1",
+            )
+            .bind(request.to_string())
+            .fetch_optional(&database.pool)
+            .await
+            .unwrap()
+        };
+        database
+            .update_claimed_conversation_identity(Uuid::now_v7(), request)
+            .await
+            .unwrap();
+        assert_eq!(membership().await, None);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            database.update_claimed_conversation_identity(owner, request),
+        )
+        .await
+        .expect("identity blocked on prefix storage")
+        .unwrap();
+        assert_eq!(
+            membership().await,
+            Some((expected_cluster.to_string(), None))
+        );
+        blocker.rollback().await.unwrap();
+        assert!(
+            database
                 .archive_claimed_conversation_task(owner, request)
                 .await
-        }
+                .unwrap()
+        );
+        let (cluster, leaf) = membership().await.unwrap();
+        assert_eq!(cluster, expected_cluster.to_string());
+        assert!(leaf.is_some());
+        database.pool.close().await;
+        fixture.cleanup().await;
+        return;
+    }
+    let worker = database.clone();
+    let task = tokio::spawn(async move {
+        worker
+            .archive_claimed_conversation_task(owner, request)
+            .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
@@ -1188,13 +1222,11 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         let unchanged: Option<i64> = sqlx::query_scalar("SELECT terminal_lease_expires_at FROM conversation_projection_outbox WHERE request_id=$1")
             .bind(request.to_string()).fetch_one(&database.pool).await.unwrap();
         assert_eq!(held, unchanged, "old owner cannot shorten the new lease");
-    } else if !identity_only {
+    } else {
         assert!(
             !result.unwrap(),
             "a replaced lease cannot publish the prepared graph"
         );
-    } else {
-        result.unwrap(); // Missing fresh owner grants no authority to publish.
     }
     let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1")

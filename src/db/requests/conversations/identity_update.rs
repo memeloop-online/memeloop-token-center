@@ -29,14 +29,11 @@ impl Database {
         else {
             return Ok(());
         };
-        let paths = self
-            .prepare_identity_candidate_paths(request_id, &row, false)
-            .await?;
-        let Some(paths) = paths else {
+        if !Self::identity_declared(&row, false)? {
             return Ok(());
-        };
+        }
         match self
-            .publish_identity(request_id, Some(lease_owner), sql, &paths)
+            .publish_identity(request_id, Some(lease_owner), sql)
             .await
         {
             Ok(_) => Ok(()),
@@ -66,7 +63,6 @@ impl Database {
         request_id: Uuid,
         owner: Option<Uuid>,
         sql: &str,
-        paths: &prefix_storage::PreparedCandidatePaths,
     ) -> Result<bool, ConversationContentError> {
         use crate::db::stats_lock::{
             try_lock_request_stats_rebuild_in_transaction,
@@ -118,7 +114,6 @@ impl Database {
                     &mut transaction,
                     request_id,
                     row,
-                    paths,
                     independent,
                     facts_first,
                 )
@@ -152,48 +147,15 @@ impl Database {
         }
     }
 
-    async fn prepare_identity_candidate_paths(
-        &self,
-        request_id: Uuid,
-        row: &sqlx::any::AnyRow,
-        facts_first: bool,
-    ) -> Result<Option<prefix_storage::PreparedCandidatePaths>, AppError> {
+    fn identity_declared(row: &sqlx::any::AnyRow, facts_first: bool) -> Result<bool, AppError> {
         let hints: ConversationHints =
             serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
                 .map_err(|_| AppError::internal("conversation_identity_hints"))?;
-        if hints
+        Ok(hints
             .session_id
             .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-            || (facts_first && !trusted_thread(&hints))
-        {
-            return Ok(None);
-        }
-        let tenant: String = row.try_get("tenant_id")?;
-        let mut connection = self.pool.acquire().await?;
-        let mut read = sqlx::Connection::begin(&mut *connection).await?;
-        let candidates = fetch_conversation_candidates(
-            &mut read,
-            &tenant,
-            &row.try_get::<String, _>("principal_id")?,
-            &row.try_get::<String, _>("key_id")?,
-            &hints,
-            false,
-            row.try_get("observed_at")?,
-            &request_id.to_string(),
-        )
-        .await?;
-        read.commit().await?;
-        let paths = prefix_storage::PreparedCandidatePaths::load(
-            &mut connection,
-            tenant,
-            &candidates,
-            None,
-            Default::default(),
-        )
-        .await?;
-        connection.finish();
-        Ok(Some(paths))
+            .is_some_and(|value| !value.trim().is_empty())
+            && (!facts_first || trusted_thread(&hints)))
     }
 
     /// The page boundary precedes all eligibility work. LIMIT on the old
@@ -312,7 +274,7 @@ impl Database {
             .collect::<Vec<_>>()
             .join(",");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT c.request_id, {fields} {source} AND c.request_id IN ({slots})"
+            "SELECT c.request_id, c.hints_json, t.projected_at AS terminal_projected_at {source} AND c.request_id IN ({slots})"
         )));
         for id in ids {
             query = query.bind(id);
@@ -333,18 +295,12 @@ impl Database {
                 let facts_first = row
                     .try_get::<Option<i64>, _>("terminal_projected_at")?
                     .is_none();
-                let Some(paths) = self
-                    .prepare_identity_candidate_paths(request_id, &row, facts_first)
-                    .await?
-                else {
+                if !Self::identity_declared(&row, facts_first)? {
                     return Ok("undeclared_identity");
-                };
+                }
                 tracing::debug!(target: "mtc_identity_update", stage = "transaction_start",
                     %request_id, "conversation identity progress");
-                match self
-                    .publish_identity(request_id, None, &row_sql, &paths)
-                    .await
-                {
+                match self.publish_identity(request_id, None, &row_sql).await {
                     Ok(true) => Ok("identity_checked"),
                     Ok(false) | Err(ConversationContentError::WriterBusy(_)) => {
                         Ok("stats_writer_busy")
@@ -383,7 +339,6 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         request_id: Uuid,
         row: sqlx::any::AnyRow,
-        prepared_paths: &prefix_storage::PreparedCandidatePaths,
         independent: bool,
         facts_first: bool,
     ) -> Result<(), ConversationContentError> {
@@ -451,7 +406,7 @@ impl Database {
                 return Err(ConversationContentError::RequiresRebuild);
             }
         }
-        self.record_conversation_observation_with_prepared_paths_in_transaction(
+        self.publish_conversation_observation(
             transaction,
             ConversationObservationInput {
                 key: &key,
@@ -465,7 +420,6 @@ impl Database {
                 content_stored: true,
             },
             None,
-            Some(prepared_paths),
             independent,
         )
         .await?;
