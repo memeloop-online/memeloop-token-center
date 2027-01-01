@@ -12,7 +12,7 @@ impl Database {
     /// A standalone prerequisite, never a shortened version of migrate().
     pub async fn prepare_178_indexes(&self) -> Result<(), sqlx::Error> {
         if !matches!(self.backend, DatabaseBackend::PostgreSql)
-            || !matches!(self.connection_profile, ConnectionProfile::Migration)
+            || !matches!(self.pool.profile, ConnectionProfile::Migration)
         {
             return Err(sqlx::Error::Protocol("requires PostgreSQL migrator".into()));
         }

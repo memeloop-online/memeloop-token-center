@@ -373,7 +373,6 @@ pub struct Database {
     archive: Option<std::sync::Arc<crate::archive::ArchiveStore>>,
     pool_role: &'static str,
     auxiliary_pool_max_connections: u32,
-    connection_profile: ConnectionProfile,
     backend: DatabaseBackend,
     terminal_stats_write_enabled: bool,
     deferred_request_events: crate::config::DeferredRequestEvents,
@@ -881,12 +880,12 @@ impl Database {
         let pool = if matches!(backend, DatabaseBackend::PostgreSql) {
             let pool: AnyPool =
                 request_pool::RequestPool::from(pool_options.connect_lazy(database_url.as_ref())?)
-                    .with_diagnostics(diagnostics.clone());
+                    .configured(profile, diagnostics.clone());
             wait_for_initial_postgres_connection(&pool).await?;
             pool
         } else {
             AnyPool::from(pool_options.connect(database_url.as_ref()).await?)
-                .with_diagnostics(diagnostics)
+                .configured(profile, diagnostics)
         };
         if matches!(backend, DatabaseBackend::Sqlite) {
             // The control, gateway, and worker roles may be separate processes
@@ -926,7 +925,6 @@ impl Database {
             terminal_fifo_turn: Default::default(),
             archive_writers: Default::default(),
             auxiliary_pool_max_connections: auxiliary_maximum_connections,
-            connection_profile: profile,
             #[cfg(test)]
             deferred_operational_events_test: (false, false),
             #[cfg(test)]
@@ -1114,7 +1112,7 @@ impl Database {
     }
 
     pub(crate) fn independent_persistence_pool_for(&self, label: &'static str) -> Self {
-        self.auxiliary_pool(label, self.connection_profile)
+        self.auxiliary_pool(label, self.pool.profile)
     }
 
     fn auxiliary_pool(&self, label: &'static str, profile: ConnectionProfile) -> Self {
@@ -1168,7 +1166,7 @@ impl Database {
                         Box::pin(async move { Ok(reusable) })
                     })
                     .connect_lazy_with(self.pool.connect_options().as_ref().clone());
-                request_pool::RequestPool::from(pool).with_diagnostics(diagnostics)
+                request_pool::RequestPool::from(pool).configured(profile, diagnostics)
             },
             backend: self.backend,
             terminal_stats_write_enabled: self.terminal_stats_write_enabled,
@@ -1179,7 +1177,6 @@ impl Database {
             terminal_fifo_turn: self.terminal_fifo_turn.clone(),
             archive_writers: self.archive_writers.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
-            connection_profile: profile,
             #[cfg(test)]
             deferred_operational_events_test: self.deferred_operational_events_test,
             #[cfg(test)]

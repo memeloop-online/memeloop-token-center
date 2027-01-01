@@ -107,7 +107,7 @@ function ScaleRequests() {
     input_tokens: index, output_tokens: 20, cost: '0.001', currency: 'USD', error_code: null,
     archive_state: 'bound', usage_basis: 'provider_reported',
   })), []);
-  return <><RequestTable requests={rows} onSelect={request => setSelected(request.request_id)} /><output data-table-selection>{selected}</output></>;
+  return <><RequestTable requests={rows} sessionAccess={{ token: 'fixture', tenant: 'fixture' }} onSelect={request => setSelected(request.request_id)} /><output data-table-selection>{selected}</output></>;
 }
 function DailyRoutes() {
   const [tenant, setTenant] = useState('fixture');

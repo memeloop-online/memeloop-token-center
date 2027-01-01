@@ -4,89 +4,53 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
-import type { Page } from 'playwright';
 import { useBrowserFixture } from './support/fixture-origin.js';
 import { revealWindowedTableRow } from './support/windowed-table.js';
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const getFixture = useBrowserFixture('request-diagnostics');
 const artifactRoot = join(webRoot, 'e2e-artifacts', 'request-diagnostics');
-const stepTimeout = 5_000;
 const requestId = '5a3bc0cc-8d47-4cee-9b5e-2581f8d99d13';
 const sessionId = '726d4c8a-6641-4cb3-98bf-b21a64e4208f';
 const upstreamId = 'e82ea007-9b7f-4be9-bf18-6829426a94e5';
 const routeId = 'a75fc2f6-e145-4596-bc94-9736271c6d7e';
 
-async function stage<T>(name: string, action: () => Promise<T>, history: string[], current: { value: string }) {
-  current.value = name;
-  history.push(name);
-  return await new Promise<T>((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`timed out after ${stepTimeout}ms during ${name}`)), stepTimeout);
-    void action().then((value) => { clearTimeout(timeout); resolve(value); }, (reason: unknown) => { clearTimeout(timeout); reject(reason); });
-  });
-}
-
-async function fixtureDiagnostics(page: Page | undefined, phase: string, history: string[], pageErrors: string[], consoleErrors: string[]) {
-  const layout = page ? await Promise.race([
-    page.evaluate(() => ({
-      readyState: document.readyState,
-      viewport: { width: document.documentElement.clientWidth, height: document.documentElement.clientHeight, scrollWidth: document.documentElement.scrollWidth },
-      fixtureRoots: document.querySelectorAll('[data-fixture-ready="request-diagnostics"]').length,
-      recordedDiagnostics: document.querySelectorAll('[data-fixture-request="recorded"] .request-diagnostics').length,
-      historicalDiagnostics: document.querySelectorAll('[data-fixture-request="historical-gap"] .request-diagnostics').length,
-      requestRows: document.querySelectorAll('tbody tr').length,
-      copyButtons: document.querySelectorAll('.request-id-control.compact .copy-control button').length,
-      tables: Array.from(document.querySelectorAll<HTMLElement>('.table-scroll'), (element) => ({ clientWidth: element.clientWidth, clientHeight: element.clientHeight, scrollWidth: element.scrollWidth, scrollHeight: element.scrollHeight })),
-      diagnostics: Array.from(document.querySelectorAll<HTMLElement>('.request-diagnostics'), (element) => ({ clientWidth: element.clientWidth, clientHeight: element.clientHeight, scrollWidth: element.scrollWidth, scrollHeight: element.scrollHeight })),
-    })).catch((reason: unknown) => ({ evaluationError: reason instanceof Error ? reason.message : String(reason) })),
-    new Promise<{ evaluationError: string }>((resolve) => setTimeout(() => resolve({ evaluationError: `layout diagnostic exceeded ${stepTimeout}ms` }), stepTimeout)),
-  ]) : { page: 'not created' };
-  return { phase, history, pageErrors, consoleErrors, layout };
-}
-
 test('Request diagnostics remain copyable, session-linked, and contained on narrow light and dark surfaces', { timeout: 60_000 }, async t => {
   const { browser, origin } = getFixture();
   if (!browser) return t.skip('a local Chromium runtime is required for request diagnostics layout assertions');
   const context = await browser.newContext({ hasTouch: true });
-  const history: string[] = [];
-  const current = { value: 'create browser context' };
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
-  let page: Page | undefined;
+  t.after(() => context.close());
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+  const page = await context.newPage();
   try {
-    await stage('grant clipboard permissions', () => context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin }), history, current);
-    page = await stage('create fixture page', () => context.newPage(), history, current);
-    page.setDefaultTimeout(stepTimeout);
-    page.setDefaultNavigationTimeout(stepTimeout);
+    page.setDefaultTimeout(5_000);
+    // Cold navigation includes Vite's module graph, not just a UI interaction.
+    page.setDefaultNavigationTimeout(30_000);
     page.on('pageerror', (error) => { if (pageErrors.length < 10) pageErrors.push(error.message); });
     page.on('console', (message) => { if (message.type() === 'error' && consoleErrors.length < 10) consoleErrors.push(message.text()); });
-    await stage('install fixture locale', () => page!.addInitScript(() => localStorage.setItem('mtc-locale', 'en')), history, current);
-    // Playwright already owns both 5s deadlines. Avoid racing its visibility
-    // check against a second timer that starts before the command is sent.
-    current.value = 'navigate fixture';
-    history.push(current.value);
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${origin}/e2e/fixtures/request-diagnostics.html`, { waitUntil: 'domcontentloaded' });
     const fixture = page.locator('[data-fixture-ready="request-diagnostics"]');
-    current.value = 'wait fixture root';
-    history.push(current.value);
     await fixture.waitFor({ state: 'visible' });
     const recorded = fixture.locator('[data-fixture-request="recorded"]');
     const historicalGap = fixture.locator('[data-fixture-request="historical-gap"]');
     const recordedDiagnostics = recorded.locator('.request-diagnostics');
     const historicalGapDiagnostics = historicalGap.locator('.request-diagnostics');
-    await stage('wait recorded diagnostics', () => recordedDiagnostics.waitFor({ state: 'visible', timeout: stepTimeout }), history, current);
-    await stage('wait historical diagnostics', () => historicalGapDiagnostics.waitFor({ state: 'visible', timeout: stepTimeout }), history, current);
+    await recordedDiagnostics.waitFor({ state: 'visible' });
+    await historicalGapDiagnostics.waitFor({ state: 'visible' });
 
     const table = fixture.locator('.request-table');
     const recordedRow = table.locator(`tr[data-request-id="${requestId}"]`);
     const gapRow = table.locator('tr[data-request-id="3d9f7abc-b767-4668-a8d1-baa042ea1df2"]');
-    assert.equal(await stage('count recorded request row', () => recordedRow.count(), history, current), 1);
+    assert.equal(await recordedRow.count(), 1);
     const tableId = recordedRow.locator('.request-id-control.compact code');
-    assert.equal(await stage('read table request ID title', () => tableId.getAttribute('title'), history, current), requestId);
-    assert.equal(await stage('read table request ID', () => tableId.textContent(), history, current), requestId);
-    assert.match(await stage('read recorded cache split', () => recordedRow.locator('.request-token-cell .request-value-info').getAttribute('aria-label'), history, current) ?? '', /Cache read 40.*Cache write 20/);
+    assert.equal(await tableId.getAttribute('title'), requestId);
+    assert.equal(await tableId.textContent(), requestId);
+    assert.match(await recordedRow.locator('.request-token-cell .request-value-info').getAttribute('aria-label') ?? '', /Cache read 40.*Cache write 20/);
     assert.match(await recordedRow.locator('.request-status-cause').textContent() ?? '', /The upstream connection was reset/);
-    const recordedText = await stage('read recorded diagnostics', () => recorded.textContent(), history, current) ?? '';
+    const recordedText = await recorded.textContent() ?? '';
     assert.match(recordedText, /The upstream connection was reset/, 'the recorded terminal cause takes precedence over a legacy error code');
     assert.match(recordedText, /Production Codex/);
     assert.match(recordedText, /Research key/);
@@ -135,14 +99,14 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     await metadata.waitFor({ state: 'visible' });
     assert.match(await metadata.innerText(), new RegExp(upstreamId));
     await metadata.getByRole('button', { name: 'Copy Final upstream ID', exact: true }).click();
-    await metadata.getByRole('button', { name: 'Copied', exact: true }).waitFor({ timeout: stepTimeout });
+    await metadata.getByRole('button', { name: 'Copied', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), upstreamId, 'supplemental upstream ID remains copyable');
     await page.keyboard.press('Escape');
     await recordedDiagnostics.getByRole('button', { name: 'Session details · Details', exact: true }).click();
     await metadata.getByText(sessionId, { exact: true }).waitFor();
     await metadata.getByText('shared-client-fixture', { exact: true }).waitFor();
     await metadata.getByRole('button', { name: 'Copy Client thread ID', exact: true }).click();
-    await metadata.getByRole('button', { name: 'Copied', exact: true }).waitFor({ timeout: stepTimeout });
+    await metadata.getByRole('button', { name: 'Copied', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => navigator.clipboard.readText()), 'codex-thread-fixture');
     await page.keyboard.press('Escape');
     const modelMetadata = recordedDiagnostics.getByRole('button', { name: /fixture-long-model-name.*Details/ });
@@ -152,7 +116,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.match(await metadata.innerText(), new RegExp(routeId));
     assert.match(await metadata.innerText(), /Protocol\s*openai/);
     await page.keyboard.press('Escape');
-    const historicalGapText = await stage('read historical diagnostics', () => historicalGap.textContent(), history, current) ?? '';
+    const historicalGapText = await historicalGap.textContent() ?? '';
     assert.doesNotMatch(historicalGapText, /Completed at/, 'completion is supplemental timing information, not another permanent row');
     assert.match(historicalGapText, /Reading the upstream response timed out/, 'a terminal-only failure presents its recorded cause without any error code');
     assert.match(historicalGapText, /Final upstreamNot recorded/);
@@ -192,7 +156,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.match(await gapRow.locator('.request-tps-cell').innerText(), /Average TPS\s+—/, 'missing duration never becomes zero TPS');
     assert.match(await gapRow.locator('.request-token-primary').innerText(), /Uncached input\s*—[\s\S]*Output\s*—/);
     assert.match(await gapRow.locator('.request-token-cell .request-value-info').getAttribute('aria-label') ?? '', /Input tokens: 160.*Output tokens: 32/);
-    assert.equal((await stage('read historical table currency', () => gapRow.locator('.request-cost-cell').textContent(), history, current))?.trim(), '—', 'an explicit historical null currency must not inherit the current credential currency');
+    assert.equal((await gapRow.locator('.request-cost-cell').textContent())?.trim(), '—', 'an explicit historical null currency must not inherit the current credential currency');
     const runningRow = table.locator('tr[data-request-id="running-request"]');
     await revealWindowedTableRow(table, runningRow);
     assert.match(await runningRow.locator('.request-token-cell').innerText(), /Running/);
@@ -217,24 +181,20 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     await table.evaluate(element => element.scrollIntoView({ block: 'start' }));
     await recordedRow.waitFor();
 
-    assert.equal(await stage('check Clipboard API', () => page!.evaluate(() => typeof navigator.clipboard?.writeText), history, current), 'function', 'the fixture must exercise the browser Clipboard API');
-    await stage('click request copy control', () => recordedRow.locator('.request-id-control.compact .copy-control button').click({ timeout: stepTimeout }), history, current);
-    await stage('wait copied copy control', () => recordedRow.getByRole('button', { name: 'Copied', exact: true }).waitFor({ timeout: stepTimeout }), history, current);
-    const copiedRequestId = await stage('read browser clipboard', () => page!.evaluate(async () => new Promise<string>((resolve, reject) => {
-      const timeout = window.setTimeout(() => reject(new Error('clipboard read did not settle')), 5_000);
-      void navigator.clipboard.readText().then((value) => { window.clearTimeout(timeout); resolve(value); }, (reason) => { window.clearTimeout(timeout); reject(reason); });
-    })), history, current);
-    assert.equal(copiedRequestId, requestId);
+    assert.equal(await page.evaluate(() => typeof navigator.clipboard?.writeText), 'function', 'the fixture must exercise the browser Clipboard API');
+    await recordedRow.locator('.request-id-control.compact .copy-control button').click();
+    await recordedRow.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), requestId);
 
-    await stage('click request session link', () => recordedRow.locator('button[data-open-session]').click({ timeout: stepTimeout }), history, current);
-    assert.equal(await stage('read opened session', () => page!.locator('[data-fixture-session-opened]').textContent(), history, current), sessionId);
+    await recordedRow.locator('button[data-open-session]').click();
+    assert.equal(await page.locator('[data-fixture-session-opened]').textContent(), sessionId);
 
     for (const theme of ['dark', 'light'] as const) {
-      await stage(`set ${theme} theme`, () => page!.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme), history, current);
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
       for (const width of [320, 390, 768, 1440, 1920]) {
-        await stage(`${theme} ${width}px set viewport`, () => page!.setViewportSize({ width, height: 900 }), history, current);
-        await stage(`${theme} ${width}px wait paint`, () => page!.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))), history, current);
-        const layout = await stage(`${theme} ${width}px read layout`, () => page!.evaluate(() => {
+        await page.setViewportSize({ width, height: 900 });
+        await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+        const layout = await page.evaluate(() => {
           const tableScroller = document.querySelector<HTMLElement>('.table-scroll')!;
           const compactId = document.querySelector<HTMLElement>('.request-id-control.compact code')!;
           const metrics = [...document.querySelectorAll<HTMLElement>('.request-traffic-metrics .metric')].map(card => {
@@ -262,7 +222,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
             compactIdScrollWidth: compactId.scrollWidth,
             diagnostics,
           };
-        }), history, current);
+        });
         assert.ok(layout.documentScrollWidth <= layout.documentClientWidth, `${theme} ${width}px fixture must not create page overflow`);
         assert.equal(layout.metrics.length, 6);
         assert.equal(layout.metrics[0].title.replace(/\D/g, ''), '1250000000000');
@@ -362,16 +322,10 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.match(await failedUnobservedCostTooltip.innerText(), /35/);
     assert.doesNotMatch(await failedUnobservedCostTooltip.innerText(), /cost is 0/);
   } catch (reason) {
-    const diagnostics = await fixtureDiagnostics(page, current.value, history, pageErrors, consoleErrors);
-    process.stderr.write(`request-diagnostics browser contract failed: ${JSON.stringify(diagnostics)}\n`);
-    if (page) {
-      await mkdir(artifactRoot, { recursive: true });
-      await page.screenshot({ path: join(artifactRoot, 'request-diagnostics-failure.png'), fullPage: true, timeout: stepTimeout }).catch((screenshotReason: unknown) => {
-        process.stderr.write(`request-diagnostics failure screenshot unavailable: ${screenshotReason instanceof Error ? screenshotReason.message : String(screenshotReason)}\n`);
-      });
-    }
+    t.diagnostic(JSON.stringify({ url: page.url(), pageErrors, consoleErrors }));
+    await mkdir(artifactRoot, { recursive: true });
+    await page.screenshot({ path: join(artifactRoot, 'request-diagnostics-failure.png'), fullPage: true })
+      .catch(error => t.diagnostic(`Screenshot unavailable: ${error}`));
     throw reason;
-  } finally {
-    await context.close();
   }
 });

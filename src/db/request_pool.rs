@@ -16,7 +16,7 @@ use sqlx::{
     any::{AnyConnectOptions, AnyPoolOptions, AnyQueryResult, AnyRow, AnyStatement, AnyTypeInfo},
 };
 
-use super::{AppError, DatabaseBackend, request_connection::RequestConnection};
+use super::{AppError, ConnectionProfile, DatabaseBackend, request_connection::RequestConnection};
 
 #[derive(Default)]
 struct WriteEvidence {
@@ -227,6 +227,7 @@ impl Drop for AcquisitionGuard<'_> {
 #[derive(Clone)]
 pub(crate) struct RequestPool {
     inner: SqlxPool,
+    pub(super) profile: ConnectionProfile,
     billing_checkouts: Arc<tokio::sync::Semaphore>,
     backend: DatabaseBackend,
     diagnostics: Arc<PoolDiagnostics>,
@@ -302,6 +303,7 @@ impl From<SqlxPool> for RequestPool {
             )),
             inner,
             backend,
+            profile: ConnectionProfile::Serve,
             diagnostics: PoolDiagnostics::new("unclassified"),
             group_reads: Default::default(),
             dispatch_reads: Default::default(),
@@ -369,7 +371,12 @@ impl RequestPool {
         }
     }
 
-    pub(super) fn with_diagnostics(mut self, diagnostics: Arc<PoolDiagnostics>) -> Self {
+    pub(super) fn configured(
+        mut self,
+        profile: ConnectionProfile,
+        diagnostics: Arc<PoolDiagnostics>,
+    ) -> Self {
+        self.profile = profile;
         self.diagnostics = diagnostics;
         self
     }
@@ -409,6 +416,11 @@ impl RequestPool {
         &self,
         operation: &'static str,
     ) -> Result<RequestConnection, sqlx::Error> {
+        // Dashboard reads must not outlive the normal SQLx checkout budget
+        // when PostgreSQL has no free sessions. Forwarding keeps its FIFO turn.
+        if matches!(self.profile, ConnectionProfile::Observation) {
+            return self.acquire().await;
+        }
         self.wait_for_connection(operation, false).await
     }
 
@@ -826,7 +838,8 @@ mod tests {
             })
             .connect_lazy("sqlite::memory:")
             .unwrap();
-        let pool = RequestPool::from(inner).with_diagnostics(diagnostics.clone());
+        let pool =
+            RequestPool::from(inner).configured(ConnectionProfile::Serve, diagnostics.clone());
         assert!(matches!(
             pool.acquire().await,
             Err(sqlx::Error::PoolTimedOut)
@@ -931,8 +944,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_executor_keeps_fifo_position_across_observation_deadlines() {
+    async fn observation_times_out_while_forwarding_keeps_its_fifo_position() {
         let (pool, mut held) = held_test_pool().await;
+        let mut dashboard = pool.clone();
+        dashboard.profile = ConnectionProfile::Observation;
         let mut first = std::pin::pin!(pool.acquire_for_executor());
         let mut second = std::pin::pin!(pool.acquire_queued("write_transaction"));
         assert!(futures_util::poll!(&mut first).is_pending());
@@ -940,6 +955,14 @@ mod tests {
         // Poll only the older waiter after its timeout. A cancelled and
         // re-created SQLx acquisition would now be behind the younger waiter.
         tokio::time::pause();
+        assert!(matches!(
+            tokio::time::timeout(
+                pool.options().get_acquire_timeout() * 2,
+                dashboard.acquire_for_executor()
+            )
+            .await,
+            Ok(Err(sqlx::Error::PoolTimedOut))
+        ));
         for _ in 0..2 {
             tokio::time::advance(pool.options().get_acquire_timeout() * 2).await;
             assert!(futures_util::poll!(&mut first).is_pending());

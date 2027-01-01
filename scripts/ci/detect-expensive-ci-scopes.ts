@@ -258,18 +258,24 @@ const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(p
   || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
 const migration = rust && !rustUnitLane && !requestTestsOnly && !migrationUnchanged;
 
-// CNPG backup contracts exercise Docker, pinned fixture images and deployment
-// preparations. Keep verified PRs on the full path for backup, deployment, CI
-// and Node toolchain changes; unrelated verified PRs can skip the fixtures.
+// CNPG drills use pinned PostgreSQL images and deployment scripts, not the
+// service binary or UI. Only narrow a push with a verified before/after diff.
 const deploymentRoots = ['charts/', 'scripts/deploy/', 'tests/deployment/'];
 const backupRoots = ['.github/actions/', '.github/workflows/', 'scripts/ci/', ...deploymentRoots];
 const backupFiles = new Set(['package.json', 'package-lock.json', 'tsconfig.scripts.json']);
-const backup = !cacheOnlyPr && (!verifiedPr || paths.some((path) =>
+const appOnlyPush = eventName === 'push' && merge !== undefined && paths.every(path =>
+  /^(?:src\/.+\.rs$|web\/|docs\/)/.test(path));
+const backup = !cacheOnlyPr && !appOnlyPush && (!verifiedPr || paths.some((path) =>
   backupFiles.has(path) || backupRoots.some((root) => path.startsWith(root))));
 
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
 if (eventName === 'pull_request' && verifiedMergeMode) {
+  // Only standalone specs with literal paths can run alone. Any shared
+  // input, move, deletion or non-regular file keeps the full browser suite.
+  if (browserTestsOnly && changes.every(({status}) => status === 'M' || status === 'A') && regularInputs(paths)) {
+    appendFileSync(outputValue, `browser_files=${paths.map(path => path.slice('web/'.length)).join(' ')}\n`, 'utf8');
+  }
   // CI-only changes still exercise the backup fixtures, but need no remote schemas.
   const schemaFiles = new Set([
     ...backupFiles, 'scripts/ci/fixture-image.ts', 'scripts/ci/backup-egress-mirror-provenance.ts',

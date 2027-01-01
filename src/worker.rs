@@ -2284,20 +2284,21 @@ async fn archive_session_body_with_result(
         .await
     } else {
         let Some(prefix) = db
-            .prepare_archived_body(lease_owner, request_id, atoms, &nodes, &media, true)
+            .prepare_archived_body(
+                lease_owner,
+                request_id,
+                atoms,
+                &nodes,
+                &media,
+                Some(tenant_id),
+                coverage_complete.then_some(&publication),
+            )
             .await?
         else {
             return Ok(false);
         };
         drop(nodes);
         drop(media);
-        if coverage_complete
-            && !db
-                .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
-                .await?
-        {
-            return Ok(false);
-        }
         db.archive_prepared_conversation(lease_owner, request_id, prefix)
             .await
     };

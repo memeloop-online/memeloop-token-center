@@ -37,14 +37,14 @@ function OverviewMonitoringSection({ state, points, token, tenant }: { state: Re
   return <div aria-busy={state.refreshing === true}><LoadingProgress active={state.refreshing === true} label={t('common.loading')} level="page" />{state.refreshError && <Notice>{state.refreshError}</Notice>}<MonitoringSnapshot snapshot={state.value} points={points} quotaSummary={<OverviewUpstreamQuota token={token} tenant={tenant} snapshot={state.value} />} /></div>;
 }
 
-function OverviewRecentRequestsSection({ state, onOpenRequest, onOpenSession }: { state: ResourceState<RequestView[]>; onOpenRequest: (requestId: string) => void; onOpenSession: (sessionId: string, keyId?: string, requestId?: string) => void }) {
+function OverviewRecentRequestsSection({ token, tenant, state, onOpenRequest, onOpenSession }: OperatorPageProps & { state: ResourceState<RequestView[]>; onOpenRequest: (requestId: string) => void; onOpenSession: (sessionId: string, keyId?: string, requestId?: string) => void }) {
   const { t } = useI18n();
   return <article className="panel operator-overview-recent" aria-busy={state.kind === 'loading' || (state.kind === 'ready' && state.refreshing === true)}><div className="panel-title"><h2>{t('self.recent')}</h2><span>{t('sessions.requests')}</span></div>
     {state.kind === 'idle' || state.kind === 'loading'
       ? !(state.kind === 'idle' && state.disabled) && <LoadingState label={t('common.loading')} />
       : state.kind === 'failed'
         ? <Notice>{state.message}</Notice>
-        : <><LoadingProgress active={state.refreshing === true} label={t('common.loading')} />{state.refreshError && <Notice>{state.refreshError}</Notice>}<RequestTable requests={state.value} onSelect={(request) => onOpenRequest(request.request_id)} onOpenSession={onOpenSession} /></>}
+        : <><LoadingProgress active={state.refreshing === true} label={t('common.loading')} />{state.refreshError && <Notice>{state.refreshError}</Notice>}<RequestTable requests={state.value} sessionAccess={{ token, tenant }} onSelect={(request) => onOpenRequest(request.request_id)} onOpenSession={onOpenSession} /></>}
   </article>;
 }
 
@@ -70,7 +70,7 @@ export function OverviewPage({ token, tenant, onNavigate, onOpenRequest, onOpenS
   return <PageLoadingRegion scopeKey={`${token}\0${tenant}\0overview`} label={t('common.loading')}><div className="operator-overview-dashboard">
     <OverviewMonitoringSection state={monitoringResource.state} token={token} tenant={tenant} points={trends.state.kind === 'ready' ? trends.state.value.time_series : undefined} />
     <OverviewTrends state={trends.state} onDrilldown={(ast) => { onRequestDrilldown(ast); onNavigate('requests'); }} />
-    <OverviewRecentRequestsSection state={requestResource.state} onOpenRequest={onOpenRequest} onOpenSession={onOpenSession} />
+    <OverviewRecentRequestsSection token={token} tenant={tenant} state={requestResource.state} onOpenRequest={onOpenRequest} onOpenSession={onOpenSession} />
   </div></PageLoadingRegion>;
 }
 

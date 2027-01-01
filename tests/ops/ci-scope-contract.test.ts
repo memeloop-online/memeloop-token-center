@@ -123,10 +123,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, browser_files, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, schemas, unit_only, skip_host, loader, vectors, migration_contracts, browser_files, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
     assert.equal(verified.migration_contracts, 'false');
@@ -287,6 +287,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      assert.equal(result.browser_files, paths.includes('web/e2e/live/session-contract.test.ts')
+        ? 'e2e/live/session-contract.test.ts e2e/overview-contract.test.ts' : undefined);
       if (paths.some(path => path.startsWith('src/db/migrations/'))) {
         assert.equal(result.migration_contracts, 'true');
       }
@@ -477,7 +479,7 @@ test('scope matrix skips expensive service gates only for presentation or static
   for (const [label, changes, expected] of matrix) assert.deepEqual(scopes('pull_request', changes), expected, label);
 });
 
-test('backup scope always runs for non-PR and unverified pull-request runs', () => {
+test('backup scope stays full for manual and unverified runs', () => {
   assert.equal(scopeOutputs('pull_request', [['M', 'README.md']]).backup, 'true');
   assert.equal(scopeOutputs('push', [['M', 'README.md']]).backup, 'true');
   assert.equal(scopeOutputs('workflow_dispatch', []).backup, 'true');
@@ -542,7 +544,7 @@ test('verified push scopes use the complete before-after range and fail closed w
     const output = join(temporary, 'out'); writeFileSync(output, '');
     run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], { cwd: temporary, env: { ...env, GITHUB_SHA: after, GITHUB_EVENT_BEFORE: before, GITHUB_EVENT_AFTER: after } });
     const result = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2)));
-    assert.equal(result.memory, 'true'); assert.equal(result.rust, 'false');
+    assert.equal(result.memory, 'true'); assert.equal(result.rust, 'false'); assert.equal(result.backup, 'false');
     mkdirSync(join(temporary, 'src/db'), { recursive: true });
     writeFileSync(join(temporary, 'src/db/stats_lock.rs'), 'runtime\n'); git('add', 'src/db/stats_lock.rs');
     const runtime = git('commit-tree', git('write-tree'), '-p', after, '-m', 'runtime'); git('update-ref', 'HEAD', runtime);
@@ -550,10 +552,10 @@ test('verified push scopes use the complete before-after range and fail closed w
     run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], {
       cwd: temporary, env: { ...env, GITHUB_SHA: runtime, GITHUB_EVENT_BEFORE: after, GITHUB_EVENT_AFTER: runtime },
     });
-    assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))), nonPrFull);
+    assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))), { ...nonPrFull, backup: 'false' });
     git('update-ref', 'HEAD', after);
     writeFileSync(output, ''); run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], { cwd: temporary, env: { ...env, GITHUB_SHA: after, GITHUB_EVENT_BEFORE: '', GITHUB_EVENT_AFTER: after } });
-    assert.equal(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))).memory, 'true');
+    assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))), nonPrFull);
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 

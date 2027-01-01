@@ -75,6 +75,8 @@ function requests(tenant: FixtureTenant): RequestView[] {
     request_id: tenant === alpha ? 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' : 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
     created_at: now, completed_at: now + 180, protocol: 'openai',
     model: tenant === alpha ? 'alpha-stale-model' : 'beta-current-model', status_code: 200, duration_ms: 180,
+    credential_identity: { tenant_external_id: tenant, key_id: 'key', key_alias: 'Test', principal_external_id: 'owner' },
+    session_context: { association: 'confirmed', session_id: `${tenant}-session`, session_name: 'Research', task_kind: null, agent_id: null, semantics_source: null },
     input_tokens: 12, cached_input_tokens: 2, cache_write_tokens: 1, output_tokens: 4, cost: '0.001', currency: 'USD', error_code: null,
   }];
 }

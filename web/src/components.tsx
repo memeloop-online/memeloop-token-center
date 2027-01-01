@@ -304,16 +304,15 @@ export function RequestTable({
   requests: RequestView[];
   onSelect?: (request: RequestView) => void;
   onOpenSession?: (sessionId: string, keyId?: string, requestId?: string, request?: RequestView) => void;
-  sessionAccess?: SessionAccess;
+  sessionAccess: SessionAccess;
   currency?: string;
   credentialAlias?: string;
   upstreamNames?: ReadonlyMap<string, string>;
 }) {
   const { locale, t } = useI18n();
-  const showsSession = Boolean(sessionAccess) || requests.some(request => request.session_context !== undefined);
-  const self = sessionAccess && 'self' in sessionAccess ? sessionAccess.self : undefined;
-  const operator = sessionAccess && 'tenant' in sessionAccess ? sessionAccess : undefined;
-  const scope = useMemo(() => ({}), [sessionAccess?.token, operator?.tenant, self?.key_id, self?.tenant_external_id, self?.credential_generation]);
+  const self = 'self' in sessionAccess ? sessionAccess.self : undefined;
+  const operator = 'tenant' in sessionAccess ? sessionAccess : undefined;
+  const scope = useMemo(() => ({}), [sessionAccess.token, operator?.tenant, self?.key_id, self?.tenant_external_id, self?.credential_generation]);
   const [history, setHistory] = useState<{ scope: typeof scope; anchor: RequestHistoryAnchor }>();
   const sessionContext = (request: RequestView) => {
     const owner = request.credential_identity;
@@ -321,7 +320,7 @@ export function RequestTable({
     return request.session_context;
   };
   const threadFor = (request: RequestView, context: RequestView['session_context']) => {
-    if (!sessionAccess || !(self || operator?.tenant) || !context?.captured?.source || !context.captured.thread_id) return;
+    if (!(self || operator?.tenant) || !context?.captured?.source || !context.captured.thread_id) return;
     if (context.association === 'confirmed' ? context.session_id : context.association === 'unlinked' && context.session_id == null) {
       return confirmedThreadId(request);
     }
@@ -345,17 +344,17 @@ export function RequestTable({
     { id: 'model', label: t('request.model'), value: request => request.model },
     { id: 'tokens', label: t('request.tokens'), value: request => requestUsageIsActual(request) ? request.input_tokens + request.output_tokens : null },
     { id: 'cost', label: t('request.cost'), value: request => requestIsPending(request) || requestCostCopy(request, locale).unknown ? null : Number(requestDisplayedCost(request)) },
-    ...(showsSession ? [{ id: 'session', label: t('request.session'), value: sessionTitle,
+    { id: 'session', label: t('request.session'), value: sessionTitle,
       search: (request: RequestView) => {
         const context = sessionContext(request);
         return [sessionTitle(request), context?.association === 'confirmed' ? context.session_id : null, context?.captured?.thread_id,
           context?.captured?.declared_id, context?.captured?.client_session_id].filter(Boolean).join(' ');
       },
-    }] : []),
+    },
     { id: 'status', label: t('request.status'), value: request => request.status_code },
     { id: 'duration', label: t('request.duration'), value: request => request.duration_ms },
     { id: 'tps', label: 'TPS', value: request => generationRequestOutputTps(request) },
-  ], [t, locale, credentialAlias, showsSession, scope]);
+  ], [t, locale, credentialAlias, scope]);
   const table = useTableRows(requests, columns, requestTableKey, locale);
   const filterHintId = useId();
   if (!requests.length) return <div className="empty">{t('common.noRequests')}</div>;
@@ -411,15 +410,15 @@ export function RequestTable({
               <td className="request-model-cell"><DetailTooltip content={technicalSummary}><span className="request-routing-info" tabIndex={0}><code>{request.model}</code>{upstreamName && <small className="request-upstream-name">{upstreamName}</small>}</span></DetailTooltip><RequestCompaction request={request} /></td>
               <td className="request-token-cell" data-label={t('request.tokens')}><RequestTokenSummary request={request} /></td>
               <td className="request-cost-cell" data-label={t('request.cost')}><DetailTooltip content={pending ? copy.pendingUsage : costCopy.unknown ? costCopy.hint : `${cost.title ?? cost.text} ${costCopy.hint}`}><span className="request-value-info" tabIndex={0} aria-label={costCopy.unknown ? costCopy.label : undefined}>{pending ? cost.text : costCopy.unknown ? '—' : cost.text}</span></DetailTooltip></td>
-              {showsSession && <td className="request-session-cell" data-label={t('request.session')}>
+              <td className="request-session-cell" data-label={t('request.session')}>
                 {!context
-                  ? sessionAccess ? <span className="muted">{t('request.sessionUnavailable')}</span> : '—'
+                  ? <span className="muted">{t('request.sessionUnavailable')}</span>
                   : context.association === 'confirmed'
-                    ? context.session_id && onOpenSession && (!sessionAccess || keyId)
+                    ? context.session_id && onOpenSession && keyId
                       ? <DetailTooltip content={sessionLabel}><button type="button" data-open-session={context.session_id} className={`table-link${contextualSession ? ' request-session-context' : ''}`} onClick={() => onOpenSession(context.session_id!, request.credential_identity?.key_id, request.request_id, request)}>{sessionDisplay}</button></DetailTooltip>
                       : <DetailTooltip content={sessionLabel}><span className={`request-session-name${contextualSession ? ' request-session-context' : ''}`} tabIndex={0}>{sessionDisplay}</span></DetailTooltip>
                     : <span className="request-session-unlinked">{t('sessions.unlinkedRequests')}</span>}
-                {sessionAccess && keyId && displayId && <>
+                {keyId && displayId && <>
                   <small className="request-session-identity">
                     {t(threadId ? 'sessions.thread' : 'sessions.logicalSession')} · <DetailTooltip content={displayId}>
                       <code tabIndex={0} title={displayId}>{displayId.length > 12 ? `…${displayId.slice(-8)}` : displayId}</code>
@@ -431,7 +430,7 @@ export function RequestTable({
                   })}>{t(sessionId ? 'request.sessionHistory' : 'sessions.threadShow')}</button>
                 </>}
                 {sessionMeta && <RequestSessionMetadata value={sessionMeta} />}
-              </td>}
+              </td>
               <td className="request-status-cell" data-label={t('request.status')}><RequestStatus request={request} /></td>
               <td className="request-duration-cell" data-label={t('request.duration')}>{durationDetails ? <DetailTooltip content={durationDetails}>{durationValue}</DetailTooltip> : durationValue}</td>
               <td className="request-tps-cell" data-label="TPS"><RequestOutputRate request={request} /></td>
@@ -442,7 +441,7 @@ export function RequestTable({
       </table>
       {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
-    {sessionAccess && anchor && <DrawerFrame title={t('request.sessionHistory')}
+    {anchor && <DrawerFrame title={t('request.sessionHistory')}
       eyebrow={anchor.threadId ?? anchor.sessionId ?? ''} onClose={() => setHistory(undefined)}>
       <Suspense fallback={<div role="status">{t('common.loading')}</div>}>
         <RequestHistory anchor={anchor} token={sessionAccess.token} tenant={operator?.tenant} hasUnlinked={hasUnlinked} />
