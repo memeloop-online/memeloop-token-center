@@ -1542,8 +1542,9 @@ async fn process_terminal_batch(
     tokio::pin!(writes);
     while let Some((request_id, started, result, timings)) = writes.next().await {
         batch.observe(result.as_ref().ok().copied(), &timings);
-        if matches!(result, Ok(true)) {
-            // A full inbox only drops the hint. The outbox remains authoritative.
+        // Ok(false) can commit facts while deferring the ordered event. The
+        // identity query checks actual settlement and skips uncommitted IDs.
+        if result.is_ok() {
             let _ = settled.try_send(request_id);
         }
         match result {
