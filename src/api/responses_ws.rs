@@ -39,7 +39,35 @@ pub(super) fn current() -> Option<Turn> {
     TURN.try_with(Clone::clone).ok()
 }
 
-type Writer = SplitSink<WebSocket, Message>;
+struct Writer {
+    sink: SplitSink<WebSocket, Message>,
+    draining: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Writer {
+    async fn send(&mut self, message: Message) -> Result<(), ()> {
+        Self::write(&mut self.draining, self.sink.send(message)).await
+    }
+
+    async fn flush(&mut self) -> Result<(), ()> {
+        Self::write(&mut self.draining, self.sink.flush()).await
+    }
+
+    async fn write(
+        draining: &mut tokio::sync::watch::Receiver<bool>,
+        operation: impl Future<Output = Result<(), axum::Error>>,
+    ) -> Result<(), ()> {
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => result.map_err(|_| ()),
+            _ = draining.wait_for(|v| *v) => {
+                // Continue the same write; never replay a partially sent frame.
+                tokio::time::timeout(std::time::Duration::from_secs(5), operation)
+                    .await.map_err(|_| ())?.map_err(|_| ())
+            }
+        }
+    }
+}
 
 pub(super) fn error_event(status: u16, code: &str) -> String {
     json!({"type":"error","status":status,
@@ -178,7 +206,11 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
     // Upgraded sockets outlive the HTTP accept loop. Keep admitted turns
     // alive until their terminal frames have been delivered.
     let mut draining = state.ws_draining.subscribe();
-    let (mut writer, reader) = socket.split();
+    let (sink, reader) = socket.split();
+    let mut writer = Writer {
+        sink,
+        draining: draining.clone(),
+    };
     let mut inbox = Inbox {
         reader,
         pending: VecDeque::new(),
