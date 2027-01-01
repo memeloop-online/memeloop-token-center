@@ -46,12 +46,6 @@ pub(crate) struct KeyPairTerminalInput<'a> {
 }
 
 impl Database {
-    pub(crate) fn key_pair_signals_enabled(&self) -> bool {
-        self.schema_track
-            .get()
-            .is_some_and(|track| track.linear_generation() >= 167)
-    }
-
     /// Publishes the session terminal and key-pair signal in a single write.
     pub(crate) async fn record_key_pair_terminal(
         &self,
@@ -131,25 +125,20 @@ impl Database {
         model: &str,
         protocol: &str,
     ) -> Result<Option<(Uuid, Uuid)>, AppError> {
-        let session_scope = if self.key_pair_signals_enabled() {
-            "AND has_explicit_session = 1"
-        } else {
-            ""
-        };
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let row = sqlx::query(
             "SELECT status_code, error_code, model_route_id, upstream_account_id
              FROM session_routing_terminals
              WHERE tenant_id = $1
                AND principal_id = $2
                AND key_id = $3
                AND explicit_session_id = $4
-               {session_scope}
+               AND has_explicit_session = 1
                AND model = $5
                AND protocol = $6
                AND expires_at > $7
              ORDER BY observed_at DESC, request_id DESC
-             LIMIT 1"
-        )))
+             LIMIT 1",
+        )
         .bind(identity.0.to_string())
         .bind(identity.1.to_string())
         .bind(identity.2.to_string())

@@ -346,7 +346,7 @@ impl Database {
             .await?;
         // Retain the last reading even if the worker exits at the reset boundary.
         // Only quota refreshes reach this transaction; cost queries run on demand.
-        if self.supports_quota_history() && history::cycles(observation).next().is_some() {
+        if history::cycles(observation).next().is_some() {
             let tenant =
                 Uuid::parse_str(&tenant).map_err(|_| AppError::internal("quota_history_tenant"))?;
             history::record(transaction, tenant, observation).await?;

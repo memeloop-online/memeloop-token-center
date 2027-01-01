@@ -27,13 +27,6 @@ impl Database {
         &self,
         scope: &SessionContextScope,
     ) -> Result<Option<SemanticPublication>, AppError> {
-        if self
-            .schema_track
-            .get()
-            .is_none_or(|track| track.linear_generation() < 169)
-        {
-            return Ok(None);
-        }
         let sql = verified_rows!(
             "SELECT (SELECT a.publication_json",
             "WHERE a.request_id=enrolled.request_id AND a.cluster_id=$2 AND a.tenant_id=$3 AND a.key_id=$4 AND a.leaf_node_hash=$5) AS verified FROM existing_session_archive_anchors enrolled WHERE enrolled.request_id=$1"
@@ -66,13 +59,6 @@ impl Database {
     ) -> Result<(), AppError> {
         let scope = &a.scope;
         let mismatch = || AppError::Conflict("existing session archive identity changed".into());
-        if self
-            .schema_track
-            .get()
-            .is_none_or(|track| track.linear_generation() < 169)
-        {
-            return Err(mismatch());
-        }
         let leaf = scope.leaf.as_deref().ok_or_else(mismatch)?;
         if scope.tenant_id != a.publication.tenant_id
             || scope.request_id != a.publication.request_id

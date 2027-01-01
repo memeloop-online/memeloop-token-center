@@ -584,26 +584,13 @@ impl Database {
         mode: crate::config::DeferredRequestEvents,
     ) -> Result<Self, AppError> {
         use crate::config::DeferredRequestEvents;
-        let minimum = match mode {
-            DeferredRequestEvents::Off => 0,
-            // Archive producers must be able to retain accepted terminal predecessors.
-            DeferredRequestEvents::Terminal => 175,
-            DeferredRequestEvents::TerminalAndArchive => 175,
-        };
-        if minimum != 0
-            && self
-                .schema_track
-                .get()
-                .is_none_or(|track| track.linear_generation() < minimum)
-        {
+        if mode != DeferredRequestEvents::Off && self.require_current_schema().is_err() {
             return Err(AppError::storage("deferred_event_catalog_not_verified"));
         }
         #[cfg(test)]
         {
             self.deferred_operational_events_test = (
-                self.schema_track
-                    .get()
-                    .is_some_and(|track| track.linear_generation() >= 174),
+                self.require_current_schema().is_ok(),
                 mode != DeferredRequestEvents::Off,
             );
         }
