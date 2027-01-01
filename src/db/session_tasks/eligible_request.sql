@@ -14,8 +14,9 @@ COALESCE(
        AND p.state = 'pending'),
     -- A receipt can precede replacement of the old zero fact. An applied
     -- fact awaiting notification is valid.
-    CASE WHEN (SELECT t.projected_at IS NULL AND t.statistics_outcome IS NULL
+    CASE WHEN EXISTS (SELECT 1
                FROM terminal_projection_outbox t
-               WHERE t.request_id = i.request_id AND t.tenant_id = $1 AND t.key_id = __member_key__)
+               WHERE t.request_id = i.request_id AND t.tenant_id = $1 AND t.key_id = __member_key__
+                 AND t.projected_at IS NULL AND t.statistics_outcome IS NULL)
          THEN 'pending' ELSE 'eligible' END
 ) AS usage_state
