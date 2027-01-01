@@ -31,7 +31,7 @@ impl Database {
         sqlx::query("SET lock_timeout = 0")
             .execute(&mut *connection)
             .await?;
-        for index in INDEXES.iter().filter(|index| index.added_in_178) {
+        for index in INDEXES.iter().filter(|index| index.prepare_on_177) {
             index.install(&mut connection, false).await?;
         }
         self.check_177_source(&mut connection, false).await
@@ -69,7 +69,7 @@ impl Database {
         for index in INDEXES {
             match index.status(&mut tx).await? {
                 Some((true, _)) => {}
-                None if allow_missing && index.added_in_178 => {
+                None if allow_missing && index.prepare_on_177 => {
                     index.check_build_target(&mut tx).await?;
                 }
                 Some((false, _)) => return Err(index.invalid()),
@@ -83,7 +83,7 @@ impl Database {
 }
 
 pub(super) struct Index {
-    added_in_178: bool,
+    prepare_on_177: bool,
     name: &'static str,
     table: &'static str,
     keys: &'static str,
@@ -92,7 +92,7 @@ pub(super) struct Index {
 
 // Lease expiry is a range filter, not an equality prefix for the claim order.
 pub(super) const TERMINAL_ORDER: Index = Index {
-    added_in_178: false,
+    prepare_on_177: false,
     name: "terminal_pending_completion_order_idx",
     table: "terminal_projection_outbox",
     keys: "completed_at, request_id",
@@ -102,7 +102,7 @@ pub(super) const TERMINAL_ORDER: Index = Index {
 // Cluster merges move even completed snapshots under the exclusive stats
 // gate. Probe by source cluster UUID; the UPDATE still checks tenant and key.
 pub(super) const TERMINAL_SESSION: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "terminal_projection_session_idx",
     table: "terminal_projection_outbox",
     keys: "session_id",
@@ -112,7 +112,7 @@ pub(super) const TERMINAL_SESSION: Index = Index {
 // Once facts commit, notification-only backlog must not lengthen either
 // direction of the facts queue, even when no new work remains.
 pub(super) const TERMINAL_FACT_ORDER: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "terminal_pending_fact_order_idx",
     predicate: Some(
         "((projected_at IS NULL) AND (statistics_outcome IS NULL) AND (usage_basis = 'provider_reported'::text) AND (error_code = ''::text))",
@@ -121,7 +121,7 @@ pub(super) const TERMINAL_FACT_ORDER: Index = Index {
 };
 
 pub(super) const SESSION_DUE: Index = Index {
-    added_in_178: false,
+    prepare_on_177: false,
     name: "conversation_pending_due_idx",
     table: "conversation_projection_outbox",
     keys: crate::db::requests::conversations::SESSION_CLAIM_ORDER,
@@ -148,7 +148,7 @@ pub(super) const SESSION_REBUILD: Index = Index {
 // The rebuild poll needs the newest eligible row and then walks forward.
 // Completed session bodies must not participate in either read.
 pub(super) const BODY_REOPEN: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "conversation_body_reopen_idx",
     table: "conversation_projection_outbox",
     keys: "observed_at, request_id",
@@ -160,7 +160,7 @@ pub(super) const BODY_REOPEN: Index = Index {
 // Coverage recovery polls even when empty. Only index pending confirmations,
 // never the snapshot payload or unrelated, already projected conversations.
 pub(super) const SEMANTIC_COVERAGE: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "conversation_semantic_coverage_order_idx",
     table: "conversation_projection_outbox",
     keys: "observed_at, request_id",
@@ -172,7 +172,7 @@ pub(super) const SEMANTIC_COVERAGE: Index = Index {
 // Retirement runs after projection, outside all the pending-only indexes.
 // Keep the NULL-as-zero retry order of SEMANTIC_RETIREMENT_PAGE.
 pub(super) const SEMANTIC_RETIREMENT: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "conversation_semantic_retirement_due_idx",
     table: "conversation_projection_outbox",
     keys: "( CASE WHEN lease_expires_at IS NULL THEN '0'::bigint ELSE lease_expires_at END), observed_at, request_id",
@@ -184,7 +184,7 @@ pub(super) const SEMANTIC_RETIREMENT: Index = Index {
 // Both retirement and retention check for an active writer across owner
 // kinds. The general owner index starts with owner_kind, not owner_id.
 pub(super) const STAGING_WRITER: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "archive_staging_writing_owner_idx",
     table: "archive_staging_attempts",
     keys: "owner_id",
@@ -192,7 +192,7 @@ pub(super) const STAGING_WRITER: Index = Index {
 };
 
 pub(super) const SESSION_RECENT: Index = Index {
-    added_in_178: false,
+    prepare_on_177: false,
     name: "conversation_pending_recent_idx",
     table: "conversation_projection_outbox",
     keys: "observed_at, request_id",
@@ -203,7 +203,7 @@ pub(super) const SESSION_RECENT: Index = Index {
 
 // The edge existence probe knows the source but has no cluster predicate.
 pub(super) const EDGE_SOURCE: Index = Index {
-    added_in_178: false,
+    prepare_on_177: false,
     name: "conversation_edges_source_idx",
     table: "conversation_edges",
     keys: "from_observation_id",
@@ -212,7 +212,7 @@ pub(super) const EDGE_SOURCE: Index = Index {
 
 // Keep historical holds out of the ordered scan for every cleanup batch.
 pub(super) const ELIGIBLE_CLEANUP: Index = Index {
-    added_in_178: true,
+    prepare_on_177: true,
     name: "archive_staging_eligible_cleanup_idx",
     table: "archive_staging_attempts",
     keys: "next_cleanup_at, lease_expires_at, attempt_id",
@@ -222,11 +222,31 @@ pub(super) const ELIGIBLE_CLEANUP: Index = Index {
 };
 
 pub(super) const UNKNOWN_RECOVERY: Index = Index {
-    added_in_178: false,
+    prepare_on_177: false,
     name: "pending_unknown_recovery_idx",
     table: "pending_proxy_settlements",
     keys: "request_id",
     predicate: Some("((state = 'pending'::text) AND (unknown_reason IS NOT NULL))"),
+};
+
+// Request history's time-first index cannot bound a quiet key's monthly read.
+// Cover the identity only; per-request data still comes from the matching leaf.
+const KEY_WINDOW: Index = Index {
+    prepare_on_177: true,
+    name: "request_record_locators_key_window_idx",
+    table: "request_record_locators",
+    keys: "key_id, created_at, id",
+    predicate: None,
+};
+
+// A generic plan can probe once per request in the window. Exclude settled
+// rows here so those misses never read the historical settlement payloads.
+const PENDING_BY_KEY: Index = Index {
+    prepare_on_177: true,
+    name: "pending_proxy_settlements_key_request_idx",
+    table: "pending_proxy_settlements",
+    keys: "key_id, request_id",
+    predicate: Some("(state = 'pending'::text)"),
 };
 
 pub(super) const INDEXES: &[Index] = &[
@@ -244,6 +264,8 @@ pub(super) const INDEXES: &[Index] = &[
     SEMANTIC_COVERAGE,
     SEMANTIC_RETIREMENT,
     STAGING_WRITER,
+    KEY_WINDOW,
+    PENDING_BY_KEY,
 ];
 
 impl Index {
