@@ -444,7 +444,7 @@ mod tests {
         let db = db
             .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
             .unwrap();
-        assert!(db.can_drain_archive_events());
+        assert!(db.can_drain_deferred_terminal_events());
         sqlx::query("ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement")
             .execute(&db.pool)
             .await

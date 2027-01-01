@@ -243,13 +243,8 @@ pub(super) async fn statistics_pruned_in_transaction(
 }
 
 impl Database {
-    pub(crate) fn can_drain_archive_events(&self) -> bool {
-        self.can_drain_deferred_terminal_events()
-    }
-
     pub(crate) fn should_defer_archive_events(&self) -> bool {
-        self.can_drain_archive_events()
-            && self.should_defer_terminal_events()
+        self.should_defer_terminal_events()
             && (self.deferred_request_events
                 == crate::config::DeferredRequestEvents::TerminalAndArchive
                 || (cfg!(test)
@@ -275,14 +270,9 @@ impl Database {
         tx: &mut Transaction<'_, Any>,
         request_id: &str,
     ) -> Result<bool, AppError> {
-        // Only the verified 175 catalog has the archive carrier. Both producer
-        // modes must honor every receipt accepted before a rollout rollback.
-        let statement = if self.can_drain_archive_events() {
+        let pending: i64 = sqlx::query_scalar(
             "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.archive_event_envelope_json IS NOT NULL OR l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))"
-        } else {
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM request_record_locators l WHERE l.id=$1 AND (l.finished_event_envelope_json IS NOT NULL OR EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=l.id AND o.finished_event_pending=1))"
-        };
-        let pending: i64 = sqlx::query_scalar(statement)
+        )
             .bind(request_id)
             .fetch_one(&mut **tx)
             .await?;
@@ -326,20 +316,12 @@ impl Database {
     ) -> Result<u64, AppError> {
         use crate::db::history_immutable_outbox::PreparedEventCapture;
         let mut deferred = self.should_defer_archive_events();
-        if !deferred && self.can_drain_archive_events() {
+        if !deferred && self.can_drain_deferred_terminal_events() {
             let (_, _, request) = prepared.request_identity();
             deferred = self.has_pending_request_events(tx, request).await?;
         }
         if !deferred {
             let (tenant, key, request) = prepared.request_identity();
-            // A 174 consumer may drain historical terminal receipts, but has no
-            // archive carrier to preserve their order. Never overtake them.
-            if self.can_drain_deferred_terminal_events()
-                && !self.can_drain_archive_events()
-                && self.has_pending_request_events(tx, request).await?
-            {
-                return Err(AppError::storage("archive_event_predecessor_requires_175"));
-            }
             let started = if self.can_drain_deferred_terminal_events() {
                 super::lifecycle::prepare_pending_started_in_transaction(tx, request, true).await?
             } else {
@@ -442,7 +424,7 @@ impl Database {
 
 impl Database {
     pub(crate) async fn publish_pending_proxy_started_events(&self) -> Result<(), AppError> {
-        self.publish_pending_request_events(self.can_drain_archive_events())
+        self.publish_pending_request_events(self.can_drain_deferred_terminal_events())
             .await
     }
 
@@ -614,8 +596,7 @@ impl Database {
         }
         // Use the writer's own gate, including an archive-only tail after
         // finished committed.
-        let archives = self.can_drain_archive_events();
-        let locator_pending = pending_locator_event(archives);
+        let locator_pending = pending_locator_event(true);
         let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT request_id AS id,request_created_at AS created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation
              FROM proxy_operational_terminals
@@ -635,7 +616,7 @@ impl Database {
         .await? else {
             return Ok(ExactEventStep::Clear);
         };
-        self.publish_request_event_row(row, archives, Some((identity, events_only)))
+        self.publish_request_event_row(row, true, Some((identity, events_only)))
             .await
     }
 
@@ -1135,7 +1116,7 @@ impl Database {
                                   WHERE b.scope='global' AND b.before_day>t.created_at/86400000)"
             ));
         } else if require_events {
-            let pending = pending_locator_event(self.can_drain_archive_events());
+            let pending = pending_locator_event(true);
             eligibility.push_str(&format!(
                 " AND NOT EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=terminal_projection_outbox.request_id AND {pending})"
             ));
@@ -1754,7 +1735,7 @@ impl Database {
             ))).bind(&request_id).bind(&owner).bind(unix_millis())
                 .fetch_optional(&mut *transaction).await?;
             if eligible.is_some() && terminal_events_are_delivered_in_transaction(
-                &mut transaction, &request_id, self.can_drain_archive_events(),
+                &mut transaction, &request_id, self.can_drain_deferred_terminal_events(),
             ).await? {
                 timings.cursor_busy = true;
                 timings.enter(StatsWriteStage::AckUpdate);
@@ -1766,7 +1747,7 @@ impl Database {
         };
         if self.can_drain_deferred_terminal_events() {
             let events_pending = !cursor_busy && !terminal_events_are_delivered_in_transaction(
-                &mut transaction, &request_id, self.can_drain_archive_events(),
+                &mut transaction, &request_id, true,
             ).await?;
             if cursor_busy || events_pending {
                 timings.cursor_busy = cursor_busy;

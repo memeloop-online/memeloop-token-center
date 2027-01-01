@@ -40,7 +40,7 @@ impl Database {
         // The previous ACK rolled back. Only the very same leased outbox
         // tuple and matching success fact can authorize this attempt. Never
         // wait for a source row, reapply a receipt or rebuild history here.
-        let pending = pending_locator_event(self.can_drain_archive_events());
+        let pending = pending_locator_event(self.can_drain_deferred_terminal_events());
         let sql = format!(
             "WITH ready AS (
                 SELECT t.request_id FROM terminal_projection_outbox t
