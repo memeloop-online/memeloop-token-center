@@ -2388,7 +2388,7 @@ async fn postgres_archive_receipt_and_terminal_share_one_ordered_drain() {
         .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
         .unwrap();
     assert!(!rollback_db.should_defer_archive_events());
-    assert!(rollback_db.can_drain_archive_events());
+    assert!(rollback_db.can_drain_deferred_terminal_events());
     db.history_start().await.unwrap();
     // A bare #1249 start marker is not an accepted deferred envelope. Off
     // retains the original atomic started+finished publication even when the

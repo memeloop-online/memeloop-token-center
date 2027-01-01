@@ -434,7 +434,7 @@ impl Database {
         let publisher = self
             .clone()
             .with_deferred_request_events(self.deferred_request_events)?;
-        if !publisher.can_drain_archive_events() {
+        if !publisher.can_drain_deferred_terminal_events() {
             return Err(AppError::storage("reviewed_body_event_schema_unverified"));
         }
         publisher

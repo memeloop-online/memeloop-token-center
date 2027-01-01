@@ -89,8 +89,7 @@ async fn postgres_rich_event_parent_preparation_does_not_hold_global_cursor() {
             (second_id, None),
             fixture.key.tenant_id,
             fixture.key.key_id,
-            true,
-            (false, false),
+            false,
             None,
         )
         .await

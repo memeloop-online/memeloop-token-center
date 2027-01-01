@@ -2945,17 +2945,8 @@ impl Database {
         }
         sqlx::query("DELETE FROM conversation_semantic_payloads WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3")
             .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(key_id.to_string()).execute(&mut *transaction).await?;
-        // The exact worker verified the started, terminal and archive
-        // event contracts before claiming this row. Ordinary workers still
-        // take all three decisions from their verified serving schema.
-        let (started_marker, deferred_events) = if exact.is_some() {
-            (true, (true, true))
-        } else {
-            (
-                true,
-                (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
-            )
-        };
+        // Exact recovery verifies the same event contract before claiming.
+        let deferred_events = exact.is_some() || self.can_drain_deferred_terminal_events();
         // Only a successful independent membership lock proves the native
         // row still exists. A terminal timestamp alone is not that proof.
         let locked_native_at = if independent { terminal_created_at } else { None };
@@ -2964,7 +2955,6 @@ impl Database {
             (request_id, locked_native_at),
             tenant_id,
             key_id,
-            started_marker,
             deferred_events,
             pending_delta,
         )
@@ -4203,23 +4193,19 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     (request_id, locked_native_at): (Uuid, Option<i64>),
     tenant_id: Uuid,
     key_id: Uuid,
-    started_marker: bool,
-    deferred_events: (bool, bool),
+    deferred_events: bool,
     pending_delta: Option<RequestSessionDelta>,
 ) -> Result<ArchiveWriteOutcome, ConversationContentError> {
     // Take the cursor timestamp only after semantic content storage and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
     // timestamp would let a live cursor advance past this still-uncommitted
-    // event while the more expensive archive write writes are running.
+    // event while the more expensive archive writes are running.
     let request_id = request_id.to_string();
     let tenant_id = tenant_id.to_string();
     let key_id = key_id.to_string();
-    let pending_started = super::lifecycle::prepare_pending_started_in_transaction(
-        transaction,
-        &request_id,
-        started_marker,
-    )
-    .await?;
+    let pending_started =
+        super::lifecycle::prepare_pending_started_in_transaction(transaction, &request_id, true)
+            .await?;
     super::super::history_immutable_outbox::capture_request_in_transaction(
         transaction,
         &request_id,
@@ -4245,14 +4231,14 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     // Keep the hot unlinked row out of receipt, history and event preparation.
     // As with terminal writers, aggregates must still precede the event cursor.
     finish_session_delta(transaction, pending_delta).await?;
-    if deferred_events.0 {
+    if deferred_events {
         if !super::lifecycle::try_request_event_cursor(transaction).await? {
             return Ok(ArchiveWriteOutcome::CursorBusy);
         }
         if !super::terminal_stats_write::terminal_events_are_delivered_in_transaction(
             transaction,
             &request_id,
-            deferred_events.1,
+            true,
         )
         .await?
         {
