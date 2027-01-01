@@ -591,9 +591,19 @@ impl Database {
                 *current = next;
             }
         }
-        self.publish_request_event_rows(rows, archives, None)
-            .await?;
-        Ok(())
+        // Each duty owns its transaction. Keep a failed envelope pending and
+        // report it, but let independent identities on the same page proceed.
+        let mut failure = None;
+        for row in rows {
+            match self.publish_request_event_row(row, archives, None).await {
+                Ok(_) => {}
+                Err(error @ (AppError::Storage { .. } | AppError::Conflict(_))) => {
+                    failure.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     // Select only this request, never a backlog page.
@@ -607,10 +617,10 @@ impl Database {
             return Ok(ExactEventStep::Clear);
         }
         // Use the writer's own gate, including an archive-only tail after
-        // finished committed. Older schemas have no archive envelope column.
+        // finished committed.
         let archives = self.can_drain_archive_events();
         let locator_pending = pending_locator_event(archives);
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT request_id AS id,request_created_at AS created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation
              FROM proxy_operational_terminals
              WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND request_created_at=$4
@@ -625,26 +635,24 @@ impl Database {
         .bind(identity.created_at)
         .bind(identity.account_id.to_string())
         .bind(identity.reservation_id.to_string())
-        .fetch_all(&self.pool)
-        .await?;
-        if rows.is_empty() {
+        .fetch_optional(&self.pool)
+        .await? else {
             return Ok(ExactEventStep::Clear);
-        }
-        self.publish_request_event_rows(rows, archives, Some((identity, events_only)))
+        };
+        self.publish_request_event_row(row, archives, Some((identity, events_only)))
             .await
     }
 
-    async fn publish_request_event_rows(
+    async fn publish_request_event_row(
         &self,
-        rows: Vec<AnyRow>,
+        row: AnyRow,
         archives: bool,
         exact: Option<(super::TerminalRecoveryIdentity, bool)>,
     ) -> Result<ExactEventStep, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
         let mut step = ExactEventStep::Blocked;
-        let mut rows = rows.into_iter().map(|row| (row, None));
-        let mut released = None;
-        while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
+        let mut released = Some((row, None));
+        while let Some((row, expected)) = released.take() {
             let id: String = row.try_get("id")?;
             let created_at: i64 = row.try_get("created_at")?;
             let tenant_id: String = row.try_get("tenant_id")?;

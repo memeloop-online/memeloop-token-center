@@ -254,8 +254,34 @@ async fn postgres_event_delivery_shares_live_slots_and_keeps_fifo() {
         assert_eq!(after.1, before[31]);
         assert_eq!(end.1, before[65]);
     }
-    db.publish_pending_proxy_started_events().await.unwrap();
+    let envelope: String = sqlx::query_scalar(
+        "SELECT event_envelope_json FROM request_started_event_duties WHERE request_id=$1",
+    )
+    .bind(&before[32])
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let replace = async |value: &str| {
+        sqlx::query(
+            "UPDATE request_started_event_duties SET event_envelope_json=$2 WHERE request_id=$1",
+        )
+        .bind(&before[32])
+        .bind(value)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    };
+    replace("invalid").await;
+    assert!(matches!(
+        db.publish_pending_proxy_started_events().await,
+        Err(AppError::Storage {
+            code: "started_duty_envelope",
+            ..
+        })
+    ));
+    assert_eq!(pending_starts(&db).await, before[32..33]);
     assert!(db.terminal_fifo_turn.events.lock().unwrap().range.is_none());
+    replace(&envelope).await;
     db.publish_pending_proxy_started_events().await.unwrap();
     assert!(pending_starts(&db).await.is_empty());
     let finished: i64 = sqlx::query_scalar(
