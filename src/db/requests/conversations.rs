@@ -326,6 +326,28 @@ struct ConversationSemanticSnapshot {
     payload_digest: Option<String>,
 }
 
+impl ConversationSemanticSnapshot {
+    // The pending proof and its exact prefix must survive (or roll back)
+    // together. Serialize the borrowed publication without copying the atoms.
+    fn encode_for_archive(
+        &self,
+        pending: Option<&crate::archive::SemanticPublication>,
+    ) -> Result<String, AppError> {
+        #[derive(serde::Serialize)]
+        struct Receipt<'a> {
+            #[serde(flatten)]
+            snapshot: &'a ConversationSemanticSnapshot,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            semantic_coverage_pending: Option<&'a crate::archive::SemanticPublication>,
+        }
+        serde_json::to_string(&Receipt {
+            snapshot: self,
+            semantic_coverage_pending: pending,
+        })
+        .map_err(|_| AppError::storage("semantic_snapshot_invalid"))
+    }
+}
+
 struct ExactSecondaryWrite<'a> {
     source: ReviewedSource<'a>,
     stored_prefix: prefix_storage::PrefixPaths,
@@ -1886,11 +1908,20 @@ impl Database {
         media: &[crate::conversation::SessionMediaLocator],
     ) -> Result<bool, AppError> {
         Ok(self
-            .prepare_archived_body(lease_owner, request_id, archived_atoms, nodes, media, false)
+            .prepare_archived_body(
+                lease_owner,
+                request_id,
+                archived_atoms,
+                nodes,
+                media,
+                None,
+                None,
+            )
             .await?
             .is_some())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_archived_body(
         &self,
         lease_owner: Uuid,
@@ -1898,34 +1929,25 @@ impl Database {
         archived_atoms: Vec<SemanticAtom>,
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
-        retain_prefix: bool,
+        prefix_tenant: Option<Uuid>,
+        publication: Option<&crate::archive::SemanticPublication>,
     ) -> Result<Option<StoredBodyPrefix>, AppError> {
-        // A retained worker prefix is immutable archive content. Probe its
-        // committed rows before taking the write transaction. The probe only
-        // locates the tenant; the original transaction still verifies its lease.
-        let prepared_prefix =
-            if retain_prefix && matches!(self.backend, DatabaseBackend::PostgreSql) {
-                let mut connection = self.pool.acquire().await?;
-                let tenant_id: Option<String> = sqlx::query_scalar(
-                    "SELECT tenant_id FROM conversation_projection_outbox WHERE request_id = $1",
-                )
-                .bind(request_id.to_string())
-                .fetch_optional(&mut *connection)
+        // Probe immutable paths with the tenant from the body locator. The
+        // transaction checks tenant and lease again before using these paths.
+        let prepared_prefix = if let Some(tenant) = prefix_tenant
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
+        {
+            let tenant_id = tenant.to_string();
+            let mut connection = self.pool.acquire().await?;
+            let mut paths = prefix_storage::PrefixPaths::for_worker();
+            paths
+                .probe_committed(&mut connection, &tenant_id, &archived_atoms, nodes)
                 .await?;
-                let prepared = if let Some(tenant_id) = tenant_id {
-                    let mut paths = prefix_storage::PrefixPaths::for_worker();
-                    paths
-                        .probe_committed(&mut connection, &tenant_id, &archived_atoms, nodes)
-                        .await?;
-                    Some((tenant_id, paths))
-                } else {
-                    None
-                };
-                connection.finish();
-                prepared
-            } else {
-                None
-            };
+            connection.finish();
+            Some((tenant_id, paths))
+        } else {
+            None
+        };
         let mut transaction = self.begin_write_transaction().await?;
         let prepared = self
             .prepare_session_body_archive_in_transaction(
@@ -1935,7 +1957,7 @@ impl Database {
                 archived_atoms,
                 nodes,
                 media,
-                retain_prefix,
+                publication,
                 prepared_prefix,
             )
             .await?;
@@ -1956,7 +1978,7 @@ impl Database {
         atoms: Vec<SemanticAtom>,
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
-        retain_prefix: bool,
+        publication: Option<&crate::archive::SemanticPublication>,
         prepared_prefix: Option<(String, prefix_storage::PrefixPaths)>,
     ) -> Result<Option<StoredBodyPrefix>, AppError> {
         let now = unix_millis();
@@ -1974,15 +1996,16 @@ impl Database {
         let tenant_id: String = row.try_get("tenant_id")?;
         let observed_at: i64 = row.try_get("observed_at")?;
         let snapshot = archived_session_snapshot(&atoms, nodes);
+        if let Some(proof) = publication
+            && (proof.request_id != request_id || proof.tenant_id.to_string() != tenant_id)
+        {
+            return Err(AppError::storage("semantic_publication_invalid"));
+        }
+        let retain_prefix = prepared_prefix.is_some();
         let mut paths = match prepared_prefix {
-            Some((probe_tenant, paths))
-                if retain_prefix
-                    && matches!(self.backend, DatabaseBackend::PostgreSql)
-                    && probe_tenant == tenant_id =>
-            {
-                paths
-            }
-            _ => prefix_storage::PrefixPaths::for_worker(),
+            Some((probe_tenant, paths)) if probe_tenant == tenant_id => paths,
+            Some(_) => return Ok(None),
+            None => prefix_storage::PrefixPaths::for_worker(),
         };
         Self::store_archived_session_body_in_transaction(
             transaction,
@@ -1991,12 +2014,10 @@ impl Database {
             &atoms,
             nodes,
             media,
-            (retain_prefix && matches!(self.backend, DatabaseBackend::PostgreSql))
-                .then_some(&mut paths),
+            retain_prefix.then_some(&mut paths),
         )
         .await?;
-        let encoded = serde_json::to_string(&snapshot)
-            .map_err(|_| AppError::internal("conversations_prepare_session_body_archive_1"))?;
+        let encoded = snapshot.encode_for_archive(publication)?;
         let updated = sqlx::query(
             "UPDATE conversation_projection_outbox SET semantic_snapshot_json = $1, semantic_payload_snapshot_json = NULL WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
         )
@@ -2081,10 +2102,7 @@ impl Database {
         }
         let staging = self.verify_exact_secondary_staging(exact, objects).await?;
         let snapshot = archived_session_snapshot(&atoms, nodes);
-        let mut encoded = serde_json::to_value(&snapshot)
-            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
-        encoded["semantic_coverage_pending"] = serde_json::to_value(publication)
-            .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
+        let encoded = snapshot.encode_for_archive(Some(publication))?;
         self.store_reviewed_body(
             owner,
             ReviewedSource::Pair {
@@ -2096,7 +2114,7 @@ impl Database {
             nodes,
             media,
             &snapshot,
-            &encoded.to_string(),
+            &encoded,
         )
         .await
     }
