@@ -91,7 +91,11 @@ pub(crate) async fn key(database: &Database, tenant: &str) -> AuthenticatedKey {
         .unwrap()
 }
 
-pub(crate) fn assert_committed(cache: &CommittedPrefixes, tenant: Uuid, nodes: &[PrefixNode]) {
+pub(in super::super) fn assert_committed(
+    cache: &CommittedPrefixes,
+    tenant: Uuid,
+    nodes: &[PrefixNode],
+) {
     let tenants = cache.0.lock().unwrap();
     let entry = &tenants[&tenant.to_string()];
     assert!(!nodes.is_empty());
