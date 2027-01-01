@@ -532,9 +532,10 @@ async fn load_missing_paths(
     // round trips there. Only the separate preload uses depth bands.
     let paged = preloading && postgres && !missing_leaf;
     let mut known = BTreeMap::new();
-    if paged && !missing.is_empty() {
+    if paged && let Some(&highest) = missing.values().max() {
+        // A reverse continuation can join the loaded path beyond the fingerprint.
         for (hash, node) in &paths.nodes {
-            if (1..=MAX_CONVERSATION_FINGERPRINT_ATOMS as i64).contains(&node.depth) {
+            if (1..=highest as i64).contains(&node.depth) {
                 known.insert(node.depth as usize, hash.clone());
             }
         }

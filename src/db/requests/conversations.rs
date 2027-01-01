@@ -4131,7 +4131,8 @@ async fn fetch_structured_conversation_candidate(
 
     if let Some(session_id) = hints.session_id.as_deref() {
         // Prefer the previous observation, retaining the indexed LIMIT for both
-        // directions. Admission order can differ from observation order.
+        // directions. Imports order by observation, native requests by admission.
+        // Prepare the path for either order; only the locked selection writes an edge.
         for comparison in ["<=", ">"] {
             let sql = format!(
                 "WITH candidate AS (
@@ -4144,11 +4145,11 @@ async fn fetch_structured_conversation_candidate(
                     ORDER BY o.created_at DESC LIMIT 1
                  )
                  SELECT o.*, CASE WHEN $7 AND o.leaf_node_hash IS NOT NULL AND o.parent_turn_id IS NULL
-                     AND o.compaction=0 AND COALESCE(
+                     AND o.compaction=0 AND (o.created_at > $5 OR COALESCE(
                          (SELECT created_at FROM request_record_locators WHERE id=o.request_id),
                          (SELECT created_at FROM terminal_projection_outbox WHERE request_id=o.request_id),o.created_at)
                      > COALESCE((SELECT created_at FROM request_record_locators WHERE id=$6),
-                         (SELECT created_at FROM terminal_projection_outbox WHERE request_id=$6),$5)
+                         (SELECT created_at FROM terminal_projection_outbox WHERE request_id=$6),$5))
                    THEN (SELECT depth FROM context_nodes WHERE tenant_id=$1 AND node_hash=o.leaf_node_hash)
                    END AS reverse_depth FROM candidate o"
             );

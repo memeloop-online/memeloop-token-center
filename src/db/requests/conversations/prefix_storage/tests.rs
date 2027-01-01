@@ -762,6 +762,7 @@ async fn contract(url: &str) {
     };
     let earlier = Uuid::now_v7();
     let later = Uuid::now_v7();
+    let reverse_key = key(&database, "reverse-long").await;
     let mut earlier_body = base_body.clone();
     earlier_body["input"].as_array_mut().unwrap().truncate(1220);
     let mut later_body = earlier_body.clone();
@@ -771,7 +772,7 @@ async fn contract(url: &str) {
         .push(json!({"role":"user","content":"later turn"}));
     let session = observe(
         &database,
-        &other_key,
+        &reverse_key,
         &later_body,
         &hints,
         later,
@@ -779,10 +780,22 @@ async fn contract(url: &str) {
         true,
     )
     .await;
+    // The later observation has an earlier native admission. The incoming
+    // archive-only import must still use observation order for both steps.
+    sqlx::query(
+        "INSERT INTO request_record_locators(id,tenant_id,key_id,created_at) VALUES($1,$2,$3,$4)",
+    )
+    .bind(later.to_string())
+    .bind(reverse_key.tenant_id.to_string())
+    .bind(reverse_key.key_id.to_string())
+    .bind(now + 400)
+    .execute(&database.pool)
+    .await
+    .unwrap();
     assert_eq!(
         observe(
             &database,
-            &other_key,
+            &reverse_key,
             &earlier_body,
             &hints,
             earlier,
