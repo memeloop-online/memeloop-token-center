@@ -170,6 +170,15 @@ const PENDING_BY_KEY: Index = Index {
     predicate: Some("(state = 'pending'::text)"),
 };
 
+// A thread can have thousands of settled requests. Only outstanding facts
+// can invalidate a receipt, irrespective of provider or error classification.
+const UNPROJECTED_FACT_BY_REQUEST: Index = Index {
+    name: "terminal_unsettled_by_request_idx",
+    table: "terminal_projection_outbox",
+    keys: "request_id, key_id, tenant_id",
+    predicate: Some("((projected_at IS NULL) AND (statistics_outcome IS NULL))"),
+};
+
 pub(super) const INDEXES: &[Index] = &[
     TERMINAL_ORDER,
     TERMINAL_FACT_ORDER,
@@ -189,6 +198,7 @@ pub(super) const INDEXES: &[Index] = &[
     STAGING_WRITER,
     KEY_WINDOW,
     PENDING_BY_KEY,
+    UNPROJECTED_FACT_BY_REQUEST,
 ];
 
 impl Index {
