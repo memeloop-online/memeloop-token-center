@@ -36,10 +36,59 @@ impl Fingerprint {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct StoredNode {
     pub(crate) parent: Option<String>,
     pub(crate) atom: String,
     pub(crate) depth: i64,
+}
+
+// One per database. Only positive, committed PG reads enter this cache;
+// neither input, uncommitted RETURNING rows nor missing keys are evidence.
+// Nodes are append-only and atom identity survives body relocation.
+#[derive(Default)]
+pub(super) struct CommittedPrefixes(std::sync::Mutex<HashMap<String, Probe>>);
+
+#[derive(Default)]
+struct Probe {
+    atoms: HashSet<String>,
+    nodes: HashMap<String, StoredNode>,
+}
+
+impl CommittedPrefixes {
+    fn remember(&self, tenant: &str, atoms: &[&str], nodes: &[&str], paths: &PrefixPaths) {
+        const MAX_KEYS: usize = 32_768;
+        let Some(known) = &paths.known_atoms else {
+            return;
+        };
+        let Ok(mut cache) = self.0.try_lock() else {
+            return;
+        };
+        let size = cache
+            .values()
+            .map(|p| p.atoms.len() + p.nodes.len())
+            .sum::<usize>();
+        if size + atoms.len() + nodes.len() > MAX_KEYS
+            || cache.len() >= 256 && !cache.contains_key(tenant)
+        {
+            cache.clear();
+        }
+        let probe = cache.entry(tenant.to_owned()).or_default();
+        for &hash in atoms.iter().take(MAX_KEYS / 2) {
+            if hash.len() == 64 && known.contains(hash) {
+                probe.atoms.insert(hash.to_owned());
+            }
+        }
+        for &hash in nodes.iter().take(MAX_KEYS / 2) {
+            if let Some(node) = paths.nodes.get(hash)
+                && hash.len() == 64
+                && node.atom.len() == 64
+                && node.parent.as_ref().is_none_or(|p| p.len() == 64)
+            {
+                probe.nodes.insert(hash.to_owned(), node.clone());
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -89,29 +138,44 @@ impl PrefixPaths {
         tenant_id: &str,
         atoms: &[crate::conversation::SemanticAtom],
         nodes: &[PrefixNode],
+        cache: Option<&CommittedPrefixes>,
     ) -> Result<(), sqlx::Error> {
         let mut atom_hashes = HashSet::new();
-        for batch in atoms.chunks(PREFIX_READ_KEYS) {
+        let mut missing_atoms = Vec::new();
+        let mut missing_nodes = Vec::new();
+        {
+            let guard = cache.and_then(|c| c.0.try_lock().ok());
+            let recent = guard.as_ref().and_then(|m| m.get(tenant_id));
+            for atom in atoms {
+                if recent.is_some_and(|p| p.atoms.contains(&atom.content_hash)) {
+                    atom_hashes.insert(atom.content_hash.clone());
+                } else {
+                    missing_atoms.push(atom.content_hash.as_str());
+                }
+            }
+            for node in nodes {
+                if let Some(stored) = recent.and_then(|p| p.nodes.get(&node.node_hash)) {
+                    self.nodes.insert(node.node_hash.clone(), stored.clone());
+                } else {
+                    missing_nodes.push(node.node_hash.as_str());
+                }
+            }
+        }
+        for batch in missing_atoms.chunks(PREFIX_READ_KEYS) {
             #[cfg(test)]
             self.atom_probe_sizes.push(batch.len());
-            atom_hashes.extend(
-                existing_atoms(
-                    connection,
-                    tenant_id,
-                    batch.iter().map(|atom| atom.content_hash.as_str()),
-                )
-                .await?,
-            );
+            atom_hashes.extend(existing_atoms(connection, tenant_id, batch.iter().copied()).await?);
         }
-        for batch in nodes.chunks(PREFIX_READ_KEYS) {
-            self.query_keys(
-                connection,
-                tenant_id,
-                batch.iter().map(|node| node.node_hash.as_str()),
-            )
-            .await?;
+        for batch in missing_nodes.chunks(PREFIX_READ_KEYS) {
+            self.query_keys(connection, tenant_id, batch.iter().copied())
+                .await?;
         }
         self.known_atoms = Some(atom_hashes);
+        if let Some(cache) = cache
+            && (!missing_atoms.is_empty() || !missing_nodes.is_empty())
+        {
+            cache.remember(tenant_id, &missing_atoms, &missing_nodes, self);
+        }
         Ok(())
     }
 

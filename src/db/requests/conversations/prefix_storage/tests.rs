@@ -651,6 +651,15 @@ async fn contract(url: &str) {
         assert_eq!(prefix.paths.atom_probe_sizes, expected);
         assert_eq!(prefix.paths.node_probe_sizes, expected);
         let mut read = database.pool.begin().await.unwrap();
+        // Replaying the committed prefix needs no additional database keys.
+        let cache = &database.archive_writers.prefixes;
+        let atoms = extract_atoms(&base_body);
+        let mut warm = PrefixPaths::for_worker();
+        warm.probe_committed(&mut read, &prefix.tenant_id, &atoms, &nodes, Some(cache))
+            .await
+            .unwrap();
+        assert!(warm.atom_probe_sizes.is_empty() && warm.node_probe_sizes.is_empty());
+        assert_eq!(warm.node_count(), PREFIX);
         // Existing hashes in another tenant must not satisfy a conflict read.
         let mut foreign = PrefixPaths::for_worker();
         let keys: Vec<_> = nodes
@@ -659,6 +668,19 @@ async fn contract(url: &str) {
             .map(|node| node.node_hash.as_str())
             .collect();
         let other_tenant = Uuid::now_v7().to_string();
+        foreign
+            .probe_committed(
+                &mut read,
+                &other_tenant,
+                &atoms[..1],
+                &nodes[..1],
+                Some(cache),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign.atom_probe_sizes, [1]);
+        assert_eq!(foreign.node_probe_sizes, [1]);
+        assert!(foreign.take_known_atoms().unwrap().is_empty());
         assert!(matches!(
             foreign.read_keys(&mut read, &other_tenant, &keys).await,
             Err(ConversationContentError::Application(error)) if matches!(*error, AppError::Conflict(_))
