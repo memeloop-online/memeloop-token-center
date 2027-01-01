@@ -8694,7 +8694,8 @@ async fn persist_request_copy_prefix(
             body.atoms,
             &body.nodes,
             &body.media,
-            true,
+            Some(exact.tenant_id),
+            None,
         )
         .await
         .unwrap()
@@ -9397,7 +9398,8 @@ async fn completed_request_copy_contract(database_url: String) {
             body.atoms,
             &body.nodes,
             &body.media,
-            true,
+            Some(exact.tenant_id),
+            None,
         )
         .await
         .unwrap()

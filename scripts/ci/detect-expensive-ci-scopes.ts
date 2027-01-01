@@ -271,6 +271,11 @@ const backup = !cacheOnlyPr && !appOnlyPush && (!verifiedPr || paths.some((path)
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
 if (eventName === 'pull_request' && verifiedMergeMode) {
+  // Only standalone specs with literal paths can run alone. Any shared
+  // input, move, deletion or non-regular file keeps the full browser suite.
+  if (browserTestsOnly && changes.every(({status}) => status === 'M' || status === 'A') && regularInputs(paths)) {
+    appendFileSync(outputValue, `browser_files=${paths.map(path => path.slice('web/'.length)).join(' ')}\n`, 'utf8');
+  }
   // CI-only changes still exercise the backup fixtures, but need no remote schemas.
   const schemaFiles = new Set([
     ...backupFiles, 'scripts/ci/fixture-image.ts', 'scripts/ci/backup-egress-mirror-provenance.ts',
