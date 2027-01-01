@@ -13,20 +13,6 @@ permissions:
 env:
   # ARC ships the pinned toolchain; rustup selects it without fetching channel metadata.
   RUSTUP_TOOLCHAIN: 1.95.0
-  # Run these wall-clock fixtures on the hosted disk, in the existing lib build.
-  # Reserving the entire nextest shard cannot isolate other jobs' volume I/O.
-  HOSTED_PROXY_CASES: |-
-    api::proxy::tests::buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies
-    api::proxy::tests::cancellation::cancelled_buffered_request_preserves_unknown_without_zero_settlement
-    api::proxy::tests::cancellation::cancelled_stream_request_preserves_unknown_without_zero_settlement
-    api::proxy::tests::codex_http2_downstream_cancel::real_http2_downstream_reset_and_tcp_close_cancel_once_and_release_permits
-    api::proxy::tests::codex_http2_long_silence::real_http2_short_idle_pool_reuses_and_expires_connections
-    api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once
-    api::proxy::tests::upstream_error_details::compatible_http_errors_classify_safe_reasons_and_preserve_financial_attribution
-    api::proxy::tests::upstream_error_details::codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_response
-    db::gateway_persistence::tests::saturated_memory_permits_queue_the_raw_request_without_blocking_admission
-    db::gateway_persistence::tests::slow_optional_pool_does_not_wait_or_steal_the_only_safety_connection
-    db::gateway_persistence::tests::sqlite_busy_retry_keeps_the_original_queued_job_deadline_and_reports_failure
   CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
@@ -438,14 +424,6 @@ jobs:
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Verify time-sensitive gateway cases on isolated storage
-        run: |
-          set -euo pipefail
-          mapfile -t cases <<< "$HOSTED_PROXY_CASES"
-          cargo test --locked --all-features --lib -- --exact --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/proxy-case.log"
-          # Native HTTP/2 diagnostics can split a test's name and its verdict.
-          # Exact filters plus the passed count catch missing or ignored cases.
-          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/proxy-case.log"
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         if: needs.changes.outputs.vectors == 'true' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
         run: |
@@ -746,16 +724,15 @@ jobs:
   rust-suite:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    # Give nextest's database and real-time assertions a job-local disk. Only
+    # the storage scenarios need the cluster's preinstalled object services.
+    runs-on: ${{ matrix.name == 'cucumber' && needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         name: ${{ fromJSON(needs.changes.outputs.unit_only == 'true' && '["suite"]' || '["suite","cucumber"]') }}
     env:
-      # Keep compiler counters through nextest's compile-free tail, at most
-      # the job budget. Set before the ARC hook starts the per-job daemon.
-      SCCACHE_IDLE_TIMEOUT: ${{ matrix.name == 'suite' && '3600' || '600' }}
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -763,7 +740,7 @@ jobs:
       MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
     services:
       postgres:
-        image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
+        image: ${{ (matrix.name != 'cucumber' || needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_DB: memeloop_token_center_test
           POSTGRES_USER: token_center
@@ -960,11 +937,7 @@ jobs:
             # cucumber's harness rejects nextest's --list probe.
             cargo test --locked --all-features --test cucumber
           else
-            # Keep a single filter: nextest 0.9.87 drops skip-only exact names.
             filter='all()'
-            while IFS= read -r name; do
-              filter+=" and not (binary(=memeloop_token_center) and test(=$name))"
-            done <<< "$HOSTED_PROXY_CASES"
             # Keep real elapsed-time coverage on release tags and manual runs.
             if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
               for elapsed_case in \
