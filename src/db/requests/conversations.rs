@@ -60,6 +60,7 @@ async fn conversation_terminal_times(
 #[derive(Default)]
 pub(crate) struct ArchiveWriters {
     locks: archive_retry::ArchiveWriters,
+    prefixes: prefix_storage::CommittedPrefixes,
     // Per-database hints only. Losing a cursor just restarts the ordered scan.
     scans: std::sync::Mutex<[ClaimScan; 5]>,
     isolated_claims_left: AtomicUsize,
@@ -1941,7 +1942,13 @@ impl Database {
             let mut connection = self.pool.acquire().await?;
             let mut paths = prefix_storage::PrefixPaths::for_worker();
             paths
-                .probe_committed(&mut connection, &tenant_id, &archived_atoms, nodes)
+                .probe_committed(
+                    &mut connection,
+                    &tenant_id,
+                    &archived_atoms,
+                    nodes,
+                    Some(&self.archive_writers.prefixes),
+                )
                 .await?;
             connection.finish();
             Some((tenant_id, paths))
@@ -2147,7 +2154,7 @@ impl Database {
                 if matches!(self.backend, DatabaseBackend::PostgreSql) {
                     let mut connection = self.pool.acquire().await?;
                     let probe = stored_prefix
-                        .probe_committed(&mut connection, &tenant_id, &atoms, nodes)
+                        .probe_committed(&mut connection, &tenant_id, &atoms, nodes, None)
                         .await;
                     if let Err(error) = probe {
                         // No write transaction exists yet.
