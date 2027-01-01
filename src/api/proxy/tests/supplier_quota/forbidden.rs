@@ -20,20 +20,10 @@ async fn warm_403_routing_writer(
 }
 
 #[tokio::test]
-async fn concurrency403_uses_authorized_alternate_without_invalidating_credentials() {
-    for (body, status, standby_requests, failure) in [
-        (
-            json!({"error":{"type":"access_terminated_error","message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."}}),
-            StatusCode::OK,
-            1,
-            "rate_limited",
-        ),
-        (
-            json!({"error":{"type":"access_terminated_error","message":"Your access has been revoked."}}),
-            StatusCode::FORBIDDEN,
-            0,
-            "authentication",
-        ),
+async fn unbound_403_never_replays_another_providers_concurrency_message() {
+    for body in [
+        kimi_concurrency_rejection(),
+        json!({"error":{"type":"access_terminated_error","message":"Your access has been revoked."}}),
     ] {
         let primary = MockServer::start().await;
         let standby = MockServer::start().await;
@@ -45,7 +35,7 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
             .await;
         Mock::given(method("POST"))
             .respond_with(successful_chat_response())
-            .expect(standby_requests)
+            .expect(0)
             .mount(&standby)
             .await;
         Mock::given(method("POST"))
@@ -67,15 +57,10 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
             .bind(fixture.key_id.to_string()).bind(fixture.accounts[2].to_string()).execute(&pool).await.unwrap();
         let before = warm_403_routing_writer(&mut fixture).await;
         let response = send_resilient_chat(&fixture, None, false).await;
-        assert_eq!(response.status(), status);
-        let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
-        if status == StatusCode::OK {
-            let body: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["choices"][0]["message"]["content"], "ok");
-            assert_eq!(body["usage"]["total_tokens"], 3);
-        }
         fixture.state.routing_persistence.drain_for_test().await;
         let kind: String = sqlx::query_scalar("SELECT failure_kind FROM request_upstream_transport_diagnostics WHERE upstream_account_id=$1")
             .bind(fixture.accounts[0].to_string())
@@ -84,11 +69,11 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
             .unwrap()
             .unwrap_or_else(|| {
                 panic!(
-                    "missing {failure} diagnostic after routing drain: {}",
+                    "missing authentication diagnostic after routing drain: {}",
                     fixture.state.routing_persistence.render_routing()
                 )
             });
-        assert_eq!(kind, failure);
+        assert_eq!(kind, "authentication");
         let after = fixture
             .state
             .db
@@ -748,6 +733,7 @@ async fn emitted_stream_keeps_attribution_and_never_replays_known_or_unknown_usa
     }
 }
 
+#[cfg(feature = "experimental-plugin-revisions")]
 #[tokio::test]
 async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_one_reservation() {
     for (recovers, has_standby) in [(true, false), (true, true), (false, true)] {
@@ -755,15 +741,18 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
         let standby = MockServer::start().await;
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = calls.clone();
-        Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
-            let n = observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if recovers && n == 1 { successful_chat_response() } else {
-                ResponseTemplate::new(403).set_body_json(json!({"error":{
-                    "type":"access_terminated_error",
-                    "message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."
-                }}))
-            }
-        }).expect(2).mount(&primary).await;
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                let n = observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if recovers && n == 1 {
+                    successful_chat_response()
+                } else {
+                    ResponseTemplate::new(403).set_body_json(kimi_concurrency_rejection())
+                }
+            })
+            .expect(2)
+            .mount(&primary)
+            .await;
         Mock::given(method("POST"))
             .respond_with(successful_chat_response())
             .expect(if recovers { 0 } else { 1 })
@@ -773,7 +762,7 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
         if has_standby {
             upstreams.push((standby.uri(), 10));
         }
-        let fixture = resilient_route_fixture(
+        let mut fixture = resilient_route_fixture(
             if recovers {
                 "kimi-same"
             } else {
@@ -782,7 +771,7 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
             &upstreams,
         )
         .await;
-        let pool = install_native_kimi_primary(&fixture).await;
+        let pool = install_bound_kimi_primary(&mut fixture).await;
         let response = routing::with_native_kimi_mock_target(
             primary.uri(),
             send_resilient_chat(&fixture, None, false),
@@ -872,6 +861,22 @@ async fn install_native_kimi_primary(fixture: &ResilientRouteFixture) -> sqlx::A
 
 fn kimi_concurrency_rejection() -> Value {
     json!({"error":{"type":"access_terminated_error","message":"You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."}})
+}
+
+#[cfg(feature = "experimental-plugin-revisions")]
+async fn install_bound_kimi_primary(fixture: &mut ResilientRouteFixture) -> sqlx::AnyPool {
+    let pool = install_native_kimi_primary(fixture).await;
+    let rejection = kimi_concurrency_rejection();
+    let error = &rejection["error"];
+    bind_signed_kimi_refusal(
+        fixture,
+        &pool,
+        error["type"].as_str().unwrap(),
+        error["message"].as_str().unwrap(),
+        false,
+    )
+    .await;
+    pool
 }
 
 #[cfg(feature = "experimental-plugin-revisions")]
@@ -1128,6 +1133,7 @@ async fn signed_kimi_refusal_controls_only_the_existing_bounded_retry() {
     }
 }
 
+#[cfg(feature = "experimental-plugin-revisions")]
 #[tokio::test]
 async fn unusable_retry_after_retains_original_kimi_rejection_without_second_post() {
     for values in [vec!["999999999999999999999999999999"], vec!["1", "2"]] {
@@ -1141,8 +1147,9 @@ async fn unusable_retry_after_retains_original_kimi_rejection_without_second_pos
             .expect(1)
             .mount(&upstream)
             .await;
-        let fixture = resilient_route_fixture("kimi-unusable-delay", &[(upstream.uri(), 0)]).await;
-        let pool = install_native_kimi_primary(&fixture).await;
+        let mut fixture =
+            resilient_route_fixture("kimi-unusable-delay", &[(upstream.uri(), 0)]).await;
+        let pool = install_bound_kimi_primary(&mut fixture).await;
         let response = routing::with_native_kimi_mock_target(
             upstream.uri(),
             send_resilient_chat(&fixture, None, false),
@@ -1168,6 +1175,7 @@ async fn unusable_retry_after_retains_original_kimi_rejection_without_second_pos
     }
 }
 
+#[cfg(feature = "experimental-plugin-revisions")]
 #[tokio::test]
 async fn cancelling_kimi_retry_wait_preserves_source_and_never_posts_again() {
     let upstream = MockServer::start().await;
@@ -1180,8 +1188,8 @@ async fn cancelling_kimi_retry_wait_preserves_source_and_never_posts_again() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let fixture = resilient_route_fixture("kimi-cancel-delay", &[(upstream.uri(), 0)]).await;
-    let pool = install_native_kimi_primary(&fixture).await;
+    let mut fixture = resilient_route_fixture("kimi-cancel-delay", &[(upstream.uri(), 0)]).await;
+    let pool = install_bound_kimi_primary(&mut fixture).await;
     let waiting = routing::test_preexecution_wait(fixture.accounts[0]);
     {
         let request = routing::with_native_kimi_mock_target(
