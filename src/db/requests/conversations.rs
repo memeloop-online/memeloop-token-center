@@ -3144,15 +3144,9 @@ impl Database {
         input: ConversationObservationInput<'_>,
     ) -> Result<Uuid, AppError> {
         lock_request_stats_writer_in_transaction(transaction).await?;
-        self.record_conversation_observation_with_prepared_paths_in_transaction(
-            transaction,
-            input,
-            None,
-            None,
-            false,
-        )
-        .await
-        .map_err(Into::into)
+        self.publish_conversation_observation(transaction, input, None, false)
+            .await
+            .map_err(Into::into)
     }
 
     #[cfg(test)]
@@ -3163,22 +3157,15 @@ impl Database {
         snapshot: Option<&ConversationSemanticSnapshot>,
     ) -> Result<Uuid, ConversationContentError> {
         lock_request_stats_writer_in_transaction(transaction).await?;
-        self.record_conversation_observation_with_prepared_paths_in_transaction(
-            transaction,
-            input,
-            snapshot,
-            None,
-            false,
-        )
-        .await
+        self.publish_conversation_observation(transaction, input, snapshot, false)
+            .await
     }
 
-    async fn record_conversation_observation_with_prepared_paths_in_transaction(
+    async fn publish_conversation_observation(
         &self,
         transaction: &mut Transaction<'_, Any>,
         input: ConversationObservationInput<'_>,
         snapshot: Option<&ConversationSemanticSnapshot>,
-        prepared_paths: Option<&prefix_storage::PreparedCandidatePaths>,
         independent: bool,
     ) -> Result<Uuid, ConversationContentError> {
         let request_id = input.request_id.to_string();
@@ -3187,7 +3174,7 @@ impl Database {
                 transaction,
                 input,
                 snapshot,
-                prepared_paths,
+                None,
                 independent,
             )
             .await?;
@@ -3359,7 +3346,17 @@ impl Database {
 
         let fingerprint = prefix_storage::Fingerprint::from_hashes(&atom_hashes);
         let loaded;
-        let graph = if let Some(prepared) = prepared_paths {
+        // An identity receipt has no content to compare and publishes no
+        // prefix reference. Its candidate is selected under the session lock.
+        let identity_only = content_stored
+            && snapshot.is_none()
+            && leaf.is_none()
+            && atom_hashes.is_empty()
+            && prepared_paths.is_none();
+        let graph = if identity_only {
+            loaded = prefix_storage::PrefixPaths::default();
+            &loaded
+        } else if let Some(prepared) = prepared_paths {
             prepared.for_fresh_candidates(&tenant_id, &candidates, leaf.as_deref())?
         } else {
             loaded = prefix_storage::load_candidate_paths(
@@ -3418,8 +3415,15 @@ impl Database {
             let candidate_branch: Option<String> = row.try_get("branch_id")?;
             let candidate_client: Option<String> = row.try_get("client_name")?;
             let candidate_leaf: Option<String> = row.try_get("leaf_node_hash")?;
-            let previous_hashes = prefix_storage::candidate_hashes(&row, graph)?;
-            let has_previous_semantic_atoms = !previous_hashes.is_empty();
+            let (previous_hashes, previous_count) = if identity_only {
+                let encoded: String = row.try_get("atom_hashes_json")?;
+                (Vec::new(), prefix_storage::decode(&encoded)?.atom_count)
+            } else {
+                let hashes = prefix_storage::candidate_hashes(&row, graph)?;
+                let count = hashes.len();
+                (hashes, count)
+            };
+            let has_previous_semantic_atoms = previous_count != 0;
             let is_prefix = candidate_leaf.as_deref().is_some_and(|candidate| {
                 if snapshot.is_some() {
                     current_ancestors.contains(candidate)
@@ -3510,7 +3514,7 @@ impl Database {
                 } else if let Some(relation) = compaction_or_branch_relation(
                     hints.compaction,
                     direct_parent && branch_changed,
-                    explicit_match && atom_hashes.len() * 2 < previous_hashes.len(),
+                    explicit_match && atom_hashes.len() * 2 < previous_count,
                 ) {
                     relation
                 } else if direct_parent {

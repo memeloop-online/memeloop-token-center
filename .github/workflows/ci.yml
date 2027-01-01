@@ -950,7 +950,8 @@ jobs:
             fi
             printf 'nextest filterset: %s\n' "$filter"
             cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
-              postgres_fair_terminal_claims postgres_event_partition_locks_
+              postgres_fair_terminal_claims postgres_event_partition_locks_ \
+              postgres_prefix_preload_releases_picker_scope_before_graph_receive
             targets=(--lib)
             if [[ "${{ needs.changes.outputs.unit_only }}" != true ]]; then
               # A nextest filter runs after Cargo builds the binaries. Only the
