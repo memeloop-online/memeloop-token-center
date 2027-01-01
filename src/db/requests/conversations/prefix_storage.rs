@@ -423,6 +423,18 @@ fn candidate_roots(
         }
     }
     for row in candidates {
+        // A later turn can be archived first. Its fingerprint ends at 1024,
+        // but proving a reverse continuation starts at its actual leaf.
+        // Only the explicit-session lookup can select a reverse edge.
+        if current_leaf.is_some() {
+            match row.try_get::<Option<i64>, _>("reverse_depth") {
+                Ok(Some(depth)) if depth > MAX_CONVERSATION_FINGERPRINT_ATOMS as i64 => {
+                    roots.insert(row.try_get("leaf_node_hash")?, depth as usize);
+                }
+                Ok(_) | Err(sqlx::Error::ColumnNotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let encoded: String = row.try_get("atom_hashes_json")?;
         let fingerprint = decode(&encoded)?;
         if let Some(head) = fingerprint.context_prefix_v1 {
@@ -520,9 +532,10 @@ async fn load_missing_paths(
     // round trips there. Only the separate preload uses depth bands.
     let paged = preloading && postgres && !missing_leaf;
     let mut known = BTreeMap::new();
-    if paged && !missing.is_empty() {
+    if paged && let Some(&highest) = missing.values().max() {
+        // A reverse continuation can join the loaded path beyond the fingerprint.
         for (hash, node) in &paths.nodes {
-            if (1..=MAX_CONVERSATION_FINGERPRINT_ATOMS as i64).contains(&node.depth) {
+            if (1..=highest as i64).contains(&node.depth) {
                 known.insert(node.depth as usize, hash.clone());
             }
         }
