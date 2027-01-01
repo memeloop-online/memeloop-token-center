@@ -31,7 +31,7 @@ async fn fixture() -> (AppState, tempfile::TempDir, MockServer, Uuid) {
         tenant_external_id: "exact-tenant".into(),
         name: "exact-codex".into(),
         driver: "openai-codex".into(),
-        config: json!({"base_url": server.uri(), "network_scope": "public", "output_token_limits": {}}),
+        config: json!({"base_url": server.uri(), "network_scope": "public", "reservation_token_bounds": {}}),
         credential: UpstreamCredential::OAuth {
             access_token: "private-access-canary".into(),
             refresh_token: Some("private-refresh-canary".into()),

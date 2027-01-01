@@ -716,7 +716,7 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
                 config: json!({
                     "base_url": server.uri(),
                     "network_scope": "public",
-                    "output_token_limits": {},
+                    "reservation_token_bounds": {},
                     "transport_policy": {
                         "connect_timeout_millis": 100,
                         "request_timeout_millis": 1000,
@@ -1077,7 +1077,7 @@ async fn codex_catalog_without_trusted_models_records_error_and_releases_sync_le
                 config: json!({
                     "base_url": server.uri(),
                     "network_scope": "public",
-                    "output_token_limits": {}
+                    "reservation_token_bounds": {}
                 }),
                 credential: UpstreamCredential::OAuth {
                     access_token: "codex-access".into(),

@@ -1021,18 +1021,10 @@ pub(super) fn trusted_reservation_token_bound(
         })
 }
 
-/// Existing imported Codex rows used the old field name. Treat it as the same
-/// conservative reservation bound internally, but never advertise or create
-/// new accounts with that legacy spelling.
 fn reservation_bounds(config: &Value) -> Option<&Map<String, Value>> {
-    let current = config
+    config
         .get("reservation_token_bounds")
-        .and_then(Value::as_object);
-    let legacy = config.get("output_token_limits").and_then(Value::as_object);
-    match (current, legacy) {
-        (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
-        _ => None,
-    }
+        .and_then(Value::as_object)
 }
 
 fn validate_service_tier(value: Option<&Value>, protocol: Protocol) -> Result<(), AppError> {
@@ -2968,7 +2960,7 @@ mod tests {
             "output_token_limits": {"gpt-codex": 10}
         });
         let mut request = json!({"model": "public", "input": []});
-        assert!(prepare_request(&mut request, "gpt-codex", &legacy).is_ok());
+        assert!(prepare_request(&mut request, "gpt-codex", &legacy).is_err());
 
         for tier in ["flex", "scale", "batch"] {
             let mut request = json!({"model": "public", "input": [], "service_tier": tier});
