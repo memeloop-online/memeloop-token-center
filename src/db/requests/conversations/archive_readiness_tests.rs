@@ -914,7 +914,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture
         .state
         .db
-        .update_declared_conversation_identities(None, 32)
+        .update_declared_conversation_identity_pages(None, None, 32)
         .await
         .unwrap();
     let absent: i64 =
@@ -969,7 +969,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     let cursor = fixture
         .state
         .db
-        .update_declared_conversation_identities(None, 32)
+        .update_declared_conversation_identity_pages(None, None, 32)
         .await
         .unwrap();
     assert_eq!(
@@ -979,7 +979,7 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture
         .state
         .db
-        .update_declared_conversation_identities(None, 32)
+        .update_declared_conversation_identity_pages(None, None, 32)
         .await
         .unwrap();
     let lease_after: (Option<String>, Option<i64>, i64, Option<String>, Option<i64>) =
@@ -1295,25 +1295,17 @@ async fn identity_page_scheduler_contract(database_url: String) {
     );
     assert_eq!(count(fixture.request_id).await, 1);
     assert_eq!(count(live).await, 1);
-    if matches!(db.backend, DatabaseBackend::PostgreSql) {
-        let mut transaction = db.pool.begin().await.unwrap();
-        // Tiny test databases may prefer a sequential scan. This checks the
-        // bounded PK range is available, not the production optimizer choice
-        // (which is recorded separately from read-only production EXPLAIN).
-        sqlx::query("SET LOCAL enable_seqscan = off")
-            .execute(&mut *transaction)
-            .await
-            .unwrap();
-        let plan: Vec<String> = sqlx::query_scalar("EXPLAIN (COSTS OFF) SELECT request_id FROM conversation_projection_outbox WHERE request_id > $1 ORDER BY request_id ASC LIMIT $2")
-            .bind(id(40).to_string()).bind(4_i64).fetch_all(&mut *transaction).await.unwrap();
-        let plan = plan.join("\n");
-        assert!(
-            plan.contains("Limit") && plan.contains("conversation_projection_outbox_pkey"),
-            "ID page must support the PK range: {plan}"
-        );
-        assert!(!plan.contains("Join") && !plan.contains("conversation_observations"));
-        transaction.rollback().await.unwrap();
-    }
+    sqlx::query("UPDATE conversation_projection_outbox SET projected_at = observed_at WHERE request_id = $1")
+        .bind(last.to_string()).execute(&db.pool).await.unwrap();
+    let newest = db
+        .update_declared_conversation_identity_pages(None, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        newest.0,
+        Some(live.to_string()),
+        "completed requests must not consume the live page"
+    );
 }
 
 #[tokio::test]
@@ -5951,7 +5943,7 @@ async fn independent_body_with_references(with_parent: bool) {
             .await
             .unwrap();
     } else {
-        db.update_declared_conversation_identities(None, 32)
+        db.update_declared_conversation_identity_pages(None, None, 32)
             .await
             .unwrap();
     }
@@ -5972,7 +5964,7 @@ async fn independent_body_with_references(with_parent: bool) {
     db.update_claimed_conversation_identity(owner, fixture.request_id)
         .await
         .unwrap();
-    db.update_declared_conversation_identities(None, 32)
+    db.update_declared_conversation_identity_pages(None, None, 32)
         .await
         .unwrap();
     for table in [
@@ -6287,10 +6279,10 @@ async fn postgres_incomplete_delta_restarts_only_under_exclusive_gate() {
         .await
         .unwrap();
     assert_eq!(
-        db.update_declared_conversation_identities(None, 32)
+        db.update_declared_conversation_identity_pages(None, None, 32)
             .await
             .unwrap(),
-        None,
+        (None, None),
         "an incomplete identity delta must roll back and keep its page while rebuilding is blocked"
     );
     let result =

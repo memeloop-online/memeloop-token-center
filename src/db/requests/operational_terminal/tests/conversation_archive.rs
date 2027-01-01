@@ -77,7 +77,7 @@ async fn expired_owner_replay(fixture: Fixture) {
             .await
             .unwrap();
     }
-    db.update_declared_conversation_identities(None, 1)
+    db.update_declared_conversation_identity_pages(None, None, 1)
         .await
         .unwrap();
     let counts: (i64, i64) = sqlx::query_as(
