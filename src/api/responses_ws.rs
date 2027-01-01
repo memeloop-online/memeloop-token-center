@@ -175,6 +175,9 @@ impl Inbox {
 }
 
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
+    // Upgraded sockets outlive the HTTP accept loop. Keep admitted turns
+    // alive until their terminal frames have been delivered.
+    let mut draining = state.ws_draining.subscribe();
     let (mut writer, reader) = socket.split();
     let mut inbox = Inbox {
         reader,
@@ -192,6 +195,14 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
             // normal pre-delivery checks, even when the idle peer has gone.
             let frame = tokio::select! {
                 biased;
+                _ = async { let _ = draining.wait_for(|v| *v).await; } => {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2),
+                        writer.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: axum::extract::ws::close_code::AWAY,
+                            reason: "Gateway restarting; reconnect".into(),
+                        })))).await;
+                    return;
+                }
                 _ = session.idle_disconnected() => {
                     let _ = writer.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: axum::extract::ws::close_code::AWAY,
@@ -285,6 +296,10 @@ async fn handle_frame(
                     return Ok(true);
                 }
                 Ok(request) if request["type"] == "response.create" => {
+                    if *state.ws_draining.borrow() {
+                        error(writer, 503, "gateway_restarting").await?;
+                        return Ok(false);
+                    }
                     inbox.pending.push_back(Create {
                         request,
                         memory,

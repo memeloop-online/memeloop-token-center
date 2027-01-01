@@ -142,6 +142,7 @@ pub struct AppState {
     pub(crate) image_response_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) gateway_body_rejections: Arc<gateway_body::GatewayBodyRejectionMetrics>,
     pub(crate) proxy_lifecycles: Arc<proxy_lifecycle::ProxyLifecycleCounter>,
+    pub(crate) ws_draining: tokio::sync::watch::Sender<bool>,
     pub(crate) proxy_memory_budget: Arc<gateway_body::memory::ProxyMemoryBudget>,
     pub(crate) proxy_archive_stream_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) upstream_quota: Arc<upstream_quota::QuotaCache>,
@@ -216,6 +217,8 @@ impl AppState {
     }
 
     pub async fn drain_proxy_tasks(&self) {
+        self.ws_draining.send_replace(true);
+        self.ws_draining.closed().await;
         self.proxy_lifecycles.wait_for_idle().await;
         // Header-only captures may still be waiting for their first body and
         // writer admission. Let them progress before taking every writer slot.
@@ -510,6 +513,7 @@ impl AppState {
             image_response_permits: Arc::new(tokio::sync::Semaphore::new(2)),
             gateway_body_rejections: Arc::new(gateway_body::GatewayBodyRejectionMetrics::default()),
             proxy_lifecycles: Arc::new(proxy_lifecycles),
+            ws_draining: tokio::sync::watch::channel(false).0,
             proxy_memory_budget,
             proxy_archive_stream_permits: Arc::new(tokio::sync::Semaphore::new(
                 PROXY_ARCHIVE_STREAM_CONCURRENCY,
