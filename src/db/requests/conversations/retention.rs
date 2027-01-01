@@ -66,8 +66,20 @@ impl Database {
         while visited < limit && std::time::Instant::now() < deadline {
             let (after_time, after_id) = scan.0.clone().unwrap_or((i64::MIN, String::new()));
             // Never read snapshot TOAST in the page query.
-            let rows = sqlx::query("SELECT request_id,tenant_id,key_id,projected_at FROM conversation_projection_outbox WHERE projected_at<$1 AND (projected_at>$2 OR (projected_at=$2 AND request_id>$3)) AND (projected_at<$4 OR (projected_at=$4 AND request_id<=$5)) ORDER BY projected_at,request_id LIMIT $6")
-                .bind(cutoff).bind(after_time).bind(after_id).bind(upper_time).bind(&upper_id).bind(PAGE.min(limit-visited)).fetch_all(&self.pool).await?;
+            let rows = sqlx::query(
+                "SELECT request_id,tenant_id,key_id,projected_at FROM conversation_projection_outbox
+                 WHERE projected_at<$1 AND (projected_at,request_id)>($2,$3)
+                   AND (projected_at,request_id)<=($4,$5)
+                 ORDER BY projected_at,request_id LIMIT $6",
+            )
+            .bind(cutoff)
+            .bind(after_time)
+            .bind(after_id)
+            .bind(upper_time)
+            .bind(&upper_id)
+            .bind(PAGE.min(limit - visited))
+            .fetch_all(&self.pool)
+            .await?;
             if rows.is_empty() {
                 *scan = (None, None);
                 break;

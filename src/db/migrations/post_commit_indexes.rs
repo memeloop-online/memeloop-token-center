@@ -137,6 +137,16 @@ const SESSION_IDENTITY: Index = Index {
     ..SESSION_DUE
 };
 
+// Seek by the retention cursor and read the two ownership keys without
+// visiting body snapshots. Pending work never enters this index.
+const SESSION_RETIRED_PAGE: Index = Index {
+    prepare_on_177: true,
+    name: "conversation_retired_page_idx",
+    keys: "projected_at, request_id, tenant_id, key_id",
+    predicate: Some("(projected_at IS NOT NULL)"),
+    ..SESSION_DUE
+};
+
 // Sparse lanes would otherwise walk the entire first-attempt backlog when empty.
 pub(super) const SESSION_RETRY: Index = Index {
     name: "conversation_pending_ordinary_retry_idx",
@@ -267,6 +277,7 @@ pub(super) const INDEXES: &[Index] = &[
     ELIGIBLE_CLEANUP,
     SESSION_DUE,
     SESSION_IDENTITY,
+    SESSION_RETIRED_PAGE,
     SESSION_RECENT,
     SESSION_RETRY,
     SESSION_REBUILD,
