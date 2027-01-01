@@ -754,6 +754,56 @@ async fn contract(url: &str) {
         r#"{"context_prefix_v1":null,"atom_count":0}"#
     );
     assert!(empty_fingerprint.is_empty() && empty_full.is_empty());
+    // The second turn can finish first. The edge proof must go beyond the
+    // common 1024-atom fingerprint, without reversing admission order.
+    let hints = ConversationHints {
+        session_id: Some("reverse-long-prefix".into()),
+        ..Default::default()
+    };
+    let earlier = Uuid::now_v7();
+    let later = Uuid::now_v7();
+    let mut earlier_body = base_body.clone();
+    earlier_body["input"].as_array_mut().unwrap().truncate(1220);
+    let mut later_body = earlier_body.clone();
+    later_body["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"later turn"}));
+    let session = observe(
+        &database,
+        &other_key,
+        &later_body,
+        &hints,
+        later,
+        now + 402,
+        true,
+    )
+    .await;
+    assert_eq!(
+        observe(
+            &database,
+            &other_key,
+            &earlier_body,
+            &hints,
+            earlier,
+            now + 401,
+            true
+        )
+        .await,
+        session
+    );
+    let edge: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_edges e
+         JOIN conversation_observations a ON a.id=e.from_observation_id
+         JOIN conversation_observations b ON b.id=e.to_observation_id
+         WHERE a.request_id=$1 AND b.request_id=$2 AND e.relation_kind='continues'",
+    )
+    .bind(earlier.to_string())
+    .bind(later.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(edge, 1);
     // A false content_stored assertion cannot publish a dangling path.
     let missing_body = json!({"input":"this sequence was never stored"});
     let mut transaction = database.begin_write_transaction().await.unwrap();

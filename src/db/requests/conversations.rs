@@ -4038,8 +4038,7 @@ async fn fetch_conversation_candidates(
         principal_id,
         key_id,
         hints,
-        observed_at,
-        excluded_request_id,
+        (observed_at, excluded_request_id, has_semantic_leaf),
     )
     .await?;
     let candidates = if let Some(candidate) = structured_candidate {
@@ -4087,8 +4086,7 @@ async fn fetch_structured_conversation_candidate(
     principal_id: &str,
     key_id: &str,
     hints: &ConversationHints,
-    observed_at: i64,
-    excluded_request_id: &str,
+    (observed_at, excluded_request_id, has_semantic_leaf): (i64, &str, bool),
 ) -> Result<Option<AnyRow>, AppError> {
     if let Some(parent_turn_id) = hints.parent_turn_id.as_deref() {
         let by_turn = sqlx::query(
@@ -4132,34 +4130,42 @@ async fn fetch_structured_conversation_candidate(
     }
 
     if let Some(session_id) = hints.session_id.as_deref() {
-        let causal = sqlx::query(
-            "SELECT o.id, o.cluster_id, o.atom_hashes_json, o.leaf_node_hash, o.explicit_session_id, o.turn_id, o.parent_turn_id, o.compaction, o.upstream_response_id, o.branch_id, o.client_name, o.created_at FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE c.tenant_id = $1 AND c.principal_id = $2 AND o.key_id = $3 AND o.explicit_session_id = $4 AND o.created_at <= $5 AND o.request_id <> $6 ORDER BY o.created_at DESC LIMIT 1",
-        )
-        .bind(tenant_id)
-        .bind(principal_id)
-        .bind(key_id)
-        .bind(session_id)
-        .bind(observed_at)
-        .bind(excluded_request_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        if causal.is_some() {
-            return Ok(causal);
+        // Prefer the previous observation, retaining the indexed LIMIT for both
+        // directions. Admission order can differ from observation order.
+        for comparison in ["<=", ">"] {
+            let sql = format!(
+                "WITH candidate AS (
+                    SELECT o.id, o.request_id, o.cluster_id, o.atom_hashes_json, o.leaf_node_hash,
+                           o.explicit_session_id, o.turn_id, o.parent_turn_id, o.compaction,
+                           o.upstream_response_id, o.branch_id, o.client_name, o.created_at
+                    FROM conversation_observations o JOIN conversation_clusters c ON c.id=o.cluster_id
+                    WHERE c.tenant_id=$1 AND c.principal_id=$2 AND o.key_id=$3
+                      AND o.explicit_session_id=$4 AND o.created_at {comparison} $5 AND o.request_id<>$6
+                    ORDER BY o.created_at DESC LIMIT 1
+                 )
+                 SELECT o.*, CASE WHEN $7 AND o.leaf_node_hash IS NOT NULL AND o.parent_turn_id IS NULL
+                     AND o.compaction=0 AND COALESCE(
+                         (SELECT created_at FROM request_record_locators WHERE id=o.request_id),
+                         (SELECT created_at FROM terminal_projection_outbox WHERE request_id=o.request_id),o.created_at)
+                     > COALESCE((SELECT created_at FROM request_record_locators WHERE id=$6),
+                         (SELECT created_at FROM terminal_projection_outbox WHERE request_id=$6),$5)
+                   THEN (SELECT depth FROM context_nodes WHERE tenant_id=$1 AND node_hash=o.leaf_node_hash)
+                   END AS reverse_depth FROM candidate o"
+            );
+            let candidate = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(tenant_id)
+                .bind(principal_id)
+                .bind(key_id)
+                .bind(session_id)
+                .bind(observed_at)
+                .bind(excluded_request_id)
+                .bind(has_semantic_leaf)
+                .fetch_optional(&mut **transaction)
+                .await?;
+            if candidate.is_some() {
+                return Ok(candidate);
+            }
         }
-
-        // Archive archive write can commit a later source-time observation first.
-        let future = sqlx::query(
-            "SELECT o.id, o.cluster_id, o.atom_hashes_json, o.leaf_node_hash, o.explicit_session_id, o.turn_id, o.parent_turn_id, o.compaction, o.upstream_response_id, o.branch_id, o.client_name, o.created_at FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE c.tenant_id = $1 AND c.principal_id = $2 AND o.key_id = $3 AND o.explicit_session_id = $4 AND o.created_at > $5 AND o.request_id <> $6 ORDER BY o.created_at DESC LIMIT 1",
-        )
-        .bind(tenant_id)
-        .bind(principal_id)
-        .bind(key_id)
-        .bind(session_id)
-        .bind(observed_at)
-        .bind(excluded_request_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
-        return Ok(future);
     }
 
     Ok(None)
