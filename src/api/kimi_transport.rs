@@ -1,5 +1,4 @@
-//! Native Kimi Code transport. Aliases follow the coding dialect and the
-//! built-in catalog contains only current provider models.
+//! Native Kimi Code transport. The signed account plan supplies model metadata.
 use super::{AppError, Protocol};
 use serde_json::{Value, json};
 mod messages;
@@ -94,28 +93,6 @@ pub(super) fn repair_responses_messages(
     }
 }
 
-pub(super) fn catalog() -> Vec<crate::db::DiscoveredUpstreamModel> {
-    [
-        ("kimi-k2.7-code", 262_144, 65_536),
-        ("kimi-k2.7-code-highspeed", 262_144, 65_536),
-        ("kimi-k3", 1_048_576, 65_536),
-        ("kimi-k3-256k", 262_144, 65_536),
-        ("kimi-k3.1-pro", 262_144, 65_536),
-        ("kimi-k3.1-pro-highspeed", 262_144, 65_536),
-    ]
-    .into_iter()
-    .flat_map(|(id, context, output)| {
-        ["openai", "anthropic"].map(|protocol| crate::db::DiscoveredUpstreamModel {
-            model_id: id.into(),
-            protocol: protocol.into(),
-            context_window: Some(context),
-            reservation_token_bound: Some(output),
-            reservation_bound_source: Some("provider_max_output_tokens".into()),
-        })
-    })
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,23 +147,5 @@ mod tests {
         assert_eq!(responses["messages"][0]["content"], "hello");
         assert!(prepare(Protocol::OpenAiEmbeddings, "kimi-k3", &mut body).is_err());
         assert!(supports(Protocol::AnthropicCountTokens));
-        assert_eq!(catalog().len(), 12);
-        let ids = catalog()
-            .into_iter()
-            .map(|model| model.model_id)
-            .collect::<std::collections::BTreeSet<_>>();
-        for current in [
-            "kimi-k2.7-code",
-            "kimi-k2.7-code-highspeed",
-            "kimi-k3",
-            "kimi-k3-256k",
-            "kimi-k3.1-pro",
-            "kimi-k3.1-pro-highspeed",
-        ] {
-            assert!(ids.contains(current));
-        }
-        for retired in ["kimi-k2", "kimi-k2-thinking", "kimi-k2.5", "kimi-k2.6"] {
-            assert!(!ids.contains(retired));
-        }
     }
 }

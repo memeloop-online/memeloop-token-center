@@ -1,6 +1,33 @@
 //! Wire spelling is not permission to select a different priced model.
 use super::{AppError, BTreeMap, RequestRules, invalid_contribution};
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogEntry {
+    pub(crate) id: String,
+    pub(crate) context_window: i64,
+    pub(crate) max_output_tokens: i64,
+}
+
+pub(super) fn validate_catalog(entries: &[CatalogEntry]) -> Result<(), AppError> {
+    let mut ids = std::collections::BTreeSet::new();
+    if !(1..=5000).contains(&entries.len())
+        || entries.iter().any(|entry| {
+            !(1..=128).contains(&entry.id.len())
+                || !entry.id.as_bytes()[0].is_ascii_lowercase()
+                || !entry.id.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-')
+                })
+                || !ids.insert(&entry.id)
+                || !(1..=10_000_000).contains(&entry.context_window)
+                || !(1..=entry.context_window).contains(&entry.max_output_tokens)
+        })
+    {
+        return Err(invalid_contribution());
+    }
+    Ok(())
+}
+
 /// The same equivalence classes size every authorized candidate before its
 /// transport config is read and constrain what a signed package may express.
 fn approved_alias(base: &str) -> Option<&'static str> {
