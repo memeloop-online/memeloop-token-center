@@ -667,7 +667,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     let archive_ready = Arc::new(tokio::sync::Notify::new());
-    spawn_projection_inputs(
+    let settled = spawn_projection_inputs(
         &mut roles,
         &state,
         &role_shutdown,
@@ -711,6 +711,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             update_conversation_identity_page(
                 state,
                 &identity_update_cursor,
+                &settled,
                 projection_batch_limit(state, false),
             )
             .await;
@@ -1335,8 +1336,23 @@ async fn supervise_roles_with_early_oauth_shutdown(
 async fn update_conversation_identity_page(
     state: &AppState,
     cursor: &Mutex<(Option<String>, Option<String>)>,
+    settled: &Mutex<tokio::sync::mpsc::Receiver<Uuid>>,
     limit: i64,
 ) {
+    // The forward scan can pass a request before settlement. Recheck committed
+    // IDs without moving either durable scan boundary or blocking billing.
+    let ids: Vec<_> = {
+        let mut inbox = settled.lock().unwrap();
+        std::iter::from_fn(|| inbox.try_recv().ok())
+            .take(limit.clamp(1, 64) as usize)
+            .map(|id| id.to_string())
+            .collect()
+    };
+    if !ids.is_empty()
+        && let Err(error) = state.db.update_conversation_identity_ids(&ids).await
+    {
+        tracing::warn!(%error, "settled identity refresh deferred to history scan");
+    }
     let (live_after, history_before) = cursor.lock().unwrap().clone();
     tracing::debug!(target: "mtc_identity_update", stage = "tick_start",
                 ?live_after, ?history_before, "conversation identity progress");
@@ -1370,7 +1386,9 @@ fn spawn_projection_inputs(
     state: &AppState,
     shutdown: &watch::Receiver<bool>,
     archive_ready: Option<Arc<tokio::sync::Notify>>,
-) {
+) -> Mutex<tokio::sync::mpsc::Receiver<Uuid>> {
+    let (settled, inbox) = tokio::sync::mpsc::channel(256);
+    let ordered_settled = settled.clone();
     let dedicated = archive_ready.is_none();
     // Ordered projection must not wait for identity scans or response I/O.
     // Keep one writer per role: publication still serializes on the cursor.
@@ -1380,8 +1398,14 @@ fn spawn_projection_inputs(
         run_periodic(WRITE_INTERVAL, stop.clone(), || async {
             while !*stop.borrow() && stop.has_changed().is_ok() {
                 let limit = projection_batch_limit(&ordered, dedicated);
-                let projected =
-                    process_terminal_batch(&ordered, Uuid::now_v7(), limit, false).await;
+                let projected = process_terminal_batch(
+                    &ordered,
+                    Uuid::now_v7(),
+                    limit,
+                    false,
+                    &ordered_settled,
+                )
+                .await;
                 if projected == 0 {
                     break;
                 }
@@ -1418,7 +1442,8 @@ fn spawn_projection_inputs(
                     .db
                     .terminal_fact_capacity(projection_batch_limit(&state, dedicated));
                 if capacity == 0
-                    || process_terminal_batch(&state, Uuid::now_v7(), capacity, true).await
+                    || process_terminal_batch(&state, Uuid::now_v7(), capacity, true, &settled)
+                        .await
                         != capacity
                 {
                     break;
@@ -1429,13 +1454,14 @@ fn spawn_projection_inputs(
         .await;
         "terminal_facts"
     });
+    Mutex::new(inbox)
 }
 
 async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<bool>) {
     let (role_stop, role_shutdown) = watch::channel(false);
     let (oauth_stop, oauth_shutdown) = watch::channel(false);
     let mut roles = JoinSet::new();
-    spawn_projection_inputs(&mut roles, &state, &role_shutdown, None);
+    let settled = spawn_projection_inputs(&mut roles, &state, &role_shutdown, None);
     let archive_state = state.clone();
     let archive_shutdown = role_shutdown.clone();
     roles.spawn(async move {
@@ -1446,7 +1472,7 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
             // heartbeats; elapsed wall time alone never cancels progressing work.
             {
                 let limit = projection_batch_limit(&archive_state, true);
-                update_conversation_identity_page(&archive_state, &cursor, limit).await;
+                update_conversation_identity_page(&archive_state, &cursor, &settled, limit).await;
                 if let Err(error) = crate::session_response_worker::process_one(&archive_state).await {
                     tracing::warn!(%error, "conversation projector response reading remains pending");
                 }
@@ -1479,6 +1505,7 @@ async fn process_terminal_batch(
     lease_owner: Uuid,
     limit: i64,
     facts_only: bool,
+    settled: &tokio::sync::mpsc::Sender<Uuid>,
 ) -> i64 {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
@@ -1515,6 +1542,11 @@ async fn process_terminal_batch(
     tokio::pin!(writes);
     while let Some((request_id, started, result, timings)) = writes.next().await {
         batch.observe(result.as_ref().ok().copied(), &timings);
+        // Ok(false) can commit facts while deferring the ordered event. The
+        // identity query checks actual settlement and skips uncommitted IDs.
+        if result.is_ok() {
+            let _ = settled.try_send(request_id);
+        }
         match result {
             Ok(projected) => tracing::debug!(%lease_owner, %request_id, stage = "apply_done",
                 projected, elapsed_ms = started.elapsed().as_millis() as u64,
@@ -2528,7 +2560,7 @@ mod tests {
         let (_stop, shutdown) = watch::channel(true);
         for ready in [None, Some(Arc::new(tokio::sync::Notify::new()))] {
             let mut roles = JoinSet::new();
-            spawn_projection_inputs(&mut roles, &state, &shutdown, ready);
+            let _inbox = spawn_projection_inputs(&mut roles, &state, &shutdown, ready);
             let mut names = Vec::new();
             while let Some(role) = roles.join_next().await {
                 names.push(role.unwrap());
