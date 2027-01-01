@@ -114,31 +114,31 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   const gatewayConsumers = new Set(['migration-smoke', 'signed-host-contracts']);
   const selector = jobs['rust-suite']!['runs-on']!;
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
-  for (const key of downstreamChecks) {
-    const expected = key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04')
-      : gatewayConsumers.has(key) ? selector.replace('needs.changes', "needs.memory-binary.outputs.memory != 'true' && needs.changes")
-      : selector;
-    assert.equal(jobs[key]?.['runs-on'], expected);
-  }
   const downstream = (value?: string, trigger = 'author') => runInNewContext(selector.slice(3, -2), {
+    matrix: { name: 'cucumber' },
     needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
   });
   assert.equal(downstream('true'), 'k3s-staging-runner');
   assert.equal(downstream('true', 'other'), 'ubuntu-latest');
   assert.equal(downstream('false'), 'ubuntu-latest');
   assert.equal(downstream(), 'ubuntu-latest');
-  for (const key of ['migration-smoke', 'rust-suite', 'signed-host-contracts']) {
+  for (const key of downstreamChecks) {
     const job = jobs[key] as WorkflowJob & { services: { postgres: { image: string } } };
-    assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
+    const archive = key === 'archive-contract';
+    if (!archive) assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
+    const scenarios: { name?: string; memory?: string }[] = key === 'rust-suite' ? [{ name: 'suite' }, { name: 'cucumber' }]
+      : gatewayConsumers.has(key) ? [{ memory: 'true' }, { memory: 'false' }, { memory: '' }] : [{}];
     for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author'], [undefined, 'author']] as const) {
-      for (const memory of ['true', 'false', '']) {
+      for (const { name, memory } of scenarios) {
         const evaluate = (expression: string) => runInNewContext(expression.slice(3, -2).replace(/needs\.([\w-]+)/g, 'needs["$1"]'), {
+          matrix: { name },
           needs: { changes: { outputs: { isolated: value } }, 'memory-binary': { outputs: { memory } } },
           github: { actor: 'author', triggering_actor: trigger },
         });
-        const expected = gatewayConsumers.has(key) && memory === 'true' ? 'ubuntu-latest' : downstream(value, trigger);
+        const cluster = value === 'true' && trigger === 'author' && name !== 'suite' && memory !== 'true';
+        const expected = cluster ? 'k3s-staging-runner' : archive ? 'ubuntu-24.04' : 'ubuntu-latest';
         assert.equal(evaluate(job['runs-on']!), expected);
-        assert.equal(evaluate(job.services.postgres.image), expected === 'ubuntu-latest' ? 'postgres:16-alpine' : '');
+        if (!archive) assert.equal(evaluate(job.services.postgres.image), cluster ? '' : 'postgres:16-alpine');
       }
     }
   }
