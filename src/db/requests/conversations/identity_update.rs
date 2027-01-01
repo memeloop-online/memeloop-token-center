@@ -282,7 +282,10 @@ impl Database {
         Ok((next_live, next_history))
     }
 
-    async fn update_conversation_identity_ids(&self, ids: &[String]) -> Result<bool, AppError> {
+    pub(crate) async fn update_conversation_identity_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<bool, AppError> {
         // This is a bounded prefilter only. The shared writer rechecks
         // ownership and locks the matching settled fact before moving it.
         let ready = match self.backend {

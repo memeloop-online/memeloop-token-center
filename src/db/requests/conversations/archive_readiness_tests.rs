@@ -6372,6 +6372,23 @@ async fn postgres_identity_update_busy_yields_and_preserves_page_cursor() {
             .unwrap();
     assert_eq!(observations, 0, "busy is a retry obligation, never an ACK");
     blocker.rollback().await.unwrap();
+    let settled = Uuid::now_v7();
+    seed_identity_page_task(&fixture, settled, Some("settled-after-scan"), true).await;
+    assert!(
+        db.update_conversation_identity_ids(&[settled.to_string(), settled.to_string()])
+            .await
+            .unwrap()
+    );
+    let linked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1")
+            .bind(settled.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        linked, 1,
+        "both settlement lanes can signal the same request"
+    );
     db.update_declared_conversation_identity_pages(None, None, 32)
         .await
         .unwrap();
