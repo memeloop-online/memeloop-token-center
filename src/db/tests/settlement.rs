@@ -476,6 +476,31 @@ async fn metered_usage_write_is_exactly_once_and_skips_prepaid_hot_rows() {
         })
         .await
         .unwrap();
+    sqlx::query("DELETE FROM account_usage_state WHERE account_id = $1")
+        .bind(issued.account_id.to_string())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        database.settle_usage(&reservation, 1, 1).await,
+        Err(AppError::Conflict(_))
+    ));
+    let pending: (String, i64, i64) = sqlx::query_as(
+        "SELECT status, (SELECT COUNT(*) FROM ledger_entries WHERE source = $1 AND kind = 'usage'),
+         (SELECT COUNT(*) FROM metered_usage_projection_outbox WHERE reservation_id = $1)
+         FROM usage_reservations WHERE id = $1",
+    )
+    .bind(reservation.id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, ("reserved".into(), 0, 0));
+    sqlx::query("INSERT INTO account_usage_state (account_id,settled_lifetime_micros,updated_at) VALUES ($1,0,$2)")
+        .bind(issued.account_id.to_string())
+        .bind(unix_millis())
+        .execute(&database.pool)
+        .await
+        .unwrap();
     let request_json = serde_json::json!({"input": [{"role": "user", "content": "metered"}]});
     let hints = ConversationHints {
         session_id: Some("metered-stats_write-session".to_owned()),

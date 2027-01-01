@@ -1710,7 +1710,8 @@ async fn settle_token_usage_with_explicit_charge(
     }
     if !reservation.enforcement_mode.enforces_prepaid_limits() {
         let claimed = sqlx::query(
-            "UPDATE usage_reservations SET actual_micros = $1, status = 'settled', settled_at = $2 WHERE id = $3 AND key_id = $4 AND account_id = $5 AND enforcement_mode = 'metered_unlimited' AND status = 'reserved'",
+            "UPDATE usage_reservations SET actual_micros = $1, status = 'settled', settled_at = $2 WHERE id = $3 AND key_id = $4 AND account_id = $5 AND enforcement_mode = 'metered_unlimited' AND status = 'reserved'
+             AND EXISTS (SELECT 1 FROM account_usage_state WHERE account_id = $5)",
         )
         .bind(calculated_micros)
         .bind(now)
@@ -1720,17 +1721,19 @@ async fn settle_token_usage_with_explicit_charge(
         .execute(&mut **tx)
         .await?;
         if claimed.rows_affected() == 0 {
-            return sqlx::query(
-                "SELECT actual_micros FROM usage_reservations WHERE id = $1 AND key_id = $2 AND account_id = $3 AND enforcement_mode = 'metered_unlimited' AND status = 'settled'",
+            let existing = sqlx::query(
+                "SELECT status, actual_micros FROM usage_reservations WHERE id = $1 AND key_id = $2 AND account_id = $3 AND enforcement_mode = 'metered_unlimited' AND status IN ('reserved','settled')",
             )
             .bind(reservation.id.to_string())
             .bind(reservation.key_id.to_string())
             .bind(reservation.account_id.to_string())
             .fetch_optional(&mut **tx)
             .await?
-            .ok_or(AppError::NotFound)?
-            .try_get("actual_micros")
-            .map_err(AppError::from);
+            .ok_or(AppError::NotFound)?;
+            if existing.try_get::<String, _>("status")? == "reserved" {
+                return Err(AppError::Conflict("account usage state is missing".into()));
+            }
+            return Ok(existing.try_get("actual_micros")?);
         }
 
         let usage_ledger_entry_id = Uuid::now_v7();
