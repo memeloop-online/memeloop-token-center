@@ -179,6 +179,15 @@ const UNPROJECTED_FACT_BY_REQUEST: Index = Index {
     predicate: Some("((projected_at IS NULL) AND (statistics_outcome IS NULL))"),
 };
 
+// Thread hints share the same ID as declared turns. Exclude them before
+// reading labels, but still require the source check in the scoped query.
+const DECLARED_THREAD: Index = Index {
+    name: "conversation_declared_by_thread_idx",
+    table: "conversation_observations",
+    keys: "explicit_session_id, key_id, request_id, cluster_id",
+    predicate: Some("((metadata_source = 'declared'::text) AND (explicit_session_id IS NOT NULL))"),
+};
+
 pub(super) const INDEXES: &[Index] = &[
     TERMINAL_ORDER,
     TERMINAL_FACT_ORDER,
@@ -199,6 +208,7 @@ pub(super) const INDEXES: &[Index] = &[
     KEY_WINDOW,
     PENDING_BY_KEY,
     UNPROJECTED_FACT_BY_REQUEST,
+    DECLARED_THREAD,
 ];
 
 impl Index {
