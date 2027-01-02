@@ -28,4 +28,5 @@ SELECT __threads__ AS explicit_session_id, $2 AS key_id,
 FROM eligible e LEFT JOIN request_stats_facts f
   ON f.request_id = CASE WHEN e.usage_state = 'eligible' THEN e.request_id END
  AND f.tenant_id = $1 AND f.key_id = $2 AND f.session_id = e.cluster_id
+ AND f.session_id NOT LIKE 'unlinked:%'
 HAVING COUNT(*) > 0
