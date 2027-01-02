@@ -61,6 +61,8 @@ fn membership_sql(created_at: i64, facts_first: bool) -> String {
     format!(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
                   p.upstream_response_id,o.id AS observation_id,
+                  (o.leaf_node_hash IS NULL AND (o.upstream_response_id IS NULL OR
+                    o.upstream_response_id IS NOT DISTINCT FROM p.upstream_response_id)) AS body_slot,
                   o.explicit_session_id,o.turn_id,o.parent_turn_id,u.parent_reference,
                   t.session_id,t.created_at
            FROM conversation_projection_outbox p
@@ -173,9 +175,15 @@ pub(super) async fn try_lock_membership(
         .await?;
     let pending_parent = row.try_get::<Option<String>, _>("parent_reference")?;
     let body_only = matches!(mode, Membership::BodyBeforeMerge(_));
-    // A queued parent proves this is an existing, bodyless explicit identity.
-    // Never bypass turn publication, create membership, or move statistics here.
-    if body_only && (pending_parent.is_none() || hints.turn_id.is_some()) {
+    // A first turn can already have waiting children. It need not have
+    // a parent of its own. Require the exact, bodyless declared identity
+    // and its matching fact; never create membership or publish a turn here.
+    if body_only
+        && (attached.is_none()
+            || hints.turn_id.is_some()
+            || fact_matches != Some(true)
+            || !row.try_get::<bool, _>("body_slot")?)
+    {
         return Ok(false);
     }
     if fact_matches == Some(false)
