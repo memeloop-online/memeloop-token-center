@@ -57,38 +57,35 @@ async fn postgres_recent_claim_passes_a_gated_head(fixture: &Fixture) {
         assert_eq!(batch.len(), 1);
         batch[0].request_id
     };
-    // Spend just one candidate on the blocked head, then lend to FIFO.
-    // Next recent turn must reach the ready neighbour, not borrow again.
-    assert_eq!(claim(1).await, id(0));
+    // One slot reaches the ready neighbour without leasing a second row.
     assert_eq!(claim(1).await, id(9));
-    assert_eq!(claim(0).await, id(1));
+    assert_eq!(claim(0).await, id(0));
+    let top = 9 + RECENT_PAGE_MIN as u128;
+    for n in 11..=top {
+        seed_identity_page_task(fixture, id(n), None, false).await;
+    }
+    // Even though 8 is ready, a full page of gated rows must lend to FIFO.
+    assert_eq!(claim(1).await, id(1));
     sqlx::query("UPDATE terminal_projection_outbox SET projected_at=1 WHERE request_id=$1")
         .bind(id(10).to_string())
         .execute(&db.pool)
         .await
         .unwrap();
-    // Count only visits to this lane. The first revisit spends its entire
-    // window on 11 and lends to FIFO; it cannot also scan down to 10.
-    assert_eq!(claim(1).await, id(8));
-    assert_eq!(claim(1).await, id(7));
-    seed_identity_page_task(fixture, id(11), None, false).await;
-    assert_eq!(claim(1).await, id(2));
-    // The sweep below 10 keeps progressing. Despite a new gated head on
-    // every turn, the second revisit must resume below 11, not lend to 3.
-    for (arrival, expected) in [(12, 6), (13, 5), (14, 4), (15, 10)] {
-        seed_identity_page_task(fixture, id(arrival), None, false).await;
+    // New arrivals push 10 past the first revisit. The next revisit must
+    // resume below its frozen page boundary while the forward sweep runs.
+    for (offset, expected) in [8, 7, 6, 2, 5, 4, 3, 10].into_iter().enumerate() {
+        seed_identity_page_task(fixture, id(top + offset as u128 + 1), None, false).await;
         assert_eq!(claim(1).await, id(expected));
     }
-    assert_eq!(claim(0).await, id(3));
     sqlx::query("DELETE FROM conversation_projection_outbox WHERE request_id BETWEEN $1 AND $2")
         .bind(id(0).to_string())
-        .bind(id(15).to_string())
+        .bind(id(top + 8).to_string())
         .execute(&db.pool)
         .await
         .unwrap();
     sqlx::query("DELETE FROM terminal_projection_outbox WHERE request_id BETWEEN $1 AND $2")
         .bind(id(0).to_string())
-        .bind(id(15).to_string())
+        .bind(id(top + 8).to_string())
         .execute(&db.pool)
         .await
         .unwrap();
@@ -412,13 +409,11 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
     cancelled().await;
     assert_eq!(claimed().await, rebuild);
     assert!(poll().await.unwrap().is_empty()); // gated recent
-    assert_eq!(
+    assert!(
         db.archive_writers.scans.lock().unwrap()[3]
             .forward
-            .as_ref()
-            .unwrap()
-            .request_id,
-        gated.to_string()
+            .is_none(),
+        "a partial recent page wraps rather than skipping new arrivals"
     );
     assert!(poll().await.unwrap().is_empty()); // overflow
     cancelled().await; // normal batch rolls back again, including fresh
@@ -543,8 +538,7 @@ async fn fair_archive_queue_contract(database_url: String) {
         sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_owner END, lease_expires_at=CASE WHEN statistics_outcome='session_body' THEN 9223372036854775807 WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_expires_at END, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
             .bind(claimed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     }
-    // A blocked newest row must lend the slot to due-order overflow, not
-    // walk backwards through the entire recent lane looking for fresh[28].
+    // PostgreSQL checks adjacent candidates without stealing a held lease.
     let blocker = Uuid::now_v7();
     sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=$1, terminal_lease_expires_at=$2 WHERE request_id=$3")
         .bind(blocker.to_string()).bind(i64::MAX).bind(fresh[30].to_string())
@@ -554,7 +548,11 @@ async fn fair_archive_queue_contract(database_url: String) {
         .await
         .unwrap();
     assert_eq!(borrowed.len(), 1);
-    assert!([retries[0], rebuilds[0]].contains(&borrowed[0].request_id));
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        assert_eq!(borrowed[0].request_id, fresh[28]);
+    } else {
+        assert!([retries[0], rebuilds[0]].contains(&borrowed[0].request_id));
+    }
     sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE terminal_lease_owner=$1")
         .bind(blocker.to_string()).execute(&db.pool).await.unwrap();
     sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' ELSE lease_owner END, lease_expires_at=9223372036854775807, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
@@ -6064,6 +6062,34 @@ async fn independent_body_with_references(with_parent: bool) {
             .unwrap();
         assert_eq!(totals, [(1, true)], "{table}");
     }
+    // Reopening a missing body does not invalidate the settled identity.
+    // A fresh owner, changed response or turn reconciliation still cannot
+    // take the same shortcut. Keep the online stats writer active throughout.
+    let mut repair = db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE conversation_projection_outbox SET statistics_outcome='session_body' WHERE request_id=$1")
+        .bind(&request).execute(&mut *repair).await.unwrap();
+    assert!(
+        independent_body::try_lock(&mut repair, fixture.request_id, Uuid::now_v7())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        independent_body::try_lock(&mut repair, fixture.request_id, owner)
+            .await
+            .unwrap()
+            .is_some(),
+        !with_parent
+    );
+    sqlx::query("UPDATE conversation_observations SET upstream_response_id='another-response' WHERE request_id=$1")
+        .bind(&request).execute(&mut *repair).await.unwrap();
+    assert!(
+        independent_body::try_lock(&mut repair, fixture.request_id, owner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    repair.rollback().await.unwrap();
     writer.rollback().await.unwrap();
     for reference in [Some("resp-independent"), hints.turn_id.as_deref()]
         .into_iter()

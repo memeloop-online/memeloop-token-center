@@ -60,7 +60,7 @@ fn membership_sql(created_at: i64, facts_first: bool) -> String {
     };
     format!(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
-                  p.upstream_response_id,o.id AS observation_id,
+                  p.upstream_response_id,p.statistics_outcome,o.id AS observation_id,
                   (o.leaf_node_hash IS NULL AND (o.upstream_response_id IS NULL OR
                     o.upstream_response_id IS NOT DISTINCT FROM p.upstream_response_id)) AS body_slot,
                   o.explicit_session_id,o.turn_id,o.parent_turn_id,u.parent_reference,
@@ -77,7 +77,9 @@ fn membership_sql(created_at: i64, facts_first: bool) -> String {
            JOIN request_records r ON r.id=p.request_id AND r.created_at=t.created_at
                 AND r.created_at=$3{partition}
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
-           WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
+           WHERE p.request_id=$1 AND p.projected_at IS NULL
+             AND (p.statistics_outcome IS NULL OR
+                  ($2::text IS NOT NULL AND p.statistics_outcome='session_body'))
              AND {terminal}
              AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
              AND (u.child_observation_id IS NULL OR
@@ -175,12 +177,16 @@ pub(super) async fn try_lock_membership(
         .await?;
     let pending_parent = row.try_get::<Option<String>, _>("parent_reference")?;
     let body_only = matches!(mode, Membership::BodyBeforeMerge(_));
-    // A first turn can already have waiting children. It need not have
-    // a parent of its own. Require the exact, bodyless declared identity
-    // and its matching fact; never create membership or publish a turn here.
-    if body_only
+    // A reopened body must only enrich an existing, fact-backed identity.
+    // Like publication before a merge it cannot create or move membership.
+    // Waiting children still force reconciliation under the reference locks.
+    let reopened = row
+        .try_get::<Option<String>, _>("statistics_outcome")?
+        .is_some();
+    if (body_only || reopened)
         && (attached.is_none()
             || hints.turn_id.is_some()
+            || (reopened && (body_only || hints.parent_turn_id.is_some()))
             || fact_matches != Some(true)
             || !row.try_get::<bool, _>("body_slot")?)
     {

@@ -112,7 +112,7 @@ const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expi
 
 // Match conversation_pending_recent_idx exactly. This is a speculative lane,
 // not an exhaustive search: terminal statistics can lag the entire newest
-// prefix. Probe a lane-sized window before checking readiness, then lend
+// prefix. Probe a bounded window before checking readiness, then lend
 // unused slots to the normal due-order pass. Only the outer query takes locks.
 const RECENT_PENDING: &str = "FROM conversation_projection_outbox
     WHERE projected_at IS NULL AND attempts = 0
@@ -123,27 +123,29 @@ pub(in crate::db) const BODY_REOPEN_HEAD: &str =
      WHERE projected_at IS NOT NULL AND COALESCE(statistics_outcome,'') <> 'session_body'
      ORDER BY observed_at DESC,request_id DESC LIMIT 1";
 
-// A one-slot refill must not probe the same gated terminal on every turn.
-// Keep the original one-window budget, including when revisiting the head.
+// A single free writer can look past recent requests still settling. Only
+// the outer UPDATE spends slots ($4); the page and its cursor share $5.
+const RECENT_PAGE_MIN: i64 = 16;
+
 fn recent_claim_page(resume: bool, revisit: bool, update: &str) -> String {
     let seek = match (resume, revisit) {
         (false, false) => "",
-        (true, false) => "AND (observed_at, request_id) < ($5, $6)",
-        (false, true) => "AND (observed_at, request_id) >= ($5, $6)",
+        (true, false) => "AND (observed_at, request_id) < ($6, $7)",
+        (false, true) => "AND (observed_at, request_id) >= ($6, $7)",
         (true, true) => {
-            "AND (observed_at, request_id) < ($5, $6)
-             AND (observed_at, request_id) >= ($7, $8)"
+            "AND (observed_at, request_id) < ($6, $7)
+             AND (observed_at, request_id) >= ($8, $9)"
         }
     };
     format!(
         "WITH page AS MATERIALIZED (
             SELECT observed_at, request_id {RECENT_PENDING} {seek}
-            ORDER BY {RECENT_ORDER} LIMIT $4
+            ORDER BY {RECENT_ORDER} LIMIT $5
          ), claimed AS ({update})
          SELECT request_id, observed_at, NULL::bigint AS cursor_due FROM claimed
          UNION ALL
          (SELECT request_id, observed_at, observed_at AS cursor_due FROM page
-          ORDER BY {RECENT_ORDER} OFFSET ($4 - 1))"
+          ORDER BY {RECENT_ORDER} OFFSET ($5 - 1))"
     )
 }
 
@@ -1519,11 +1521,13 @@ impl Database {
                     .bind(now)
                     .bind(remaining);
                 if paged {
-                    if !recent {
-                        // Isolation limits leases, not how far a healthy lane
-                        // can advance past an ineligible prefix in one poll.
-                        query = query.bind(budget.max(CLAIM_PAGE_MIN));
-                    }
+                    // Isolation limits leases, not how far a healthy lane
+                    // can advance past an ineligible prefix in one poll.
+                    query = query.bind(budget.max(if recent {
+                        RECENT_PAGE_MIN
+                    } else {
+                        CLAIM_PAGE_MIN
+                    }));
                     for key in cursor
                         .iter()
                         .chain(scan.prefix_end.iter().filter(|_| revisit))
@@ -1607,7 +1611,7 @@ impl Database {
                 .unwrap_or_else(|e| e.into_inner());
             for (index, previous, next) in advances {
                 if scans[index] == previous {
-                    // Only a full due page proves forward progress. A one-row
+                    // Only a full due page proves forward progress. A
                     // recent probe, a prefix revisit, a wrap or future leases
                     // alone must never buy another round of index reads.
                     advanced |= isolated.is_none()
@@ -3818,14 +3822,21 @@ impl Database {
             .await?;
             candidate_edge_increment *= inserted.rows_affected() as i64;
         }
-        sqlx::query("UPDATE conversation_clusters SET created_at = CASE WHEN created_at > $1 THEN $1 ELSE created_at END, updated_at = CASE WHEN updated_at < $1 THEN $1 ELSE updated_at END, explicit_session_id = COALESCE(explicit_session_id, $2) WHERE id = $3")
+        // Body enrichment usually follows an identity write at the same
+        // timestamp. Avoid rewriting both summary rows for an unchanged turn.
+        sqlx::query("UPDATE conversation_clusters SET created_at = CASE WHEN created_at > $1 THEN $1 ELSE created_at END, updated_at = CASE WHEN updated_at < $1 THEN $1 ELSE updated_at END, explicit_session_id = COALESCE(explicit_session_id, $2)
+            WHERE id = $3 AND (created_at > $1 OR updated_at < $1
+                OR (explicit_session_id IS NULL AND $2 IS NOT NULL))")
             .bind(now)
             .bind(hints.session_id.as_deref())
             .bind(cluster_id.to_string())
             .execute(&mut **transaction)
             .await?;
         sqlx::query(
-            "INSERT INTO conversation_key_clusters (key_id, cluster_id, explicit_session_id, updated_at, request_count, candidate_edge_count) VALUES ($1, $2, $3, $4, $6, $5) ON CONFLICT(key_id, cluster_id) DO UPDATE SET explicit_session_id = COALESCE(conversation_key_clusters.explicit_session_id, excluded.explicit_session_id), updated_at = CASE WHEN conversation_key_clusters.updated_at < excluded.updated_at THEN excluded.updated_at ELSE conversation_key_clusters.updated_at END, request_count = conversation_key_clusters.request_count + excluded.request_count, candidate_edge_count = conversation_key_clusters.candidate_edge_count + excluded.candidate_edge_count",
+            "INSERT INTO conversation_key_clusters (key_id, cluster_id, explicit_session_id, updated_at, request_count, candidate_edge_count) VALUES ($1, $2, $3, $4, $6, $5) ON CONFLICT(key_id, cluster_id) DO UPDATE SET explicit_session_id = COALESCE(conversation_key_clusters.explicit_session_id, excluded.explicit_session_id), updated_at = CASE WHEN conversation_key_clusters.updated_at < excluded.updated_at THEN excluded.updated_at ELSE conversation_key_clusters.updated_at END, request_count = conversation_key_clusters.request_count + excluded.request_count, candidate_edge_count = conversation_key_clusters.candidate_edge_count + excluded.candidate_edge_count
+            WHERE excluded.request_count <> 0 OR excluded.candidate_edge_count <> 0
+               OR conversation_key_clusters.updated_at < excluded.updated_at
+               OR (conversation_key_clusters.explicit_session_id IS NULL AND excluded.explicit_session_id IS NOT NULL)",
         )
         .bind(key.key_id.to_string())
         .bind(cluster_id.to_string())
