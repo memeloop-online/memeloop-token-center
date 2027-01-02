@@ -1,10 +1,8 @@
 -- One bound key and one exact thread. Authorize each candidate cluster
 -- once, then count only its individual source-confirmed observations.
 WITH hits AS MATERIALIZED (
-    SELECT o.cluster_id, o.request_id
-    FROM conversation_observations o
-    WHERE o.explicit_session_id = __threads__ AND o.key_id = $2 AND $2 <> ''
-      AND o.metadata_source = 'declared' AND __identity_source__ IN ($3,$4,$5,$6)
+    SELECT o.cluster_id, o.request_id FROM __observations__ o
+    WHERE $2 <> '' AND __identity_source__ IN ($3,$4,$5,$6)
       AND NOT EXISTS (SELECT 1 FROM key_records k WHERE k.id = $2 AND k.tenant_id <> $1)
 ), candidates AS MATERIALIZED (
     SELECT DISTINCT cluster_id FROM hits

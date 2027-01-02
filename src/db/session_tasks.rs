@@ -2,6 +2,11 @@ use super::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+// These are also the predicates of the online PostgreSQL indexes. Keep the
+// two byte ranges exhaustive; explicit_session_id comparisons reject NULL.
+pub(super) const THREAD_INLINE_PREDICATE: &str = "((metadata_source = 'declared'::text) AND (explicit_session_id IS NOT NULL) AND ((octet_length(explicit_session_id) + octet_length(labels_json)) <= 768))";
+pub(super) const THREAD_WIDE_PREDICATE: &str = "((metadata_source = 'declared'::text) AND (explicit_session_id IS NOT NULL) AND ((octet_length(explicit_session_id) + octet_length(labels_json)) > 768))";
+
 pub(crate) enum ThreadTenant {
     Authenticated(Uuid),
     Managed(String),
@@ -246,12 +251,30 @@ impl Database {
                     }
                 };
                 // Only a single bound pair can omit both identities from every row.
-                let (statement, member_key) = if key.is_some() && batch.len() == 1 {
+                let scoped = key.is_some() && batch.len() == 1;
+                let (statement, member_key) = if scoped {
                     (include_str!("session_tasks/thread_usage_scoped.sql"), "$2")
                 } else {
                     (include_str!("session_tasks/thread_usage.sql"), "i.key_id")
                 };
+                let key_filter = if scoped { " AND key_id=$2" } else { "" };
+                let members = format!(
+                    "SELECT explicit_session_id, key_id, cluster_id, request_id, labels_json
+                     FROM conversation_observations
+                     WHERE explicit_session_id IN ({placeholders}){key_filter}"
+                );
+                // Disjoint partial indexes: wide labels are still verified by
+                // the same source predicate and never count a second time.
+                let observations = match self.backend {
+                    DatabaseBackend::PostgreSql => format!(
+                        "({members} AND {THREAD_INLINE_PREDICATE} UNION ALL {members} AND {THREAD_WIDE_PREDICATE})"
+                    ),
+                    DatabaseBackend::Sqlite => {
+                        format!("({members} AND metadata_source='declared')")
+                    }
+                };
                 statement
+                    .replace("__observations__", &observations)
                     .replace(
                         "__request_order__",
                         if scoped_pg_usage {

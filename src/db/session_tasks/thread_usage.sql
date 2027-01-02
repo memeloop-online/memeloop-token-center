@@ -3,11 +3,10 @@
 -- origin of each member, even if every member carries the same UUID.
 WITH confirmed AS MATERIALIZED (
     SELECT o.explicit_session_id, o.key_id, o.cluster_id, o.request_id
-    FROM conversation_observations o
+    FROM __observations__ o
     JOIN conversation_clusters c ON c.id = o.cluster_id AND c.tenant_id = $1
     JOIN conversation_key_clusters p ON p.key_id = o.key_id AND p.cluster_id = o.cluster_id
-    WHERE o.explicit_session_id IN (__threads__) AND ($2 = '' OR o.key_id = $2)
-      AND o.metadata_source = 'declared' AND __identity_source__ IN ($3,$4,$5,$6)
+    WHERE ($2 = '' OR o.key_id = $2) AND __identity_source__ IN ($3,$4,$5,$6)
       AND NOT EXISTS (SELECT 1 FROM key_records k WHERE k.id = o.key_id AND k.tenant_id <> $1)
 ), eligible AS MATERIALIZED (
     SELECT i.explicit_session_id, i.key_id, i.cluster_id, __eligible_request__

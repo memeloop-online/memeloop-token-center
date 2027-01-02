@@ -188,13 +188,20 @@ const UNPROJECTED_FACT_BY_REQUEST: Index = Index {
     predicate: Some("((projected_at IS NULL) AND (statistics_outcome IS NULL))"),
 };
 
-// Thread hints share the same ID as declared turns. Exclude them before
-// reading labels, but still require the source check in the scoped query.
-const DECLARED_THREAD: Index = Index {
-    name: "conversation_declared_by_thread_idx",
+// Keep common source checks index-only without putting unbounded user
+// labels into a btree entry. Each declaration belongs to exactly one index.
+const THREAD_INLINE: Index = Index {
+    name: "conversation_thread_inline_idx",
     table: "conversation_observations",
+    keys: "explicit_session_id, key_id, request_id, cluster_id, labels_json",
+    predicate: Some(crate::db::session_tasks::THREAD_INLINE_PREDICATE),
+};
+
+const THREAD_WIDE: Index = Index {
+    name: "conversation_thread_wide_idx",
     keys: "explicit_session_id, key_id, request_id, cluster_id",
-    predicate: Some("((metadata_source = 'declared'::text) AND (explicit_session_id IS NOT NULL))"),
+    predicate: Some(crate::db::session_tasks::THREAD_WIDE_PREDICATE),
+    ..THREAD_INLINE
 };
 
 // Each title poll also retires expired final attempts. The ordinary due
@@ -227,7 +234,8 @@ pub(super) const INDEXES: &[Index] = &[
     KEY_WINDOW,
     PENDING_BY_KEY,
     UNPROJECTED_FACT_BY_REQUEST,
-    DECLARED_THREAD,
+    THREAD_INLINE,
+    THREAD_WIDE,
     TITLE_FINAL_ATTEMPT,
 ];
 

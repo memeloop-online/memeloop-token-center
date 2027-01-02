@@ -195,10 +195,35 @@ async fn thread_usage_contract(db: &Database) {
     }
     // Two confirmed members in the mixed cluster: count both requests but
     // authorize and count the cluster only once.
-    sqlx::query("UPDATE conversation_observations SET labels_json=$1 WHERE key_id=$2 AND cluster_id=$3 AND created_at=1")
-        .bind(r#"{"mtc_session_identity_source":"body:client_metadata.thread_id"}"#)
-        .bind(owner.key_id.to_string()).bind(mixed.session_id.to_string())
-        .execute(&db.pool).await.unwrap();
+    // Move the same declaration across the index boundary. The wide path
+    // cannot lose it, double it, or bypass its source check.
+    let set_labels = |labels: String| {
+        sqlx::query("UPDATE conversation_observations SET labels_json=$1 WHERE key_id=$2 AND cluster_id=$3 AND created_at=1")
+            .bind(labels)
+            .bind(owner.key_id.to_string())
+            .bind(mixed.session_id.to_string())
+    };
+    let wide = |source: &str| {
+        json!({
+            "mtc_session_identity_source":source,
+            "extra":"测".repeat(300)
+        })
+        .to_string()
+    };
+    set_labels(wide("body:prompt_cache_key"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+            .await
+            .unwrap(),
+        result
+    );
+    set_labels(wide("body:client_metadata.thread_id"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let expanded = db
         .resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
         .await
@@ -209,6 +234,16 @@ async fn thread_usage_contract(db: &Database) {
     assert_eq!(
         expanded["thread_usage"][0]["input_tokens"],
         4_870_000_999_i64
+    );
+    set_labels(r#"{"mtc_session_identity_source":"body:client_metadata.thread_id"}"#.into())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.resolve_session_threads(owner.tenant_id, Some(owner.key_id), &ids, true)
+            .await
+            .unwrap(),
+        expanded
     );
     sqlx::query("UPDATE conversation_observations SET labels_json='{}' WHERE key_id=$1")
         .bind(owner.key_id.to_string())
