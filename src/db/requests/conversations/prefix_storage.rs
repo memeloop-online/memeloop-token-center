@@ -52,20 +52,59 @@ pub(crate) struct StoredNode {
 #[derive(Default)]
 pub(super) struct CommittedPrefixes(std::sync::Mutex<Probe>);
 
-// Exact bytes, including tenant, with no allocation on lookup. Noncanonical
-// lengths bypass the cache and still go through normal database validation.
-type ProbeKey = ([u8; 36], [u8; 64]);
-fn probe_key(tenant: &str, hash: &str) -> Option<ProbeKey> {
-    Some((
-        tenant.as_bytes().try_into().ok()?,
-        hash.as_bytes().try_into().ok()?,
-    ))
+// Only canonical lowercase hashes round-trip byte-for-byte. Leave all
+// other keys to the database, which compares the exact text.
+type Digest = [u8; 32];
+type ProbeKey = ([u8; 36], Digest);
+fn pack(hash: &str) -> Option<Digest> {
+    if hash.len() != 64 || hash.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    Some(*blake3::Hash::from_hex(hash).ok()?.as_bytes())
 }
 
-const PROBE_CAPACITY: usize = 16_384;
+fn unpack(hash: Digest) -> String {
+    blake3::Hash::from_bytes(hash).to_hex().to_string()
+}
+
+fn probe_key(tenant: &str, hash: &str) -> Option<ProbeKey> {
+    Some((tenant.as_bytes().try_into().ok()?, pack(hash)?))
+}
+
+#[derive(Clone, Copy)]
+struct PackedNode {
+    parent: Option<Digest>,
+    atom: Digest,
+    depth: i64,
+}
+
+impl PackedNode {
+    fn from_row(row: &StoredNode) -> Option<Self> {
+        Some(Self {
+            parent: match row.parent.as_deref() {
+                Some(hash) => Some(pack(hash)?),
+                None => None,
+            },
+            atom: pack(&row.atom)?,
+            depth: row.depth,
+        })
+    }
+
+    fn expand(self) -> StoredNode {
+        StoredNode {
+            parent: self.parent.map(unpack),
+            atom: unpack(self.atom),
+            depth: self.depth,
+        }
+    }
+}
+
+// Per database, not per tenant. At capacity the two LRUs hold 27 MiB
+// of inline keys and values, excluding map overhead; no text or bodies.
+const PROBE_CAPACITY: usize = 131_072;
 struct Probe {
     atoms: hashlink::LruCache<ProbeKey, ()>,
-    nodes: hashlink::LruCache<ProbeKey, StoredNode>,
+    nodes: hashlink::LruCache<ProbeKey, PackedNode>,
 }
 
 impl Default for Probe {
@@ -84,14 +123,13 @@ impl CommittedPrefixes {
     pub(super) fn recall_leaf(&self, tenant: &str, leaf: &str) -> Option<PrefixPaths> {
         let mut paths = PrefixPaths::default();
         let mut cache = self.0.try_lock().ok()?;
-        let mut cursor = leaf.to_owned();
+        let (scope, mut cursor) = probe_key(tenant, leaf)?;
         loop {
-            let node = cache.nodes.get(&probe_key(tenant, &cursor)?)?;
-            let parent = node.parent.clone();
-            if paths.nodes.insert(cursor, node.clone()).is_some() {
+            let node = *cache.nodes.get(&(scope, cursor))?;
+            if paths.nodes.insert(unpack(cursor), node.expand()).is_some() {
                 return None;
             }
-            match parent {
+            match node.parent {
                 Some(hash) => cursor = hash,
                 None => return Some(paths),
             }
@@ -137,11 +175,10 @@ impl CommittedPrefixes {
         }
         for (hash, node) in nodes.take(PROBE_CAPACITY) {
             if let Some(key) = probe_key(tenant, hash)
-                && node.atom.len() == 64
-                && node.parent.as_ref().is_none_or(|p| p.len() == 64)
                 && cache.nodes.get(&key).is_none()
+                && let Some(packed) = PackedNode::from_row(node)
             {
-                cache.nodes.insert(key, node.clone());
+                cache.nodes.insert(key, packed);
             }
         }
     }
@@ -216,7 +253,7 @@ impl PrefixPaths {
                     && let Some(key) = probe_key(tenant_id, &node.node_hash)
                     && let Some(stored) = cache.nodes.get(&key)
                 {
-                    self.nodes.insert(node.node_hash.clone(), stored.clone());
+                    self.nodes.insert(node.node_hash.clone(), stored.expand());
                 } else {
                     missing_nodes.push(node.node_hash.as_str());
                 }
