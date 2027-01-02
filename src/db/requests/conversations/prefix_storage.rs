@@ -78,6 +78,34 @@ impl Default for Probe {
 }
 
 impl CommittedPrefixes {
+    // A lease retry has a leaf but no longer owns the original batch.
+    // Return a complete chain or nothing: a partial hit would suppress the
+    // recursive SQL seed. The normal verify_batch still checks every edge.
+    pub(super) fn recall_leaf(&self, tenant: &str, leaf: &str) -> Option<PrefixPaths> {
+        let mut paths = PrefixPaths::default();
+        let mut cache = self.0.try_lock().ok()?;
+        let mut cursor = leaf.to_owned();
+        loop {
+            let node = cache.nodes.get(&probe_key(tenant, &cursor)?)?;
+            let parent = node.parent.clone();
+            if paths.nodes.insert(cursor, node.clone()).is_some() {
+                return None;
+            }
+            match parent {
+                Some(hash) => cursor = hash,
+                None => return Some(paths),
+            }
+        }
+    }
+
+    pub(super) fn remember_read(&self, prepared: &PreparedCandidatePaths) {
+        self.remember(
+            &prepared.tenant_id,
+            std::iter::empty(),
+            prepared.paths.nodes.iter(),
+        );
+    }
+
     pub(super) fn remember_committed(
         &self,
         tenant: &str,

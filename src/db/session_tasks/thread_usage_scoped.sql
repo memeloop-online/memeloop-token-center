@@ -5,12 +5,13 @@ WITH hits AS MATERIALIZED (
     WHERE $2 <> '' AND __identity_source__ IN ($3,$4,$5,$6)
       AND NOT EXISTS (SELECT 1 FROM key_records k WHERE k.id = $2 AND k.tenant_id <> $1)
 ), candidates AS MATERIALIZED (
-    SELECT DISTINCT cluster_id FROM hits
+    SELECT DISTINCT cluster_id FROM hits ORDER BY cluster_id
 ), authorized AS MATERIALIZED (
     SELECT d.cluster_id FROM candidates d
-    WHERE (SELECT c.tenant_id FROM conversation_clusters c WHERE c.id = d.cluster_id) = $1
-      AND (SELECT p.key_id FROM conversation_key_clusters p
-           WHERE p.key_id = $2 AND p.cluster_id = d.cluster_id) = $2
+    WHERE EXISTS (SELECT 1 FROM conversation_clusters c
+                  WHERE c.tenant_id = $1 AND c.id = d.cluster_id)
+      AND EXISTS (SELECT 1 FROM conversation_key_clusters p
+                  WHERE p.key_id = $2 AND p.cluster_id = d.cluster_id)
 ), eligible AS MATERIALIZED (
     SELECT i.cluster_id, __eligible_request__
     FROM (
