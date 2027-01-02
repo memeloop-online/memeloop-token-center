@@ -96,13 +96,60 @@ pub(in super::super) fn assert_committed(
     tenant: Uuid,
     nodes: &[PrefixNode],
 ) {
-    let tenants = cache.0.lock().unwrap();
-    let entry = &tenants[&tenant.to_string()];
+    let mut entry = cache.0.lock().unwrap();
+    let tenant = tenant.to_string();
     assert!(!nodes.is_empty());
     for node in nodes {
-        assert!(entry.atoms.contains(&node.atom_hash));
-        assert_eq!(entry.nodes[&node.node_hash].atom, node.atom_hash);
+        assert!(
+            entry
+                .atoms
+                .get(&probe_key(&tenant, &node.atom_hash).unwrap())
+                .is_some()
+        );
+        assert_eq!(
+            entry
+                .nodes
+                .get(&probe_key(&tenant, &node.node_hash).unwrap())
+                .unwrap()
+                .atom,
+            node.atom_hash
+        );
     }
+}
+
+#[test]
+fn full_cache_retains_hot_prefix_for_its_tenant_only() {
+    let cache = CommittedPrefixes(std::sync::Mutex::new(Probe {
+        atoms: hashlink::LruCache::new(2),
+        nodes: hashlink::LruCache::new(2),
+    }));
+    let tenant = Uuid::now_v7().to_string();
+    let other = Uuid::now_v7().to_string();
+    let hot = "a".repeat(64);
+    let cold = "b".repeat(64);
+    let remember = |scope: &str, hash: &String| {
+        let node = StoredNode {
+            atom: hash.clone(),
+            parent: None,
+            depth: 1,
+        };
+        cache.remember(scope, [hash].into_iter(), [(hash, &node)].into_iter());
+    };
+    let present = |scope: &str, hash: &str| {
+        let key = probe_key(scope, hash).unwrap();
+        let mut entry = cache.0.lock().unwrap();
+        let atom = entry.atoms.get(&key).is_some();
+        assert_eq!(atom, entry.nodes.get(&key).is_some());
+        atom
+    };
+    remember(&tenant, &hot);
+    remember(&tenant, &cold);
+    assert!(!present(&other, &hot));
+    assert!(present(&tenant, &hot));
+    remember(&other, &hot);
+    assert!(!present(&tenant, &cold));
+    assert!(present(&tenant, &hot));
+    assert!(present(&other, &hot));
 }
 
 pub(crate) async fn observe(
