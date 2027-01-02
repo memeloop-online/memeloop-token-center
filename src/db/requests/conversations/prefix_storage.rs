@@ -50,12 +50,31 @@ pub(crate) struct StoredNode {
 // Node values come from SELECT or RETURNING, never from the request.
 // Nodes are append-only and atom identity survives body relocation.
 #[derive(Default)]
-pub(super) struct CommittedPrefixes(std::sync::Mutex<HashMap<String, Probe>>);
+pub(super) struct CommittedPrefixes(std::sync::Mutex<Probe>);
 
-#[derive(Default)]
+// Exact bytes, including tenant, with no allocation on lookup. Noncanonical
+// lengths bypass the cache and still go through normal database validation.
+type ProbeKey = ([u8; 36], [u8; 64]);
+fn probe_key(tenant: &str, hash: &str) -> Option<ProbeKey> {
+    Some((
+        tenant.as_bytes().try_into().ok()?,
+        hash.as_bytes().try_into().ok()?,
+    ))
+}
+
+const PROBE_CAPACITY: usize = 16_384;
 struct Probe {
-    atoms: HashSet<String>,
-    nodes: HashMap<String, StoredNode>,
+    atoms: hashlink::LruCache<ProbeKey, ()>,
+    nodes: hashlink::LruCache<ProbeKey, StoredNode>,
+}
+
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            atoms: hashlink::LruCache::new(PROBE_CAPACITY),
+            nodes: hashlink::LruCache::new(PROBE_CAPACITY),
+        }
+    }
 }
 
 impl CommittedPrefixes {
@@ -80,35 +99,21 @@ impl CommittedPrefixes {
         atoms: impl Iterator<Item = &'a String>,
         nodes: impl Iterator<Item = (&'a String, &'a StoredNode)>,
     ) {
-        const MAX_KEYS: usize = 32_768;
         let Ok(mut cache) = self.0.try_lock() else {
             return;
         };
-        let size = cache
-            .values()
-            .map(|p| p.atoms.len() + p.nodes.len())
-            .sum::<usize>();
-        let mut remaining = MAX_KEYS - size;
-        if remaining == 0 || cache.len() >= 256 && !cache.contains_key(tenant) {
-            cache.clear();
-            remaining = MAX_KEYS;
-        }
-        let probe = cache.entry(tenant.to_owned()).or_default();
-        for hash in atoms.take(MAX_KEYS / 2) {
-            if remaining != 0 && hash.len() == 64 && !probe.atoms.contains(hash) {
-                probe.atoms.insert(hash.clone());
-                remaining -= 1;
+        for hash in atoms.take(PROBE_CAPACITY) {
+            if let Some(key) = probe_key(tenant, hash) {
+                cache.atoms.insert(key, ());
             }
         }
-        for (hash, node) in nodes.take(MAX_KEYS / 2) {
-            if remaining != 0
-                && !probe.nodes.contains_key(hash)
-                && hash.len() == 64
+        for (hash, node) in nodes.take(PROBE_CAPACITY) {
+            if let Some(key) = probe_key(tenant, hash)
                 && node.atom.len() == 64
                 && node.parent.as_ref().is_none_or(|p| p.len() == 64)
+                && cache.nodes.get(&key).is_none()
             {
-                probe.nodes.insert(hash.clone(), node.clone());
-                remaining -= 1;
+                cache.nodes.insert(key, node.clone());
             }
         }
     }
@@ -167,17 +172,22 @@ impl PrefixPaths {
         let mut missing_atoms = Vec::new();
         let mut missing_nodes = Vec::new();
         {
-            let guard = cache.0.try_lock().ok();
-            let recent = guard.as_ref().and_then(|m| m.get(tenant_id));
+            let mut guard = cache.0.try_lock().ok();
             for atom in atoms {
-                if recent.is_some_and(|p| p.atoms.contains(&atom.content_hash)) {
+                if let Some(cache) = guard.as_mut()
+                    && let Some(key) = probe_key(tenant_id, &atom.content_hash)
+                    && cache.atoms.get(&key).is_some()
+                {
                     atom_hashes.insert(atom.content_hash.clone());
                 } else {
                     missing_atoms.push(atom.content_hash.as_str());
                 }
             }
             for node in nodes {
-                if let Some(stored) = recent.and_then(|p| p.nodes.get(&node.node_hash)) {
+                if let Some(cache) = guard.as_mut()
+                    && let Some(key) = probe_key(tenant_id, &node.node_hash)
+                    && let Some(stored) = cache.nodes.get(&key)
+                {
                     self.nodes.insert(node.node_hash.clone(), stored.clone());
                 } else {
                     missing_nodes.push(node.node_hash.as_str());
