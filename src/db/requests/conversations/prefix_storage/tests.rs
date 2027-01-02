@@ -781,6 +781,23 @@ async fn contract(url: &str) {
         .unwrap();
         read.finish();
         assert!(prepared.paths.page_sizes.is_empty());
+        let leaf = prefix.snapshot.leaf.as_deref().unwrap();
+        let retry_cache = CommittedPrefixes::default();
+        retry_cache.remember_read(&prepared);
+        assert!(retry_cache.recall_leaf(&other_tenant, leaf).is_none());
+        let recalled = retry_cache.recall_leaf(&prefix.tenant_id, leaf).unwrap();
+        assert_eq!(
+            recalled.hashes(Some(leaf), None).unwrap(),
+            prepared.paths.hashes(Some(leaf), None).unwrap()
+        );
+        // The leaf alone is not proof that the complete chain is cached.
+        retry_cache
+            .0
+            .lock()
+            .unwrap()
+            .nodes
+            .remove(&probe_key(&prefix.tenant_id, &nodes[0].node_hash).unwrap());
+        assert!(retry_cache.recall_leaf(&prefix.tenant_id, leaf).is_none());
         assert_eq!(prepared.paths.node_probe_sizes, expected);
         assert_eq!(
             prepared

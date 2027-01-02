@@ -2646,6 +2646,7 @@ impl Database {
                 &request_id.to_string(),
             )
             .await?;
+            let mut remember_read = false;
             let stored_prefix = if let Some(exact) = &mut exact {
                 if tenant != exact.source.identity().0.to_string() {
                     return Err(AppError::Conflict(
@@ -2660,6 +2661,16 @@ impl Database {
                     ));
                 }
                 prepared.paths
+            } else if let (DatabaseBackend::PostgreSql, Some(hash)) =
+                (self.backend, leaf.as_deref())
+            {
+                self.archive_writers
+                    .prefixes
+                    .recall_leaf(&tenant, hash)
+                    .unwrap_or_else(|| {
+                        remember_read = true;
+                        prefix_storage::PrefixPaths::default()
+                    })
             } else {
                 prefix_storage::PrefixPaths::default()
             };
@@ -2677,6 +2688,11 @@ impl Database {
             // RequestConnection treats an unfinished drop as cancellation
             // and detaches the PostgreSQL socket, even after successful reads.
             connection.finish();
+            // Only cache committed, independently read paths. Import and
+            // prepared-write paths have their own publication boundaries.
+            if remember_read {
+                self.archive_writers.prefixes.remember_read(&paths);
+            }
             let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
                 && leaf.is_some()
                 && (rebuilt_snapshot.is_some() || snapshot.is_some())

@@ -204,6 +204,15 @@ const THREAD_WIDE: Index = Index {
     ..THREAD_INLINE
 };
 
+// One declared thread may span thousands of independently verified
+// clusters. Check ownership without fetching their mutable metadata.
+const THREAD_SCOPE: Index = Index {
+    name: "conversation_tenant_cluster_idx",
+    table: "conversation_clusters",
+    keys: "tenant_id, id",
+    predicate: None,
+};
+
 // Thread members are keyed by request, not by date. Keep the counters
 // together for one key's ordered probes, excluding unlinked traffic.
 const THREAD_FACTS: Index = Index {
@@ -245,6 +254,7 @@ pub(super) const INDEXES: &[Index] = &[
     UNPROJECTED_FACT_BY_REQUEST,
     THREAD_INLINE,
     THREAD_WIDE,
+    THREAD_SCOPE,
     THREAD_FACTS,
     TITLE_FINAL_ATTEMPT,
 ];
