@@ -5696,6 +5696,44 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
         "enrichment must still reconcile children waiting for this response"
     );
     body.rollback().await.unwrap();
+    // The same child can also be waiting for the very first response.
+    // Remove only the middle turn's own parent inside a rolled-back fixture.
+    let mut root = db.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM conversation_unresolved_explicit_parents WHERE child_observation_id IN (SELECT id FROM conversation_observations WHERE request_id=$1)")
+        .bind(&request).execute(&mut *root).await.unwrap();
+    sqlx::query("UPDATE conversation_observations SET parent_turn_id=NULL WHERE request_id=$1")
+        .bind(&request)
+        .execute(&mut *root)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1 WHERE request_id=$2")
+        .bind(
+            serde_json::to_string(&ConversationHints {
+                session_id: Some("middle".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .bind(&request)
+        .execute(&mut *root)
+        .await
+        .unwrap();
+    let mode = independent_body::Membership::BodyBeforeMerge(owner);
+    assert!(
+        independent_body::try_lock_body(&mut root, fixture.request_id, mode)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    sqlx::query("UPDATE conversation_observations SET upstream_response_id='other-response' WHERE request_id=$1")
+        .bind(&request).execute(&mut *root).await.unwrap();
+    assert!(
+        independent_body::try_lock_body(&mut root, fixture.request_id, mode)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    root.rollback().await.unwrap();
     db.update_claimed_conversation_identity(owner, fixture.request_id)
         .await
         .unwrap();
