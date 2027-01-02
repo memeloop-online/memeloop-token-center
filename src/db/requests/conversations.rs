@@ -393,6 +393,7 @@ const CONVERSATION_ARCHIVE_LEASE_MILLIS: i64 = 5 * 60 * 1_000;
 
 pub(super) enum ArchiveWriteOutcome {
     Projected,
+    BodyAwaitingMerge,
     Deferred(&'static str),
     CursorBusy,
 }
@@ -2723,14 +2724,26 @@ impl Database {
             };
             let mut transaction = self.begin_write_transaction().await?;
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
+        let mut body_only = false;
         let (now, terminal_created_at) = if independent {
             let created_at = independent_body::try_lock(&mut transaction, request_id, lease_owner)
                 .await?.ok_or(ConversationContentError::RequiresRebuild)?;
             (unix_millis(), Some(created_at))
-        } else {
-            if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+        } else if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+            // A later turn may have arrived before this response was indexed.
+            // Publish only the immutable body while the aggregate gate is busy.
+            // The original outbox remains responsible for reconciliation.
+            if exact.is_some() || rebuilt_snapshot.is_some()
+                || prepared_snapshot.as_ref().and_then(|s| s.leaf.as_ref()).is_none()
+            {
                 return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
             }
+            let created_at = independent_body::try_lock_body(
+                &mut transaction, request_id, independent_body::Membership::BodyBeforeMerge(lease_owner)
+            ).await?.ok_or(ConversationContentError::WriterBusy("stats_exclusive_busy"))?;
+            body_only = true;
+            (unix_millis(), Some(created_at))
+        } else {
             let now = unix_millis();
             let terminal = conversation_terminal_times(&mut transaction, request_id).await?;
             match terminal {
@@ -2746,7 +2759,7 @@ impl Database {
             )
             .await?
         {
-            if exact.is_some() {
+            if exact.is_some() || body_only {
                 return Ok(ArchiveWriteOutcome::Deferred("statistics_pruned"));
             }
             rewrite_reopened_session_body_if_present(&mut transaction, request_id, &prepared_paths).await?;
@@ -2880,6 +2893,22 @@ impl Database {
             ).await?;
         }
         let snapshot = rebuilt_snapshot.clone().or(snapshot);
+        if body_only {
+            let Some(snapshot) = snapshot.as_ref() else {
+                return Ok(ArchiveWriteOutcome::Deferred("snapshot_changed"));
+            };
+            if task.try_get::<i64, _>("has_body")? != 0 ||
+                !rewrite_session_body_observation_in_transaction(
+                    &mut transaction, &tenant_id.to_string(), &request_id.to_string(),
+                    snapshot, Some(&prepared_paths),
+                ).await?
+            {
+                return Ok(ArchiveWriteOutcome::Deferred("identity_changed"));
+            }
+            // Neither acknowledge the archive nor consume the parent duty.
+            Self::defer_session_body_retry(&mut *transaction, lease_owner, request_id, None).await?;
+            return Ok(ArchiveWriteOutcome::BodyAwaitingMerge);
+        }
         // Both first publication and identity enrichment validate the prefix
         // in staging. Only an existing body needs the separate rewrite path.
         let rewrote_existing = if task.try_get::<i64, _>("has_body")? != 0
@@ -3035,6 +3064,11 @@ impl Database {
             }
         };
         match result {
+            Ok(ArchiveWriteOutcome::BodyAwaitingMerge) => {
+                transaction.commit().await?;
+                tracing::info!(%request_id, "conversation body published before parent merge");
+                Ok(false)
+            }
             Ok(ArchiveWriteOutcome::Projected) => {
                 transaction.commit().await?;
                 Ok(true)
@@ -3046,7 +3080,9 @@ impl Database {
                     let reason = match outcome {
                         ArchiveWriteOutcome::Deferred(reason) => reason,
                         ArchiveWriteOutcome::CursorBusy => "event_cursor_busy",
-                        ArchiveWriteOutcome::Projected => unreachable!(),
+                        ArchiveWriteOutcome::Projected | ArchiveWriteOutcome::BodyAwaitingMerge => {
+                            unreachable!()
+                        }
                     };
                     tracing::warn!(%request_id, stage = "semantic_archive_deferred", reason, retries,
                         "exact conversation archive rolled back");
