@@ -72,7 +72,8 @@ fn membership_sql(created_at: i64, facts_first: bool) -> String {
              AND {terminal}
              AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
              AND (u.child_observation_id IS NULL OR
-                  ($2 IS NOT NULL AND o.leaf_node_hash IS NULL AND o.upstream_response_id IS NULL
+                  ($2 IS NOT NULL AND o.leaf_node_hash IS NULL
+                   AND (o.upstream_response_id IS NULL OR o.upstream_response_id=p.upstream_response_id)
                    AND o.turn_id IS NULL AND o.explicit_session_id IS NOT NULL
                    AND u.tenant_id=p.tenant_id AND u.principal_id=p.principal_id
                    AND u.key_id=p.key_id AND u.parent_reference=o.parent_turn_id))
@@ -197,8 +198,8 @@ pub(super) async fn try_lock_membership(
             return Ok(false);
         }
     }
-    // Identity publication inserts the turn but never attaches the response.
-    // Only a body writer (including an unnamed one) can resolve its waiters.
+    // Only a body writer may reconcile waiting children. Identity publication
+    // separately checks whether the response is safe to expose without a merge.
     let response = row.try_get::<Option<String>, _>("upstream_response_id")?;
     let response = response
         .as_deref()
@@ -213,14 +214,7 @@ pub(super) async fn try_lock_membership(
         hints.turn_id.as_deref(),
         response,
     ]) {
-        if !sqlx::query_scalar::<_, bool>(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))",
-        )
-        .bind(format!("{tenant}:{principal}:{key}:{reference}"))
-        .bind(CONVERSATION_REFERENCE_LOCK_SEED)
-        .fetch_one(&mut **tx)
-        .await?
-        {
+        if !try_reference(tx, &tenant, &principal, &key, reference).await? {
             return Err(ConversationContentError::WriterBusy(
                 "conversation_reference_busy",
             ));
@@ -236,6 +230,44 @@ pub(super) async fn try_lock_membership(
         return Ok(false);
     }
     Ok(true)
+}
+
+async fn try_reference(
+    tx: &mut Transaction<'_, Any>,
+    tenant: &str,
+    principal: &str,
+    key: &str,
+    reference: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
+        .bind(format!("{tenant}:{principal}:{key}:{reference}"))
+        .bind(CONVERSATION_REFERENCE_LOCK_SEED)
+        .fetch_one(&mut **tx)
+        .await
+}
+
+/// A following turn can arrive while the first body is still in object
+/// storage. Publish its parent reference with the identity, not a body ACK.
+/// Never wait for another reference or resolve an existing child here.
+pub(super) async fn early_response<'a>(
+    tx: &mut Transaction<'_, Any>,
+    tenant: &str,
+    principal: &str,
+    key: &str,
+    raw: &'a str,
+) -> Result<Option<&'a str>, sqlx::Error> {
+    let Ok(response) = validated_response_id(raw) else {
+        return Ok(None);
+    };
+    if response != raw || !try_reference(tx, tenant, principal, key, response).await? {
+        return Ok(None);
+    }
+    // A separate statement observes any child that committed just before
+    // the reference lock was acquired. New children must take the same lock.
+    let waiting = sqlx::query("SELECT 1 FROM conversation_unresolved_explicit_parents WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND parent_reference=$4 LIMIT 1")
+        .bind(tenant).bind(principal).bind(key).bind(response)
+        .fetch_optional(&mut **tx).await?;
+    Ok(waiting.is_none().then_some(response))
 }
 
 #[test]

@@ -5769,6 +5769,27 @@ async fn postgres_body_preserves_queued_parent_alongside_online_writer() {
     };
     let before = membership().await;
     assert_eq!((before.2, before.3), (1, 1));
+    // The next turn can resolve its parent immediately even while this
+    // observation's own earlier parent and body are both outstanding.
+    let mut next = db.pool.begin().await.unwrap();
+    let parent = fetch_structured_conversation_candidate(
+        &mut next,
+        &fixture.key.tenant_id.to_string(),
+        &fixture.key.principal_id.to_string(),
+        &fixture.key.key_id.to_string(),
+        &ConversationHints {
+            session_id: hints.session_id.clone(),
+            parent_turn_id: Some("middle-response".into()),
+            ..Default::default()
+        },
+        (unix_millis(), &Uuid::now_v7().to_string(), false),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(parent.get::<String, _>("id"), before.0);
+    assert!(parent.get::<Option<String>, _>("leaf_node_hash").is_none());
+    next.rollback().await.unwrap();
     fixture.assert_completed_by(owner, true).await;
     assert_eq!(membership().await, before);
     online.rollback().await.unwrap();

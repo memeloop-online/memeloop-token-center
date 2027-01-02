@@ -3665,8 +3665,24 @@ impl Database {
             .execute(&mut **transaction)
             .await?;
         } else {
+            let early_response = if independent
+                && identity_only
+                && let Some(response) = upstream_response_id
+                && hints.parent_turn_id.as_deref() != Some(response)
+            {
+                independent_body::early_response(
+                    transaction,
+                    &tenant_id,
+                    &principal_id,
+                    &key_id,
+                    response,
+                )
+                .await?
+            } else {
+                None
+            };
             sqlx::query(
-            "INSERT INTO conversation_observations (id, cluster_id, request_id, key_id, leaf_node_hash, atom_hashes_json, explicit_session_id, client_name, created_at, inference_version, turn_id, parent_turn_id, branch_id, compaction, session_name, trace_id, span_id, parent_span_id, agent_id, parent_agent_id, task_kind, labels_json, metadata_source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 2, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)",
+            "INSERT INTO conversation_observations (id, cluster_id, request_id, key_id, leaf_node_hash, atom_hashes_json, explicit_session_id, client_name, created_at, inference_version, turn_id, parent_turn_id, branch_id, compaction, session_name, trace_id, span_id, parent_span_id, agent_id, parent_agent_id, task_kind, labels_json, metadata_source, upstream_response_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 2, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)",
         )
         .bind(observation_id.to_string())
         .bind(cluster_id.to_string())
@@ -3690,6 +3706,7 @@ impl Database {
         .bind(hints.task_kind.as_deref())
         .bind(labels_json)
         .bind(execution_metadata.as_ref().map(|metadata| metadata.source.as_str()))
+        .bind(early_response)
         .execute(&mut **transaction)
         .await?;
         }
