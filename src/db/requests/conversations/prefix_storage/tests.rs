@@ -111,6 +111,7 @@ pub(in super::super) fn assert_committed(
                 .nodes
                 .get(&probe_key(&tenant, &node.node_hash).unwrap())
                 .unwrap()
+                .expand()
                 .atom,
             node.atom_hash
         );
@@ -143,6 +144,11 @@ fn full_cache_retains_hot_prefix_for_its_tenant_only() {
         atom
     };
     remember(&tenant, &hot);
+    assert!(probe_key(&tenant, &hot.to_uppercase()).is_none());
+    assert!(probe_key(&tenant, &"g".repeat(64)).is_none());
+    let root = cache.recall_leaf(&tenant, &hot).unwrap();
+    assert_eq!(root.nodes[&hot].atom, hot);
+    assert!(root.nodes[&hot].parent.is_none());
     remember(&tenant, &cold);
     assert!(!present(&other, &hot));
     assert!(present(&tenant, &hot));
