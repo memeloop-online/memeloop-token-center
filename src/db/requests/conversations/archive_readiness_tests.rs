@@ -338,8 +338,8 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
     tx.commit().await.unwrap();
 
     let setup = &fixture.state.db.pool;
-    let [fresh, borrowed, retry, gated, rebuild] =
-        [1, 2, 3, 4, 5].map(|n| Uuid::from_u128((CLAIM_PAGE_MIN + n) as u128));
+    let [fresh, next_fresh, borrowed, retry, gated, rebuild] =
+        [1, 2, 3, 4, 5, 6].map(|n| Uuid::from_u128((CLAIM_PAGE_MIN + n) as u128));
     for id in [fresh, retry, gated, rebuild] {
         seed_identity_page_task(fixture, id, None, id != gated).await;
     }
@@ -408,7 +408,8 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
     assert!(empty.is_empty() && !advanced, "isolated FIFO gets one turn");
     cancelled().await;
     assert_eq!(claimed().await, rebuild);
-    assert!(poll().await.unwrap().is_empty()); // gated recent
+    // Even in isolation, the recent lane must skip gated and claim fresh.
+    assert_eq!(claimed().await, fresh);
     assert!(
         db.archive_writers.scans.lock().unwrap()[3]
             .forward
@@ -416,8 +417,10 @@ async fn postgres_claim_timeout_recovery(fixture: &Fixture) {
         "a partial recent page wraps rather than skipping new arrivals"
     );
     assert!(poll().await.unwrap().is_empty()); // overflow
-    cancelled().await; // normal batch rolls back again, including fresh
-    assert_eq!(claimed().await, fresh);
+    // Keep the FIFO rollback check independent of the committed recent lease.
+    seed_identity_page_task(fixture, next_fresh, None, true).await;
+    cancelled().await;
+    assert_eq!(claimed().await, next_fresh);
     cancelled().await;
     assert!(poll().await.unwrap().is_empty()); // rebuild already leased
     assert!(poll().await.unwrap().is_empty()); // recent
