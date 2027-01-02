@@ -30,18 +30,31 @@ impl Database {
         let now = unix_millis();
         let expires_at = now.saturating_add(METERED_USAGE_WRITE_LEASE_MILLIS);
         let mut transaction = self.begin_write_transaction().await?;
-        let claimable = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT reservation_id FROM metered_usage_projection_outbox WHERE projected_at IS NULL AND (lease_expires_at IS NULL OR lease_expires_at <= $3) ORDER BY created_at ASC, reservation_id ASC LIMIT $4 FOR UPDATE SKIP LOCKED"
-            }
-            // SQLite's BEGIN IMMEDIATE writer transaction serializes claimers,
-            // so this selector is race-free without a row-lock clause.
-            DatabaseBackend::Sqlite => {
-                "SELECT reservation_id FROM metered_usage_projection_outbox WHERE projected_at IS NULL AND (lease_expires_at IS NULL OR lease_expires_at <= $3) ORDER BY created_at ASC, reservation_id ASC LIMIT $4"
-            }
+        // Keep both ranges of metered_usage_projection_claim_idx independently
+        // seekable. The gap contains terminal-owned rows, not work for this
+        // consumer. Lock before limiting so other consumers can skip our rows.
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => "FOR UPDATE SKIP LOCKED",
+            DatabaseBackend::Sqlite => "", // Serialized by BEGIN IMMEDIATE.
         };
         let statement = format!(
-            "UPDATE metered_usage_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE reservation_id IN ({claimable}) RETURNING reservation_id"
+            "UPDATE metered_usage_projection_outbox
+             SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1
+             WHERE reservation_id IN (
+                 WITH expired AS MATERIALIZED (
+                     SELECT reservation_id, created_at FROM metered_usage_projection_outbox
+                     WHERE projected_at IS NULL AND lease_expires_at <= $3
+                     ORDER BY created_at, reservation_id LIMIT $4 {lock}
+                 ), fresh AS MATERIALIZED (
+                     SELECT reservation_id, created_at FROM metered_usage_projection_outbox
+                     WHERE projected_at IS NULL AND lease_expires_at IS NULL
+                     ORDER BY projected_at, lease_expires_at, created_at, reservation_id
+                     LIMIT $4 {lock}
+                 )
+                 SELECT reservation_id FROM (
+                     SELECT * FROM fresh UNION ALL SELECT * FROM expired
+                 ) candidates ORDER BY created_at, reservation_id LIMIT $4
+             ) RETURNING reservation_id"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(statement))
             .bind(lease_owner.to_string())
