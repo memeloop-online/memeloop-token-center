@@ -1617,6 +1617,38 @@ mod tests {
             .status(),
             StatusCode::CONFLICT,
         );
+        let (_, unbound) = database
+            .upstream_account_with_credential(kimi.id, key)
+            .await
+            .unwrap();
+        let device = database
+            .create_device_account(
+                CreateUpstreamAccountInput {
+                    tenant_external_id: tenant.into(),
+                    name: "Device renewal".into(),
+                    driver: kimi_driver.into(),
+                    config: kimi.config.clone(),
+                    credential: unbound,
+                    oauth_session_id: Some(Uuid::now_v7()),
+                    oauth_driver: Some(kimi_driver.into()),
+                    oauth_refresh_url: Some(kimi_endpoint.into()),
+                },
+                &state.providers,
+                key,
+            )
+            .await
+            .unwrap();
+        let (_, saved) = database
+            .upstream_account_with_credential(device.id, key)
+            .await
+            .unwrap();
+        let pin = refresh_recipe::binding(saved.adapter_state())
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin.account_id, device.id);
+        assert_eq!(pin.package_digest, kimi_digest);
+        assert_eq!(pin.recipe_id, "kimi-refresh-v1");
+        assert_eq!(device.credential_generation, 1);
         let mut kimi_binding = body(&kimi, kimi_package, &kimi_digest);
         kimi_binding["oauth_refresh_binding"]["recipe_id"] = json!("kimi-refresh-v1");
         assert_eq!(

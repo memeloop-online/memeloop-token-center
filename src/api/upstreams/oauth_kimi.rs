@@ -36,6 +36,7 @@ pub(in crate::api) async fn start_kimi_oauth(
             .map(str::to_owned);
         (device_id, previous_scope)
     } else {
+        state.providers.device_recipe(kimi::PROVIDER_DRIVER)?;
         (None, None)
     };
     validate_upstream_destination(kimi::PROVIDER_DRIVER, &config, &service, &state).await?;

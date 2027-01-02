@@ -185,22 +185,25 @@ pub(super) async fn finish_device_login(
                 .await?
         }
         None => {
-            state
-                .db
-                .create_upstream_account(
-                    CreateUpstreamAccountInput {
-                        tenant_external_id: ready.tenant_external_id,
-                        name: ready.account_name,
-                        driver: driver.to_owned(),
-                        config: ready.provider_config,
-                        credential: ready.credential,
-                        oauth_session_id: Some(ready.session_id),
-                        oauth_driver: Some(oauth_driver.to_owned()),
-                        oauth_refresh_url: Some(refresh_url.to_owned()),
-                    },
-                    pepper,
-                )
-                .await?
+            let input = CreateUpstreamAccountInput {
+                tenant_external_id: ready.tenant_external_id,
+                name: ready.account_name,
+                driver: driver.to_owned(),
+                config: ready.provider_config,
+                credential: ready.credential,
+                oauth_session_id: Some(ready.session_id),
+                oauth_driver: Some(oauth_driver.to_owned()),
+                oauth_refresh_url: Some(refresh_url.to_owned()),
+            };
+            match provider {
+                DeviceProvider::Kimi => {
+                    state
+                        .db
+                        .create_device_account(input, &state.providers, pepper)
+                        .await?
+                }
+                DeviceProvider::Copilot => state.db.create_upstream_account(input, pepper).await?,
+            }
         }
     };
     state

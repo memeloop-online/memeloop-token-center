@@ -987,6 +987,7 @@ async fn refresh_managed_upstream_oauth_impl(
             crate::oauth::refresh_recipe::adopt_device_recipe(
                 &state.providers,
                 account_id,
+                &account.driver,
                 &driver,
                 &refresh_url,
                 &credential,

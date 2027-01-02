@@ -141,6 +141,7 @@ impl Database {
             let bound = crate::oauth::refresh_recipe::adopt_device_recipe(
                 catalog,
                 account_id,
+                &input.driver,
                 input.oauth_driver.as_deref().unwrap_or_default(),
                 input.oauth_refresh_url.as_deref().unwrap_or_default(),
                 current,

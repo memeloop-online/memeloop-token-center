@@ -1569,8 +1569,13 @@ impl ProviderCatalog {
         AppError,
     > {
         let mut candidates = self.signed_refresh.iter().filter(|(_, entry)| {
-            entry.approved.recipe.provider_id == driver
-                && entry.approved.recipe.device_login.is_some()
+            let recipe = &entry.approved.recipe;
+            // A native device exchange can supply its own login endpoints.
+            // Renewal still requires one unambiguous signed account recipe.
+            recipe.provider_id == driver
+                && (recipe.device_login.is_some()
+                    || recipe.profile()
+                        == Some(crate::oauth::refresh_recipe::NativeRefreshProfile::Kimi))
         });
         match (candidates.next(), candidates.next()) {
             (Some(((package, _), entry)), None) => {

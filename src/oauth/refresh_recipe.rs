@@ -281,6 +281,7 @@ pub(crate) fn binding(
 pub(crate) fn adopt_device_recipe(
     catalog: &crate::provider::ProviderCatalog,
     account_id: Uuid,
+    provider: &str,
     lifecycle: &str,
     refresh_url: &str,
     credential: &crate::provider::UpstreamCredential,
@@ -288,10 +289,13 @@ pub(crate) fn adopt_device_recipe(
     if binding(credential.adapter_state())?.is_some() {
         return Ok(None);
     }
-    let (recipe, package, digest) = catalog.device_recipe(super::codex_device::PROVIDER_DRIVER)?;
+    let (recipe, package, digest) = catalog.device_recipe(provider)?;
+    let profile = recipe.profile().ok_or_else(|| {
+        AppError::Conflict("OAuth device account requires a supported refresh profile".into())
+    })?;
     with_verified_binding(
         catalog,
-        NativeRefreshProfile::Codex,
+        profile,
         &recipe.provider_id,
         lifecycle,
         refresh_url,
@@ -578,6 +582,7 @@ mod tests {
             adopt_device_recipe(
                 catalog,
                 account_id,
+                super::super::codex_device::PROVIDER_DRIVER,
                 "openai_codex_device",
                 super::super::managed::codex::TOKEN_ENDPOINT,
                 credential,
