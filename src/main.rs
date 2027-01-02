@@ -116,7 +116,7 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_revision: i64,
     },
-    /// Execute one reviewed stage in order (1–64 exact copies, at most 1 MiB).
+    /// Execute one reviewed stage in order (1–64 exact copies or body pairs, at most 1 MiB).
     RecoverRequestArchiveCopyBatch {
         /// JSON {stage, items: [{manifest: original JSON string, manifest_sha256, retire_staging_attempt?}]}.
         #[arg(long)]

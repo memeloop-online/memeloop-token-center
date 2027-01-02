@@ -59,6 +59,16 @@ pub(super) enum RequestCopyCheck {
     Recovery,
 }
 
+impl super::ExactSecondaryBodyClaim {
+    /// This batch accepts a request staging object or tenant CAS, and a CAS reply.
+    /// Binding and byte verification still run under the individual request lease.
+    pub fn has_valid_batch_sources(&self) -> bool {
+        (is_bare_legacy_request(self.request_id, "request", &self.request.object_locator)
+            || self.request.validate_tenant(self.tenant_id).is_ok())
+            && self.response.validate_tenant(self.tenant_id).is_ok()
+    }
+}
+
 impl ExactRequestArchiveCopy {
     fn valid_locations(&self) -> bool {
         is_bare_legacy_request(self.request_id, "request", &self.old_locator)

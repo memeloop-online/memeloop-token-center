@@ -3,6 +3,8 @@ use uuid::Uuid;
 
 use super::*;
 
+mod merge;
+
 #[must_use]
 pub(super) struct RequestSessionDelta {
     request_id: String,
@@ -276,7 +278,15 @@ pub(crate) async fn merge_request_session_rollup_in_transaction(
     if moved.rows_affected() == 0 {
         return Ok(());
     }
-    // The merge acquired the gate before moving facts and keeps it through both rebuilds.
+    // The owning reconciliation transaction already holds the exclusive
+    // stats gate. Only linked groups are entirely defined by request facts.
+    if tx.as_mut().backend_name() == "PostgreSQL"
+        && !source_session_id.starts_with("unlinked:")
+        && !target_session_id.starts_with("unlinked:")
+    {
+        return merge::sync_linked(tx, tenant_id, key_id, source_session_id, target_session_id)
+            .await;
+    }
     rebuild_request_session_rollup_with_stats_gate_held(tx, tenant_id, key_id, source_session_id)
         .await?;
     rebuild_request_session_rollup_with_stats_gate_held(tx, tenant_id, key_id, target_session_id)

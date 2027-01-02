@@ -40,6 +40,19 @@ pub(crate) async fn sqlite_database() -> (tempfile::TempDir, String) {
     (directory, url)
 }
 
+pub(crate) async fn migrated_sqlite_database(filename: &str) -> (tempfile::TempDir, Database) {
+    let directory = tempfile::tempdir().unwrap();
+    let url = fixture_sqlite_url(directory.path().join(filename)).await;
+    let database = Database::connect(&url).await.unwrap();
+    // Serve connections verify the private copy on open. Without a published
+    // template the file starts empty and needs the real migration instead.
+    if database.schema_track.get().is_none() {
+        database.migrate().await.unwrap();
+    }
+    database.require_current_schema().unwrap();
+    (directory, database)
+}
+
 pub(crate) use super::requests::pending_settlement::tests::Fixture as DispatchFixture;
 
 tokio::task_local! {

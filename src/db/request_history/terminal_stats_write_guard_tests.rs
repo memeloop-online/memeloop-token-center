@@ -1,5 +1,12 @@
 use super::*;
 
+async fn install_function(database: &Database, old: &CaptureDefinition) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",
+        old.name, old.body, old.name, old.manifest
+    ))).execute(&database.pool).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "existing CI supplies the real PostgreSQL service"]
 async fn request_history_real_services_acceptance_terminal_claim_ignores_export_lock() {
@@ -31,7 +38,7 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
         })
         .collect();
     for old in &old_definitions {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",old.name,old.body,old.name,old.manifest))).execute(&database.pool).await.unwrap();
+        install_function(&database, old).await;
     }
     let clones = || async {
         sqlx::query_scalar::<_,i64>("SELECT oid::BIGINT FROM pg_trigger WHERE tgparentid=(SELECT oid FROM pg_trigger WHERE tgrelid='request_records'::regclass AND tgname='history_request_records_update') ORDER BY oid")
@@ -70,6 +77,30 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     database.install_prior_terminal_capture().await;
     database.history_upgrade_terminal_capture().await.unwrap();
     database.history_upgrade_terminal_capture().await.unwrap();
+    // A current migration ledger may still have the last full-fanout
+    // functions. Exercise the normal upgrade while shadow is already live.
+    for old in database
+        .history_capture_catalog(
+            true,
+            true,
+            true,
+            true,
+            DependencyCapture::FreshCredentialInserts,
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|d| {
+            matches!(
+                d.table,
+                "terminal_projection_outbox"
+                    | "request_stats_facts"
+                    | "request_upstream_transport_diagnostics"
+            )
+        })
+    {
+        install_function(&database, &old).await;
+    }
+    database.migrate().await.unwrap();
     let after: i64 = sqlx::query_scalar("SELECT oid::BIGINT FROM pg_trigger WHERE tgrelid='terminal_projection_outbox'::regclass AND tgname='history_terminal_projection_outbox_update'").fetch_one(&database.pool).await.unwrap();
     assert_eq!(oid, after);
     assert_eq!(before_clones, clones().await);
@@ -143,42 +174,38 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
         assert!(current.iter().zip(previous).all(|(new, old)| *new > old));
         previous = current;
     }
-    let before = database.history_revision().await.unwrap();
-    sqlx::query("UPDATE terminal_projection_outbox SET cost_micros=2 WHERE request_id=$1")
-        .bind(&id)
-        .execute(&database.pool)
-        .await
-        .unwrap();
-    assert!(
-        database.history_revision().await.unwrap() > before,
-        "business updates retain capture"
-    );
-    let before_ack = database.history_revision().await.unwrap();
     sqlx::raw_sql(
         "CREATE TABLE capture_writes (source TEXT);
          CREATE FUNCTION track_write() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN INSERT INTO capture_writes VALUES (NEW.source); RETURN NULL; END $$;
-         CREATE TRIGGER track_write AFTER UPDATE ON request_history_export
+         CREATE TRIGGER track_write AFTER INSERT OR UPDATE ON request_history_export
          FOR EACH ROW EXECUTE FUNCTION track_write();",
     )
     .execute(&database.pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=3 WHERE request_id=$1")
-        .bind(&id)
-        .execute(&database.pool)
-        .await
-        .unwrap();
-    assert!(
-        database.history_revision().await.unwrap() > before_ack,
-        "financial acknowledgment retains capture"
-    );
+    // ORDER BY source gives [event, native]. A fact, the financial ACK and
+    // transport details all change the request, never the existing event.
+    for sql in [
+        "UPDATE terminal_projection_outbox SET cost_micros=2 WHERE request_id=$1",
+        "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,created_at,model,protocol,status_class,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros)
+         SELECT request_id,tenant_id,key_id,created_at,model,protocol,'success',error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros FROM terminal_projection_outbox WHERE request_id=$1",
+        "UPDATE terminal_projection_outbox SET projected_at=3 WHERE request_id=$1",
+        "INSERT INTO request_upstream_transport_diagnostics (request_id,route_id,upstream_account_id,credential_generation,transport_revision,failure_kind,failure_stage,gateway_pod,failure_domain,observed_at)
+         VALUES ($1,'route','account',0,0,'connect','headers','fixture','fixture',42)",
+    ] {
+        sqlx::query(sql).bind(&id).execute(&database.pool).await.unwrap();
+        let current = revisions().await;
+        assert_eq!(current[0], previous[0], "{sql}");
+        assert!(current[1] > previous[1], "{sql}");
+        previous = current;
+    }
     let writes: Vec<String> =
         sqlx::query_scalar("SELECT source FROM capture_writes ORDER BY source")
             .fetch_all(&database.pool)
             .await
             .unwrap();
-    assert_eq!(writes, ["event", "native"]);
+    assert_eq!(writes, ["native"; 4]);
     database.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
