@@ -24,15 +24,18 @@ test('candidate source requires exact official full-dispatch identity', () => {
 
 test('each normal acceptance job must individually succeed without skipped gates', () => {
   const jobs = normal.jobs['publish-ghcr']!.needs!.flatMap(id => {
-    const matrix = normal.jobs[id]!.strategy?.matrix;
+    const job = normal.jobs[id]!;
+    const matrix = job.strategy?.matrix;
     // A full dispatch takes the fallback array, never the unit-only PR branch.
     if (id === 'rust-suite') {
       const full = matrix?.name?.match(/\|\| '(\[[^']+\])'\) \}\}$/);
       assert.ok(full?.[1], 'missing full Rust dispatch matrix');
-      return (JSON.parse(full[1]) as string[]).map(name => `${id} (${name})`);
+      const labels = job.name?.match(/^\$\{\{ matrix\.name == 'suite' && '([^']+)' \|\| '([^']+)' \}\}$/);
+      assert.ok(labels);
+      return (JSON.parse(full[1]) as string[]).map(name => labels[name === 'suite' ? 1 : 2]!);
     }
     const rows = matrix?.include;
-    return rows ? rows.map(row => `${id} (${Object.values(row).join(', ')})`) : [id];
+    return rows ? rows.map(row => `${id} (${Object.values(row).join(', ')})`) : [job.name ?? id];
   }).map(name => ({ name, status: 'completed', conclusion: 'success' }));
   verifyJobs(jobs);
   for (let index = 0; index < jobs.length; index++) {
@@ -55,7 +58,7 @@ test('artifact identity rejects substitution, expiration and empty input', () =>
 
 type Workflow = { on: Record<string, unknown>; permissions: Record<string, string>; jobs: Record<string, Job> };
 type Step = { uses?: string; run?: string; with?: Record<string, unknown> };
-type Job = { environment?: string; if?: string; needs?: string[]; permissions?: Record<string, string>; steps: Step[]; strategy?: { matrix: { name?: string; include?: Record<string,string>[] } } };
+type Job = { name?: string; environment?: string; if?: string; needs?: string[]; permissions?: Record<string, string>; steps: Step[]; strategy?: { matrix: { name?: string; include?: Record<string,string>[] } } };
 const candidate = parse(readFileSync('.github/workflows/publish-candidate.yml', 'utf8')) as Workflow;
 const normal = parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as Workflow;
 

@@ -1,6 +1,6 @@
 name: conversation-objects
 
-# PRs run the same contract in ci.yml using its verified source snapshot.
+# Standalone diagnostics. PRs share the RustFS checks with database validation.
 on:
   workflow_dispatch:
 
@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   archive-contract:
+    name: 独立验证归档写入与重启恢复
     runs-on: >-
       ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
           github.triggering_actor == github.actor &&

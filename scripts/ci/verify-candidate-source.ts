@@ -6,10 +6,10 @@ import { pathToFileURL } from 'node:url';
 type ObjectValue = Record<string, unknown>;
 export const REQUIRED_CANDIDATE_JOBS = [
   'changes', 'web-e2e', 'web-browser',
-  'rust', 'signed-host-contracts',
-  'rust-suite (suite)',
-  'rust-suite (cucumber)',
-  'migration-smoke', 'api-contract', 'packaging', 'memory-binary',
+  'Rust 静态检查与数据库、归档验证', '签名插件与网关联调',
+  'Rust 单元与集成测试',
+  '接口行为与对象存储测试',
+  'migration-smoke', 'api-contract', 'packaging', '构建发布包与启动验证',
   'release-input-assembly (Dockerfile.release, service)',
   'release-input-assembly (Dockerfile.plugin-installer.release, plugin-installer)',
 ];
