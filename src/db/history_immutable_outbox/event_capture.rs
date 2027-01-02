@@ -535,6 +535,17 @@ impl PreparedEventCapture {
         Self::insert_pair_after_lock(tx, first, second, first_now, second_now, false).await
     }
 
+    /// Only for the queued notification ACK: this transaction already owns
+    /// the cursor and holds the matching history mode row FOR SHARE.
+    pub(in crate::db) async fn publish_queued_after_lock(
+        self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), AppError> {
+        let at = self.draft.event_at;
+        Self::insert_pair_after_lock(tx, None, Some(self), at, at, false).await?;
+        Ok(())
+    }
+
     async fn insert_pair_after_lock(
         tx: &mut Transaction<'_, Any>,
         first: Option<Self>,
