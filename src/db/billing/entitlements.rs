@@ -144,7 +144,6 @@ impl Database {
                  SELECT k.id FROM key_records k
                  WHERE k.id=p.external_subscription_id AND k.account_id=p.account_id
                  AND k.status='active' AND k.archived_at IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM credit_accounts a WHERE a.id=p.account_id AND a.reserved_micros>0)
              ) AS id FROM page p ORDER BY p.id"
         );
         let mut after = String::new();
@@ -742,7 +741,15 @@ async fn adjust_entitlement_cycle(
     let currency: String = row.try_get("currency")?;
     let funded_micros: i64 = row.try_get("funded_micros")?;
     let consumed_micros: i64 = row.try_get("consumed_micros")?;
-    let target_funded = if revoke_remaining {
+    let target_funded = if revoke_remaining && status == "expired" && source == "weekly-budget" {
+        // Only closed requests waiting for supplier evidence may outlive their
+        // week. Do not release their backing or roll an active stream forward.
+        let held = closing_week_holds(tx, account_id, cycle_id).await?;
+        consumed_micros
+            .checked_add(held)
+            .filter(|total| *total <= funded_micros)
+            .ok_or_else(|| AppError::Conflict("weekly reservation mismatch".into()))?
+    } else if revoke_remaining {
         consumed_micros
     } else {
         desired_micros.max(consumed_micros)
@@ -800,6 +807,36 @@ async fn adjust_entitlement_cycle(
         .await?;
     }
     Ok(delta)
+}
+
+async fn closing_week_holds(
+    tx: &mut Transaction<'_, Any>,
+    account_id: Uuid,
+    cycle_id: &str,
+) -> Result<i64, AppError> {
+    let row = sqlx::query(
+        "SELECT CAST(COALESCE(SUM(r.reserved_micros),0) AS BIGINT) AS held,
+                COUNT(*) AS reservations, COUNT(o.request_id) AS closed
+         FROM entitlement_cycles c
+         JOIN subscription_entitlements e ON e.id=c.entitlement_id
+         JOIN usage_reservations r ON r.account_id=e.account_id AND r.key_id=e.external_subscription_id
+           AND r.created_at >= c.period_start AND r.created_at < c.period_end
+           AND r.status='reserved' AND r.reserved_micros>0
+         LEFT JOIN pending_proxy_settlements p ON p.reservation_id=r.id
+           AND p.key_id=r.key_id AND p.account_id=r.account_id AND p.state='pending'
+           AND p.unknown_reason='authoritative_usage_unavailable'
+         LEFT JOIN proxy_operational_terminals o ON o.request_id=p.request_id
+           AND o.reservation_id=r.id AND o.fence=p.fence AND o.contract_digest=p.contract_digest
+         WHERE c.id=$1 AND e.account_id=$2 AND e.provider='weekly-budget'",
+    )
+    .bind(cycle_id)
+    .bind(account_id.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    if row.try_get::<i64, _>("reservations")? != row.try_get::<i64, _>("closed")? {
+        return Err(AppError::Conflict("weekly requests still executing".into()));
+    }
+    Ok(row.try_get("held")?)
 }
 
 async fn reconcile_entitlement_snapshot(

@@ -899,12 +899,15 @@ impl Database {
         let weekly_cutoff = captured_at.saturating_sub(7 * 86_400_000);
         let weekly = sqlx::query(
             "WITH current_week AS (
-                SELECT c.consumed_micros,c.period_end FROM subscription_entitlements e
+                SELECT c.consumed_micros,c.period_end,
+                       c.funded_micros-c.consumed_micros-a.available_micros AS held
+                FROM subscription_entitlements e JOIN credit_accounts a ON a.id=e.account_id
                 JOIN entitlement_cycles c ON c.id=e.current_cycle_id
                 WHERE e.account_id=(SELECT account_id FROM key_records WHERE id=$1)
                 AND e.provider='weekly-budget' AND e.status='active' AND e.external_subscription_id=$1
              ) SELECT CAST(COALESCE((SELECT consumed_micros FROM current_week), SUM(amount_micros), 0) AS BIGINT) AS amount,
-                      MIN(settled_at) AS oldest, (SELECT period_end FROM current_week) AS period_end
+                      MIN(settled_at) AS oldest, (SELECT period_end FROM current_week) AS period_end,
+                      (SELECT held FROM current_week) AS held
                FROM key_budget_usage_events WHERE key_id=$1 AND settled_at >= $2
                AND NOT EXISTS (SELECT 1 FROM current_week)",
         )
@@ -977,7 +980,9 @@ impl Database {
             weekly_budget: key_budget_snapshot(
                 policy.weekly_budget.as_deref(),
                 weekly_settled,
-                key_reserved_micros,
+                weekly
+                    .try_get::<Option<i64>, _>("held")?
+                    .unwrap_or(key_reserved_micros),
                 weekly
                     .try_get::<Option<i64>, _>("period_end")?
                     .or_else(|| weekly_oldest.map(|oldest| oldest.saturating_add(7 * 86_400_000))),
@@ -1932,6 +1937,47 @@ mod tests {
         assert_eq!(database.renew_weekly_budgets(next).await.unwrap(), 0);
         assert_eq!(available(id).await, "7");
         assert_eq!(available(second.key_id).await, "100");
+
+        // A terminal with unknown usage must retain its full backing without
+        // blocking renewal, even when its eventual charge is smaller.
+        let delayed = database
+            .create_key(request("late-week", Decimal::ZERO), pepper)
+            .await
+            .unwrap();
+        let late_key = database
+            .authenticate_key(&delayed.key, pepper)
+            .await
+            .unwrap();
+        let hold = database
+            .reserve_usage(&late_key, &price, 0, 5_000_000)
+            .await
+            .unwrap();
+        let rid = Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO pending_proxy_settlements
+            (request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state,unknown_reason,created_at,updated_at)
+            VALUES($1,$2,$3,$4,$5,'owner','fence','digest','{}','pending','authoritative_usage_unavailable',1,1)")
+            .bind(&rid).bind(late_key.tenant_id.to_string()).bind(delayed.key_id.to_string())
+            .bind(delayed.account_id.to_string()).bind(hold.id.to_string()).execute(&database.pool).await.unwrap();
+        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
+        sqlx::query("INSERT INTO proxy_operational_terminals
+            (request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,receipt_id,operational_digest,status_code,completed_at,duration_ms,response_object,recorded_at)
+            SELECT request_id,created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,'receipt','proof',499,2,1,'response',2
+            FROM pending_proxy_settlements WHERE request_id=$1")
+            .bind(&rid).execute(&database.pool).await.unwrap();
+        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 1);
+        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
+        let limits = database.key_limit_snapshot(delayed.key_id).await.unwrap();
+        assert_eq!(limits.available_balance, "100");
+        assert_eq!(limits.weekly_budget.reserved, "0");
+        assert_eq!(limits.reserved_balance, "5");
+        for _ in 0..2 {
+            database.settle_usage(&hold, 0, 2_000_000).await.unwrap();
+            let limits = database.key_limit_snapshot(delayed.key_id).await.unwrap();
+            assert_eq!(limits.available_balance, "100");
+            assert_eq!(limits.reserved_balance, "0");
+            assert_eq!(limits.weekly_budget.settled, "0");
+            assert_eq!(limits.lifetime_budget.settled, "2");
+        }
 
         let funded = database
             .create_key(request("funded", Decimal::TWO), pepper)
