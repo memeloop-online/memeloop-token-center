@@ -238,10 +238,6 @@ fn cloned_provider_catalog_shares_frozen_schemas_and_extends_copy_on_write() {
     let cloned = catalog.clone();
     let builtin_count = catalog.list().len();
     assert!(Arc::ptr_eq(&catalog.types, &cloned.types));
-    assert!(Arc::ptr_eq(
-        &catalog.builtin_managed_oauth,
-        &cloned.builtin_managed_oauth
-    ));
 
     catalog
         .extend([test_provider("copy-on-write")])
@@ -767,12 +763,6 @@ fn builtin_codex_routes_openai_and_verified_image_generation() {
     // The schema remains authoritative and rejects unsupported API-key shapes
     // before the authorization-flow guard is consulted.
     assert!(catalog.supports_direct_credential("openai-codex", "api_key"));
-
-    assert!(
-        catalog
-            .managed_oauth_adapter_for_driver("openai-codex")
-            .is_err()
-    );
 }
 
 #[test]

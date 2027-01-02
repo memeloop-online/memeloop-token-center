@@ -29,10 +29,7 @@ pub use refresh_diagnostics::{
 };
 pub(crate) mod managed;
 
-pub(crate) use adapter::{
-    refresh_managed_oauth_credential, resolve_bound_refresh_for_credential,
-    resolve_managed_oauth_refresh_adapter,
-};
+pub(crate) use adapter::{refresh_managed_oauth_credential, resolve_bound_refresh_for_credential};
 #[cfg(test)]
 pub(crate) use endpoint::validate_oauth_endpoint;
 pub(crate) use endpoint::{oauth_adapter_endpoint_scope, validate_oauth_adapter_endpoint};
@@ -157,7 +154,7 @@ async fn bounded_body(response: reqwest::Response) -> Result<Vec<u8>, AppError> 
 #[cfg(test)]
 use crate::{
     network::OutboundScope,
-    provider::{ManagedOAuthAdapterBackend, ProviderCatalog, UpstreamCredential},
+    provider::{ProviderCatalog, UpstreamCredential},
 };
 #[cfg(test)]
 use serde_json::json;
@@ -623,33 +620,5 @@ mod tests {
         for secret in [query_secret, "old-refresh-secret", address.as_str()] {
             assert!(!rendered.contains(secret));
         }
-    }
-
-    #[test]
-    fn managed_refresh_resolution_uses_current_catalog_and_fixed_mismatch_errors() {
-        let catalog = ProviderCatalog::builtins();
-        let adapter = resolve_managed_oauth_refresh_adapter(
-            &catalog,
-            managed::kimi::PROVIDER_DRIVER,
-            managed::kimi::TOKEN_ENDPOINT,
-        )
-        .unwrap();
-        assert!(matches!(
-            adapter.backend(),
-            ManagedOAuthAdapterBackend::Kimi
-        ));
-
-        let stored_secret_url = "https://stored-lifecycle-secret.invalid/token";
-        let error = resolve_managed_oauth_refresh_adapter(
-            &catalog,
-            managed::kimi::PROVIDER_DRIVER,
-            stored_secret_url,
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "conflict: managed OAuth adapter lifecycle metadata no longer matches the active catalog"
-        );
-        assert!(!format!("{error:?} {error}").contains(stored_secret_url));
     }
 }
