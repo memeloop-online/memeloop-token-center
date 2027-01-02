@@ -15,6 +15,27 @@ impl Database {
     ) -> Result<bool, AppError> {
         let (draft, captures) = event.publication_inputs();
         let revision: String = task.try_get("receipt_version")?;
+        let pending = pending_locator_event(self.can_drain_deferred_terminal_events());
+        let sql = format!(
+            "WITH ready AS (
+                SELECT t.request_id FROM terminal_projection_outbox t
+                JOIN request_stats_facts f ON {SUCCESS_FACT_MATCH}
+                JOIN request_history_state h ON h.id=1 AND (h.mode<>'off')=$5
+                WHERE t.request_id=$1 AND t.lease_owner=$2 AND t.lease_expires_at>$3
+                  AND t.xmin::text=$4 AND t.projected_at IS NULL
+                  AND t.account_projected_at IS NOT NULL AND t.statistics_outcome='applied'
+                  AND {NO_UNKNOWN_SETTLEMENT}
+                  AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b
+                                  WHERE b.scope='global' AND b.before_day>t.created_at/86400000)
+                  AND NOT EXISTS (SELECT 1 FROM request_started_event_duties WHERE request_id=$1)
+                  AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals
+                                  WHERE request_id=$1 AND finished_event_pending=1)
+                  AND NOT EXISTS (SELECT 1 FROM request_record_locators WHERE id=$1 AND {pending})
+                FOR UPDATE OF t,f SKIP LOCKED FOR SHARE OF h SKIP LOCKED
+             )
+             UPDATE terminal_projection_outbox SET projected_at=$3,lease_owner=NULL,lease_expires_at=NULL
+             FROM ready WHERE terminal_projection_outbox.request_id=ready.request_id"
+        );
         let mut tx = self.begin_write_transaction().await?;
         // Use one worker tick at most. Let PostgreSQL cancel the wait so the
         // connection cannot acquire the cursor later after a client timeout.
@@ -40,27 +61,6 @@ impl Database {
         // The previous ACK rolled back. Only the very same leased outbox
         // tuple and matching success fact can authorize this attempt. Never
         // wait for a source row, reapply a receipt or rebuild history here.
-        let pending = pending_locator_event(self.can_drain_deferred_terminal_events());
-        let sql = format!(
-            "WITH ready AS (
-                SELECT t.request_id FROM terminal_projection_outbox t
-                JOIN request_stats_facts f ON {SUCCESS_FACT_MATCH}
-                JOIN request_history_state h ON h.id=1 AND (h.mode<>'off')=$5
-                WHERE t.request_id=$1 AND t.lease_owner=$2 AND t.lease_expires_at>$3
-                  AND t.xmin::text=$4 AND t.projected_at IS NULL
-                  AND t.account_projected_at IS NOT NULL AND t.statistics_outcome='applied'
-                  AND {NO_UNKNOWN_SETTLEMENT}
-                  AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b
-                                  WHERE b.scope='global' AND b.before_day>t.created_at/86400000)
-                  AND NOT EXISTS (SELECT 1 FROM request_started_event_duties WHERE request_id=$1)
-                  AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals
-                                  WHERE request_id=$1 AND finished_event_pending=1)
-                  AND NOT EXISTS (SELECT 1 FROM request_record_locators WHERE id=$1 AND {pending})
-                FOR UPDATE OF t,f SKIP LOCKED FOR SHARE OF h SKIP LOCKED
-             )
-             UPDATE terminal_projection_outbox SET projected_at=$3,lease_owner=NULL,lease_expires_at=NULL
-             FROM ready WHERE terminal_projection_outbox.request_id=ready.request_id"
-        );
         let acknowledged = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&draft.request_id)
             .bind(owner)
@@ -73,8 +73,9 @@ impl Database {
             tx.rollback().await?;
             return Ok(false);
         }
-        let at = draft.event_at;
-        PreparedEventCapture::publish(&mut tx, Some(event), at).await?;
+        // A successful ready row fenced both the receipt and capture mode.
+        // Keep the cursor through commit without reacquiring either lock.
+        event.publish_queued_after_lock(&mut tx).await?;
         tx.commit().await?;
         Ok(true)
     }
