@@ -76,11 +76,10 @@ test('ARC compiler cache starts before Cargo without repository credentials', ()
       assert.equal(step.if, (job === 'migration-smoke' ? "needs.memory-binary.outputs.memory != 'true' && " : '') +
         "runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'");
       assert.equal(step['continue-on-error'], true);
-      const build = job === 'archive-contract' ? 'archive-contract' : 'rust-cache';
-      assert.ok(steps.indexOf(step) < steps.findIndex(s => s.uses === `./.github/actions/${build}`));
+      assert.ok(steps.indexOf(step) < steps.findIndex(s => s.uses === './.github/actions/rust-cache'));
     }
   }
-  assert.deepEqual(compilers.sort(), ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts']);
+  assert.deepEqual(compilers.sort(), ['migration-smoke', 'rust-suite', 'signed-host-contracts']);
   for (const key of compilers) {
     const report = jobs[key]!.steps!.at(-1)!;
     assert.equal(report.uses, './.github/actions/compiler-stats');
@@ -110,7 +109,7 @@ test('only trusted checks use the isolated runner and cancellation skips browser
     assert.doesNotMatch(JSON.stringify(web), /download-artifact|TRY_INTERNAL_SOURCE|RESTORE_CI_SOURCE|ci-storage\.sh|local-debian-tools/);
     assert.equal(web.steps?.find(step => step.uses?.startsWith('actions/checkout@'))?.if, undefined);
   }
-  const downstreamChecks = ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts'];
+  const downstreamChecks = ['migration-smoke', 'rust-suite', 'signed-host-contracts'];
   const gatewayConsumers = new Set(['migration-smoke', 'signed-host-contracts']);
   const selector = jobs['rust-suite']!['runs-on']!;
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
@@ -124,8 +123,7 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(downstream(), 'ubuntu-latest');
   for (const key of downstreamChecks) {
     const job = jobs[key] as WorkflowJob & { services: { postgres: { image: string } } };
-    const archive = key === 'archive-contract';
-    if (!archive) assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
+    assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
     const scenarios: { name?: string; memory?: string }[] = key === 'rust-suite' ? [{ name: 'suite' }, { name: 'cucumber' }]
       : gatewayConsumers.has(key) ? [{ memory: 'true' }, { memory: 'false' }, { memory: '' }] : [{}];
     for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author'], [undefined, 'author']] as const) {
@@ -136,9 +134,9 @@ test('only trusted checks use the isolated runner and cancellation skips browser
           github: { actor: 'author', triggering_actor: trigger },
         });
         const cluster = value === 'true' && trigger === 'author' && name !== 'suite' && memory !== 'true';
-        const expected = cluster ? 'k3s-staging-runner' : archive ? 'ubuntu-24.04' : 'ubuntu-latest';
+        const expected = cluster ? 'k3s-staging-runner' : 'ubuntu-latest';
         assert.equal(evaluate(job['runs-on']!), expected);
-        if (!archive) assert.equal(evaluate(job.services.postgres.image), cluster ? '' : 'postgres:16-alpine');
+        assert.equal(evaluate(job.services.postgres.image), cluster ? '' : 'postgres:16-alpine');
       }
     }
   }
@@ -331,7 +329,7 @@ test('the Rust suite downloads only source artifacts and propagates PG and nexte
     ['ci-pack-digest-${{ github.sha }}', 'ci-source-${{ github.sha }}']);
   assert.doesNotMatch(JSON.stringify(suite), /restore-gateway|gateway\.xz|nextest-run\./);
   const tests = steps.find(step => step.run?.includes('cargo nextest run'))!;
-  assert.equal(tests.if, undefined);
+  assert.equal(tests.if, "matrix.name == 'suite'");
   assert.equal(tests['continue-on-error'], undefined);
   assert.match(tests.run!, /^set -euo pipefail\n/);
   assert.doesNotMatch(tests.run!, /--(?:all-targets|tests)\b/);
@@ -491,7 +489,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.doesNotMatch(probe, /MTC_CI_PUT_UNAVAILABLE/);
   assert.ok(restoreScript.trimEnd().endsWith('mv -T "$stage" "$GITHUB_WORKSPACE"'));
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const consumers = ['signed-host-contracts', 'rust-suite', 'migration-smoke', 'archive-contract'];
+  const consumers = ['signed-host-contracts', 'rust-suite', 'migration-smoke'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
@@ -1026,8 +1024,9 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(installerContract?.run, 'node --test tests/ops/plugin-installer-image-contract.test.ts');
   assert.equal(installerContract?.['continue-on-error'], undefined);
   assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
-  assert.equal(parsed.jobs?.['archive-contract']?.needs, 'changes');
-  assert.equal(parsed.jobs?.['archive-contract']?.if, "github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'");
+  const archive = parsed.jobs?.rust?.steps?.find(step => step.uses === './.github/actions/archive-contract');
+  assert.equal(archive?.if, "github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'");
+  assert.equal(archive?.with?.suite, "${{ needs.changes.outputs.unit_only == 'true' && 'lib' || 'full' }}");
   assert.equal(parsed.jobs?.['api-contract']?.needs, 'changes');
   assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}');
   const apiSteps = parsed.jobs?.['api-contract']?.steps ?? [];

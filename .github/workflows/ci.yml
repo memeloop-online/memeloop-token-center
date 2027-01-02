@@ -219,56 +219,6 @@ jobs:
           VERSION_TAG: ${{ steps.release.outputs.notes_tag }}
         run: node scripts/ci/github-release-notes.ts "$VERSION_TAG" --check-summary
 
-  archive-contract:
-    needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'
-    # local-postgres uses the bundled PostgreSQL 16.
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-24.04' }}
-    timeout-minutes: 60
-    steps:
-      - id: source-digest
-        if: runner.environment == 'self-hosted'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: ci-pack-digest-${{ github.sha }}
-          path: ${{ runner.temp }}/ci-source-digest
-      - id: source-internal
-        if: steps.source-digest.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        working-directory: .
-        run: ${{ env.TRY_INTERNAL_SOURCE }}
-      - id: source-download
-        if: runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'
-        continue-on-error: true
-        timeout-minutes: 8
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: ci-source-${{ github.sha }}
-          path: ${{ runner.temp }}/ci-source
-      - id: source-restore
-        env:
-          SOURCE_SHA256: ${{ steps.source-internal.outputs.sha256 }}
-        if: steps.source-download.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        run: ${{ env.RESTORE_CI_SOURCE }}
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        if: steps.source-internal.outcome != 'success' && steps.source-restore.outcome != 'success'
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Enable internal Rust compiler cache
-        if: runner.environment == 'self-hosted' && env.MTC_CI_PUT_UNAVAILABLE != 'true'
-        continue-on-error: true
-        run: bash /opt/github-ci-hooks/ci-storage.sh compiler
-      - uses: ./.github/actions/archive-contract
-      - uses: ./.github/actions/compiler-stats
-        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
-        continue-on-error: true
-
   web-e2e:
     needs: [changes, memory-binary]
     if: needs.changes.outputs.web == 'true'
@@ -366,6 +316,7 @@ jobs:
           retention-days: 14
 
   rust:
+    name: Rust 静态检查与数据库、归档验证
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -487,8 +438,9 @@ jobs:
           echo "MTC_CLAUDE_WIRE_EVIDENCE=$RUNNER_TEMP/claude-wire-evidence/gateway-final-wire.json" >> "$GITHUB_ENV"
           cd "$GITHUB_WORKSPACE"
           cargo test --locked --all-features --lib privacy_wire_shim_release_component -- --ignored
-          cargo test --locked --all-features --test plugin_product \
-            installable_example_contributes_provider_oauth_policy_and_rewrite
+      - name: 主测试仅运行库测试时补验插件示例
+        if: needs.changes.outputs.unit_only == 'true' && steps.claude_component.outcome == 'success'
+        run: cargo test --locked --all-features --test plugin_product installable_example_contributes_provider_oauth_policy_and_rewrite
       - name: Reuse the signed Claude component through native and bridge gateway finalization
         if: ${{ !cancelled() && steps.claude_component.outcome == 'success' }}
         run: |
@@ -521,8 +473,14 @@ jobs:
             db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback \
             2>&1 | tee "$RUNNER_TEMP/semantic-postgres.log"
           grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/semantic-postgres.log"
+      - name: RustFS 分片上传、重启与正文读回
+        if: github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'
+        uses: ./.github/actions/archive-contract
+        with:
+          suite: ${{ needs.changes.outputs.unit_only == 'true' && 'lib' || 'full' }}
 
   signed-host-contracts:
+    name: 签名插件与网关联调
     needs: [changes, memory-binary]
     if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.skip_host != 'true'
     # Keep the release gateway on GitHub; source-only checks can still use the isolated compiler cache.
@@ -660,7 +618,6 @@ jobs:
           MTC_CODEX_EXPIRING_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-codex-expiring-reset
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: |
-          cargo test --locked --all-features --lib background_action_recovery_and_authority_fences -- --nocapture
           cargo test --locked --all-features --lib codex_background_action_real_component_worker_contract -- --ignored --nocapture
       - name: Verify preferred-account guest through the real host and gateway
         env:
@@ -722,6 +679,7 @@ jobs:
         continue-on-error: true
 
   rust-suite:
+    name: ${{ matrix.name == 'suite' && 'Rust 单元与集成测试' || '接口行为与对象存储测试' }}
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     # Give nextest's database and real-time assertions a job-local disk. Only
@@ -927,41 +885,39 @@ jobs:
           )
           cargo test --locked --all-features --lib -- --exact --ignored --test-threads=1 "${cases[@]}" | tee "$RUNNER_TEMP/migration-contracts.log"
           grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/migration-contracts.log"
-      - name: Run ${{ matrix.name }} of the locked test suite
+      - name: 接口行为场景（Cucumber）
+        if: matrix.name == 'cucumber'
+        run: TMPDIR="$RUNNER_TEMP" cargo test --locked --all-features --test cucumber
+      - name: PostgreSQL 并发领取与锁释放
+        if: matrix.name == 'suite'
+        run: |
+          TMPDIR="$RUNNER_TEMP" cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
+            postgres_fair_terminal_claims postgres_event_partition_locks_ \
+            postgres_prefix_preload_releases_picker_scope_before_graph_receive
+      - name: Rust 单元与集成测试（nextest）
+        if: matrix.name == 'suite'
         run: |
           set -euo pipefail
-          # Keep file-backed SQLite fixtures and their WALs on the runner's
-          # job volume instead of the container writable layer.
           export TMPDIR="$RUNNER_TEMP"
-          if [ "${{ matrix.name }}" = "cucumber" ]; then
-            # cucumber's harness rejects nextest's --list probe.
-            cargo test --locked --all-features --test cucumber
-          else
-            filter='all()'
-            # Keep real elapsed-time coverage on release tags and manual runs.
-            if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
-              for elapsed_case in \
-                responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once \
-                codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance \
-                codex_protocol_contract::native_tls_socks_h1_h2_310_seconds_silence_keeps_progress_and_settles_once
-              do
-                filter+=" and not test(=api::proxy::tests::$elapsed_case)"
-              done
-            fi
-            printf 'nextest filterset: %s\n' "$filter"
-            cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
-              postgres_fair_terminal_claims postgres_event_partition_locks_ \
-              postgres_prefix_preload_releases_picker_scope_before_graph_receive
-            targets=(--lib)
-            if [[ "${{ needs.changes.outputs.unit_only }}" != true ]]; then
-              # A nextest filter runs after Cargo builds the binaries. Only the
-              # storage job needs to link the two standalone storage harnesses.
-              targets+=(--bins --benches --examples)
-              names=$(cargo metadata --locked --no-deps --format-version 1 | node .github/actions/suite-targets.ts)
-              while IFS= read -r name; do targets+=(--test "$name"); done <<< "$names"
-            fi
-            cargo nextest run --locked "${targets[@]}" --all-features --no-fail-fast --test-threads=4 -E "$filter"
+          filter='all()'
+          # Keep real elapsed-time coverage on release tags and manual runs.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
+            for elapsed_case in \
+              responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once \
+              codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance \
+              codex_protocol_contract::native_tls_socks_h1_h2_310_seconds_silence_keeps_progress_and_settles_once
+            do
+              filter+=" and not test(=api::proxy::tests::$elapsed_case)"
+            done
           fi
+          printf 'nextest filterset: %s\n' "$filter"
+          targets=(--lib)
+          if [[ "${{ needs.changes.outputs.unit_only }}" != true ]]; then
+            targets+=(--bins --benches --examples)
+            names=$(cargo metadata --locked --no-deps --format-version 1 | node .github/actions/suite-targets.ts)
+            while IFS= read -r name; do targets+=(--test "$name"); done <<< "$names"
+          fi
+          cargo nextest run --locked "${targets[@]}" --all-features --no-fail-fast --test-threads=4 -E "$filter"
       - uses: ./.github/actions/compiler-stats
         if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
         continue-on-error: true
@@ -1297,6 +1253,7 @@ jobs:
           retention-days: 14
 
   memory-binary:
+    name: 构建发布包与启动验证
     # Run the same fail-closed scope detector here so runner queueing overlaps changes.
     outputs:
       memory: ${{ steps.memory-scope.outputs.memory }}
