@@ -3322,6 +3322,14 @@ impl Journal {
         report.scanned += page.scanned;
         self.recover_candidates(database, page.candidates, waiting, report)
             .await;
+        if let Err(error) = database
+            .close_unknown_proxy_owners(&page.unknown_without_terminal)
+            .await
+        {
+            // Keep the sweep moving. Unresolved rows remain pending and
+            // will be rediscovered from the database on the next pass.
+            tracing::warn!(%error, "unknown settlement owner checks deferred");
+        }
         if !scan.has_more() {
             self.finish_receipt_pass(ReceiptPath::Database);
         }
