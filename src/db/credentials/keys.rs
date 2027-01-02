@@ -937,14 +937,12 @@ impl Database {
             .transpose()?
             .unwrap_or(0)
             .max(0) as u64;
-        let active = sqlx::query(
-            "SELECT COUNT(*) AS active FROM usage_reservations WHERE key_id = $1 AND status = 'reserved'",
-        )
-        .bind(&key_id_string)
-        .fetch_one(&self.pool)
-        .await?
-        .try_get::<i64, _>("active")?
-        .max(0) as u64;
+        let active = sqlx::query(KEY_ACTIVE_REQUESTS_SQL)
+            .bind(&key_id_string)
+            .fetch_one(&self.pool)
+            .await?
+            .try_get::<i64, _>("active")?
+            .max(0) as u64;
         let rpm_limit = policy.requests_per_minute.map(u64::from);
         let tpm_limit = policy.tokens_per_minute;
         let concurrency_limit = policy.max_concurrency.map(u64::from);
@@ -1940,43 +1938,56 @@ mod tests {
 
         // A terminal with unknown usage must retain its full backing without
         // blocking renewal, even when its eventual charge is smaller.
-        let delayed = database
-            .create_key(request("late-week", Decimal::ZERO), pepper)
-            .await
-            .unwrap();
-        let late_key = database
-            .authenticate_key(&delayed.key, pepper)
-            .await
-            .unwrap();
-        let hold = database
-            .reserve_usage(&late_key, &price, 0, 5_000_000)
-            .await
-            .unwrap();
-        let rid = Uuid::now_v7().to_string();
-        sqlx::query("INSERT INTO pending_proxy_settlements
+        for (alias, clear) in [("late-week", false), ("late-cleared", true)] {
+            let delayed = database
+                .create_key(request(alias, Decimal::ZERO), pepper)
+                .await
+                .unwrap();
+            let late_key = database
+                .authenticate_key(&delayed.key, pepper)
+                .await
+                .unwrap();
+            let hold = database
+                .reserve_usage(&late_key, &price, 0, 5_000_000)
+                .await
+                .unwrap();
+            let rid = Uuid::now_v7().to_string();
+            sqlx::query("INSERT INTO pending_proxy_settlements
             (request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state,unknown_reason,created_at,updated_at)
             VALUES($1,$2,$3,$4,$5,'owner','fence','digest','{}','pending','authoritative_usage_unavailable',1,1)")
             .bind(&rid).bind(late_key.tenant_id.to_string()).bind(delayed.key_id.to_string())
             .bind(delayed.account_id.to_string()).bind(hold.id.to_string()).execute(&database.pool).await.unwrap();
-        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
-        sqlx::query("INSERT INTO proxy_operational_terminals
+            assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
+            sqlx::query("INSERT INTO proxy_operational_terminals
             (request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,receipt_id,operational_digest,status_code,completed_at,duration_ms,response_object,recorded_at)
             SELECT request_id,created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,'receipt','proof',499,2,1,'response',2
             FROM pending_proxy_settlements WHERE request_id=$1")
             .bind(&rid).execute(&database.pool).await.unwrap();
-        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 1);
-        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
-        let limits = database.key_limit_snapshot(delayed.key_id).await.unwrap();
-        assert_eq!(limits.available_balance, "100");
-        assert_eq!(limits.weekly_budget.reserved, "0");
-        assert_eq!(limits.reserved_balance, "5");
-        for _ in 0..2 {
-            database.settle_usage(&hold, 0, 2_000_000).await.unwrap();
+            assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 1);
+            assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
             let limits = database.key_limit_snapshot(delayed.key_id).await.unwrap();
             assert_eq!(limits.available_balance, "100");
-            assert_eq!(limits.reserved_balance, "0");
-            assert_eq!(limits.weekly_budget.settled, "0");
-            assert_eq!(limits.lifetime_budget.settled, "2");
+            assert_eq!(limits.weekly_budget.reserved, "0");
+            assert_eq!(limits.reserved_balance, "5");
+            assert_eq!(limits.concurrency.active, 0);
+            if clear {
+                let mut cleared = policy("100");
+                cleared.weekly_budget = None;
+                database
+                    .update_key_policy(delayed.key_id, cleared)
+                    .await
+                    .unwrap();
+            }
+            for _ in 0..2 {
+                database.settle_usage(&hold, 0, 2_000_000).await.unwrap();
+                let limits = database.key_limit_snapshot(delayed.key_id).await.unwrap();
+                assert_eq!(limits.available_balance, if clear { "0" } else { "100" });
+                assert_eq!(limits.reserved_balance, "0");
+                if !clear {
+                    assert_eq!(limits.weekly_budget.settled, "0");
+                }
+                assert_eq!(limits.lifetime_budget.settled, "2");
+            }
         }
 
         let funded = database

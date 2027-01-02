@@ -61,7 +61,8 @@ pub(super) async fn rollback_entitlement_tail(
             ));
         }
         let cycle = sqlx::query(
-            "SELECT desired_micros, funded_micros, consumed_micros, status, currency, period_end FROM entitlement_cycles WHERE id = $1",
+            "SELECT c.desired_micros, c.funded_micros, c.consumed_micros, c.status, c.currency, c.period_end, e.provider
+             FROM entitlement_cycles c JOIN subscription_entitlements e ON e.id=c.entitlement_id WHERE c.id=$1",
         )
         .bind(&cycle_id)
         .fetch_optional(&mut **tx)
@@ -74,6 +75,13 @@ pub(super) async fn rollback_entitlement_tail(
         let period_end: i64 = cycle.try_get("period_end")?;
         let target_funded_micros = if status == "active" && period_end > now {
             desired_micros.max(consumed_micros)
+        } else if status == "expired" && cycle.try_get::<String, _>("provider")? == "weekly-budget"
+        {
+            // Retire only this refund; the balance still backs other late requests.
+            funded_micros
+                .checked_sub(rollback)
+                .filter(|n| *n >= consumed_micros)
+                .ok_or_else(|| AppError::Conflict("weekly refund exceeds funding".into()))?
         } else {
             consumed_micros
         };

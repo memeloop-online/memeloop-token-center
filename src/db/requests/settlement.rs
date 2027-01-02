@@ -1150,12 +1150,10 @@ async fn reserve_usage_contract_with_id_in_transaction(
     }
 
     if let Some(limit) = key.policy.max_concurrency {
-        let active_requests: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM usage_reservations WHERE key_id = $1 AND status = 'reserved'",
-        )
-        .bind(key.key_id.to_string())
-        .fetch_one(&mut **tx)
-        .await?;
+        let active_requests: i64 = sqlx::query_scalar(KEY_ACTIVE_REQUESTS_SQL)
+            .bind(key.key_id.to_string())
+            .fetch_one(&mut **tx)
+            .await?;
         if active_requests >= i64::from(limit) {
             return Err(AppError::LimitExceeded {
                 reason: LimitReason::ConcurrencyExhausted,
@@ -1799,12 +1797,24 @@ async fn settle_token_usage_with_explicit_charge(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let available_micros: i64 = account.try_get("available_micros")?;
-    let policy_json: String =
-        sqlx::query_scalar("SELECT policy_json FROM key_records WHERE id = $1 AND account_id = $2")
-            .bind(reservation.key_id.to_string())
-            .bind(&account_id)
-            .fetch_one(&mut **tx)
-            .await?;
+    // The policy can be removed before the original usage receipt arrives.
+    let policy_row = sqlx::query(
+        "SELECT k.policy_json, (SELECT c.id FROM usage_reservations r
+            JOIN subscription_entitlements e ON e.account_id=r.account_id
+              AND e.external_subscription_id=r.key_id AND e.provider='weekly-budget'
+            JOIN entitlement_cycles c ON c.entitlement_id=e.id AND c.status='expired'
+              AND r.created_at>=c.period_start AND r.created_at<c.period_end
+            WHERE r.id=$3 AND r.status='reserved' AND r.reserved_micros>0
+              AND r.key_id=k.id AND r.account_id=k.account_id) AS closed_week
+        FROM key_records k WHERE k.id=$1 AND k.account_id=$2",
+    )
+    .bind(reservation.key_id.to_string())
+    .bind(&account_id)
+    .bind(reservation.id.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    let policy_json: String = policy_row.try_get("policy_json")?;
+    let closed_week: Option<String> = policy_row.try_get("closed_week")?;
     let policy: KeyPolicy = serde_json::from_str(&policy_json)
         .map_err(|_| AppError::internal("settlement_settle_token_usage_with_explicit_charge_1"))?;
     let mut maximum_charge = available_micros
@@ -1822,25 +1832,6 @@ async fn settle_token_usage_with_explicit_charge(
         key_budget_weekly_settled(tx, reservation.key_id, now).await?
     } else {
         (0, None, None)
-    };
-    let closed_week: Option<String> = if reservation.reserved_micros > 0
-        && weekly_held.is_some_and(|current| current < reserved_micros)
-    {
-        sqlx::query_scalar(
-            "SELECT c.id FROM usage_reservations r
-            JOIN subscription_entitlements e ON e.account_id=r.account_id
-              AND e.external_subscription_id=r.key_id AND e.provider='weekly-budget'
-            JOIN entitlement_cycles c ON c.entitlement_id=e.id AND c.status='expired'
-              AND r.created_at>=c.period_start AND r.created_at<c.period_end
-            WHERE r.id=$1 AND r.status='reserved' AND r.key_id=$2 AND r.account_id=$3",
-        )
-        .bind(reservation.id.to_string())
-        .bind(reservation.key_id.to_string())
-        .bind(&account_id)
-        .fetch_optional(&mut **tx)
-        .await?
-    } else {
-        None
     };
     if closed_week.is_some() {
         maximum_charge = reservation.reserved_micros;

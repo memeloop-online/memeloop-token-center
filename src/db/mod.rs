@@ -8,6 +8,13 @@ mod exact_import_receipt;
 mod history_immutable_outbox;
 mod quota_observations;
 
+// A completed request may still have money reserved pending a usage receipt.
+const KEY_ACTIVE_REQUESTS_SQL: &str = "SELECT COUNT(*) AS active FROM usage_reservations r
+    WHERE r.key_id=$1 AND r.status='reserved' AND NOT EXISTS (
+        SELECT 1 FROM proxy_operational_terminals o
+        WHERE o.reservation_id=r.id AND o.key_id=r.key_id AND o.account_id=r.account_id
+    )";
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
