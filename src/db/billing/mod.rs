@@ -12,7 +12,10 @@ pub use entitlements::{
     ReplaceEntitlementInput,
 };
 pub(crate) use entitlements::{sync_weekly_budget, validate_entitlement_operation};
-pub(crate) use ledger::{apply_account_usage_in_transaction, lock_credit_account};
+pub(crate) use ledger::{
+    account_usage_snapshot, apply_account_usage_in_transaction, increment_locked_account_usage,
+    lock_credit_account,
+};
 pub use settlement_adjustments::{
     ReconcileSettlementAdjustmentInput, SettlementAdjustmentReconcileResult,
 };

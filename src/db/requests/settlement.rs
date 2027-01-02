@@ -1650,21 +1650,9 @@ pub(crate) async fn settle_confirmed_image_charge_in_transaction(
     let account = billing::lock_credit_account(tx, &account_id, None)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
-    // Include durable metered charges still awaiting stats write. SUM itself
-    // fails on SQLite integer overflow; PostgreSQL's numeric SUM is explicitly
-    // cast back to BIGINT, so neither backend can silently promote SQL addition.
-    let totals = sqlx::query(
-        "SELECT COALESCE((SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = $1), 0) AS lifetime,
-                CAST(COALESCE(SUM(actual_micros), 0) AS BIGINT) AS pending_metered
-         FROM metered_usage_projection_outbox WHERE account_id = $1 AND projected_at IS NULL",
-    )
-    .bind(&account_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    totals
-        .try_get::<i64, _>("lifetime")?
-        .checked_add(totals.try_get("pending_metered")?)
-        .and_then(|value| value.checked_add(confirmed))
+    billing::account_usage_snapshot(tx, &account_id)
+        .await?
+        .checked_add(confirmed)
         .ok_or_else(overflow)?;
     if reservation.enforcement_mode.enforces_prepaid_limits() {
         let released = reservation
@@ -1722,7 +1710,8 @@ async fn settle_token_usage_with_explicit_charge(
     }
     if !reservation.enforcement_mode.enforces_prepaid_limits() {
         let claimed = sqlx::query(
-            "UPDATE usage_reservations SET actual_micros = $1, status = 'settled', settled_at = $2 WHERE id = $3 AND key_id = $4 AND account_id = $5 AND enforcement_mode = 'metered_unlimited' AND status = 'reserved'",
+            "UPDATE usage_reservations SET actual_micros = $1, status = 'settled', settled_at = $2 WHERE id = $3 AND key_id = $4 AND account_id = $5 AND enforcement_mode = 'metered_unlimited' AND status = 'reserved'
+             AND EXISTS (SELECT 1 FROM account_usage_state WHERE account_id = $5)",
         )
         .bind(calculated_micros)
         .bind(now)
@@ -1732,17 +1721,19 @@ async fn settle_token_usage_with_explicit_charge(
         .execute(&mut **tx)
         .await?;
         if claimed.rows_affected() == 0 {
-            return sqlx::query(
-                "SELECT actual_micros FROM usage_reservations WHERE id = $1 AND key_id = $2 AND account_id = $3 AND enforcement_mode = 'metered_unlimited' AND status = 'settled'",
+            let existing = sqlx::query(
+                "SELECT status, actual_micros FROM usage_reservations WHERE id = $1 AND key_id = $2 AND account_id = $3 AND enforcement_mode = 'metered_unlimited' AND status IN ('reserved','settled')",
             )
             .bind(reservation.id.to_string())
             .bind(reservation.key_id.to_string())
             .bind(reservation.account_id.to_string())
             .fetch_optional(&mut **tx)
             .await?
-            .ok_or(AppError::NotFound)?
-            .try_get("actual_micros")
-            .map_err(AppError::from);
+            .ok_or(AppError::NotFound)?;
+            if existing.try_get::<String, _>("status")? == "reserved" {
+                return Err(AppError::Conflict("account usage state is missing".into()));
+            }
+            return Ok(existing.try_get("actual_micros")?);
         }
 
         let usage_ledger_entry_id = Uuid::now_v7();
@@ -1911,13 +1902,12 @@ async fn settle_token_usage_with_explicit_charge(
     .bind(reservation.account_id.to_string())
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
-        "INSERT INTO account_usage_state (account_id, settled_lifetime_micros, updated_at) VALUES ($1, $2, $3) ON CONFLICT(account_id) DO UPDATE SET settled_lifetime_micros = account_usage_state.settled_lifetime_micros + excluded.settled_lifetime_micros, updated_at = excluded.updated_at",
+    billing::increment_locked_account_usage(
+        tx,
+        &reservation.account_id.to_string(),
+        actual_micros,
+        now,
     )
-    .bind(reservation.account_id.to_string())
-    .bind(actual_micros)
-    .bind(now)
-    .execute(&mut **tx)
     .await?;
     if claimed.try_get::<i64, _>("tpm_window_applied")? != 0 {
         let actual_tokens = usage.total_tokens();
