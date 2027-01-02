@@ -41,6 +41,15 @@ impl Database {
             .into_iter()
             .filter(|d| d.table == "key_records" && d.event == "INSERT"),
         );
+        // The preceding deployed catalog still fanned request-only changes
+        // out to every sibling event, including egress byte progress.
+        versions.extend(self.history_capture_catalog(
+            true,
+            true,
+            true,
+            true,
+            DependencyCapture::FreshCredentialInserts,
+        )?);
         let distinct_predecessor =
             self.history_capture_catalog(true, true, true, false, DependencyCapture::Unlocated)?;
         versions.extend(
@@ -68,13 +77,7 @@ impl Database {
         tx: &mut Transaction<'_, Any>,
     ) -> Result<(), HistoryError> {
         let versions = self.prior_capture_versions()?;
-        let current = self.history_capture_catalog(
-            true,
-            true,
-            true,
-            true,
-            DependencyCapture::FreshCredentialInserts,
-        )?;
+        let current = self.current_capture_catalog(true)?;
         for (previous, next) in versions.iter().zip(&current) {
             if previous.body == next.body || next.matches(tx).await? {
                 continue;
@@ -516,6 +519,7 @@ mod tests {
         for version in [
             DependencyCapture::Located,
             DependencyCapture::DistinctRequests,
+            DependencyCapture::FreshCredentialInserts,
         ] {
             let previous = database
                 .history_capture_catalog(true, true, true, true, version)
@@ -554,43 +558,41 @@ mod tests {
              BEGIN INSERT INTO capture_writes VALUES (NEW.request_id); RETURN NULL; END $$;
              CREATE TRIGGER track_write AFTER INSERT OR UPDATE ON request_history_export
              FOR EACH ROW EXECUTE FUNCTION track_write();
-             UPDATE request_egress_attempts SET response_payload_bytes=3 WHERE attempt_id='attempt';",
+             INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES ('other',3,'tenant','key');
+             INSERT INTO request_event_locators(id,created_at,tenant_id,key_id,request_id) VALUES ('other-event',4,'tenant','key','other');",
         )
         .execute(&mut *tx)
         .await
         .unwrap();
-        let writes: Vec<String> =
-            sqlx::query_scalar("SELECT request_id FROM capture_writes ORDER BY request_id")
-                .fetch_all(&mut *tx)
-                .await
-                .unwrap();
-        assert_eq!(writes, ["event", "request"]);
-        sqlx::raw_sql(
-            "DELETE FROM capture_writes;
-             UPDATE request_egress_attempts SET response_payload_bytes=3 WHERE attempt_id='attempt';",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        let repeats: i64 = sqlx::query_scalar("SELECT count(*) FROM capture_writes")
-            .fetch_one(&mut *tx)
+        let progress = "UPDATE request_egress_attempts SET response_payload_bytes=3 WHERE attempt_id='attempt'";
+        let both = &["event", "request"][..];
+        for (sql, expected) in [
+            (progress, &["request"][..]),
+            (progress, &[]),
+            // An unchanged snapshot can still become the selected attempt.
+            (
+                "UPDATE request_egress_attempts SET final_response=1 WHERE attempt_id='attempt'",
+                both,
+            ),
+            (
+                "UPDATE request_egress_attempts SET snapshot_json='{\"corrected\":true}' WHERE attempt_id='attempt'",
+                both,
+            ),
+            (
+                "UPDATE request_egress_attempts SET request_id='other' WHERE attempt_id='attempt'",
+                &["event", "other", "other-event", "request"],
+            ),
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await.unwrap();
+            let writes: Vec<String> = sqlx::query_scalar(
+                "WITH writes AS (DELETE FROM capture_writes RETURNING request_id)
+                 SELECT request_id FROM writes ORDER BY request_id",
+            )
+            .fetch_all(&mut *tx)
             .await
             .unwrap();
-        assert_eq!(repeats, 0);
-        sqlx::raw_sql(
-            "DELETE FROM capture_writes;
-             INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES ('other',3,'tenant','key');
-             UPDATE request_egress_attempts SET request_id='other' WHERE attempt_id='attempt';",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        let writes: Vec<String> =
-            sqlx::query_scalar("SELECT request_id FROM capture_writes ORDER BY request_id")
-                .fetch_all(&mut *tx)
-                .await
-                .unwrap();
-        assert_eq!(writes, ["event", "other", "request"]);
+            assert_eq!(writes, expected, "{sql}");
+        }
         tx.rollback().await.unwrap();
         database.close().await;
         fixture.cleanup().await;

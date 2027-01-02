@@ -10,7 +10,7 @@ use memeloop_token_center::{
     archive_reaper::{ArchiveReaper, ReviewedStagingCleanup},
     archive_staging::ArchiveStagingLeaseOwner,
     config::Config,
-    db::{Database, ExactRequestArchiveCopy},
+    db::{Database, ExactRequestArchiveCopy, ExactSecondaryBodyClaim},
     worker,
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ const MAX_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Copy, Clone, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Stage {
+    RecoverSessionBody,
     ProjectSession,
     DeliverHistory,
     RetireStagingAttempt,
@@ -45,13 +46,16 @@ struct Entry {
     retire_staging_attempt: Option<Uuid>,
 }
 
-struct Reviewed {
-    exact: ExactRequestArchiveCopy,
+struct Reviewed<T = ExactRequestArchiveCopy> {
+    exact: T,
     digest: String,
     attempt: Option<Uuid>,
 }
 
-pub(super) fn decode(bytes: &[u8], digest: &str) -> Result<ExactRequestArchiveCopy, &'static str> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    digest: &str,
+) -> Result<T, &'static str> {
     if format!("{:x}", Sha256::digest(bytes)) != digest {
         return Err("session_body_manifest_digest_mismatch");
     }
@@ -76,6 +80,7 @@ fn validate_identity(copy: &ExactRequestArchiveCopy, stage: Stage, attempt: Opti
         return false;
     }
     match stage {
+        Stage::RecoverSessionBody => false,
         Stage::ProjectSession => {
             attempt.is_none()
                 && copy.lease_owner.is_none()
@@ -92,6 +97,37 @@ fn validate_identity(copy: &ExactRequestArchiveCopy, stage: Stage, attempt: Opti
 }
 
 fn review(bytes: &[u8], digest: &str, stage: Stage) -> Result<Vec<Reviewed>, &'static str> {
+    review_items(bytes, digest, stage, |copy, attempt| {
+        validate_identity(copy, stage, attempt).then_some(copy.request_id)
+    })
+}
+
+fn review_bodies(
+    bytes: &[u8],
+    digest: &str,
+) -> Result<Vec<Reviewed<ExactSecondaryBodyClaim>>, &'static str> {
+    review_items(
+        bytes,
+        digest,
+        Stage::RecoverSessionBody,
+        |body: &ExactSecondaryBodyClaim, attempt| {
+            (attempt.is_none()
+                && lower_hex(&body.semantic_snapshot_sha256)
+                && body.expected_terminal_lease_owner.is_some()
+                    == body.expected_terminal_lease_expires_at.is_some()
+                && lower_hex(&body.request.blake3_digest)
+                && body.has_valid_batch_sources())
+            .then_some(body.request_id)
+        },
+    )
+}
+
+fn review_items<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    digest: &str,
+    stage: Stage,
+    identity: impl Fn(&T, Option<Uuid>) -> Option<Uuid>,
+) -> Result<Vec<Reviewed<T>>, &'static str> {
     if bytes.len() > MAX_BYTES || format!("{:x}", Sha256::digest(bytes)) != digest {
         return Err("request_copy_batch_size_or_digest_invalid");
     }
@@ -103,11 +139,10 @@ fn review(bytes: &[u8], digest: &str, stage: Stage) -> Result<Vec<Reviewed>, &'s
     let mut reviewed = Vec::with_capacity(batch.items.len());
     for item in batch.items {
         let exact = decode(item.manifest.as_bytes(), &item.manifest_sha256)?;
-        if !seen.insert(exact.request_id) {
+        let id = identity(&exact, item.retire_staging_attempt)
+            .ok_or("request_copy_batch_identity_invalid")?;
+        if !seen.insert(id) {
             return Err("request_copy_batch_duplicate_request");
-        }
-        if !validate_identity(&exact, stage, item.retire_staging_attempt) {
-            return Err("request_copy_batch_identity_invalid");
         }
         reviewed.push(Reviewed {
             exact,
@@ -129,6 +164,7 @@ pub(super) async fn execute(
     expected_revision: Option<i64>,
 ) -> Result<(Value, bool), &'static str> {
     match stage {
+        Stage::RecoverSessionBody => Err("request_copy_batch_identity_invalid"),
         Stage::ProjectSession => {
             let projected = db
                 .project_exact_request_copy(exact)
@@ -173,10 +209,34 @@ pub(super) async fn batch(
     File::open(path)
         .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
         .map_err(|_| "request_copy_batch_unreadable")?;
+    let connect = async {
+        worker::connect_reviewed_session_archive(config)
+            .await
+            .map_err(|_| "session_body_recovery_initialization_failed")
+    };
+    if stage == Stage::RecoverSessionBody {
+        let items = review_bodies(&bytes, digest)?;
+        let (db, archive) = connect.await?;
+        return run_reviewed(
+            &items,
+            digest,
+            stage,
+            async |item| {
+                let (claimed, projected) =
+                    worker::recover_exact_secondary_session_body(&db, &archive, &item.exact)
+                        .await
+                        .map_err(|_| "session_body_recovery_failed")?;
+                Ok((
+                    json!({"claimed":claimed,"projected":projected}),
+                    claimed && projected,
+                ))
+            },
+            || std::io::stdout().lock(),
+        )
+        .await;
+    }
     let items = review(&bytes, digest, stage)?;
-    let (db, archive) = worker::connect_reviewed_session_archive(config)
-        .await
-        .map_err(|_| "session_body_recovery_initialization_failed")?;
+    let (db, archive) = connect.await?;
     run_reviewed(
         &items,
         digest,
@@ -187,11 +247,11 @@ pub(super) async fn batch(
     .await
 }
 
-async fn run_reviewed<W: Write>(
-    items: &[Reviewed],
+async fn run_reviewed<T, W: Write>(
+    items: &[Reviewed<T>],
     digest: &str,
     stage: Stage,
-    mut run: impl AsyncFnMut(&Reviewed) -> Result<(Value, bool), &'static str>,
+    mut run: impl AsyncFnMut(&Reviewed<T>) -> Result<(Value, bool), &'static str>,
     mut writer: impl FnMut() -> W,
 ) -> Result<(), &'static str> {
     for (index, item) in items.iter().enumerate() {
@@ -250,6 +310,35 @@ mod tests {
     fn check(items: Vec<Value>, stage: Stage) -> Result<Vec<Reviewed>, &'static str> {
         let bytes = serde_json::to_vec(&json!({"stage":stage,"items":items})).unwrap();
         review(&bytes, &format!("{:x}", Sha256::digest(&bytes)), stage)
+    }
+
+    #[test]
+    fn body_recovery_reviews_all_sources_before_claiming_any() {
+        let body = |id| {
+            let mut manifest: Value =
+                serde_json::from_str(entry(id)["manifest"].as_str().unwrap()).unwrap();
+            let object = manifest.as_object_mut().unwrap();
+            object.remove("response_gap");
+            let source = object.remove("old_locator").unwrap();
+            manifest["response"] = manifest["request"].clone();
+            manifest["request"]["object_locator"] = source;
+            manifest
+        };
+        let first = reviewed_entry(body(Uuid::from_u128(1)).to_string());
+        let check_pair = |last: Value| {
+            let bytes =
+                serde_json::to_vec(&json!({"stage":"recover-session-body","items":[first,last]}))
+                    .unwrap();
+            review_bodies(&bytes, &format!("{:x}", Sha256::digest(&bytes)))
+        };
+        let mut second = body(Uuid::from_u128(2));
+        let mut last = reviewed_entry(second.to_string());
+        assert_eq!(check_pair(last.clone()).unwrap().len(), 2);
+        assert!(check_pair(first.clone()).is_err());
+        last["retire_staging_attempt"] = second["request_id"].clone();
+        assert!(check_pair(last).is_err());
+        second["tenant_id"] = json!(Uuid::from_u128(103));
+        assert!(check_pair(reviewed_entry(second.to_string())).is_err());
     }
 
     #[tokio::test]

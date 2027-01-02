@@ -32,6 +32,7 @@ enum DependencyCapture {
     DistinctRequests,
     ChangedEgressAndProjectedKeys,
     FreshCredentialInserts,
+    ProjectedEvents,
 }
 
 struct CaptureDefinition {
@@ -263,7 +264,20 @@ impl Database {
     }
 
     fn history_capture_definitions(&self) -> Result<Vec<CaptureDefinition>, HistoryError> {
-        self.history_capture_definitions_with_upstream_changes(true)
+        self.current_capture_catalog(self.can_drain_deferred_terminal_events())
+    }
+
+    fn current_capture_catalog(
+        &self,
+        generation_receipt_guard: bool,
+    ) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        self.history_capture_catalog(
+            true,
+            true,
+            generation_receipt_guard,
+            true,
+            DependencyCapture::ProjectedEvents,
+        )
     }
 
     fn history_capture_definitions_with_upstream_changes(
@@ -315,7 +329,12 @@ impl Database {
         dependencies: DependencyCapture,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
         // Keep every other function byte-identical to the preceding catalog.
-        let fresh_credentials = matches!(dependencies, DependencyCapture::FreshCredentialInserts);
+        let projected_events = matches!(dependencies, DependencyCapture::ProjectedEvents)
+            && matches!(self.backend, DatabaseBackend::PostgreSql);
+        let fresh_credentials = matches!(
+            dependencies,
+            DependencyCapture::FreshCredentialInserts | DependencyCapture::ProjectedEvents
+        );
         let dependencies = if fresh_credentials {
             DependencyCapture::ChangedEgressAndProjectedKeys
         } else {
@@ -412,6 +431,17 @@ impl Database {
                 let mut enqueue = format!(
                     "INSERT INTO request_history_export ({COLUMNS}) {select} ON CONFLICT (source, request_id) DO UPDATE SET revision = {revision}, snapshot = NULL;"
                 );
+                // These rows are originals of the request, not inputs to
+                // request_events_projection_sql. Native billing comes from
+                // request_records; generation_stats_facts is a separate input.
+                let request_only = projected_events
+                    && matches!(
+                        table,
+                        "terminal_projection_outbox"
+                            | "request_stats_facts"
+                            | "request_upstream_transport_diagnostics"
+                    );
+                let request_sql_len = enqueue.len();
                 // The view already selects events by key_id, including events
                 // predating the key or lacking a parent request. On PostgreSQL
                 // a second pass would scan every event partition again.
@@ -420,6 +450,7 @@ impl Database {
                     && matches!(self.backend, DatabaseBackend::PostgreSql);
                 if !key_update
                     && !key_insert
+                    && !request_only
                     && table != "request_events"
                     && table != "session_archive_unlinked_requests"
                     && table != "session_archive_correlations"
@@ -452,6 +483,13 @@ impl Database {
                     // A correction may move a metadata row between requests.
                     // Both dependencies must get fresh canonical snapshots.
                     let old = enqueue.replace("NEW.", "OLD.");
+                    if projected_events && table == "request_egress_attempts" {
+                        // Events read the selected snapshot and observation time,
+                        // ordered by final_response, observed_at and attempt_id.
+                        // Keep the OLD pass unconditional on a request move.
+                        enqueue.insert_str(request_sql_len, "IF (OLD.request_id, OLD.final_response, OLD.observed_at, OLD.attempt_id, OLD.snapshot_json) IS DISTINCT FROM (NEW.request_id, NEW.final_response, NEW.observed_at, NEW.attempt_id, NEW.snapshot_json) THEN ");
+                        enqueue.push_str(" END IF;");
+                    }
                     let distinct_requests = if table == "terminal_projection_outbox" {
                         distinct_terminal_ids && matches!(self.backend, DatabaseBackend::PostgreSql)
                     } else {
@@ -627,7 +665,7 @@ impl Database {
         &self,
         guarded: bool,
     ) -> Result<CaptureDefinition, HistoryError> {
-        self.history_capture_definitions_with_guards(true, true, guarded, true)?
+        self.current_capture_catalog(guarded)?
             .into_iter()
             .find(|definition| {
                 definition.table == "generation_jobs" && definition.event == "UPDATE"

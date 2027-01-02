@@ -1142,14 +1142,7 @@ async fn request_spool_restart_terminal_gate_and_ha_fencing() {
 }
 
 async fn fixture() -> (tempfile::TempDir, Database, ArchiveSpoolIdentity) {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("spool.db").display()
-    ))
-    .await
-    .unwrap();
-    db.migrate().await.unwrap();
+    let (dir, db) = crate::db::test_support::migrated_sqlite_database("spool.db").await;
     let id = ArchiveSpoolIdentity {
         request_id: Uuid::new_v4(),
         tenant_id: Uuid::new_v4(),

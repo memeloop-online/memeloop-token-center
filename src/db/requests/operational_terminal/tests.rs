@@ -28,12 +28,13 @@ impl Fixture {
         };
         let isolated = PostgresTestDatabase::create(&url).await;
         let database = Database::connect_with_max(isolated.url(), 6).await.unwrap();
+        database.migrate().await.unwrap();
         Some(Self::create(database, Some(isolated), "operational-test").await)
     }
 
     async fn sqlite() -> Self {
-        let (directory, url) = crate::db::test_support::sqlite_database().await;
-        let database = Database::connect(&url).await.unwrap();
+        let (directory, database) =
+            crate::db::test_support::migrated_sqlite_database("test.db").await;
         let mut fixture = Self::create(database, None, "operational-test").await;
         fixture.directory = Some(directory);
         fixture
@@ -63,7 +64,8 @@ impl Fixture {
         enforcement_mode: EnforcementMode,
         currency: &str,
     ) -> Self {
-        database.migrate().await.unwrap();
+        // Additional keys and tenants reuse the root fixture's verified database.
+        database.require_current_schema().unwrap();
         let pepper = b"operational receipt regression";
         let issued = database
             .create_key(
