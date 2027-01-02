@@ -204,6 +204,15 @@ const THREAD_WIDE: Index = Index {
     ..THREAD_INLINE
 };
 
+// Thread members are keyed by request, not by date. Keep the counters
+// together for one key's ordered probes, excluding unlinked traffic.
+const THREAD_FACTS: Index = Index {
+    name: "request_stats_linked_usage_idx",
+    table: "request_stats_facts",
+    keys: "key_id, request_id, tenant_id, session_id, created_at, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens",
+    predicate: Some("(session_id !~~ 'unlinked:%'::text)"),
+};
+
 // Each title poll also retires expired final attempts. The ordinary due
 // index includes the entire pending queue, even when no final attempt exists.
 const TITLE_FINAL_ATTEMPT: Index = Index {
@@ -236,6 +245,7 @@ pub(super) const INDEXES: &[Index] = &[
     UNPROJECTED_FACT_BY_REQUEST,
     THREAD_INLINE,
     THREAD_WIDE,
+    THREAD_FACTS,
     TITLE_FINAL_ATTEMPT,
 ];
 
