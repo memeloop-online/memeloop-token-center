@@ -1555,8 +1555,8 @@ pub(crate) async fn expired_owner_page_contract() {
         .pending_proxy_settlement_operational_recovery_page(10, &mut Default::default())
         .await
         .unwrap();
-    assert_eq!(page.unknown_without_terminal, [id.clone()]);
     let ids = &page.unknown_without_terminal;
+    assert_eq!(ids.as_slice(), std::slice::from_ref(&id));
     assert_eq!(db.close_unknown_proxy_owners(ids).await.unwrap(), 0);
     sqlx::query("UPDATE request_records SET proxy_owner_expires_at=0 WHERE id=$1")
         .bind(&id)
