@@ -67,6 +67,7 @@ pub(crate) struct PendingProxySettlementRecovery {
 pub(crate) struct PendingProxySettlementRecoveryPage {
     pub(crate) scanned: u64,
     pub(crate) candidates: Vec<PendingProxySettlementRecovery>,
+    pub(crate) unknown_without_terminal: Vec<String>,
 }
 
 // Exact rechecks and the periodic cursor must use the same authority join.
@@ -864,10 +865,23 @@ impl Database {
         let scanned = rows.len() as u64;
         let complete = rows.len() < limit as usize;
         let mut candidates = Vec::with_capacity(rows.len());
+        let mut unknown_without_terminal = Vec::new();
         let mut last = None;
         for row in rows {
             let request_id: String = row.try_get("request_id")?;
             let updated_at: i64 = row.try_get("updated_at")?;
+            // Unknown usage alone does not prove the gateway has finished.
+            // Preserve the owner check for missing receipts without scanning
+            // every historical hold again in the gateway reaper.
+            if row
+                .try_get::<Option<String>, _>("recovery_receipt_id")?
+                .is_none()
+                && row
+                    .try_get::<Option<String>, _>("unknown_reason")?
+                    .is_some()
+            {
+                unknown_without_terminal.push(request_id.clone());
+            }
             last = Some((updated_at, request_id));
             if let Some(candidate) = recovery_candidate(&row)? {
                 candidates.push(candidate);
@@ -882,6 +896,7 @@ impl Database {
         Ok(PendingProxySettlementRecoveryPage {
             scanned,
             candidates,
+            unknown_without_terminal,
         })
     }
 

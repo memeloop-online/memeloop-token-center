@@ -161,6 +161,15 @@ pub(super) const UNKNOWN_RECOVERY: Index = Index {
     predicate: Some("((state = 'pending'::text) AND (unknown_reason IS NOT NULL))"),
 };
 
+// The settlement sweep already checks operational receipts for unknown usage.
+// Keep the gateway owner sweep proportional to outstanding dispatches.
+const OWNER_CHECK: Index = Index {
+    name: "pending_owner_check_idx",
+    keys: "updated_at, request_id",
+    predicate: Some("((state = 'pending'::text) AND (unknown_reason IS NULL))"),
+    ..UNKNOWN_RECOVERY
+};
+
 // Request history's time-first index cannot bound a quiet key's monthly read.
 // Cover the identity only; per-request data still comes from the matching leaf.
 const KEY_WINDOW: Index = Index {
@@ -237,6 +246,7 @@ pub(super) const INDEXES: &[Index] = &[
     TERMINAL_SESSION,
     EDGE_SOURCE,
     UNKNOWN_RECOVERY,
+    OWNER_CHECK,
     ELIGIBLE_CLEANUP,
     QUALIFIED_CLEANUP,
     SESSION_DUE,

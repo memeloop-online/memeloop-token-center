@@ -1543,6 +1543,30 @@ pub(crate) async fn expired_owner_page_contract() {
         );
     }
     expired.assert_unsettled().await;
+
+    // A missing usage annotation can precede the operational receipt.
+    // Such a row belongs to the recovery sweep, not every owner page.
+    let unknown = Fixture::create(db.clone(), None, "unknown-owner").await;
+    db.mark_pending_proxy_settlement_unknown(&unknown.claim)
+        .await
+        .unwrap();
+    let id = unknown.claim.request_id.to_string();
+    let page = db
+        .pending_proxy_settlement_operational_recovery_page(10, &mut Default::default())
+        .await
+        .unwrap();
+    let ids = &page.unknown_without_terminal;
+    assert_eq!(ids.as_slice(), std::slice::from_ref(&id));
+    assert_eq!(db.close_unknown_proxy_owners(ids).await.unwrap(), 0);
+    sqlx::query("UPDATE request_records SET proxy_owner_expires_at=0 WHERE id=$1")
+        .bind(&id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(db.close_expired_proxy_owners(10).await.unwrap(), 0);
+    assert_eq!(db.close_unknown_proxy_owners(ids).await.unwrap(), 1);
+    assert_eq!(db.close_unknown_proxy_owners(ids).await.unwrap(), 0);
+    unknown.assert_unsettled().await;
 }
 
 struct AbortExpiredOwnerTestWorker(tokio::task::AbortHandle);

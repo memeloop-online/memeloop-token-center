@@ -506,16 +506,41 @@ impl Database {
         limit: i64,
         scan: &mut ExpiredProxyOwnerScan,
     ) -> Result<u64, AppError> {
+        self.close_owner_page(limit, scan, &[]).await
+    }
+
+    pub(crate) async fn close_unknown_proxy_owners(&self, ids: &[String]) -> Result<u64, AppError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.close_owner_page(ids.len() as i64, &mut ExpiredProxyOwnerScan::default(), ids)
+            .await
+    }
+
+    async fn close_owner_page(
+        &self,
+        limit: i64,
+        scan: &mut ExpiredProxyOwnerScan,
+        unknown: &[String],
+    ) -> Result<u64, AppError> {
         let mut connection = self.pool.acquire().await?;
         let now = self.request_owner_now(&mut connection).await?;
         connection.finish();
         let upper = *scan.upper.get_or_insert(now);
         // Keep both cursor shapes indexable. Fetch the contract and locator
         // only for keys with no terminal, in the same statement snapshot.
-        let bounds = if scan.after.is_some() {
-            "AND (updated_at, request_id) > ($3, $4)"
+        let bounds = if !unknown.is_empty() {
+            let keys = (3..3 + unknown.len())
+                .map(|i| format!("${i}"))
+                .collect::<Vec<_>>();
+            format!(
+                "AND unknown_reason IS NOT NULL AND request_id IN ({})",
+                keys.join(",")
+            )
+        } else if scan.after.is_some() {
+            "AND unknown_reason IS NULL AND (updated_at, request_id) > ($3, $4)".to_owned()
         } else {
-            ""
+            "AND unknown_reason IS NULL".to_owned()
         };
         let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT page.updated_at, page.request_id, l.created_at AS located_at,
@@ -535,6 +560,9 @@ impl Database {
         .bind(limit);
         if let Some((updated, id)) = &scan.after {
             query = query.bind(updated).bind(id);
+        }
+        for id in unknown {
+            query = query.bind(id);
         }
         let rows = query.fetch_all(&self.pool).await?;
         if rows.is_empty() {
