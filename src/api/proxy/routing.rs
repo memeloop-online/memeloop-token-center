@@ -667,20 +667,16 @@ fn concurrency_policy_for_account<'a>(
     state: &'a AppState,
     route: &ResolvedUpstream,
 ) -> codex::quota::ConcurrencyPolicy<'a> {
-    use codex::quota::ConcurrencyPolicy;
-    if route.driver != crate::oauth::managed::kimi::PROVIDER_DRIVER {
-        return ConcurrencyPolicy::Legacy;
+    if route.driver != crate::oauth::managed::kimi::PROVIDER_DRIVER
+        || route.base_url != crate::oauth::managed::kimi::BASE_URL
+    {
+        return None;
     }
-    match state
+    state
         .providers
         .bound_forward_plan(&route.driver, &route.config)
-    {
-        Ok(None) => ConcurrencyPolicy::Legacy,
-        Ok(Some(plan)) if route.base_url == crate::oauth::managed::kimi::BASE_URL => {
-            ConcurrencyPolicy::Signed(plan.concurrency_refusal())
-        }
-        _ => ConcurrencyPolicy::Signed(None),
-    }
+        .ok()??
+        .concurrency_refusal()
 }
 
 async fn signed_forward_revision_is_current(state: &AppState, route: &ResolvedUpstream) -> bool {
@@ -699,12 +695,12 @@ pub(super) async fn classify_account_supplier_quota(
     let policy = if response.status() == StatusCode::FORBIDDEN {
         concurrency_policy_for_account(state, route)
     } else {
-        codex::quota::ConcurrencyPolicy::Legacy
+        None
     };
     let mut inspection =
         codex::quota::inspect_supplier_quota(response, policy, Some((state, identity))).await;
     if inspection.quota.can_retry_same_account()
-        && matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_))
+        && policy.is_some()
         && !signed_forward_revision_is_current(state, route).await
     {
         // A stale pin cannot authorize a different candidate either.
@@ -803,8 +799,11 @@ pub(super) async fn send_proxy_route<'a>(
             bad_request_retry = Some(CodexRetryTerminalGuard::start(&state.metrics));
             continue;
         }
-        let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
-            && status == StatusCode::FORBIDDEN;
+        let concurrency = if status == StatusCode::FORBIDDEN {
+            concurrency_policy_for_account(state, &route.route)
+        } else {
+            None
+        };
         let direct_admission = if replayable_codex
             && (status == StatusCode::TOO_MANY_REQUESTS || codex::quota::capacity_status(status))
         {
@@ -817,7 +816,7 @@ pub(super) async fn send_proxy_route<'a>(
             None
         };
         let preoutput = replayable_codex && result.preoutput_replay_proven;
-        if !kimi && direct_admission.is_none() && !preoutput && !check_standby {
+        if concurrency.is_none() && direct_admission.is_none() && !preoutput && !check_standby {
             return Ok(result);
         }
         let retry_at =
@@ -851,9 +850,8 @@ pub(super) async fn send_proxy_route<'a>(
                 )
                 .await
             } else {
-                let policy = concurrency_policy_for_account(state, &route.route);
-                signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
-                codex::quota::inspect_supplier_quota(result.response, policy, archive).await
+                signed_retry = concurrency.is_some();
+                codex::quota::inspect_supplier_quota(result.response, concurrency, archive).await
             };
             result.response = inspection.response;
             let reset_at = inspection.quota.evidence.reset_at;

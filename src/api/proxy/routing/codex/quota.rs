@@ -90,11 +90,7 @@ fn exhausted_error(error: &Value) -> bool {
     ) && reason == Some(SafeReason::InsufficientQuota)
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::api::proxy) enum ConcurrencyPolicy<'a> {
-    Legacy,
-    Signed(Option<&'a ConcurrencyRefusalMatcher>),
-}
+pub(in crate::api::proxy) type ConcurrencyPolicy<'a> = Option<&'a ConcurrencyRefusalMatcher>;
 
 // A supplier's type alone can also mean authorization loss. Only the complete
 // error-only envelope and an exact match provide concurrency evidence.
@@ -118,17 +114,9 @@ fn concurrency_rejected_before_execution(value: &Value, policy: ConcurrencyPolic
     ) else {
         return false;
     };
-    match policy {
-        // Kept for accounts that have not migrated to a signed plan.
-        ConcurrencyPolicy::Legacy => {
-            kind == "access_terminated_error"
-                && message
-                    == "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."
-        }
-        ConcurrencyPolicy::Signed(matcher) => matcher.is_some_and(|matcher| {
-            matcher.evidence(kind, message) == SupplierErrorEvidence::ConcurrencyRefused
-        }),
-    }
+    policy.is_some_and(|matcher| {
+        matcher.evidence(kind, message) == SupplierErrorEvidence::ConcurrencyRefused
+    })
 }
 
 pub(in crate::api::proxy) fn quota_evidence(
@@ -895,7 +883,7 @@ fn stream_quota_evidence(
 pub(in crate::api::proxy) async fn classify_supplier_quota(
     response: UpstreamResponse,
 ) -> SupplierInspection {
-    inspect_supplier_quota(response, ConcurrencyPolicy::Legacy, None).await
+    inspect_supplier_quota(response, None, None).await
 }
 
 pub(in crate::api::proxy) async fn inspect_supplier_quota(
@@ -912,14 +900,7 @@ pub(in crate::api::proxy) async fn inspect_direct_admission(
     policy: RetryPolicy<'_>,
     archive: upstream_error::PreviewArchive<'_>,
 ) -> SupplierInspection {
-    inspect_supplier_rejection(
-        response,
-        authority,
-        ConcurrencyPolicy::Legacy,
-        policy,
-        archive,
-    )
-    .await
+    inspect_supplier_rejection(response, authority, None, policy, archive).await
 }
 
 fn direct_temporary_rejection(value: &Value, policy: Option<RetryPolicy<'_>>) -> bool {
@@ -1315,10 +1296,8 @@ mod tests {
             }))
             .unwrap();
         let plan = plan.compile().unwrap();
-        for policy in [
-            ConcurrencyPolicy::Legacy,
-            ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
-        ] {
+        assert!(plan.concurrency_refusal().is_some());
+        for policy in [None, plan.concurrency_refusal()] {
             for (body, expected) in &bodies {
                 let chunks = vec![
                     Ok(Bytes::copy_from_slice(&body[..body.len() / 2])),
@@ -1340,7 +1319,8 @@ mod tests {
                     };
                     let SupplierInspection { response, quota } =
                         inspect_supplier_quota(response, policy, None).await;
-                    let matched = *expected
+                    let matched = policy.is_some()
+                        && *expected
                         && content_length.is_none_or(|length| length == body.len() as u64);
                     assert!(!quota.evidence.exhausted);
                     assert_eq!(quota.can_retry_same_account(), matched);
@@ -1410,12 +1390,8 @@ mod tests {
                     observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 })),
             };
-            let SupplierInspection { response, quota } = inspect_supplier_quota(
-                response,
-                ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
-                None,
-            )
-            .await;
+            let SupplierInspection { response, quota } =
+                inspect_supplier_quota(response, plan.concurrency_refusal(), None).await;
             assert!(!quota.can_retry_same_account());
             assert!(quota.failover_proof().is_none());
             assert_eq!(quota.diagnostic.is_some(), want_read > 0);
