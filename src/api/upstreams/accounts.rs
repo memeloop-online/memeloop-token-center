@@ -1644,13 +1644,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let crate::provider::ManagedOAuthAdapterBackend::SignedForm(profile) = plan.backend()
-        else {
-            panic!("Kimi credential must resolve the independent signed refresh profile");
-        };
-        assert_eq!(profile.recipe.client_id, "signed-fixture-client");
+        assert_eq!(plan.recipe.client_id, "signed-fixture-client");
         assert_eq!(
-            profile.static_headers.as_ref().unwrap()["x-fixture-signed-refresh"],
+            plan.static_headers.as_ref().unwrap()["x-fixture-signed-refresh"],
             "chosen"
         );
         assert!(

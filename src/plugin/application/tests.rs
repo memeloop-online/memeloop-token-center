@@ -1526,10 +1526,7 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
     )
     .unwrap()
     .unwrap();
-    assert!(matches!(
-        adapter.backend(),
-        crate::provider::ManagedOAuthAdapterBackend::SignedForm(_)
-    ));
+    assert_eq!(adapter.refresh_url(), endpoint);
     for (catalog, driver, url, id, provider) in [
         (
             &native_catalog,
@@ -1605,14 +1602,6 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
         )
         .unwrap()
         .is_none()
-    );
-    assert!(
-        crate::oauth::resolve_managed_oauth_refresh_adapter(
-            &snapshot.providers,
-            OAUTH_DRIVER,
-            endpoint
-        )
-        .is_err()
     );
 
     provenance["source"] = json!("ghcr.io/example/unapproved-substitute");

@@ -137,34 +137,14 @@ pub struct OAuthIdentityContribution {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ResolvedManagedOAuthAdapter {
-    backend: ManagedOAuthAdapterBackend,
-}
-
-/// The administrator-reviewed implementation selected by the server catalog.
-/// Builtins never synthesize an HTTP contribution or accept a client URL.
-#[derive(Clone, Debug)]
-pub(crate) enum ManagedOAuthAdapterBackend {
-    Kimi,
-    SignedForm(ApprovedRefreshRecipe),
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct ApprovedRefreshRecipe {
     pub(crate) recipe: crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
     pub(crate) static_headers: Option<Arc<reqwest::header::HeaderMap>>,
 }
 
-impl ResolvedManagedOAuthAdapter {
-    pub(crate) fn backend(&self) -> &ManagedOAuthAdapterBackend {
-        &self.backend
-    }
-
+impl ApprovedRefreshRecipe {
     pub(crate) fn refresh_url(&self) -> &str {
-        match &self.backend {
-            ManagedOAuthAdapterBackend::Kimi => crate::oauth::managed::kimi::TOKEN_ENDPOINT,
-            ManagedOAuthAdapterBackend::SignedForm(approved) => &approved.recipe.token_endpoint,
-        }
+        &self.recipe.token_endpoint
     }
 }
 
@@ -433,7 +413,6 @@ pub struct ProviderType {
 #[derive(Clone)]
 pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
-    pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_client_headers: Arc<std::collections::BTreeMap<String, crate::plugin::ClientHeaders>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
@@ -471,12 +450,6 @@ struct SignedForwardPlan {
 struct SignedRefreshRecipe {
     package_digest: String,
     approved: ApprovedRefreshRecipe,
-}
-
-#[derive(Clone)]
-pub(super) struct BuiltinManagedOAuthRegistration {
-    provider_driver: &'static str,
-    backend: ManagedOAuthAdapterBackend,
 }
 
 impl ProviderCatalog {
@@ -1063,10 +1036,6 @@ impl ProviderCatalog {
             responses_policy: None,
             signed_catalogs: Arc::default(),
             catalog_refresh_drivers: Arc::default(),
-            builtin_managed_oauth: Arc::new(vec![BuiltinManagedOAuthRegistration {
-                provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
-                backend: ManagedOAuthAdapterBackend::Kimi,
-            }]),
         }
     }
 
@@ -1540,7 +1509,7 @@ impl ProviderCatalog {
         binding: &crate::oauth::refresh_recipe::RefreshRecipeBinding,
         account_id: uuid::Uuid,
         provider_driver: &str,
-    ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
+    ) -> Result<ApprovedRefreshRecipe, AppError> {
         let entry = self
             .signed_refresh
             .get(&(binding.package_id.clone(), binding.recipe_id.clone()));
@@ -1553,9 +1522,7 @@ impl ProviderCatalog {
                 "OAuth refresh package binding is unavailable".into(),
             ));
         };
-        Ok(ResolvedManagedOAuthAdapter {
-            backend: ManagedOAuthAdapterBackend::SignedForm(entry.approved.clone()),
-        })
+        Ok(entry.approved.clone())
     }
 
     #[cfg(test)]
@@ -1613,29 +1580,6 @@ impl ProviderCatalog {
                 "OAuth device login requires one approved package".into(),
             )),
         }
-    }
-
-    pub(crate) fn managed_oauth_adapter_for_driver(
-        &self,
-        driver: &str,
-    ) -> Result<ResolvedManagedOAuthAdapter, AppError> {
-        let driver = if driver == crate::oauth::codex_device::OAUTH_DRIVER {
-            crate::oauth::codex_device::PROVIDER_DRIVER
-        } else {
-            driver
-        };
-        if let Some(registration) = self
-            .builtin_managed_oauth
-            .iter()
-            .find(|registration| registration.provider_driver == driver)
-        {
-            return Ok(ResolvedManagedOAuthAdapter {
-                backend: registration.backend.clone(),
-            });
-        }
-        Err(AppError::BadRequest(
-            "managed OAuth provider driver is unavailable".into(),
-        ))
     }
 }
 

@@ -237,22 +237,7 @@ struct TokenResponse {
     scope: Option<String>,
 }
 
-pub async fn refresh(
-    http: &dyn crate::http_settings::HttpClientSource,
-    credential: &UpstreamCredential,
-    allow_test_loopback: bool,
-    request_guard: &dyn OAuthRefreshRequestGuard,
-) -> Result<UpstreamCredential, AppError> {
-    refresh_at(
-        http,
-        credential,
-        allow_test_loopback,
-        TOKEN_ENDPOINT,
-        request_guard,
-    )
-    .await
-}
-
+#[cfg(test)]
 async fn refresh_at(
     http: &dyn crate::http_settings::HttpClientSource,
     credential: &UpstreamCredential,
@@ -265,7 +250,7 @@ async fn refresh_at(
         credential,
         allow_test_loopback,
         endpoint,
-        RefreshWire::legacy(),
+        RefreshWire::fixture(),
         request_guard,
     )
     .await
@@ -274,14 +259,17 @@ async fn refresh_at(
 #[derive(Clone, Copy)]
 struct RefreshWire<'a> {
     client_id: &'a str,
-    static_headers: Option<&'a reqwest::header::HeaderMap>,
+    static_headers: &'a reqwest::header::HeaderMap,
 }
 
-impl RefreshWire<'_> {
-    fn legacy() -> Self {
+#[cfg(test)]
+impl RefreshWire<'static> {
+    fn fixture() -> Self {
+        static HEADERS: std::sync::LazyLock<reqwest::header::HeaderMap> =
+            std::sync::LazyLock::new(reqwest::header::HeaderMap::new);
         Self {
             client_id: CLIENT_ID,
-            static_headers: None,
+            static_headers: &HEADERS,
         }
     }
 }
@@ -301,7 +289,7 @@ pub(in crate::oauth) async fn refresh_signed(
         &recipe.token_endpoint,
         RefreshWire {
             client_id: &recipe.client_id,
-            static_headers: Some(static_headers),
+            static_headers,
         },
         request_guard,
     )
@@ -341,7 +329,7 @@ async fn refresh_with_client(
         client,
         credential,
         endpoint,
-        RefreshWire::legacy(),
+        RefreshWire::fixture(),
         request_guard,
     )
     .await
@@ -371,11 +359,10 @@ async fn refresh_with_wire_client(
         .append_pair("grant_type", "refresh_token")
         .append_pair("refresh_token", refresh_token)
         .finish();
-    let request = client.post(endpoint);
-    let request = match wire.static_headers {
-        Some(headers) => apply_account_device_header(request.headers(headers.clone()), credential),
-        None => apply_headers(request, credential),
-    }
+    let request = apply_account_device_header(
+        client.post(endpoint).headers(wire.static_headers.clone()),
+        credential,
+    )
     .map_err(|_| refresh_failure(OAuthRefreshFailureKind::Configuration, None))?
     .header("Accept", "application/json")
     .header("Content-Type", "application/x-www-form-urlencoded")
@@ -542,16 +529,24 @@ mod tests {
     }
 
     #[test]
-    fn catalog_resolves_native_adapter_and_account_specific_headers() {
+    fn native_account_requires_package_for_refresh_and_uses_its_own_device() {
         let catalog = crate::provider::ProviderCatalog::builtins();
-        let adapter = catalog
-            .managed_oauth_adapter_for_driver(PROVIDER_DRIVER)
-            .unwrap();
-        assert_eq!(adapter.refresh_url(), TOKEN_ENDPOINT);
         assert!(!catalog.supports_direct_credential(PROVIDER_DRIVER, "oauth"));
         assert!(!catalog.supports_direct_credential(PROVIDER_DRIVER, "api_key"));
         for device in ["device-one", "device-two"] {
             let credential = credential(device);
+            assert!(
+                crate::oauth::resolve_bound_refresh_for_credential(
+                    &catalog,
+                    PROVIDER_DRIVER,
+                    TOKEN_ENDPOINT,
+                    &credential,
+                    uuid::Uuid::now_v7(),
+                    PROVIDER_DRIVER,
+                )
+                .unwrap()
+                .is_none()
+            );
             let request = apply_headers(reqwest::Client::new().get(BASE_URL), &credential)
                 .unwrap()
                 .build()
@@ -668,7 +663,7 @@ mod tests {
             headers.insert("x-fixture-signed-refresh", "chosen".parse().unwrap());
             let wire = RefreshWire {
                 client_id: "selected-client",
-                static_headers: Some(&headers),
+                static_headers: &headers,
             };
             let start = crate::db::unix_millis();
             let result = refresh_at_with_wire(&client, &credential, true, &endpoint, wire, &guard)

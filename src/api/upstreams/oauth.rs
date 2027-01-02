@@ -1097,18 +1097,9 @@ async fn refresh_managed_upstream_oauth_impl(
                 )
                 .await?
             }
-            (bound, _) => {
+            (Some(adapter), _) => {
                 let use_codex_loopback = driver == crate::oauth::codex_device::OAUTH_DRIVER
-                    || (bound.is_some()
-                        && account.driver == crate::oauth::codex_device::PROVIDER_DRIVER);
-                let adapter = match bound {
-                    Some(adapter) => adapter,
-                    None => crate::oauth::resolve_managed_oauth_refresh_adapter(
-                        &state.providers,
-                        &driver,
-                        &refresh_url,
-                    )?,
-                };
+                    || account.driver == crate::oauth::codex_device::PROVIDER_DRIVER;
                 refresh_managed_oauth_credential(
                     &state.http,
                     &adapter,
@@ -1121,6 +1112,11 @@ async fn refresh_managed_upstream_oauth_impl(
                     &request_guard,
                 )
                 .await?
+            }
+            (None, _) => {
+                return Err(AppError::Conflict(
+                    "managed OAuth refresh requires an approved package binding".into(),
+                ));
             }
         };
         if transport_selection.is_some()
