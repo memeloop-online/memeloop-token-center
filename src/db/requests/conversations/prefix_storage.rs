@@ -8,6 +8,8 @@ use super::*;
 // Direct probes bind the tenant once and one parameter per key. Recursive
 // pages still need their own row budget because one seed can yield many rows.
 const PREFIX_READ_KEYS: usize = CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1;
+// Bound cold random reads per statement. A retry can reuse each completed page.
+const COLD_PROBE_KEYS: usize = 128;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +45,8 @@ pub(crate) struct StoredNode {
     pub(crate) depth: i64,
 }
 
-// One per database. Publish only after the PG body transaction commits.
+// One per database. Independent reads see committed rows; publish new writes
+// only after the PG body transaction commits.
 // Node values come from SELECT or RETURNING, never from the request.
 // Nodes are append-only and atom identity survives body relocation.
 #[derive(Default)]
@@ -62,6 +65,21 @@ impl CommittedPrefixes {
         atoms: &[SemanticAtom],
         paths: &PrefixPaths,
     ) {
+        // Each atom either existed or was inserted (ON CONFLICT included).
+        // Deferred node conflicts are deliberately absent until read back.
+        self.remember(
+            tenant,
+            atoms.iter().map(|atom| &atom.content_hash),
+            paths.nodes.iter(),
+        );
+    }
+
+    fn remember<'a>(
+        &self,
+        tenant: &str,
+        atoms: impl Iterator<Item = &'a String>,
+        nodes: impl Iterator<Item = (&'a String, &'a StoredNode)>,
+    ) {
         const MAX_KEYS: usize = 32_768;
         let Ok(mut cache) = self.0.try_lock() else {
             return;
@@ -76,16 +94,13 @@ impl CommittedPrefixes {
             remaining = MAX_KEYS;
         }
         let probe = cache.entry(tenant.to_owned()).or_default();
-        // Each atom either existed or was inserted (ON CONFLICT included).
-        // Deferred node conflicts are deliberately absent until read back.
-        for atom in atoms.iter().take(MAX_KEYS / 2) {
-            let hash = &atom.content_hash;
+        for hash in atoms.take(MAX_KEYS / 2) {
             if remaining != 0 && hash.len() == 64 && !probe.atoms.contains(hash) {
                 probe.atoms.insert(hash.clone());
                 remaining -= 1;
             }
         }
-        for (hash, node) in paths.nodes.iter().take(MAX_KEYS / 2) {
+        for (hash, node) in nodes.take(MAX_KEYS / 2) {
             if remaining != 0
                 && !probe.nodes.contains_key(hash)
                 && hash.len() == 64
@@ -142,17 +157,17 @@ impl PrefixPaths {
 
     pub(super) async fn probe_committed(
         &mut self,
-        connection: &mut sqlx::AnyConnection,
+        connection: &mut crate::db::request_connection::RequestConnection,
         tenant_id: &str,
         atoms: &[crate::conversation::SemanticAtom],
         nodes: &[PrefixNode],
-        cache: Option<&CommittedPrefixes>,
+        cache: &CommittedPrefixes,
     ) -> Result<(), sqlx::Error> {
         let mut atom_hashes = HashSet::new();
         let mut missing_atoms = Vec::new();
         let mut missing_nodes = Vec::new();
         {
-            let guard = cache.and_then(|c| c.0.try_lock().ok());
+            let guard = cache.0.try_lock().ok();
             let recent = guard.as_ref().and_then(|m| m.get(tenant_id));
             for atom in atoms {
                 if recent.is_some_and(|p| p.atoms.contains(&atom.content_hash)) {
@@ -169,14 +184,31 @@ impl PrefixPaths {
                 }
             }
         }
-        for batch in missing_atoms.chunks(PREFIX_READ_KEYS) {
+        let mut seen = HashSet::new();
+        missing_atoms.retain(|hash| seen.insert(*hash));
+        for batch in missing_atoms.chunks(COLD_PROBE_KEYS) {
             #[cfg(test)]
             self.atom_probe_sizes.push(batch.len());
-            atom_hashes.extend(existing_atoms(connection, tenant_id, batch.iter().copied()).await?);
+            let found = existing_atoms(connection, tenant_id, batch.iter().copied()).await?;
+            if !found.is_empty() {
+                cache.remember(tenant_id, found.iter(), std::iter::empty());
+            }
+            atom_hashes.extend(found);
         }
-        for batch in missing_nodes.chunks(PREFIX_READ_KEYS) {
-            self.query_keys(connection, tenant_id, batch.iter().copied())
-                .await?;
+        for batch in missing_nodes.chunks(COLD_PROBE_KEYS) {
+            if self
+                .query_keys(connection, tenant_id, batch.iter().copied())
+                .await?
+                > 0
+            {
+                cache.remember(
+                    tenant_id,
+                    std::iter::empty(),
+                    batch
+                        .iter()
+                        .filter_map(|hash| self.nodes.get_key_value(*hash)),
+                );
+            }
         }
         self.known_atoms = Some(atom_hashes);
         Ok(())

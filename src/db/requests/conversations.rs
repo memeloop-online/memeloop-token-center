@@ -1947,7 +1947,7 @@ impl Database {
                     &tenant_id,
                     &archived_atoms,
                     nodes,
-                    Some(&self.archive_writers.prefixes),
+                    &self.archive_writers.prefixes,
                 )
                 .await?;
             connection.finish();
@@ -2162,7 +2162,13 @@ impl Database {
                 if matches!(self.backend, DatabaseBackend::PostgreSql) {
                     let mut connection = self.pool.acquire().await?;
                     let probe = stored_prefix
-                        .probe_committed(&mut connection, &tenant_id, &atoms, nodes, None)
+                        .probe_committed(
+                            &mut connection,
+                            &tenant_id,
+                            &atoms,
+                            nodes,
+                            &self.archive_writers.prefixes,
+                        )
                         .await;
                     if let Err(error) = probe {
                         // No write transaction exists yet.
@@ -2203,6 +2209,11 @@ impl Database {
                 match result {
                     Ok(Some(prefix)) => {
                         transaction.commit().await?;
+                        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                            self.archive_writers
+                                .prefixes
+                                .remember_committed(&tenant_id, &atoms, &prefix);
+                        }
                         break 'prepare prefix;
                     }
                     Ok(None) => {

@@ -659,21 +659,50 @@ async fn contract(url: &str) {
         assert_eq!(prefix.paths.node_count(), PREFIX);
         assert!(prefix.paths.deferred_keys.as_ref().unwrap().is_empty());
         let expected: Vec<_> = nodes
-            .chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1)
+            .chunks(COLD_PROBE_KEYS)
             .map(|batch| batch.len())
             .collect();
         assert_eq!(prefix.paths.atom_probe_sizes, expected);
         assert_eq!(prefix.paths.node_probe_sizes, expected);
-        let mut read = database.pool.begin().await.unwrap();
+        let mut read = database.pool.acquire().await.unwrap();
         // Replaying the committed prefix needs no additional database keys.
         let cache = &database.archive_writers.prefixes;
         let atoms = extract_atoms(&base_body);
         let mut warm = PrefixPaths::for_worker();
-        warm.probe_committed(&mut read, &prefix.tenant_id, &atoms, &nodes, Some(cache))
+        warm.probe_committed(&mut read, &prefix.tenant_id, &atoms, &nodes, cache)
             .await
             .unwrap();
         assert!(warm.atom_probe_sizes.is_empty() && warm.node_probe_sizes.is_empty());
         assert_eq!(warm.node_count(), PREFIX);
+        // A reviewed import that stops after reading a page, without a write,
+        // still saves that page for a worker retry. Only DB hits are reusable.
+        let cold = CommittedPrefixes::default();
+        let mut partial = PrefixPaths::default();
+        partial
+            .probe_committed(
+                &mut read,
+                &prefix.tenant_id,
+                &atoms[..COLD_PROBE_KEYS],
+                &nodes[..COLD_PROBE_KEYS],
+                &cold,
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial.node_probe_sizes, [COLD_PROBE_KEYS]);
+        let mut retry = PrefixPaths::for_worker();
+        retry
+            .probe_committed(
+                &mut read,
+                &prefix.tenant_id,
+                &atoms[..=COLD_PROBE_KEYS],
+                &nodes[..=COLD_PROBE_KEYS],
+                &cold,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry.atom_probe_sizes, [1]);
+        assert_eq!(retry.node_probe_sizes, [1]);
+        assert_eq!(retry.node_count(), COLD_PROBE_KEYS + 1);
         // Existing hashes in another tenant must not satisfy a conflict read.
         let mut foreign = PrefixPaths::for_worker();
         let keys: Vec<_> = nodes
@@ -683,13 +712,7 @@ async fn contract(url: &str) {
             .collect();
         let other_tenant = Uuid::now_v7().to_string();
         foreign
-            .probe_committed(
-                &mut read,
-                &other_tenant,
-                &atoms[..1],
-                &nodes[..1],
-                Some(cache),
-            )
+            .probe_committed(&mut read, &other_tenant, &atoms[..1], &nodes[..1], cache)
             .await
             .unwrap();
         assert_eq!(foreign.atom_probe_sizes, [1]);
@@ -709,7 +732,7 @@ async fn contract(url: &str) {
         )
         .await
         .unwrap();
-        read.commit().await.unwrap();
+        read.finish();
         assert!(prepared.paths.page_sizes.is_empty());
         assert_eq!(prepared.paths.node_probe_sizes, expected);
         assert_eq!(
