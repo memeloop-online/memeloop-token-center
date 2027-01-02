@@ -2749,7 +2749,7 @@ impl Database {
             let created_at = independent_body::try_lock(&mut transaction, request_id, lease_owner)
                 .await?.ok_or(ConversationContentError::RequiresRebuild)?;
             (unix_millis(), Some(created_at))
-        } else if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+        } else if !super::super::stats_lock::archive_rebuild_turn(&mut transaction, exact.as_ref().map(|_| retries)).await? {
             // A later turn may have arrived before this response was indexed.
             // Publish only the immutable body while the aggregate gate is busy.
             // The original outbox remains responsible for reconciliation.

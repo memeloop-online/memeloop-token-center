@@ -94,10 +94,31 @@ pub(crate) async fn try_lock_request_stats_writer_in_transaction(
 pub(crate) async fn try_lock_request_stats_rebuild_in_transaction(
     transaction: &mut Transaction<'_, Any>,
 ) -> Result<bool, AppError> {
-    if transaction.as_mut().backend_name() == "PostgreSQL" {
-        return Ok(sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('memeloop-token-center:request-stats', 734627102948314))")
-            .fetch_one(&mut **transaction).await?);
+    Ok(archive_rebuild_turn(transaction, None).await?)
+}
+
+/// Only for reviewed archive replacement in a new transaction, before taking
+/// any source locks. A stream of overlapping readers can starve try-locks.
+/// Space queue entries exponentially so live writers are not continually fenced.
+pub(crate) async fn archive_rebuild_turn(
+    transaction: &mut Transaction<'_, Any>,
+    reviewed_retry: Option<u64>,
+) -> Result<bool, sqlx::Error> {
+    if transaction.as_mut().backend_name() != "PostgreSQL" {
+        return Ok(true);
     }
+    if !reviewed_retry.is_some_and(u64::is_power_of_two) {
+        return sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('memeloop-token-center:request-stats', 734627102948314))")
+            .fetch_one(&mut **transaction).await;
+    }
+    // PostgreSQL cancels the lock request itself. The caller rolls back on
+    // 55P03 before retrying and revalidates the lease after admission.
+    sqlx::query("SELECT set_config('lock_timeout', CASE WHEN setting::bigint BETWEEN 1 AND $1::bigint THEN setting ELSE $1::bigint::text END, true) FROM pg_settings WHERE name='lock_timeout'")
+        .bind(crate::worker::WRITE_INTERVAL.as_millis() as i64)
+        .execute(&mut **transaction).await?;
+    sqlx::query(REQUEST_STATS_REBUILD_LOCK_SQL)
+        .execute(&mut **transaction)
+        .await?;
     Ok(true)
 }
 
@@ -120,6 +141,22 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
     lock_request_stats_writer_in_transaction(&mut writer)
         .await
         .unwrap();
+    let mut queued = db.pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL lock_timeout='50ms'")
+        .execute(&mut *queued)
+        .await
+        .unwrap();
+    for retry in [None, Some(0), Some(3)] {
+        assert!(!archive_rebuild_turn(&mut queued, retry).await.unwrap());
+    }
+    let error = archive_rebuild_turn(&mut queued, Some(1))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("55P03")
+    );
+    queued.rollback().await.unwrap();
     sqlx::query(
         "INSERT INTO generation_stats_facts(job_id, tenant_id, key_id, created_at, model,
          status_class, error_code, upstream_account_id, duration_ms, cost_micros, billed_units, currency)
@@ -133,6 +170,9 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
         .await
         .unwrap();
     writer.commit().await.unwrap();
+    let mut admitted = db.pool.begin().await.unwrap();
+    assert!(archive_rebuild_turn(&mut admitted, Some(2)).await.unwrap());
+    admitted.rollback().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(publish))
         .execute(&mut *rebuild)
         .await
