@@ -180,7 +180,7 @@ pub(super) fn plan_proxy_route(
         (Arc::new(forwarded), None, Some(context))
     } else if responses_protocol && (is_kimi || responses_via_chat_dialect.is_some()) {
         let (forwarded, context) =
-            crate::api::kimi_transport::responses_request::with_input_rejection_diagnostics(
+            crate::api::responses_via_chat::responses_request::with_input_rejection_diagnostics(
                 request_id,
                 route.account_id,
                 route.credential_generation,
@@ -1221,7 +1221,7 @@ mod compact_bridge_tests {
 
     #[test]
     fn unreadable_checkpoint_keeps_its_parent_for_http_and_websocket() {
-        let mut checkpoint = crate::api::kimi_transport::responses::compaction_item(
+        let mut checkpoint = crate::api::responses_via_chat::responses::compaction_item(
             "cmp_resp_test",
             "continue the task",
         );
@@ -1237,7 +1237,7 @@ mod compact_bridge_tests {
     #[test]
     fn summary_bridge_restores_tool_history_and_can_compact_again() {
         let route = route("http-json", json!({}));
-        let checkpoint = crate::api::kimi_transport::responses::compaction_item(
+        let checkpoint = crate::api::responses_via_chat::responses::compaction_item(
             "cmp_resp_test",
             "continue the task",
         );

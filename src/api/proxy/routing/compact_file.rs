@@ -236,7 +236,8 @@ fn emit_checkpoint(
                 let mut bytes_written = 0usize;
                 let mut append = |bytes: &[u8]| {
                     bytes_written += bytes.len();
-                    if bytes_written > crate::api::kimi_transport::responses::MAX_ACCUMULATED_BYTES
+                    if bytes_written
+                        > crate::api::responses_via_chat::responses::MAX_ACCUMULATED_BYTES
                     {
                         return Err("compaction_text_too_large");
                     }
@@ -875,7 +876,7 @@ fn prepare_scanner<W: Write + Seek>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::kimi_transport::responses::compaction_item;
+    use crate::api::responses_via_chat::responses::compaction_item;
     use serde_json::{Value, json};
 
     #[tokio::test]
@@ -1175,7 +1176,7 @@ mod tests {
             ]), sse).unwrap();
             assert_eq!(
                 response["output"],
-                json!([crate::api::kimi_transport::responses::compaction_item(
+                json!([crate::api::responses_via_chat::responses::compaction_item(
                     "cmp_resp_test",
                     "first\nsecond"
                 )])

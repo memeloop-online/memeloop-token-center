@@ -192,8 +192,8 @@ fn assistant_audio_references_round_trip_without_becoming_new_input() {
         items[1]["content"],
         json!([{"type":"output_text","text":"earlier"}])
     );
-    let chat =
-        crate::api::kimi_transport::responses_request::convert(&json!({"input":items})).unwrap();
+    let chat = crate::api::responses_via_chat::responses_request::convert(&json!({"input":items}))
+        .unwrap();
     assert_eq!(
         chat["messages"][0],
         json!({"role":"assistant","content":null,"audio":audio})
@@ -216,7 +216,7 @@ fn invalid_audio_references_never_disappear_or_create_empty_history() {
         let mut body = json!({"model":"gpt-6-sol","messages":[message]});
         assert!(prepare(&mut body, "strict").is_err());
         assert!(
-            crate::api::kimi_transport::responses_request::convert(&json!({"input":[message]}))
+            crate::api::responses_via_chat::responses_request::convert(&json!({"input":[message]}))
                 .is_err()
         );
     }
