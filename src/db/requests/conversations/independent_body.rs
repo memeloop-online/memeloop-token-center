@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Membership {
     Body(Uuid),
+    BodyBeforeMerge(Uuid),
     Identity,
     SettledIdentity(Uuid),
 }
@@ -16,6 +17,14 @@ pub(super) async fn try_lock(
     request_id: Uuid,
     owner: Uuid,
 ) -> Result<Option<i64>, ConversationContentError> {
+    try_lock_body(tx, request_id, Membership::Body(owner)).await
+}
+
+pub(super) async fn try_lock_body(
+    tx: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+    mode: Membership,
+) -> Result<Option<i64>, ConversationContentError> {
     if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(tx).await? {
         return Err(ConversationContentError::WriterBusy("stats_shared_busy"));
     }
@@ -24,11 +33,9 @@ pub(super) async fn try_lock(
     let Some((created_at, Some(_))) = conversation_terminal_times(tx, request_id).await? else {
         return Ok(None);
     };
-    Ok(
-        try_lock_membership(tx, request_id, Membership::Body(owner), created_at)
-            .await?
-            .then_some(created_at),
-    )
+    Ok(try_lock_membership(tx, request_id, mode, created_at)
+        .await?
+        .then_some(created_at))
 }
 
 // Plan-time pruning even with a generic plan. Only the UTC day is literal;
@@ -94,7 +101,7 @@ pub(super) async fn try_lock_membership(
 ) -> Result<bool, ConversationContentError> {
     let request = request_id.to_string();
     let body_owner = match mode {
-        Membership::Body(owner) => Some(owner),
+        Membership::Body(owner) | Membership::BodyBeforeMerge(owner) => Some(owner),
         _ => None,
     };
     let facts_first = matches!(mode, Membership::SettledIdentity(_));
@@ -165,6 +172,12 @@ pub(super) async fn try_lock_membership(
         .fetch_optional(&mut **tx)
         .await?;
     let pending_parent = row.try_get::<Option<String>, _>("parent_reference")?;
+    let body_only = matches!(mode, Membership::BodyBeforeMerge(_));
+    // A queued parent proves this is an existing, bodyless explicit identity.
+    // Never bypass turn publication, create membership, or move statistics here.
+    if body_only && (pending_parent.is_none() || hints.turn_id.is_some()) {
+        return Ok(false);
+    }
     if fact_matches == Some(false)
         || (fact_matches.is_none() && session.is_some() && attached.is_none())
         || (pending_parent.is_some() && (session.is_none() || fact_matches != Some(true)))
@@ -227,9 +240,9 @@ pub(super) async fn try_lock_membership(
             .bind(&tenant).bind(&principal).bind(&key).bind(hints.turn_id.as_deref()).bind(response)
             .fetch_optional(&mut **tx).await?.is_some()
     {
-        return Ok(false);
+        return Ok(body_only);
     }
-    Ok(true)
+    Ok(!body_only)
 }
 
 async fn try_reference(

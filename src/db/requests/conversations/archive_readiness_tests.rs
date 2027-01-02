@@ -5571,6 +5571,9 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
     .await
     .unwrap();
     seed.commit().await.unwrap();
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     let owner = fixture.claim().await;
     let mut online = db.pool.begin().await.unwrap();
     lock_request_stats_writer_in_transaction(&mut online)
@@ -5711,10 +5714,28 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
         .unwrap();
         assert_eq!(totals, [(1, true)], "{table}");
     }
+    let financial = fixture.projected_event_ids().await;
+    assert!(
+        !crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id)
+            .await
+            .unwrap()
+    );
+    let pending: bool = sqlx::query_scalar(
+        "SELECT o.leaf_node_hash IS NOT NULL AND o.upstream_response_id IS NULL
+          AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
+          AND p.terminal_lease_owner IS NULL AND u.parent_reference='earlier-response'
+         FROM conversation_observations o JOIN conversation_projection_outbox p USING(request_id)
+         JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+         WHERE o.request_id=$1",
+    )
+    .bind(&request)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(pending);
+    assert_eq!(fixture.projected_event_ids().await, financial);
     online.rollback().await.unwrap();
-    db.attach_conversation_upstream_response(fixture.request_id, "middle-response")
-        .await
-        .unwrap();
+    fixture.assert_completed(true).await;
     let resolved: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM conversation_observations c JOIN conversation_observations p
          ON p.cluster_id=c.cluster_id WHERE c.request_id=$1 AND p.request_id=$2
