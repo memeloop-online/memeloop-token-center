@@ -223,6 +223,40 @@ async fn active_desired_reduction_after_consumption_reduces_funding_at_rebate_th
 }
 
 #[tokio::test]
+async fn expired_week_refund_preserves_other_pending_charges() {
+    let fixture = fixture().await;
+    let entitlement = establish_consumed_entitlement(&fixture, "weekly-late-rebate").await;
+    let cycle = entitlement.cycle_id.to_string();
+    sqlx::query(
+        "UPDATE subscription_entitlements SET provider='weekly-budget' WHERE current_cycle_id=$1",
+    )
+    .bind(&cycle)
+    .execute(&fixture.database.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE entitlement_cycles SET status='expired', funded_micros=105 WHERE id=$1")
+        .bind(&cycle)
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
+    fixture
+        .database
+        .reconcile_settlement_adjustment(input(
+            &fixture,
+            "memeloop-cloud:usage-discount",
+            20,
+            1,
+            "lifecycle:weekly-late-rebate",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        account_cycle_ledger_snapshot(&fixture, entitlement.cycle_id).await,
+        (0, 85, 80, 0)
+    );
+}
+
+#[tokio::test]
 async fn late_rebate_does_not_restore_expired_entitlement_as_generic_credit() {
     let fixture = fixture().await;
     let entitlement = establish_consumed_entitlement(&fixture, "expired-late-rebate").await;

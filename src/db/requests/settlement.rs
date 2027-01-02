@@ -1077,10 +1077,10 @@ async fn reserve_usage_contract_with_id_in_transaction(
     } else {
         0
     };
-    let (weekly_settled, week_end) = if key.policy.weekly_budget.is_some() {
+    let (weekly_settled, week_end, weekly_held) = if key.policy.weekly_budget.is_some() {
         key_budget_weekly_settled(tx, key.key_id, now).await?
     } else {
-        (0, None)
+        (0, None, None)
     };
     // Drain reservations from the closing week before the Worker renews it.
     if week_end.is_some_and(|end| end <= now) {
@@ -1116,11 +1116,12 @@ async fn reserve_usage_contract_with_id_in_transaction(
             decimal_to_micros(Decimal::from_str_exact(configured_budget).map_err(|_| {
                 AppError::internal("settlement_reserve_usage_contract_with_id_in_transaction_1")
             })?)?;
-        if settled
-            .saturating_add(active_reserved)
-            .saturating_add(reserved_micros)
-            > budget_micros
-        {
+        let held = if reason == LimitReason::WeeklyBudgetExhausted {
+            weekly_held.unwrap_or(active_reserved)
+        } else {
+            active_reserved
+        };
+        if settled.saturating_add(held).saturating_add(reserved_micros) > budget_micros {
             let retry_after_seconds = if reason == LimitReason::WeeklyBudgetExhausted
                 && week_end.is_none()
             {
@@ -1149,12 +1150,10 @@ async fn reserve_usage_contract_with_id_in_transaction(
     }
 
     if let Some(limit) = key.policy.max_concurrency {
-        let active_requests: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM usage_reservations WHERE key_id = $1 AND status = 'reserved'",
-        )
-        .bind(key.key_id.to_string())
-        .fetch_one(&mut **tx)
-        .await?;
+        let active_requests: i64 = sqlx::query_scalar(KEY_ACTIVE_REQUESTS_SQL)
+            .bind(key.key_id.to_string())
+            .fetch_one(&mut **tx)
+            .await?;
         if active_requests >= i64::from(limit) {
             return Err(AppError::LimitExceeded {
                 reason: LimitReason::ConcurrencyExhausted,
@@ -1403,10 +1402,10 @@ pub(crate) async fn resize_usage_reservation_in_transaction(
     } else {
         0
     };
-    let (weekly_settled, week_end) = if key.policy.weekly_budget.is_some() {
+    let (weekly_settled, week_end, weekly_held) = if key.policy.weekly_budget.is_some() {
         key_budget_weekly_settled(tx, key.key_id, now).await?
     } else {
-        (0, None)
+        (0, None, None)
     };
     for (configured_budget, settled, reason, retry_after_seconds) in [
         (
@@ -1435,7 +1434,17 @@ pub(crate) async fn resize_usage_reservation_in_transaction(
             Decimal::from_str_exact(configured_budget)
                 .map_err(|_| AppError::internal("settlement_site_1"))?,
         )?;
-        if settled.saturating_add(adjusted_active_reserved) > budget_micros {
+        let adjusted = if reason == LimitReason::WeeklyBudgetExhausted {
+            weekly_held
+                .unwrap_or(active_reserved)
+                .checked_sub(old_micros)
+                .filter(|held| *held >= 0)
+                .and_then(|held| held.checked_add(reserved_micros))
+                .ok_or_else(|| AppError::Conflict("invalid weekly resize".into()))?
+        } else {
+            adjusted_active_reserved
+        };
+        if settled.saturating_add(adjusted) > budget_micros {
             return Err(AppError::LimitExceeded {
                 reason,
                 retry_after_seconds,
@@ -1788,12 +1797,24 @@ async fn settle_token_usage_with_explicit_charge(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let available_micros: i64 = account.try_get("available_micros")?;
-    let policy_json: String =
-        sqlx::query_scalar("SELECT policy_json FROM key_records WHERE id = $1 AND account_id = $2")
-            .bind(reservation.key_id.to_string())
-            .bind(&account_id)
-            .fetch_one(&mut **tx)
-            .await?;
+    // The policy can be removed before the original usage receipt arrives.
+    let policy_row = sqlx::query(
+        "SELECT k.policy_json, (SELECT c.id FROM usage_reservations r
+            JOIN subscription_entitlements e ON e.account_id=r.account_id
+              AND e.external_subscription_id=r.key_id AND e.provider='weekly-budget'
+            JOIN entitlement_cycles c ON c.entitlement_id=e.id AND c.status='expired'
+              AND r.created_at>=c.period_start AND r.created_at<c.period_end
+            WHERE r.id=$3 AND r.status='reserved' AND r.reserved_micros>0
+              AND r.key_id=k.id AND r.account_id=k.account_id) AS closed_week
+        FROM key_records k WHERE k.id=$1 AND k.account_id=$2",
+    )
+    .bind(reservation.key_id.to_string())
+    .bind(&account_id)
+    .bind(reservation.id.to_string())
+    .fetch_one(&mut **tx)
+    .await?;
+    let policy_json: String = policy_row.try_get("policy_json")?;
+    let closed_week: Option<String> = policy_row.try_get("closed_week")?;
     let policy: KeyPolicy = serde_json::from_str(&policy_json)
         .map_err(|_| AppError::internal("settlement_settle_token_usage_with_explicit_charge_1"))?;
     let mut maximum_charge = available_micros
@@ -1807,17 +1828,37 @@ async fn settle_token_usage_with_explicit_charge(
     } else {
         0
     };
-    let weekly_settled = if policy.weekly_budget.is_some() {
-        key_budget_weekly_settled(tx, reservation.key_id, now)
-            .await?
-            .0
+    let (weekly_settled, _, weekly_held) = if policy.weekly_budget.is_some() {
+        key_budget_weekly_settled(tx, reservation.key_id, now).await?
     } else {
-        0
+        (0, None, None)
     };
-    for (configured_budget, settled) in [
-        (policy.daily_budget.as_deref(), daily_settled),
-        (policy.weekly_budget.as_deref(), weekly_settled),
-        (policy.lifetime_budget.as_deref(), settled_lifetime_micros),
+    if closed_week.is_some() {
+        maximum_charge = reservation.reserved_micros;
+    }
+    let weekly_other = weekly_held
+        .unwrap_or(reserved_micros)
+        .saturating_sub(reservation.reserved_micros)
+        .max(0);
+    for (configured_budget, settled, other_held) in [
+        (
+            policy.daily_budget.as_deref(),
+            daily_settled,
+            other_active_reserved,
+        ),
+        (
+            policy
+                .weekly_budget
+                .as_deref()
+                .filter(|_| closed_week.is_none()),
+            weekly_settled,
+            weekly_other,
+        ),
+        (
+            policy.lifetime_budget.as_deref(),
+            settled_lifetime_micros,
+            other_active_reserved,
+        ),
     ] {
         let Some(configured_budget) = configured_budget else {
             continue;
@@ -1829,7 +1870,7 @@ async fn settle_token_usage_with_explicit_charge(
         maximum_charge = maximum_charge.min(
             budget_micros
                 .saturating_sub(settled)
-                .saturating_sub(other_active_reserved)
+                .saturating_sub(other_held)
                 .max(0),
         );
     }
@@ -1895,7 +1936,7 @@ async fn settle_token_usage_with_explicit_charge(
     sqlx::query(
         "UPDATE credit_accounts SET available_micros = available_micros + $1 - $2, reserved_micros = reserved_micros - $3, updated_at = $4 WHERE id = $5",
     )
-    .bind(released)
+    .bind(if closed_week.is_some() { 0 } else { released })
     .bind(overage)
     .bind(reservation.reserved_micros)
     .bind(now)
@@ -1950,6 +1991,43 @@ async fn settle_token_usage_with_explicit_charge(
     .bind(now)
     .execute(&mut **tx)
     .await?;
+    if let Some(cycle) = closed_week {
+        // The reserved amount remained funded in its original week. Retire
+        // only the unused portion, atomically with the unique usage entry.
+        let changed = sqlx::query(
+            "UPDATE entitlement_cycles
+            SET consumed_micros=consumed_micros+$1,funded_micros=funded_micros-$2,updated_at=$3
+            WHERE id=$4 AND status='expired' AND funded_micros-consumed_micros >= $5",
+        )
+        .bind(actual_micros)
+        .bind(released)
+        .bind(now)
+        .bind(&cycle)
+        .bind(reservation.reserved_micros)
+        .execute(&mut **tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(AppError::Conflict(
+                "closed week reservation mismatch".into(),
+            ));
+        }
+        if released > 0 {
+            sqlx::query("INSERT INTO ledger_entries
+                (id,account_id,kind,amount_micros,currency,source,idempotency_key,entitlement_cycle_id,created_at)
+                VALUES ($1,$2,'entitlement_adjustment',$3,$4,'weekly-budget',$5,$6,$7)")
+                .bind(Uuid::now_v7().to_string()).bind(&account_id).bind(-released)
+                .bind(account.try_get::<String,_>("currency")?)
+                .bind(format!("weekly-expiry:{}",reservation.id)).bind(&cycle).bind(now)
+                .execute(&mut **tx).await?;
+        }
+        if actual_micros > 0 {
+            sqlx::query("INSERT INTO entitlement_usage_allocations
+                (id,entitlement_cycle_id,usage_ledger_entry_id,amount_micros,created_at) VALUES ($1,$2,$3,$4,$5)")
+                .bind(Uuid::now_v7().to_string()).bind(cycle).bind(usage_ledger_entry_id.to_string())
+                .bind(actual_micros).bind(now).execute(&mut **tx).await?;
+        }
+        return Ok(actual_micros);
+    }
     let mut entitlement_usage = actual_micros;
     if entitlement_usage > 0 {
         let cycles = sqlx::query(
@@ -2014,17 +2092,21 @@ async fn key_budget_weekly_settled(
     tx: &mut Transaction<'_, Any>,
     key_id: Uuid,
     now: i64,
-) -> Result<(i64, Option<i64>), AppError> {
+) -> Result<(i64, Option<i64>, Option<i64>), AppError> {
     let cutoff = now.saturating_sub(7 * 86_400_000);
     let first_full_day = cutoff / 86_400_000 + 1;
     let first_full_day_at = first_full_day.saturating_mul(86_400_000);
     let row = sqlx::query(
         "WITH current_week AS (
-            SELECT c.consumed_micros,c.period_end FROM subscription_entitlements e
+            SELECT c.consumed_micros,c.period_end,
+                   c.funded_micros-c.consumed_micros-a.available_micros AS held
+            FROM subscription_entitlements e
+            JOIN credit_accounts a ON a.id=e.account_id
             JOIN entitlement_cycles c ON c.id=e.current_cycle_id
             WHERE e.account_id=(SELECT account_id FROM key_records WHERE id=$1)
             AND e.external_subscription_id=$1 AND e.provider='weekly-budget' AND e.status='active'
          ) SELECT (SELECT period_end FROM current_week) AS period_end,
+         (SELECT held FROM current_week) AS held,
          CAST(COALESCE((SELECT consumed_micros FROM current_week),
          COALESCE((SELECT SUM(settled_micros) FROM key_budget_daily_rollups WHERE key_id = $1 AND day_bucket >= $2), 0) + COALESCE((SELECT SUM(amount_micros) FROM key_budget_usage_events WHERE key_id = $3 AND settled_at >= $4 AND settled_at < $5), 0)) AS BIGINT) AS amount",
     )
@@ -2035,7 +2117,11 @@ async fn key_budget_weekly_settled(
     .bind(first_full_day_at)
     .fetch_one(&mut **tx)
     .await?;
-    Ok((row.try_get("amount")?, row.try_get("period_end")?))
+    let held: Option<i64> = row.try_get("held")?;
+    if held.is_some_and(|value| value < 0) {
+        return Err(AppError::Conflict("invalid weekly balance".into()));
+    }
+    Ok((row.try_get("amount")?, row.try_get("period_end")?, held))
 }
 
 pub(crate) fn price_token_usage(
