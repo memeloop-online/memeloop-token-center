@@ -197,6 +197,15 @@ const DECLARED_THREAD: Index = Index {
     predicate: Some("((metadata_source = 'declared'::text) AND (explicit_session_id IS NOT NULL))"),
 };
 
+// Each title poll also retires expired final attempts. The ordinary due
+// index includes the entire pending queue, even when no final attempt exists.
+const TITLE_FINAL_ATTEMPT: Index = Index {
+    name: "session_title_final_attempt_idx",
+    table: "session_generated_titles",
+    keys: "next_attempt_at, lease_until",
+    predicate: Some("((state = 'running'::text) AND (attempts >= 3))"),
+};
+
 pub(super) const INDEXES: &[Index] = &[
     TERMINAL_ORDER,
     TERMINAL_FACT_ORDER,
@@ -219,6 +228,7 @@ pub(super) const INDEXES: &[Index] = &[
     PENDING_BY_KEY,
     UNPROJECTED_FACT_BY_REQUEST,
     DECLARED_THREAD,
+    TITLE_FINAL_ATTEMPT,
 ];
 
 impl Index {
