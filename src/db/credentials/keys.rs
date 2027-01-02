@@ -1978,8 +1978,26 @@ mod tests {
                     .await
                     .unwrap();
             }
+            // An operational terminal isn't a usage receipt. The standalone
+            // writer must still reject settlement of this pending request.
+            assert!(matches!(
+                database.settle_usage(&hold, 0, 2_000_000).await,
+                Err(AppError::Conflict(_))
+            ));
+            // Exercise the ledger operation under the receipt transaction,
+            // including replay after the weekly policy has been cleared.
+            let usage = crate::db::TokenUsage {
+                output_tokens: 2_000_000,
+                ..Default::default()
+            };
             for _ in 0..2 {
-                database.settle_usage(&hold, 0, 2_000_000).await.unwrap();
+                let mut tx = database.begin_write_transaction().await.unwrap();
+                let charge =
+                    crate::db::settle_token_usage_in_transaction(&mut tx, &hold, &usage, later)
+                        .await
+                        .unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!(charge, 2_000_000);
                 let limits = database.key_limit_snapshot(delayed.key_id).await.unwrap();
                 assert_eq!(limits.available_balance, if clear { "0" } else { "100" });
                 assert_eq!(limits.reserved_balance, "0");
